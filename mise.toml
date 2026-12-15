@@ -1,0 +1,10 @@
+# Pin tool versions here so every agent session gets the same environment.
+# Uncomment and adjust for your stack.
+
+[tools]
+# node = "22"
+# python = "3.12"
+# go = "1.24"
+# rust = "stable"
+# just = "1"
+# lefthook = "2"
