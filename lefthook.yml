@@ -1,0 +1,20 @@
+pre-commit:
+  parallel: true
+  commands:
+    lint:
+      run: just lint
+    secrets:
+      run: ./scripts/secrets.sh staged
+
+commit-msg:
+  commands:
+    conventional:
+      run: ./scripts/commit-msg.sh "{1}"
+
+pre-push:
+  parallel: true
+  commands:
+    typecheck:
+      run: just typecheck
+    test:
+      run: just test

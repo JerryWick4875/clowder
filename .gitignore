@@ -1,0 +1,37 @@
+# env
+.env
+.env.*
+!.env.example
+
+# node
+node_modules/
+dist/
+coverage/
+*.log
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# go
+/bin/
+
+# rust
+target/
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/
+
+# local tracker scratch (this template uses GitHub Issues)
+.scratch/
+
+# code graph index (local derived state)
+.codegraph/
+.codegraph-*/
