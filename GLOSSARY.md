@@ -9,11 +9,21 @@
 | AC | Acceptance criterion：可观察、可验证的验收标准，如 `AC01`（跨 issue 引用写 `#123 AC01`） |
 | One-way door | 难回滚的改动（数据迁移、对外契约、权限/安全模型、删除公开能力），需维护者审批合并 |
 | ADE | Agent Development Environment，Agent 开发环境 |
+| Client | 客户端，用户通过桌面应用、浏览器或手机访问 Clowder 的入口 |
+| PWA | Progressive Web App，渐进式 Web 应用，用户可将 Web 工作台安装到手机主屏幕 |
+| OIDC | OpenID Connect，用户可以通过已配置的外部身份服务登录 Clowder 的认证协议 |
+| Server | 中心服务，统一管理运行环境、Bot、会话和审批，协调跨环境调度 |
+| Daemon | 守护进程，在获准的系统账号下主动连接中心服务，管理该运行环境中的工具和进程 |
 | Environment | 运行环境，由一台设备及其上的一个操作系统账号确定 |
 | Agent Tool | 用户在运行环境中使用的 Agent 工具，如 Claude Code 或 Codex |
+| Agent Instance | 工具实例，运行环境中可单独选择的一套 Agent 工具配置。同一种工具可分别配置多个登录账号 |
+| Agent Adapter | 工具适配器，Daemon 通过它启动和控制 Agent 工具，识别可用能力并转换会话事件 |
+| ACP | Agent Client Protocol，客户端与 Agent 工具交互的协议 |
+| MCP | Model Context Protocol，Agent 可通过它发现和调用 Clowder 提供的调度工具 |
 | Session | 会话，承载一次任务的消息、执行过程和结果 |
 | SubAgent | 受另一个 Agent 委派、在子会话中完成部分工作的 Agent |
-| Bot | 拥有持久身份和跨会话记忆的机器人，用户可为其配置默认运行环境、Agent 工具、模型、提示词、技能和工具 |
+| Bot | 拥有持久身份的机器人，用户可为其配置默认运行环境、Agent 工具、模型、提示词、技能、工具和跨会话记忆模式 |
+| Memory Provider | 记忆服务接口，Clowder 通过它接入可替换的外部记忆服务，供获准的 Bot 存取跨会话记忆 |
 | Panel | 面板，工作台中的独立界面区域，如对话、文件预览或终端 |
 | Layout | 布局，可保存和复用的面板组合与排列方式 |
 
