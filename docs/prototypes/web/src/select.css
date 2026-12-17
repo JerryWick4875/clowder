@@ -1,0 +1,181 @@
+/* Keep native form semantics, including type-ahead, focus and disabled options. */
+:root[data-theme] {
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23687588' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  & select {
+    appearance: none;
+    min-width: 0;
+    height: var(--control-size);
+    padding: 0 28px 0 10px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+    border: 1px solid var(--stroke);
+    border-radius: 6px;
+    color: var(--ink);
+    background: var(--surface) var(--chevron) right 8px center / 14px no-repeat;
+    transition:
+      border-color var(--motion),
+      background-color var(--motion);
+  }
+  & .tool .switches select,
+  & .group select,
+  & .file-title .file-choice {
+    height: var(--compact-size);
+    font-size: var(--control-font);
+    border-color: transparent;
+    padding-inline: 7px 23px;
+    background-position: right 5px center;
+    background-color: var(--soft);
+  }
+  & .group select,
+  & .file-title .file-choice {
+    background-color: transparent;
+    color: var(--gray);
+  }
+  & .file-title .file-choice {
+    font-weight: 600;
+    color: var(--ink);
+  }
+  & .switches select,
+  & .group select {
+    field-sizing: content;
+  }
+  & select:not(:disabled):hover {
+    background-color: var(--hover);
+    border-color: var(--edge);
+  }
+  & select:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 42%, transparent);
+    outline-offset: 1px;
+  }
+  & select:disabled {
+    color: var(--gray);
+    opacity: 1;
+    cursor: not-allowed;
+    background-image: none;
+    padding-right: 7px;
+  }
+  & .tool .switches {
+    gap: 4px;
+  }
+  @container (max-width:455px) {
+    & .tool .switches {
+      gap: 2px;
+      flex-basis: 180px;
+      flex-wrap: wrap;
+      overflow: visible;
+    }
+    & .tool .switches select {
+      padding-left: 4px;
+      padding-right: 18px;
+      background-position: right 2px center;
+    }
+    & .tool .switches select:disabled {
+      padding-right: 4px;
+    }
+    & .switches select {
+      min-width: 54px;
+    }
+    & .switches select:nth-child(2) {
+      min-width: 80px;
+    }
+    & .tool .actions {
+      margin-left: auto;
+    }
+  }
+}
+
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  :root[data-theme] select,
+  select::picker(select) {
+    appearance: base-select;
+  }
+  :root[data-theme] select {
+    align-items: center;
+    gap: 6px;
+    background-image: none;
+    padding-right: 9px;
+  }
+  :root[data-theme] :is(.switches, .group, .file-title) select {
+    padding-right: 6px;
+  }
+  :root[data-theme] :is(dialog, .tool, .group) select:open {
+    border-color: var(--accent);
+    background-color: var(--lite);
+    color: var(--accent);
+  }
+  select::picker-icon {
+    content: '';
+    margin-left: auto;
+    width: 13px;
+    height: 13px;
+    flex: none;
+    background: currentColor;
+    mask: var(--chevron) center/contain no-repeat;
+    color: var(--gray);
+    transition: transform var(--motion);
+  }
+  select:open::picker-icon {
+    transform: rotate(180deg);
+    color: var(--accent);
+  }
+  select:disabled::picker-icon {
+    display: none;
+  }
+  select::picker(select) {
+    margin-block: 5px;
+    min-width: max(anchor-size(width), 150px);
+    max-width: min(480px, 95vw);
+    max-height: min(320px, 50vh);
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    background: var(--raised);
+    color: var(--ink);
+    scrollbar-width: thin;
+  }
+  select option {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 31px;
+    padding: 6px 9px;
+    border-radius: var(--radius);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.45;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  select option:checked {
+    background: var(--lite);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  select option:not(:disabled, :checked):hover {
+    background-color: var(--hover);
+  }
+  select option:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: -1px;
+  }
+  select option::checkmark {
+    order: 1;
+    margin-left: auto;
+    color: var(--accent);
+    content: '';
+    flex: none;
+    width: 10px;
+    height: 5px;
+    transform: rotate(-45deg) translateY(-2px);
+    border: solid currentColor;
+    border-width: 0 0 1.7px 1.7px;
+  }
+  select option:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+}
