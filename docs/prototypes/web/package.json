@@ -1,0 +1,15 @@
+{
+  "name": "clowder-web-prototype",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  },
+  "devDependencies": {
+    "codemirror": "5.65.21",
+    "diff": "8.0.3",
+    "lucide-static": "1.92.0",
+    "markdown-it": "14.3.4",
+    "papaparse": "5.7.2"
+  }
+}

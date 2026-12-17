@@ -1,0 +1,429 @@
+/* Compact workbench and left-aligned conversation history. */
+:root[data-theme] {
+  & :is(button, summary):hover {
+    background: var(--hover);
+  }
+  & button.main:hover {
+    background: color-mix(in srgb, var(--brand), #000 13%);
+  }
+  & :is(.on, .session-row.picked, .chosen):hover {
+    background: color-mix(in srgb, var(--lite), var(--accent) 8%);
+  }
+  & .top .avatar,
+  & .avatar {
+    background: var(--lite);
+    color: var(--accent);
+  }
+  &
+    :is(
+      small,
+      .origin,
+      .context,
+      .muted,
+      .nav,
+      .area .ah .type,
+      .caption,
+      .group select,
+      details,
+      header,
+      dialog label,
+      .tr:first-child
+    ) {
+    color: var(--gray);
+  }
+  & .ah .titlepick,
+  & .nav {
+    color: var(--ink);
+  }
+  & :is(.table, .tr + .tr, .compose, .outline, .turn-card, .find, .backlog) {
+    border-color: var(--line);
+  }
+  & .tr:first-child {
+    background: var(--soft);
+  }
+
+  & .compose:focus-within {
+    border-color: var(--accent);
+  }
+  & .outline {
+    color: var(--ink);
+    background: var(--surface);
+    border-color: var(--stroke);
+  }
+  & .outline:hover {
+    background: var(--lite);
+  }
+  & :is(.bubble, .demo-trigger) {
+    background: var(--lite);
+    color: var(--accent);
+  }
+  & .item.on small,
+  & .session-row.picked small {
+    color: var(--accent);
+  }
+  & .find input,
+  & textarea {
+    background: transparent;
+  }
+  & ::placeholder {
+    color: var(--gray);
+  }
+  & .oc {
+    background: var(--ink);
+    color: var(--surface);
+  }
+  & .turn-card {
+    background: var(--soft);
+  }
+  & .dot.ok {
+    background: var(--green);
+  }
+  & dialog,
+  & #menu {
+    box-shadow:
+      0 12px 50px #0002,
+      0 0 0 1px var(--line);
+  }
+  & .side .find:focus-within {
+    border-color: var(--accent);
+  }
+  & .tag {
+    background: var(--lite);
+    color: var(--accent);
+  }
+  & .status {
+    background: var(--bg);
+  }
+  & .trace summary svg:first-child {
+    color: var(--accent);
+  }
+  & .cm-s-default.CodeMirror,
+  & .console {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  & .CodeMirror-gutters {
+    background: var(--surface);
+  }
+  & .CodeMirror-linenumber {
+    color: var(--gray);
+  }
+  & .tree svg {
+    color: var(--accent);
+  }
+  & .origin,
+  & .rootname,
+  & .guide-copy {
+    color: var(--gray);
+  }
+  & body {
+    font-size: 13px;
+    line-height: 1.54;
+  }
+  &
+    :is(
+      button,
+      select,
+      input,
+      .tag,
+      .turn-card,
+      .trace,
+      .outline,
+      .find,
+      .snippet,
+      .session-row,
+      .on,
+      .bubble,
+      .permit,
+      .table,
+      .backlog,
+      .actions button,
+      .demo-trigger,
+      .badge,
+      .mark,
+      .avatar
+    ) {
+    border-radius: var(--radius);
+  }
+  & :is(dialog, #menu, .setup .set-block, .demo-card, .dock .compose) {
+    border-radius: var(--panel-radius);
+  }
+  & nav.top {
+    height: 44px;
+    padding: 0 12px;
+    gap: 6px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--rail);
+  }
+  & .top .logo {
+    letter-spacing: -0.4px;
+    font: 600 16px/1 var(--mono);
+    gap: 8px;
+    margin-right: 3px;
+  }
+  & .top .mark {
+    color: var(--surface);
+    background: var(--ink);
+    height: 25px;
+    width: 25px;
+    border-radius: 6px;
+  }
+  & .top .avatar {
+    background: var(--ink);
+    color: var(--surface);
+    width: 25px;
+    height: 25px;
+    font-size: 12px;
+  }
+  & .bar {
+    gap: 0;
+    height: 100%;
+  }
+  & .bar button {
+    border-radius: 0;
+    height: 100%;
+    padding: 0 15px;
+    font-size: 12px;
+  }
+  & .bar button.chosen {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow:
+      inset 0 -2px var(--accent),
+      inset 1px 0 var(--line),
+      inset -1px 0 var(--line);
+  }
+  & .bar button.chosen svg {
+    color: var(--accent);
+  }
+  & .demo-trigger {
+    color: var(--gray);
+    background: transparent;
+  }
+  & .area {
+    border-radius: 0;
+    border: solid var(--rail);
+    border-width: 0 1px 1px 0;
+  }
+  & .area > .ah {
+    height: 34px;
+    background: var(--bg);
+    border-color: var(--rail);
+  }
+  & .area.target > .ah {
+    box-shadow: none;
+  }
+  & .ah .type {
+    font-weight: 500;
+  }
+  & .area .ah .titlepick.res-place {
+    font-weight: 400;
+    font-size: 12px;
+  }
+  & .ah .titlepick {
+    font-weight: 600;
+  }
+  & .area .context {
+    height: 30px;
+    font: 11px/1.4 var(--mono);
+    gap: 6px;
+    background: var(--soft);
+  }
+  & .context button {
+    font-size: 11px;
+  }
+  & .area .side {
+    padding: 0 8px 6px;
+    background: var(--bg);
+  }
+  & .side .new {
+    margin-top: 9px;
+    height: 31px;
+    background: var(--ink);
+    color: var(--surface);
+    font-size: 13px;
+  }
+  & .side .new:hover {
+    background: var(--brand);
+    color: white;
+  }
+  & .side .item small.cut {
+    letter-spacing: -0.1px;
+  }
+  & .side .find {
+    margin: 8px 0 5px;
+    padding: 0 9px;
+  }
+  & .side .find input {
+    font-size: 12px;
+    padding: 5px 0;
+  }
+  & .side .nav {
+    font-size: 13px;
+    padding: 5px 9px;
+  }
+  & .side .group {
+    padding-top: 5px;
+  }
+  & .session-row {
+    margin-bottom: 1px;
+  }
+  & .session-row .item {
+    font-size: 13px;
+    padding: 7px 8px;
+    line-height: 1.35;
+    gap: 8px;
+  }
+  & .session-row.picked {
+    box-shadow: inset 2px 0 var(--accent);
+    border-radius: 1px 4px 4px 1px;
+  }
+  & .session-row .manage {
+    top: 21px;
+    right: 3px;
+  }
+  & .session-row .cut + small {
+    font: 11px/1.4 var(--mono);
+    margin-top: 3px;
+  }
+  & .session-row .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 2px;
+    margin-top: 6px;
+  }
+  & .inner {
+    max-width: 940px;
+  }
+  & .timeline {
+    padding-top: 18px;
+  }
+  & .userline {
+    flex-direction: row-reverse;
+    justify-content: flex-end;
+    align-items: flex-start;
+    margin: 0 0 16px;
+  }
+  & .userline:after {
+    content: '你';
+    display: grid;
+    place-items: center;
+    background: var(--lite);
+    color: var(--accent);
+    border-radius: var(--radius);
+    font-size: 12px;
+    font-weight: 600;
+    width: 22px;
+    height: 22px;
+    flex: none;
+    margin-right: 3px;
+  }
+  & .userline .bubble {
+    background: transparent;
+    color: var(--ink);
+    padding: 0;
+    line-height: 1.75;
+    max-width: calc(100% - 98px);
+  }
+  & .userline .message-tools {
+    margin-left: auto;
+  }
+  & .oc {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius);
+  }
+  & .name {
+    font-size: 13px;
+    margin-bottom: 4px;
+  }
+  & .name small,
+  & .origin,
+  & .tr > span:not(:first-child) {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  & .origin {
+    margin-bottom: 4px;
+  }
+  & .reply {
+    margin-left: 31px;
+    line-height: 1.72;
+  }
+  & .reply p {
+    margin: 6px 0;
+  }
+  & .trace.group-call > summary {
+    font-size: 12px;
+  }
+  & .tr {
+    padding: 5px 11px;
+    font-size: 12px;
+  }
+  & .tr:first-child {
+    font-size: 11px;
+  }
+  & .chat .permit {
+    margin-left: 31px;
+    padding: 10px 12px;
+    border-left: 3px solid #db962f;
+    font-size: 12px;
+  }
+  & .permit .end {
+    margin-top: 1px;
+  }
+  & .permit button {
+    padding: 5px 12px;
+    font-size: 12px;
+  }
+  & .dock .compose {
+    background: var(--surface);
+    padding: 8px 10px;
+    margin-bottom: 12px;
+    border-color: var(--stroke);
+    box-shadow: none;
+  }
+  & .dock .compose:focus-within {
+    border-color: var(--accent);
+  }
+  & .dock textarea {
+    height: 42px;
+  }
+  & .dock .progress {
+    padding-bottom: 5px;
+  }
+
+  & .actions button {
+    font-size: 12px;
+    padding: 5px 9px;
+  }
+  & .area .tree button,
+  & .ed-bar,
+  & .log-head,
+  & .review-scope {
+    font-size: 12px;
+  }
+  & .area .tree button {
+    padding-block: 4px;
+  }
+  & .area .etab {
+    font-family: var(--mono);
+    border-radius: 0;
+  }
+  & .lab-guide {
+    padding-block: 3px;
+  }
+  & .area .console {
+    background: var(--surface);
+    font: 12px/1.5 var(--mono);
+  }
+  @container (max-width:650px) {
+    .reply,
+    .chat .permit {
+      margin-left: 0;
+    }
+    .inner {
+      max-width: 100%;
+    }
+  }
+}
