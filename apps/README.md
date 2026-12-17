@@ -1,9 +1,11 @@
 # apps/
 
-可部署单元，一个目录一个产物。当前有 [Web 工作台](web/README.md)。
+可部署单元，一个目录一个产物。目前包含 [Web 工作台](web/README.md)、[中心服务](server/README.md)和[守护进程](daemon/README.md)。
 
 ```text
 apps/
+├── daemon/           Rust 守护进程
+├── server/           Rust 中心服务
 └── web/              浏览器入口
 ```
 
