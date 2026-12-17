@@ -1,0 +1,66 @@
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_clowder-daemon");
+
+#[test]
+fn no_arguments_and_help_describe_the_daemon() {
+    for args in [&[][..], &["--help"]] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("clowder-daemon"));
+        assert!(help.contains("守护进程"));
+        assert!(help.contains("--help"));
+        assert!(help.contains("--version"));
+    }
+}
+
+#[test]
+fn version_identifies_the_daemon_and_protocol() {
+    let output = Command::new(BIN).arg("--version").output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let expected = format!("clowder-daemon {} (protocol 1)", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim_end(),
+        expected
+    );
+}
+
+#[test]
+fn invalid_arguments_fail_without_echoing_the_input() {
+    for args in [
+        &["unexpected"][..],
+        &["--version", "unexpected"],
+        &["--help", "unexpected"],
+    ] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("--help"));
+        assert!(!error.contains("unexpected"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_arguments_fail_without_echoing_the_input() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(BIN)
+        .arg(OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.contains(&0xff));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--help"));
+    assert!(!error.contains('\u{fffd}'));
+
+    let generic = Command::new(BIN).arg("unexpected").output().unwrap();
+    assert_eq!(error, String::from_utf8(generic.stderr).unwrap());
+}

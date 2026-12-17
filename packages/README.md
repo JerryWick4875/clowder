@@ -1,9 +1,10 @@
 # packages/
 
-共享库，供 `apps/` 下的单元使用。依赖方向：`apps → packages`。[基础组件](ui/README.md)供 Web 入口和独立组件预览使用。
+共享库，供 `apps/` 下的单元使用。依赖方向：`apps → packages`。[协议版本](protocol/README.md)供 Server 和 Daemon 使用。[基础组件](ui/README.md)供 Web 入口和独立组件预览使用。
 
 ```text
 packages/
+├── protocol/         Rust 共享协议
 └── ui/               React 控件与主题
 ```
 
