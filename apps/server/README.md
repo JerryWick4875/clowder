@@ -1,6 +1,6 @@
 # Server 中心服务
 
-Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md)。
+Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API、配对邀请、运行环境身份与实时目录。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md) 和 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)。
 
 ## 本机首次初始化
 
@@ -19,7 +19,13 @@ printf '%s\n' "$TEST_PASSWORD" | cargo run --locked -p clowder-server -- init --
 
 账号名为 1 到 64 个 Unicode 字符，不能包含空白或控制字符；密码至少 8 个 Unicode 字符，最多 1024 字节，保存为 Argon2id 哈希（包含随机盐）。重复初始化返回非零并提示不会覆盖已有账号。
 
-SQLite schema 版本记录在 `PRAGMA user_version`（当前为 `1`），只在首次初始化时于事务内写入；已有数据库只要版本为当前版本就直接使用，不重写 header。`serve` 和 `init` 都会拒绝未知或高于当前版本的数据库并保留原 header 与已有数据；`serve` 遇到未初始化数据库（包括 0 字节或没有账号的数据库）会拒绝启动且不修改文件。
+`--database` 指向的 SQLite 数据库使用当前 schema v2（`PRAGMA user_version = 2`），同时保存账号、登录会话、运行环境、配对邀请与环境身份（`accounts`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations` 及当前索引）。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希。
+
+- 新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建当前 v2 结构并设为 Unix `0600`；重复 `init` 只校验并报告已初始化，不改写文件或权限。
+- `serve` 打开数据库时严格校验当前 v2 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；正常登录和配对写入同一个数据库。
+- `serve` 和 `init` 都会拒绝旧版本库（含 #10 的 schema v1）、未知或更高版本、结构不匹配、含非 Clowder 对象、空文件、无关 SQLite 文件，以及符号链接、目录等非常规路径；拒绝时保持文件内容、header 与权限原样。已有文件权限不会被擅自修改。
+- 当前只支持 SQLite 默认回滚日志模式，不支持外部 WAL 模式或从 WAL 转换。在任何只读预检和可写打开之前，`serve` 与 `init` 会结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL 模式，即使主文件本身看似当前 v2 schema，也会以可操作错误拒绝，且不 checkpoint、不修改或删除主文件和侧车、不改变权限。请保持现有文件原样，并使用尚不存在的新路径重新运行 `clowder-server init` 创建新数据库。
+- 当前不提供数据库迁移、回滚或侧车数据库：`--database` 只有一个 SQLite 文件，不创建 `<database>.pairing` 或其他配对库，也不使用跨库账号绑定摘要。详见 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)。
 
 ## 配置可信 HTTPS 并启动
 
@@ -41,13 +47,14 @@ cargo run --locked -p clowder-server -- serve \
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的 SQLite 数据库；未初始化时拒绝启动并提示先运行 `init` |
+| `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的当前 schema v2 SQLite 数据库（账号、会话、配对与目录）；旧版本库会被原样拒绝；未初始化时拒绝启动并提示先运行 `init` |
 | `--bind <IP>` | `CLOWDER_BIND` | `127.0.0.1` | 监听地址；局域网访问需显式设为 `0.0.0.0` |
 | `--port <端口>` | `CLOWDER_PORT` | `8443` | 监听端口；`0` 由系统分配端口并打印实际地址 |
 | `--cert <路径>` | `CLOWDER_TLS_CERT` | 无（必填） | PEM 证书链 |
 | `--key <路径>` | `CLOWDER_TLS_KEY` | 无（必填） | PEM 私钥 |
 | `--web-dir <路径>` | `CLOWDER_WEB_DIR` | `apps/web/dist` | Web 构建目录，必须包含 `index.html` |
 | `--session-ttl-secs <秒>` | `CLOWDER_SESSION_TTL_SECS` | `43200`（12 小时） | 登录会话有效期的秒数，必须大于 0 |
+| `--pairing-ttl-secs <秒>` | `CLOWDER_PAIRING_TTL_SECS` | `300`（5 分钟） | 配对邀请从创建到认领、批准与完成的有效秒数，必须大于 0 |
 
 ## 命令与退出码
 
@@ -69,11 +76,34 @@ cargo run --locked -p clowder-server -- serve --help
 - 登录成功后设置会话 cookie：`clowder_session` 使用 `Secure; HttpOnly; SameSite=Strict; Path=/` 和有限的 `Max-Age`；数据库只保存令牌的 SHA-256 哈希。`clowder_csrf` 保存给同源前端使用的 CSRF 令牌（不含 `HttpOnly`，不会用于认证）。
 - `GET /api/auth/session`：需要登录，返回当前账号和 `csrf_token`；页面刷新后靠它恢复登录状态。
 - `POST /api/auth/logout`：需要登录、同源 `Origin` 和匹配会话的 `X-CSRF-Token`。服务端删除登录会话、清除 cookie，并立即关闭该登录会话的所有已打开 WebSocket；其他登录会话不受影响。撤销结果写入 SQLite，重启服务后旧会话仍被拒绝。
-- `GET /api/environments`：需要登录，返回数据库中的真实运行环境列表，当前为空数组 `{"environments":[]}`，供后续运行环境接入复用。
-- `GET /api/ws`：WSS 握手要求登录、同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`）。连接建立后发送 `{"type":"ready"}`，支持 `ping`/`pong`。退出登录、会话过期或服务端轮询发现会话无效时，服务端以关闭码 `4401`（`session_revoked`）关闭同会话连接；如果轮询/握手遇到存储故障，REST 返回 `500 {"error":"internal_error"}`，已建立的 WebSocket 以 `1011`（`internal_error`）关闭以便客户端重连，不会误用 `4401`。鉴权读取数据库失败返回 5xx，只有真正无会话或会话无效才返回 401；`POST /api/auth/logout` 撤销写入失败返回 500，不清除 cookie，也不广播撤销或关闭连接。
-- 除 `POST /api/auth/login` 外的所有 `/api` 路径（包括未知路径）默认拒绝：未登录返回 `401 {"error":"unauthenticated"}`，已登录但路径不存在返回 `404 {"error":"not_found"}`。没有远程初始化入口。
+- 除 `POST /api/auth/login` 与 `/api/daemon/*` 外的所有 `/api` 路径默认要求登录会话：未登录返回 `401 {"error":"unauthenticated"}`，已登录但路径不存在返回 `404 {"error":"not_found"}`。没有远程初始化入口。
 
-响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和 HSTS 等安全头。日志只记录事件类别、账号/会话数字编号和监听地址，不记录密码、cookie、令牌或请求体。
+### 邀请与运行环境目录（浏览器会话）
+
+以下浏览器写操作都需要登录会话、同源 `Origin` 和匹配的 `X-CSRF-Token`，否则分别返回 `401` / `403`。
+
+- `POST /api/pairing/invitations`：创建短期随机邀请（默认 300 秒）。`201` 返回 `{ "invitation": { "id", "status": "pending", "created_at", "expires_at" }, "code": "<256-bit>" }`。邀请代码只在这次响应返回；数据库只保存 SHA-256 哈希，后续列表、日志和 URL 都不会出现代码。
+- `GET /api/pairing`：列出邀请状态与候选信息：`id`、`status`（`pending` / `claimed` / `approved` / `expired` / `consumed` / `rejected`）、`device_name`、`system_account`、`created_at`、`expires_at`、`environment_id`。
+- `POST /api/pairing/{id}/approve`：只允许批准未过期且已被 Daemon 认领的邀请。批准后仍需 Daemon 在邀请有效期内完成交换；`409 {"error":"invitation_expired"}` 或 `409 {"error":"invitation_unavailable"}` 不授予身份。
+- `POST /api/pairing/{id}/reject`：拒绝未完成邀请；拒绝后不能批准或完成，`approve`/`complete` 均返回 `409`。
+- `GET /api/environments`：返回运行环境目录，每项包含 `id`、`name`、`device_name`、`system_account`、`status`（`online` / `offline` / `revoked`）、`schedulable`。同一设备的不同系统账号、不同设备的同名账号各有独立的稳定 `id`；目录来自同一数据库的 `environments` 与 `environment_identities`。
+- `POST /api/environments/{id}/revoke`：撤销该运行环境身份（幂等）。立即关闭当前在线 Daemon 连接（关闭码 `4403`）、拒绝新连接和重连，目录更新为 `revoked` 且不可调度；其他环境（包括同设备其他账号）不受影响。
+- `GET /api/environments/{id}/schedulability`：返回 `{ "environment_id", "status", "schedulable" }`；只有当前活跃连接身份为 `online` 时为 `true`，`offline`/`revoked` 为 `false`。该检查是后续调度（#13）复用的权限 seam，当前不提供任何工具执行入口。
+
+### 配对与 Daemon WSS（不依赖浏览器 cookie）
+
+Daemon 端点绕过浏览器会话守卫，但不能使用浏览器 cookie 认证；邀请代码只放在 HTTPS 请求体，长期凭据只放在 WSS `Authorization: Bearer <credential>` 请求头。
+
+- `POST /api/daemon/pairing/claim`：请求体 `{ "invite", "device_name", "system_account" }`。在一个 `IMMEDIATE` 事务内把未过期的 `pending` 邀请原子保留为 `claimed`，并记录候选设备和系统账号。只有被接受的请求者会收到一次独立的 256 位随机 `claim_credential`（响应 `{ "status": "claimed", "claim_credential": "..." }`）；数据库只保存它的 SHA-256 哈希。重复/并发认领、过期、已拒绝或已消费返回 `404`/`409` 且不返回认领凭证；设备名与系统账号会做长度和字符校验。
+- `POST /api/daemon/pairing/status`：请求体 `{ "claim_credential" }`，按认领凭证的哈希查找对应邀请并返回有效状态（过期在读取时计算为 `expired`）。原邀请代码、错误凭证或跨会话凭证返回 `400`/`404`。
+- `POST /api/daemon/pairing/complete`：请求体 `{ "claim_credential" }`。仅在对应邀请 `approved` 且未过期、且尚无环境绑定时，于同一 `IMMEDIATE` 事务内创建运行环境行、签发独立的 256 位凭据并只保存哈希、把邀请标记为 `consumed`，并在这一次响应中返回 `{ "environment_id", "credential", "device_name", "system_account" }`。重复完成或使用其他会话/原邀请代码都不会产生第二个环境或第二份凭据。
+- `GET /api/daemon/ws`：需要 `Authorization: Bearer <credential>`；未知、已撤销或仅持有浏览器 cookie 的连接在握手时返回 `401`。握手成功后服务端先发送 `{"type":"daemon_ready","protocol":1,"environment_id":"..."}`。服务端按当前活跃连接代次核对状态：较新连接替换旧连接时旧连接以 `4409` 关闭，旧连接结束不会把新连接状态覆盖为离线；环境撤销时以 `4403` 关闭，重连被 `401` 拒绝。双方每秒发送文本 `ping`、以 `{"type":"pong"}` 应答；服务端在约 3 秒内没有收到任何响应/数据时以 `4408` 关闭连接并将环境从可调度列表移除。
+
+### 浏览器 WebSocket
+
+- `GET /api/ws`：WSS 握手要求登录、同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`）。连接建立后先发送 `{"type":"ready"}`，随后立即发送当前 `{"type":"directory","environments":[...],"invitations":[...]}` 快照（首次连接与重连都直接取得正确快照，不依赖 REST 竞态）；邀请或目录发生变化时向每个已登录浏览器连接推送新的完整快照（结构同上述 REST 响应，不含邀请代码或凭据），支持 `ping`/`pong`。退出登录、会话过期或服务端轮询发现会话无效时以 `4401`（`session_revoked`）关闭；存储故障时 REST 返回 `500 {"error":"internal_error"}`，已建立连接以 `1011` 关闭以便重连。配对/目录写入失败返回 5xx，不伪装成 401。
+
+响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和 HSTS 等安全头。日志只记录事件类别和数字/随机环境或邀请编号，不记录密码、cookie、邀请代码、Daemon 凭据或请求体。数据库只保存邀请与 Daemon 凭据的 SHA-256 哈希。
 
 ## 检查与测试
 
@@ -82,4 +112,4 @@ just check apps/server
 cargo test --locked -p clowder-server
 ```
 
-集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏和静态文件路径穿越/符号链接逃逸。
+集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、单一当前 v2 schema 与无侧车、旧 v1/无关/结构不匹配/符号链接数据库原样拒绝、当前 v2 主文件叠加未 checkpoint 的 WAL 更高版本时保持主文件与侧车及权限原样拒绝、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏、静态文件路径穿越/符号链接逃逸，以及配对邀请的创建/认领/批准/拒绝/过期/并发竞争/一次性消费、候选与目录 WSS 推送、两个独立浏览器会话同见目录、旧连接关闭不覆盖重连状态、独立凭据撤销、认领凭证与原邀请代码/跨会话隔离、离线/已撤销不可调度、WSS 静默断开检测、旧代次关闭不影响新代次、首次/重连目录快照和秘密不出现在日志、列表与 URL。

@@ -26,6 +26,7 @@ pub fn clean_env(cmd: &mut Command) {
         "CLOWDER_TLS_KEY",
         "CLOWDER_WEB_DIR",
         "CLOWDER_SESSION_TTL_SECS",
+        "CLOWDER_PAIRING_TTL_SECS",
     ] {
         cmd.env_remove(key);
     }
@@ -304,12 +305,13 @@ pub fn http_client(ca_pem: &str) -> reqwest::Client {
         .unwrap()
 }
 
-// The server enables rustls' ring provider to avoid requiring cmake; rustls 0.23
-// deprecates ring's convenience helpers in favor of post-quantum capable providers.
-#[allow(deprecated)]
+// The test client shares the daemon's rustls builder. `ring` is the only
+// enabled provider and its convenience helper is deprecated for lacking
+// post-quantum support, so keep the allowance local to that single call.
 pub fn rustls_client_config(ca_der: &CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der.clone()).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
         rustls::ClientConfig::builder_with_provider(provider)
@@ -491,20 +493,34 @@ pub async fn ws_connect(
 }
 
 pub async fn ws_receive_json(stream: &mut WsStream) -> serde_json::Value {
+    use futures_util::SinkExt;
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
-    let frame = tokio::time::timeout(Duration::from_secs(3), stream.next())
-        .await
-        .expect("websocket frame timeout")
-        .expect("websocket stream ended")
-        .expect("websocket frame error");
-    match frame {
-        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("websocket frame timeout")
+            .expect("websocket stream ended")
+            .expect("websocket frame error");
+        match frame {
+            Message::Text(text) if text.trim() == "ping" => {
+                stream
+                    .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                    .await
+                    .unwrap();
+            }
+            Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+            Message::Ping(payload) => {
+                stream.send(Message::Pong(payload)).await.unwrap();
+            }
+            Message::Pong(_) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
 }
 
 pub async fn ws_expect_close(stream: &mut WsStream, expected_code: u16) {
+    use futures_util::SinkExt;
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
     loop {
@@ -524,7 +540,16 @@ pub async fn ws_expect_close(stream: &mut WsStream, expected_code: u16) {
                 return;
             }
             Message::Close(None) => panic!("close frame without code"),
+            Message::Text(text) if text.trim() == "ping" => {
+                stream
+                    .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                    .await
+                    .unwrap();
+            }
             Message::Text(text) => panic!("unexpected data after logout: {text}"),
+            Message::Ping(payload) => {
+                stream.send(Message::Pong(payload)).await.unwrap();
+            }
             _ => continue,
         }
     }

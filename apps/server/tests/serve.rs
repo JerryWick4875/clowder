@@ -761,3 +761,208 @@ fn serve_and_init_reject_unknown_or_future_schema_versions_without_touching_head
         assert_eq!(note, "untouched");
     }
 }
+
+#[test]
+fn serve_rejects_wal_unrelated_database_without_checkpointing_or_removing_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ca, server_cert) = generate_ca_and_server();
+    let cert = dir.path().join("server.pem");
+    let key = dir.path().join("server.key");
+    write_file(&cert, &server_cert.cert_pem);
+    write_file(&key, &server_cert.key_pem);
+    let web = dir.path().join("web");
+    write_web_fixture(&web);
+
+    let db = dir.path().join("wal-unrelated.db");
+    let mut wal_name = db.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal = std::path::PathBuf::from(wal_name);
+    let mut shm_name = db.as_os_str().to_os_string();
+    shm_name.push("-shm");
+    let shm = std::path::PathBuf::from(shm_name);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE keep_me (id INTEGER PRIMARY KEY, note TEXT);
+         INSERT INTO keep_me (note) VALUES ('main');
+         PRAGMA user_version = 1;
+         PRAGMA wal_checkpoint(TRUNCATE);
+         INSERT INTO keep_me (note) VALUES ('in-wal');",
+    )
+    .unwrap();
+    assert!(
+        wal.is_file() && shm.is_file(),
+        "WAL fixture sidecars must exist"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [(&db, 0o640), (&wal, 0o600), (&shm, 0o644)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+    let before = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    #[cfg(unix)]
+    let modes_before = {
+        use std::os::unix::fs::PermissionsExt;
+        [
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777,
+        ]
+    };
+
+    let output = command_output(
+        &[
+            "serve",
+            "--database",
+            db.to_str().unwrap(),
+            "--port",
+            "0",
+            "--cert",
+            cert.to_str().unwrap(),
+            "--key",
+            key.to_str().unwrap(),
+            "--web-dir",
+            web.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("版本"), "stderr: {stderr}");
+    assert!(stderr.contains("保持不变"), "stderr: {stderr}");
+    assert!(!stderr.contains("listening on"));
+    assert!(wal.exists(), "existing -wal sidecar must not be deleted");
+    assert!(shm.exists(), "existing -shm sidecar must not be deleted");
+    let after = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    assert_eq!(
+        after, before,
+        "serve must not checkpoint or modify WAL database"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let modes_after = [
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777,
+        ];
+        assert_eq!(
+            modes_after, modes_before,
+            "existing permissions must be preserved"
+        );
+    }
+    drop(conn);
+}
+
+#[test]
+fn serve_rejects_wal_current_v2_database_with_future_wal_version_without_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ca, server_cert) = generate_ca_and_server();
+    let cert = dir.path().join("server.pem");
+    let key = dir.path().join("server.key");
+    write_file(&cert, &server_cert.cert_pem);
+    write_file(&key, &server_cert.key_pem);
+    let web = dir.path().join("web");
+    write_web_fixture(&web);
+    let db = dir.path().join("wal-current-v2.db");
+    init_account(&db, "admin", "a valid password");
+    let mut wal_name = db.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal = std::path::PathBuf::from(wal_name);
+    let mut shm_name = db.as_os_str().to_os_string();
+    shm_name.push("-shm");
+    let shm = std::path::PathBuf::from(shm_name);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    assert!(
+        wal.is_file() && shm.is_file(),
+        "WAL fixture sidecars must exist"
+    );
+    let main_header = std::fs::read(&db).unwrap();
+    assert_eq!(&main_header[18..20], &[2, 2], "main header must be WAL");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [(&db, 0o640), (&wal, 0o600), (&shm, 0o644)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+    let before = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    #[cfg(unix)]
+    let modes_before = {
+        use std::os::unix::fs::PermissionsExt;
+        [
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777,
+        ]
+    };
+
+    let output = command_output(
+        &[
+            "serve",
+            "--database",
+            db.to_str().unwrap(),
+            "--port",
+            "0",
+            "--cert",
+            cert.to_str().unwrap(),
+            "--key",
+            key.to_str().unwrap(),
+            "--web-dir",
+            web.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("WAL"), "stderr: {stderr}");
+    assert!(stderr.contains("不支持"), "stderr: {stderr}");
+    assert!(stderr.contains("保持不变"), "stderr: {stderr}");
+    assert!(!stderr.contains("listening on"));
+    assert!(wal.exists(), "existing -wal sidecar must not be deleted");
+    assert!(shm.exists(), "existing -shm sidecar must not be deleted");
+    let after = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    assert_eq!(
+        after, before,
+        "serve must not checkpoint or modify a WAL database"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let modes_after = [
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777,
+        ];
+        assert_eq!(
+            modes_after, modes_before,
+            "existing permissions must be preserved"
+        );
+    }
+    drop(conn);
+}

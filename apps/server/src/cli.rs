@@ -80,10 +80,14 @@ fn serve_help() -> String {
   --key <路径>          PEM 私钥文件（默认取 CLOWDER_TLS_KEY）\n\
   --web-dir <路径>      Web 构建目录（默认取 CLOWDER_WEB_DIR，否则 apps/web/dist）\n\
   --session-ttl-secs <秒> 登录会话有效期秒数（默认取 CLOWDER_SESSION_TTL_SECS，否则 43200）\n\
+  --pairing-ttl-secs <秒> 配对邀请有效期秒数（默认取 CLOWDER_PAIRING_TTL_SECS，否则 300）\n\
   --help                显示本帮助\n\
 \n\
+单个 --database SQLite 文件保存账号、登录会话、配对邀请、运行环境身份与目录（当前 schema v2）。\n\
+本地配置与数据在同一文件中，不需要任何侧车数据库；旧版本库会原样拒绝，不自动迁移或改写。\n\
 环境变量：CLOWDER_DATABASE、CLOWDER_BIND、CLOWDER_PORT、CLOWDER_TLS_CERT、\n\
-CLOWDER_TLS_KEY、CLOWDER_WEB_DIR、CLOWDER_SESSION_TTL_SECS"
+CLOWDER_TLS_KEY、CLOWDER_WEB_DIR、CLOWDER_SESSION_TTL_SECS、\n\
+CLOWDER_PAIRING_TTL_SECS"
     )
 }
 
@@ -163,6 +167,7 @@ where
     let mut key = None;
     let mut web_dir = None;
     let mut session_ttl = None;
+    let mut pairing_ttl = None;
     while let Some(arg) = args.next() {
         let arg = to_str(arg)?;
         if arg == "--help" {
@@ -184,6 +189,7 @@ where
             "--key" => key = Some(PathBuf::from(value)),
             "--web-dir" => web_dir = Some(PathBuf::from(value)),
             "--session-ttl-secs" => session_ttl = Some(value),
+            "--pairing-ttl-secs" => pairing_ttl = Some(value),
             _ => return Err(ParseError),
         }
     }
@@ -195,6 +201,7 @@ where
         key,
         web_dir,
         session_ttl_secs: session_ttl,
+        pairing_ttl_secs: pairing_ttl,
     }))
 }
 

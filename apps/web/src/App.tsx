@@ -1,14 +1,44 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
 import styles from './App.module.css'
 
 interface Account {
   username: string
 }
 
+type EnvironmentStatus = 'online' | 'offline' | 'revoked'
+
 interface Environment {
   id: string
   name: string
+  device_name: string
+  system_account: string
+  status: EnvironmentStatus
+  schedulable: boolean
+}
+
+type InvitationStatus =
+  | 'pending'
+  | 'claimed'
+  | 'approved'
+  | 'consumed'
+  | 'rejected'
+  | 'expired'
+
+interface Invitation {
+  id: string
+  status: InvitationStatus
+  device_name: string | null
+  system_account: string | null
+  created_at: number
+  expires_at: number
+  environment_id: string | null
+}
+
+interface CreatedInvitation {
+  id: string
+  code: string
+  expires_at: number
 }
 
 export interface AppLocation {
@@ -25,8 +55,47 @@ const CONNECTION_LABEL: Record<Connection, string> = {
   reconnecting: '实时连接已断开，正在重连…',
 }
 
+const ENVIRONMENT_STATUS_LABEL: Record<EnvironmentStatus, string> = {
+  online: '在线',
+  offline: '离线',
+  revoked: '已撤销',
+}
+
+const ENVIRONMENT_STATUS_TONE: Record<EnvironmentStatus, 'success' | 'warning' | 'danger'> = {
+  online: 'success',
+  offline: 'warning',
+  revoked: 'danger',
+}
+
+const INVITATION_STATUS_LABEL: Record<InvitationStatus, string> = {
+  pending: '等待 Daemon 接入',
+  claimed: '待核对确认',
+  approved: '已批准，等待 Daemon 完成接入',
+  consumed: '已完成',
+  rejected: '已拒绝',
+  expired: '已过期',
+}
+
+const INVITATION_STATUS_TONE: Record<
+  InvitationStatus,
+  'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+> = {
+  pending: 'neutral',
+  claimed: 'accent',
+  approved: 'warning',
+  consumed: 'success',
+  rejected: 'danger',
+  expired: 'neutral',
+}
+
 const SYSTEM_FAULT = '服务暂时不可用，请稍后重试。'
 const ENVIRONMENT_FAULT = '服务暂时不可用，无法加载运行环境，请稍后重试。'
+const INVITATION_LOAD_FAULT = '服务暂时不可用，无法加载配对邀请，请稍后重试。'
+const INVITATION_CREATE_FAULT = '服务暂时不可用，创建接入邀请失败，请稍后重试。'
+const INVITATION_ACTION_FAULT = '服务暂时不可用，处理配对邀请失败，请稍后重试。'
+const INVITATION_UNAVAILABLE = '邀请已失效、已被处理或已过期，请刷新后重试。'
+const REVOKE_FAULT = '服务暂时不可用，撤销运行环境失败，请稍后重试。'
+const ENVIRONMENT_NOT_FOUND = '运行环境不存在或已被移除，请刷新后重试。'
 const LOGOUT_FAULT = '服务暂时不可用，退出失败，请稍后重试。'
 const CONNECTION_ERROR = '无法连接服务器，请确认服务已启动且网络连接正常'
 const SESSION_EXPIRED = '登录已失效，请重新登录'
@@ -36,16 +105,78 @@ function websocketUrl(location: AppLocation) {
   return 'wss://' + location.host + '/api/ws'
 }
 
-function parseEnvironments(value: unknown): Environment[] {
-  if (!value || typeof value !== 'object' || !Array.isArray((value as { environments?: unknown }).environments)) {
-    return []
-  }
-  return (value as { environments: unknown[] }).environments.flatMap((entry) => {
-    if (!entry || typeof entry !== 'object') return []
-    const item = entry as { id?: unknown; name?: unknown }
-    if (typeof item.id !== 'string' || typeof item.name !== 'string') return []
-    return [{ id: item.id, name: item.name }]
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function parseEnvironmentStatus(value: unknown): EnvironmentStatus {
+  return value === 'online' || value === 'revoked' ? value : 'offline'
+}
+
+function parseEnvironmentList(value: unknown): Environment[] {
+  if (!isRecord(value) || !Array.isArray(value.environments)) return []
+  return value.environments.flatMap((entry) => {
+    if (!isRecord(entry)) return []
+    if (typeof entry.id !== 'string' || typeof entry.name !== 'string') return []
+    const status = parseEnvironmentStatus(entry.status)
+    const deviceName = typeof entry.device_name === 'string' ? entry.device_name : entry.name
+    const systemAccount = typeof entry.system_account === 'string' ? entry.system_account : ''
+    return [
+      {
+        id: entry.id,
+        name: entry.name,
+        device_name: deviceName,
+        system_account: systemAccount,
+        status,
+        schedulable: status === 'online' && entry.schedulable === true,
+      },
+    ]
   })
+}
+
+function parseInvitationStatus(value: unknown): InvitationStatus | null {
+  switch (value) {
+    case 'pending':
+    case 'claimed':
+    case 'approved':
+    case 'consumed':
+    case 'rejected':
+    case 'expired':
+      return value
+    default:
+      return null
+  }
+}
+
+function parseInvitationList(value: unknown): Invitation[] {
+  if (!isRecord(value) || !Array.isArray(value.invitations)) return []
+  return value.invitations.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.id !== 'string') return []
+    const status = parseInvitationStatus(entry.status)
+    if (!status) return []
+    return [
+      {
+        id: entry.id,
+        status,
+        device_name: typeof entry.device_name === 'string' ? entry.device_name : null,
+        system_account: typeof entry.system_account === 'string' ? entry.system_account : null,
+        created_at: typeof entry.created_at === 'number' ? entry.created_at : 0,
+        expires_at: typeof entry.expires_at === 'number' ? entry.expires_at : 0,
+        environment_id: typeof entry.environment_id === 'string' ? entry.environment_id : null,
+      },
+    ]
+  })
+}
+
+function parseCreatedInvitation(value: unknown): CreatedInvitation | null {
+  if (!isRecord(value) || typeof value.code !== 'string') return null
+  const invitation = value.invitation
+  if (!isRecord(invitation) || typeof invitation.id !== 'string') return null
+  return {
+    id: invitation.id,
+    code: value.code,
+    expires_at: typeof invitation.expires_at === 'number' ? invitation.expires_at : 0,
+  }
 }
 
 function Brand() {
@@ -103,23 +234,46 @@ function SecureApp({ location }: { location: AppLocation }) {
   const [notice, setNotice] = useState('')
   const [environments, setEnvironments] = useState<Environment[] | null>(null)
   const [environmentError, setEnvironmentError] = useState('')
+  const [environmentActionError, setEnvironmentActionError] = useState('')
   const [reloadEnvironments, setReloadEnvironments] = useState(0)
+  const [invitations, setInvitations] = useState<Invitation[] | null>(null)
+  const [invitationError, setInvitationError] = useState('')
+  const [invitationActionError, setInvitationActionError] = useState('')
+  const [reloadInvitations, setReloadInvitations] = useState(0)
+  const [createdInvitation, setCreatedInvitation] = useState<CreatedInvitation | null>(null)
+  const [creatingInvitation, setCreatingInvitation] = useState(false)
+  const [invitationActionBusy, setInvitationActionBusy] = useState<string | null>(null)
+  const [revokingId, setRevokingId] = useState<string | null>(null)
   const [connection, setConnection] = useState<Connection>('connecting')
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
+  // Incremented whenever the realtime channel delivers a directory snapshot.
+  // A REST request that started before a newer WSS update must be discarded.
+  const directoryEpoch = useRef(0)
 
   useDocumentTheme(dark ? 'dark' : 'light')
 
-  const expireSession = useCallback(() => {
+  const clearSessionState = useCallback(() => {
     setPhase('login')
     setAccount(null)
     setCsrfToken('')
     setEnvironments(null)
     setEnvironmentError('')
+    setEnvironmentActionError('')
+    setInvitations(null)
+    setInvitationError('')
+    setInvitationActionError('')
+    setCreatedInvitation(null)
+    setInvitationActionBusy(null)
+    setRevokingId(null)
     setConnection('connecting')
     setLogoutError('')
-    setNotice(SESSION_EXPIRED)
   }, [])
+
+  const expireSession = useCallback(() => {
+    clearSessionState()
+    setNotice(SESSION_EXPIRED)
+  }, [clearSessionState])
 
   useEffect(() => {
     let cancelled = false
@@ -167,12 +321,13 @@ function SecureApp({ location }: { location: AppLocation }) {
   useEffect(() => {
     if (phase !== 'ready' || !account) return
     let cancelled = false
+    const requestEpoch = directoryEpoch.current
     setEnvironments(null)
     setEnvironmentError('')
     async function loadEnvironments() {
       try {
         const response = await fetch('/api/environments', { credentials: 'same-origin' })
-        if (cancelled) return
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
         if (response.status === 401) {
           expireSession()
           return
@@ -182,10 +337,10 @@ function SecureApp({ location }: { location: AppLocation }) {
           return
         }
         const data: unknown = await response.json()
-        if (cancelled) return
-        setEnvironments(parseEnvironments(data))
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        setEnvironments(parseEnvironmentList(data))
       } catch {
-        if (cancelled) return
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
         setEnvironmentError(ENVIRONMENT_FAULT)
       }
     }
@@ -194,6 +349,38 @@ function SecureApp({ location }: { location: AppLocation }) {
       cancelled = true
     }
   }, [phase, account, reloadEnvironments, expireSession])
+
+  useEffect(() => {
+    if (phase !== 'ready' || !account) return
+    let cancelled = false
+    const requestEpoch = directoryEpoch.current
+    setInvitations(null)
+    setInvitationError('')
+    async function loadInvitations() {
+      try {
+        const response = await fetch('/api/pairing', { credentials: 'same-origin' })
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        if (response.status === 401) {
+          expireSession()
+          return
+        }
+        if (!response.ok) {
+          setInvitationError(INVITATION_LOAD_FAULT)
+          return
+        }
+        const data: unknown = await response.json()
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        setInvitations(parseInvitationList(data))
+      } catch {
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        setInvitationError(INVITATION_LOAD_FAULT)
+      }
+    }
+    void loadInvitations()
+    return () => {
+      cancelled = true
+    }
+  }, [phase, account, reloadInvitations, expireSession])
 
   useEffect(() => {
     if (phase !== 'ready' || !account) return
@@ -207,6 +394,24 @@ function SecureApp({ location }: { location: AppLocation }) {
       socket = next
       next.onopen = () => {
         if (!disposed) setConnection('connected')
+      }
+      next.onmessage = (event) => {
+        if (disposed || typeof event.data !== 'string') return
+        try {
+          const message: unknown = JSON.parse(event.data)
+          if (!isRecord(message) || message.type !== 'directory') return
+          directoryEpoch.current += 1
+          if (Array.isArray(message.environments)) {
+            setEnvironments(parseEnvironmentList({ environments: message.environments }))
+            setEnvironmentError('')
+          }
+          if (Array.isArray(message.invitations)) {
+            setInvitations(parseInvitationList({ invitations: message.invitations }))
+            setInvitationError('')
+          }
+        } catch {
+          // Ignore malformed frames; the REST snapshot remains the fallback.
+        }
       }
       next.onclose = (event) => {
         if (disposed) return
@@ -278,6 +483,9 @@ function SecureApp({ location }: { location: AppLocation }) {
         setCsrfToken(typeof data.csrf_token === 'string' ? data.csrf_token : '')
         setConnection('connecting')
         setLogoutError('')
+        setEnvironmentActionError('')
+        setInvitationActionError('')
+        setCreatedInvitation(null)
         setPhase('ready')
         return
       }
@@ -307,12 +515,7 @@ function SecureApp({ location }: { location: AppLocation }) {
         headers: { 'X-CSRF-Token': csrfToken },
       })
       if (response.ok || response.status === 401) {
-        setPhase('login')
-        setAccount(null)
-        setCsrfToken('')
-        setEnvironments(null)
-        setEnvironmentError('')
-        setConnection('connecting')
+        clearSessionState()
         setNotice('已退出登录')
       } else {
         setLogoutError(LOGOUT_FAULT)
@@ -321,6 +524,99 @@ function SecureApp({ location }: { location: AppLocation }) {
       setLogoutError(LOGOUT_FAULT)
     } finally {
       setLoggingOut(false)
+    }
+  }
+
+  async function createInvitation() {
+    setCreatingInvitation(true)
+    setInvitationActionError('')
+    try {
+      const response = await fetch('/api/pairing/invitations', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfToken },
+      })
+      if (response.status === 401) {
+        expireSession()
+        return
+      }
+      if (!response.ok) {
+        setInvitationActionError(INVITATION_CREATE_FAULT)
+        return
+      }
+      const data: unknown = await response.json()
+      const created = parseCreatedInvitation(data)
+      if (!created) {
+        setInvitationActionError(INVITATION_CREATE_FAULT)
+        return
+      }
+      setCreatedInvitation(created)
+      setReloadInvitations((value) => value + 1)
+    } catch {
+      setInvitationActionError(INVITATION_CREATE_FAULT)
+    } finally {
+      setCreatingInvitation(false)
+    }
+  }
+
+  async function submitInvitationAction(id: string, action: 'approve' | 'reject') {
+    setInvitationActionBusy(`${id}:${action}`)
+    setInvitationActionError('')
+    try {
+      const response = await fetch(`/api/pairing/${id}/${action}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfToken },
+      })
+      if (response.status === 401) {
+        expireSession()
+        return
+      }
+      if (response.status === 409 || response.status === 404) {
+        setInvitationActionError(INVITATION_UNAVAILABLE)
+        setReloadInvitations((value) => value + 1)
+        return
+      }
+      if (!response.ok) {
+        setInvitationActionError(INVITATION_ACTION_FAULT)
+        return
+      }
+      setReloadInvitations((value) => value + 1)
+      setReloadEnvironments((value) => value + 1)
+    } catch {
+      setInvitationActionError(INVITATION_ACTION_FAULT)
+    } finally {
+      setInvitationActionBusy(null)
+    }
+  }
+
+  async function revokeEnvironment(id: string) {
+    setRevokingId(id)
+    setEnvironmentActionError('')
+    try {
+      const response = await fetch(`/api/environments/${id}/revoke`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfToken },
+      })
+      if (response.status === 401) {
+        expireSession()
+        return
+      }
+      if (response.status === 404) {
+        setEnvironmentActionError(ENVIRONMENT_NOT_FOUND)
+        setReloadEnvironments((value) => value + 1)
+        return
+      }
+      if (!response.ok) {
+        setEnvironmentActionError(REVOKE_FAULT)
+        return
+      }
+      setReloadEnvironments((value) => value + 1)
+    } catch {
+      setEnvironmentActionError(REVOKE_FAULT)
+    } finally {
+      setRevokingId(null)
     }
   }
 
@@ -431,7 +727,7 @@ function SecureApp({ location }: { location: AppLocation }) {
       <main className={styles.content}>
         <div className={styles.eyebrow}>Web 工作台</div>
         <h1>运行环境</h1>
-        <p>每个运行环境对应一台设备和该设备上的一个系统账号。</p>
+        <p>每个运行环境对应一台设备和该设备上的一个系统账号。离线或已撤销的目标不能接收新工作。</p>
         <section className={styles.panel} aria-label="运行环境">
           <div className={styles.statusRow}>
             <span>实时连接</span>
@@ -442,6 +738,11 @@ function SecureApp({ location }: { location: AppLocation }) {
           {logoutError && (
             <p role="alert" className={styles.error}>
               {logoutError}
+            </p>
+          )}
+          {environmentActionError && (
+            <p role="alert" className={styles.error}>
+              {environmentActionError}
             </p>
           )}
           {environmentError ? (
@@ -455,14 +756,115 @@ function SecureApp({ location }: { location: AppLocation }) {
             <p className={styles.note}>正在加载运行环境…</p>
           ) : environments.length === 0 ? (
             <Empty title="暂无运行环境">
-              <span>还没有运行环境接入。后续可在这里连接 Daemon。</span>
+              <span>还没有运行环境接入。创建接入邀请后，目标账号下的 Daemon 可以主动接入。</span>
             </Empty>
           ) : (
             <ul className={styles.environments}>
               {environments.map((environment) => (
                 <li key={environment.id}>
-                  <strong>{environment.name}</strong>
-                  <code>{environment.id}</code>
+                  <div className={styles.environmentMeta}>
+                    <strong>{environment.device_name}</strong>
+                    <span>系统账号：{environment.system_account || '未知'}</span>
+                    <code>{environment.id}</code>
+                  </div>
+                  <div className={styles.rowActions}>
+                    <Badge tone={ENVIRONMENT_STATUS_TONE[environment.status]}>
+                      {ENVIRONMENT_STATUS_LABEL[environment.status]}
+                    </Badge>
+                    {environment.status !== 'revoked' && (
+                      <AlertDialog
+                        trigger={<span>撤销</span>}
+                        title={`撤销 ${environment.device_name} / ${environment.system_account || '未知账号'}？`}
+                        description={`运行环境 ${environment.id} 撤销后不能接收新工作，需要重新配对才能再次接入。`}
+                        confirm="确认撤销"
+                        onConfirm={() => {
+                          void revokeEnvironment(environment.id)
+                        }}
+                      />
+                    )}
+                    {revokingId === environment.id && <span className={styles.note}>正在撤销…</span>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className={`${styles.panel} ${styles.pairingPanel}`} aria-label="配对邀请">
+          <div className={styles.statusRow}>
+            <span>接入邀请</span>
+            <Button variant="primary" onClick={createInvitation} busy={creatingInvitation}>
+              创建接入邀请
+            </Button>
+          </div>
+          <p className={styles.note}>
+            邀请有时限且只能使用一次。在目标账号下运行 Daemon 提交邀请代码后，先核对设备与系统账号再批准。
+          </p>
+          {invitationActionError && (
+            <p role="alert" className={styles.error}>
+              {invitationActionError}
+            </p>
+          )}
+          {createdInvitation && (
+            <div className={styles.inviteCode}>
+              <strong>配对邀请代码（仅显示一次）</strong>
+              <code>{createdInvitation.code}</code>
+              <span>在有效期内通过标准输入交给目标账号下的 Daemon。不要把它写入日志或 URL。</span>
+            </div>
+          )}
+          {invitationError ? (
+            <div className={styles.environmentError}>
+              <p role="alert" className={styles.error}>
+                {invitationError}
+              </p>
+              <Button onClick={() => setReloadInvitations((value) => value + 1)}>重试</Button>
+            </div>
+          ) : invitations === null ? (
+            <p className={styles.note}>正在加载配对邀请…</p>
+          ) : invitations.length === 0 ? (
+            <Empty title="暂无配对邀请">
+              <span>创建接入邀请后，这里会显示候选设备和系统账号。</span>
+            </Empty>
+          ) : (
+            <ul className={styles.environments}>
+              {invitations.map((invitation) => (
+                <li key={invitation.id}>
+                  <div className={styles.environmentMeta}>
+                    <strong>
+                      {invitation.device_name ?? '未认领'}
+                      {invitation.device_name && invitation.system_account
+                        ? ` · ${invitation.system_account}`
+                        : ''}
+                    </strong>
+                    <Badge tone={INVITATION_STATUS_TONE[invitation.status]}>
+                      {INVITATION_STATUS_LABEL[invitation.status]}
+                    </Badge>
+                    <code>{invitation.id}</code>
+                  </div>
+                  {invitation.status === 'claimed' && (
+                    <div className={styles.rowActions}>
+                      <Button
+                        variant="primary"
+                        onClick={() => {
+                          void submitInvitationAction(invitation.id, 'approve')
+                        }}
+                        busy={invitationActionBusy === `${invitation.id}:approve`}
+                        aria-label={`批准 ${invitation.device_name ?? ''} ${invitation.system_account ?? ''}`.trim()}
+                      >
+                        批准
+                      </Button>
+                      <Button
+                        variant="danger"
+                        onClick={() => {
+                          void submitInvitationAction(invitation.id, 'reject')
+                        }}
+                        busy={invitationActionBusy === `${invitation.id}:reject`}
+                        aria-label={`拒绝 ${invitation.device_name ?? ''} ${invitation.system_account ?? ''}`.trim()}
+                      >
+                        拒绝
+                      </Button>
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>

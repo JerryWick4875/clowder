@@ -270,12 +270,27 @@ dependencies = [
 name = "clowder-daemon"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "axum-server",
  "clowder-protocol",
+ "futures-util",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
 ]
 
 [[package]]
 name = "clowder-protocol"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "clowder-server"
