@@ -1,10 +1,10 @@
 # packages/
 
-共享库，供 `apps/` 下的单元使用。依赖方向：`apps → packages`。模板不预置任何具体 package，按需创建。
+共享库，供 `apps/` 下的单元使用。依赖方向：`apps → packages`。[基础组件](ui/README.md)供 Web 入口和独立组件预览使用。
 
 ```text
 packages/
-└── <package>/        被两个及以上单元复用的共享库
+└── ui/               React 控件与主题
 ```
 
 约定：
