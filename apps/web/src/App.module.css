@@ -1,0 +1,90 @@
+body {
+  margin: 0;
+}
+
+.page {
+  min-height: 100dvh;
+  color: var(--text);
+  background: var(--canvas);
+  font: 15px/1.7 var(--font-ui);
+}
+
+.bar,
+.brand,
+.eyebrow,
+.target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--divider);
+  padding: 14px clamp(16px, 4vw, 64px);
+  justify-content: space-between;
+}
+
+.brand {
+  font-size: 20px;
+  letter-spacing: -0.6px;
+  font-weight: 700;
+}
+
+.brand svg {
+  color: var(--accent);
+}
+
+.content {
+  margin: 0 auto;
+  width: min(540px, 90%);
+  padding: clamp(48px, 16vh, 180px) 0 48px;
+}
+
+.eyebrow {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.eyebrow span {
+  background: var(--highlight);
+  font-size: var(--size-caption);
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+}
+
+.content h1 {
+  margin: 9px 0 0;
+  font-size: 30px;
+}
+.content p {
+  margin: 6px 0 26px;
+  color: var(--muted);
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-lg);
+  padding: clamp(16px, 4vw, 26px);
+  box-shadow: var(--shadow);
+}
+
+.target {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--divider);
+  color: var(--muted);
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+
+.target code {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.content .note {
+  margin-top: 18px;
+  font-size: 13px;
+}
