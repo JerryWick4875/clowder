@@ -4,11 +4,11 @@
 
 ## 先看能运行的部分
 
-在仓库根目录执行 `just setup`。用 `npm run dev` 打开 [Web 入口](../../apps/web/src/App.tsx)，用 `npm run storybook` 打开[工作台示例](../../apps/web/src/preview/Workbench.stories.tsx)和[独立控件预览](../../packages/ui/README.md)。两处使用同一份[选择器](../../packages/ui/src/ChoiceSelect.tsx)和[主题](../../packages/ui/src/theme.css)。示例设备仅用于展示。
+在仓库根目录执行 `just setup`。正式 [Web 入口](../../apps/web/src/App.tsx)由 `clowder-server serve` 同源提供，展示登录、真实运行环境列表和实时连接状态；用 `npm run storybook` 打开[工作台示例](../../apps/web/src/preview/Workbench.stories.tsx)和[独立控件预览](../../packages/ui/README.md)，继续用示例数据体验交互。两处使用同一份[选择器](../../packages/ui/src/ChoiceSelect.tsx)和[主题](../../packages/ui/src/theme.css)。示例设备仅用于 Storybook 预览展示。
 
 | 体验 | 应看到什么 |
 |---|---|
-| 在首页选另一个同名账号 | 选项显示设备、系统账号和操作系统。收起后仍可辨认，当前目标同步变化 |
+| 在 Storybook 工作台示例选另一个同名账号 | 选项显示设备、系统账号和操作系统。收起后仍可辨认，当前目标同步变化 |
 | 展开列表，用方向键移到离线项 | 高亮指向键盘所在位置，勾号仍在已选项。离线原因可读，回车不能提交。Esc 取消并回到触发按钮 |
 | 打开「深色窄面板」 | 长设备名可以换行。浮层、选中项和焦点使用同一主题，列表不撑宽页面 |
 | 打开「暂无选项」 | 控件说明没有选项，无法展开。实际接入后，加载失败另给原因与重试入口 |

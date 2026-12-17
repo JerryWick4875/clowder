@@ -11,8 +11,10 @@ body {
 
 .bar,
 .brand,
+.accountBar,
 .eyebrow,
-.target {
+.statusRow,
+.environmentError {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -23,6 +25,7 @@ body {
   border-bottom: 1px solid var(--divider);
   padding: 14px clamp(16px, 4vw, 64px);
   justify-content: space-between;
+  flex-wrap: wrap;
 }
 
 .brand {
@@ -35,10 +38,19 @@ body {
   color: var(--accent);
 }
 
+.accountBar {
+  flex-wrap: wrap;
+}
+
+.username {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .content {
   margin: 0 auto;
-  width: min(540px, 90%);
-  padding: clamp(48px, 16vh, 180px) 0 48px;
+  width: min(600px, 90%);
+  padding: clamp(48px, 12vh, 140px) 0 48px;
 }
 
 .eyebrow {
@@ -46,18 +58,12 @@ body {
   color: var(--accent);
 }
 
-.eyebrow span {
-  background: var(--highlight);
-  font-size: var(--size-caption);
-  padding: 1px 7px;
-  border-radius: var(--radius-sm);
-}
-
 .content h1 {
   margin: 9px 0 0;
   font-size: 30px;
 }
-.content p {
+
+.content > p {
   margin: 6px 0 26px;
   color: var(--muted);
 }
@@ -68,22 +74,73 @@ body {
   border-radius: var(--radius-lg);
   padding: clamp(16px, 4vw, 26px);
   box-shadow: var(--shadow);
+  display: grid;
+  gap: 18px;
 }
 
-.target {
-  margin-top: 22px;
-  padding-top: 18px;
-  border-top: 1px solid var(--divider);
-  color: var(--muted);
+.form {
+  display: grid;
+  gap: 16px;
+  justify-items: stretch;
+}
+
+.form button {
+  justify-self: start;
+}
+
+.notice {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--highlight);
+  color: var(--text);
+}
+
+.error {
+  margin: 0;
+  color: var(--danger);
+}
+
+.statusRow {
   justify-content: space-between;
   flex-wrap: wrap;
+  color: var(--muted);
   font-size: 14px;
 }
 
-.target code {
-  color: var(--text);
+.connection {
+  display: inline-flex;
+}
+
+.environments {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.environments li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--canvas);
+}
+
+.environments code {
+  color: var(--muted);
   overflow-wrap: anywhere;
 }
+
+.environmentError {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
 .content .note {
   margin-top: 18px;
   font-size: 13px;

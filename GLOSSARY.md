@@ -7,6 +7,8 @@
 | Spec | 带 `type:spec` 标签的 GitHub issue：一个场景/功能的详细规格 |
 | Ticket | 带 `type:ticket` 标签的 GitHub issue：一个可独立完成并验收的功能项，含 AC |
 | AC | Acceptance criterion：可观察、可验证的验收标准，如 `AC01`（跨 issue 引用写 `#123 AC01`） |
+| Built-in Account | 内置账号，用户通过 `clowder-server init` 在本机创建、用账号密码登录 Server 的身份；当前为单账号持久保存 |
+| Login Session | 登录会话，内置账号登录 Server 后得到的有限期访问状态；退出、过期或撤销后失效，同一登录会话的 WebSocket 同时关闭 |
 | One-way door | 难回滚的改动（数据迁移、对外契约、权限/安全模型、删除公开能力），需维护者审批合并 |
 | ADE | Agent Development Environment，Agent 开发环境 |
 | Client | 客户端，用户通过桌面应用、浏览器或手机访问 Clowder 的入口 |
