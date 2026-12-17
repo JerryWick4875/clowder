@@ -1,0 +1,29 @@
+{
+  "note": "Sanitized real probe of isolated managed service (own XDG dirs, loopback port). Password value is omitted.",
+  "start": {
+    "exit": 0,
+    "url": "http://127.0.0.1:<port>"
+  },
+  "statusBeforeStop": {
+    "exit": 0,
+    "url": "http://127.0.0.1:<port>"
+  },
+  "registrationFile": {
+    "keys": [
+      "id",
+      "password",
+      "pid",
+      "url",
+      "version"
+    ],
+    "hasPassword": true,
+    "id": "dd78b045-5df8-47dd-b461-25ab40d730fd",
+    "version": "2.5.1"
+  },
+  "unauthenticatedInfoStatus": 401,
+  "stop": {
+    "exit": 0
+  },
+  "statusAfterStop": "stopped",
+  "afterStopPort": "closed"
+}

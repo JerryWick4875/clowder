@@ -1,0 +1,469 @@
+{
+  "note": "Sanitized excerpt of a real isolated probe (OpenCode 2.5.1, synthetic temp dir/files, LiteLLM glm--glm-5.4). Paths replaced; no credentials or user data.",
+  "instance": {
+    "version": "2.5.1",
+    "agent": "build",
+    "model": {
+      "id": "glm--glm-5.4",
+      "providerID": "litellm",
+      "variant": "default"
+    },
+    "file_created": "MARKER=T1-D64CEE0D\n"
+  },
+  "session": {
+    "id": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+    "location": {
+      "directory": "<workdir>"
+    },
+    "tokens": {
+      "t1": "T1-D64CEE0D",
+      "t2": "T2-ADF55F4F"
+    }
+  },
+  "turn1": {
+    "prompt": {
+      "inboxID": "msg_283c643f2001C5zrMFLaPD5mCh",
+      "text": "write probe-note.txt with MARKER token, then reply TURN1_OK"
+    },
+    "eventOrderTail": [
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.tool.input.started",
+      "session.reasoning.ended",
+      "session.tool.input.ended",
+      "session.tool.called",
+      "session.step.streamed",
+      "session.tool.success",
+      "session.step.ended",
+      "session.usage.updated",
+      "session.step.started",
+      "session.step.first-token",
+      "session.text.started",
+      "session.text.delta",
+      "session.text.ended",
+      "session.step.streamed",
+      "session.step.ended",
+      "session.usage.updated",
+      "session.execution.succeeded"
+    ],
+    "events": [
+      {
+        "type": "session.inbox.enqueued",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "inboxID": "msg_283c643f2001C5zrMFLaPD5mCh"
+      },
+      {
+        "type": "session.execution.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp"
+      },
+      {
+        "type": "session.inbox.delivered",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "inboxID": "msg_283c643f2001C5zrMFLaPD5mCh"
+      },
+      {
+        "type": "session.step.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7"
+      },
+      {
+        "type": "session.step.first-token",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7"
+      },
+      {
+        "type": "session.tool.input.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7",
+        "id": "call_9fca56272c654c158d2fd838",
+        "name": "write"
+      },
+      {
+        "type": "session.tool.input.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7",
+        "id": "call_9fca56272c654c158d2fd838",
+        "text": "{\"path\":\"<workdir>/probe-note.txt\",\"content\":\"MARKER=T1-D64CEE0D\\n\"}"
+      },
+      {
+        "type": "session.tool.called",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7",
+        "id": "call_9fca56272c654c158d2fd838",
+        "executed": false,
+        "input": {
+          "path": "<workdir>/probe-note.txt",
+          "content": "MARKER=T1-D64CEE0D\n"
+        }
+      },
+      {
+        "type": "session.step.streamed",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7"
+      },
+      {
+        "type": "session.tool.success",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7",
+        "id": "call_9fca56272c654c158d2fd838",
+        "executed": false,
+        "content": [
+          {
+            "type": "text",
+            "text": "Created file successfully: probe-note.txt"
+          }
+        ]
+      },
+      {
+        "type": "session.step.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c64543001c106GOnao85kQ7",
+        "finish": "tool-calls"
+      },
+      {
+        "type": "session.step.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63"
+      },
+      {
+        "type": "session.step.first-token",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63"
+      },
+      {
+        "type": "session.text.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63",
+        "ordinal": 0
+      },
+      {
+        "type": "session.text.delta",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63",
+        "ordinal": 0,
+        "delta": "TURN1_OK T1-D64CEE0D"
+      },
+      {
+        "type": "session.text.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63",
+        "ordinal": 0,
+        "text": "TURN1_OK T1-D64CEE0D"
+      },
+      {
+        "type": "session.step.streamed",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63"
+      },
+      {
+        "type": "session.step.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c666b4001XVbMRosOYbJB63",
+        "finish": "stop"
+      },
+      {
+        "type": "session.execution.succeeded",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp"
+      }
+    ],
+    "messages": [
+      {
+        "id": "msg_283c643f2001C5zrMFLaPD5mCh",
+        "type": "user",
+        "text": "Use the write tool to create a file named probe-note.txt in the current working directory. The file must contain exactly one line: MARKER=T1-D64CEE0D\nThen reply with exactly this text and nothing else: TURN1_OK T1-D64CEE0D"
+      },
+      {
+        "id": "msg_283c64543001c106GOnao85kQ7",
+        "type": "assistant",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "id": "call_9fca56272c654c158d2fd838",
+            "name": "write",
+            "status": "completed"
+          }
+        ]
+      },
+      {
+        "id": "msg_283c666b4001XVbMRosOYbJB63",
+        "type": "assistant",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "text",
+            "text": "TURN1_OK T1-D64CEE0D"
+          }
+        ]
+      },
+      {
+        "id": "msg_283c67b4d001EQGjTQM1OQBHge",
+        "type": "idle",
+        "outcome": "succeeded"
+      }
+    ]
+  },
+  "turn2": {
+    "prompt": {
+      "inboxID": "msg_283c67c93001IK2nvTXMPUTqt7",
+      "text": "read probe-note.txt, then reply TURN2_OK with marker and new token"
+    },
+    "eventOrder": [
+      "session.inbox.enqueued",
+      "session.execution.started",
+      "session.inbox.delivered",
+      "session.step.started",
+      "session.step.first-token",
+      "session.reasoning.started",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.tool.input.started",
+      "session.reasoning.ended",
+      "session.tool.input.ended",
+      "session.tool.called",
+      "session.step.streamed",
+      "session.tool.success",
+      "session.step.ended",
+      "session.usage.updated",
+      "session.step.started",
+      "session.step.first-token",
+      "session.text.started",
+      "session.text.delta",
+      "session.text.delta",
+      "session.text.ended",
+      "session.step.streamed",
+      "session.step.ended",
+      "session.usage.updated",
+      "session.execution.succeeded"
+    ],
+    "events": [
+      {
+        "type": "session.inbox.enqueued",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "inboxID": "msg_283c67c93001IK2nvTXMPUTqt7"
+      },
+      {
+        "type": "session.execution.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp"
+      },
+      {
+        "type": "session.inbox.delivered",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "inboxID": "msg_283c67c93001IK2nvTXMPUTqt7"
+      },
+      {
+        "type": "session.step.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd"
+      },
+      {
+        "type": "session.step.first-token",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd"
+      },
+      {
+        "type": "session.tool.input.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd",
+        "id": "call_1cf3e3b96c4b4b389b92f15b",
+        "name": "read"
+      },
+      {
+        "type": "session.tool.input.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd",
+        "id": "call_1cf3e3b96c4b4b389b92f15b",
+        "text": "{\"path\":\"<workdir>/probe-note.txt\"}"
+      },
+      {
+        "type": "session.tool.called",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd",
+        "id": "call_1cf3e3b96c4b4b389b92f15b",
+        "executed": false,
+        "input": {
+          "path": "<workdir>/probe-note.txt"
+        }
+      },
+      {
+        "type": "session.step.streamed",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd"
+      },
+      {
+        "type": "session.tool.success",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd",
+        "id": "call_1cf3e3b96c4b4b389b92f15b",
+        "executed": false,
+        "content": [
+          {
+            "type": "text",
+            "text": "Read file <workdir>/probe-note.txt, lines 1-1\n1: MARKER=T1-D64CEE0D"
+          }
+        ]
+      },
+      {
+        "type": "session.step.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c67ca1001gwnJ48L54znAAd",
+        "finish": "tool-calls"
+      },
+      {
+        "type": "session.step.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA"
+      },
+      {
+        "type": "session.step.first-token",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA"
+      },
+      {
+        "type": "session.text.started",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA",
+        "ordinal": 0
+      },
+      {
+        "type": "session.text.delta",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA",
+        "ordinal": 0,
+        "delta": "TURN2_OK T1-D64CEE0D T2"
+      },
+      {
+        "type": "session.text.delta",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA",
+        "ordinal": 0,
+        "delta": "-ADF55F4F"
+      },
+      {
+        "type": "session.text.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA",
+        "ordinal": 0,
+        "text": "TURN2_OK T1-D64CEE0D T2-ADF55F4F"
+      },
+      {
+        "type": "session.step.streamed",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA"
+      },
+      {
+        "type": "session.step.ended",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp",
+        "assistantMessageID": "msg_283c6888b001Mo5qQkIF7lHDPA",
+        "finish": "stop"
+      },
+      {
+        "type": "session.execution.succeeded",
+        "sessionID": "ses_d7c39bc4cffewo0TCfHoOLD3qp"
+      }
+    ],
+    "messages": [
+      {
+        "id": "msg_283c643f2001C5zrMFLaPD5mCh",
+        "type": "user",
+        "text": "Use the write tool to create a file named probe-note.txt in the current working directory. The file must contain exactly one line: MARKER=T1-D64CEE0D\nThen reply with exactly this text and nothing else: TURN1_OK T1-D64CEE0D"
+      },
+      {
+        "id": "msg_283c64543001c106GOnao85kQ7",
+        "type": "assistant",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "id": "call_9fca56272c654c158d2fd838",
+            "name": "write",
+            "status": "completed"
+          }
+        ]
+      },
+      {
+        "id": "msg_283c666b4001XVbMRosOYbJB63",
+        "type": "assistant",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "text",
+            "text": "TURN1_OK T1-D64CEE0D"
+          }
+        ]
+      },
+      {
+        "id": "msg_283c67b4d001EQGjTQM1OQBHge",
+        "type": "idle",
+        "outcome": "succeeded"
+      },
+      {
+        "id": "msg_283c67c93001IK2nvTXMPUTqt7",
+        "type": "user",
+        "text": "Use the read tool to read probe-note.txt in the current working directory. Then reply with exactly this text and nothing else: TURN2_OK <the marker value from the file> T2-ADF55F4F"
+      },
+      {
+        "id": "msg_283c67ca1001gwnJ48L54znAAd",
+        "type": "assistant",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "id": "call_1cf3e3b96c4b4b389b92f15b",
+            "name": "read",
+            "status": "completed"
+          }
+        ]
+      },
+      {
+        "id": "msg_283c6888b001Mo5qQkIF7lHDPA",
+        "type": "assistant",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "text",
+            "text": "TURN2_OK T1-D64CEE0D T2-ADF55F4F"
+          }
+        ]
+      },
+      {
+        "id": "msg_283c68f6c001O6iwHuCP8DJqH4",
+        "type": "idle",
+        "outcome": "succeeded"
+      }
+    ]
+  },
+  "logEndpoint": {
+    "items": [
+      "log.synced"
+    ],
+    "lastSeq": 43,
+    "afterSameSeq": {
+      "after": 43,
+      "count": 1,
+      "types": [
+        "log.synced"
+      ],
+      "lastSeq": 43
+    }
+  },
+  "directoryFilter": {
+    "byWork": [
+      "ses_d7c39bc4cffewo0TCfHoOLD3qp"
+    ],
+    "byOtherCount": 0
+  }
+}

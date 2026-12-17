@@ -1,0 +1,75 @@
+{
+  "note": "Sanitized real probe: SSE closed while a benign shell sleep 5 ran; history recovered after reconnect.",
+  "eventsBeforeClose": [
+    "session.inbox.enqueued",
+    "session.execution.started",
+    "session.instructions.updated",
+    "session.inbox.delivered",
+    "session.step.started",
+    "session.step.first-token",
+    "session.reasoning.started",
+    "session.reasoning.delta",
+    "session.tool.input.started",
+    "session.reasoning.ended",
+    "session.tool.input.ended",
+    "session.tool.called",
+    "session.step.streamed",
+    "session.tool.progress"
+  ],
+  "infoWhileDisconnected": {
+    "outcome": "succeeded",
+    "timeUpdated": 1797507392382,
+    "timeIdle": 1797507392386
+  },
+  "eventsAfterReconnect": [],
+  "recoveredText": [
+    "DISCONNECT_RECOVERED DISC-49C2B646"
+  ],
+  "logEndpoint": {
+    "status": 200,
+    "items": [
+      {
+        "type": "log.synced",
+        "seq": 23,
+        "aggregateID": "ses_d7c3611c5ffeQRoVgUpEH5JX1B"
+      }
+    ]
+  },
+  "messages": [
+    {
+      "type": "user",
+      "id": "msg_283c9eea00018i3JUl0L8CSH12"
+    },
+    {
+      "type": "assistant",
+      "id": "msg_283c9f020001ELr2aMyfCv5knU",
+      "finish": "tool-calls",
+      "content": [
+        {
+          "type": "reasoning"
+        },
+        {
+          "type": "tool",
+          "name": "shell",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "type": "assistant",
+      "id": "msg_283ca0f2e001D1XbReiapDtI7k",
+      "finish": "stop",
+      "content": [
+        {
+          "type": "text",
+          "text": "DISCONNECT_RECOVERED DISC-49C2B646"
+        }
+      ]
+    },
+    {
+      "type": "idle",
+      "id": "msg_283ca2382001xQLLPe0gfW5Z5l",
+      "outcome": "succeeded"
+    }
+  ]
+}
