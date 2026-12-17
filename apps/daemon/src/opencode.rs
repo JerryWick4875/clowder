@@ -1,0 +1,3241 @@
+//! OpenCode v2 native HTTP/SSE adapter.
+//!
+//! The adapter launches (or connects to explicitly trusted loopback) `opencode serve` instances
+//! with isolated XDG directories, selects an explicit model/variant from the live catalog, binds a
+//! validated working directory to each session, and maps native SSE events, permissions, forms,
+//! interrupts and history into Clowder's adapter vocabulary. Credentials and complete environment
+//! configuration never appear in errors, logs or returned wire data.
+
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Adapter failures, classified so callers can distinguish missing installs from startup,
+/// version, login and transient/unverifiable conditions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdapterError {
+    NotInstalled,
+    StartFailed(String),
+    VersionUnsupported { found: String },
+    LoginUnavailable(String),
+    RateLimited,
+    ModelUnavailable { model: String, detail: String },
+    InvalidModelSelection { model: String, detail: String },
+    InvalidDirectory(String),
+    SessionNotOwned(String),
+    SessionBindingChanged(String),
+    Protocol(String),
+    Unknown(String),
+}
+
+impl std::fmt::Display for AdapterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInstalled => write!(f, "opencode binary not installed"),
+            Self::StartFailed(d) => write!(f, "opencode instance failed to start: {d}"),
+            Self::VersionUnsupported { found } => {
+                write!(f, "opencode version {found} is not a supported v2 instance")
+            }
+            Self::LoginUnavailable(d) => write!(f, "opencode login unavailable: {d}"),
+            Self::RateLimited => write!(f, "upstream rate limited"),
+            Self::ModelUnavailable { model, detail } => {
+                write!(f, "model {model} unavailable: {detail}")
+            }
+            Self::InvalidModelSelection { model, detail } => {
+                write!(f, "invalid model selection {model}: {detail}")
+            }
+            Self::InvalidDirectory(d) => write!(f, "invalid working directory: {d}"),
+            Self::SessionNotOwned(id) => write!(f, "session {id} was not created by this adapter"),
+            Self::SessionBindingChanged(id) => {
+                write!(f, "session {id} binding changed upstream")
+            }
+            Self::Protocol(d) => write!(f, "upstream protocol error: {d}"),
+            Self::Unknown(d) => write!(f, "opencode state could not be verified: {d}"),
+        }
+    }
+}
+
+impl std::error::Error for AdapterError {}
+
+/// Explicit model choice. `variant` is sent to upstream and verified in the created session;
+/// only the literal `default` is accepted when the catalog advertises no variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub provider_id: String,
+    pub id: String,
+    pub variant: String,
+}
+
+impl ModelSelection {
+    pub fn new(
+        provider_id: impl Into<String>,
+        id: impl Into<String>,
+        variant: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            id: id.into(),
+            variant: variant.into(),
+        }
+    }
+    pub fn display(&self) -> String {
+        format!("{}/{}/{}", self.provider_id, self.id, self.variant)
+    }
+}
+
+/// Authorized instance configuration for the current system account.
+#[derive(Debug, Clone)]
+pub struct InstanceConfig {
+    /// Clowder-owned instance identifier; upstream has no stable instance id.
+    pub instance_id: String,
+    /// OpenCode v2.5.1 CLI binary to launch for a managed isolated instance.
+    pub binary: PathBuf,
+    /// Root for isolated XDG config/data/cache/state; never the user's global OpenCode data.
+    pub instance_root: PathBuf,
+    /// Canonical directories this instance may bind sessions to.
+    pub allowed_directories: Vec<PathBuf>,
+    pub model: ModelSelection,
+    pub model_discovery_timeout: Duration,
+    /// Deadline for ordinary control-plane HTTP requests (GET/POST/replies).
+    pub http_timeout: Duration,
+    /// Deadline for the prompt POST that queues one turn.
+    pub prompt_timeout: Duration,
+    /// Deadline for opening the SSE stream and receiving `server.connected`.
+    pub sse_ready_timeout: Duration,
+    /// Deadline for the launched child to report its loopback listening URL.
+    pub launch_timeout: Duration,
+    pub turn_timeout: Duration,
+}
+
+impl InstanceConfig {
+    pub fn new(
+        instance_id: impl Into<String>,
+        binary: impl Into<PathBuf>,
+        instance_root: impl Into<PathBuf>,
+        allowed_directories: Vec<PathBuf>,
+        model: ModelSelection,
+    ) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            binary: binary.into(),
+            instance_root: instance_root.into(),
+            allowed_directories,
+            model,
+            model_discovery_timeout: Duration::from_secs(10),
+            http_timeout: Duration::from_secs(10),
+            prompt_timeout: Duration::from_secs(10),
+            sse_ready_timeout: Duration::from_secs(10),
+            launch_timeout: Duration::from_secs(30),
+            turn_timeout: Duration::from_secs(180),
+        }
+    }
+}
+
+/// Explicitly configured loopback endpoint of a trusted existing instance.
+#[derive(Clone)]
+pub struct TrustedEndpoint {
+    pub base_url: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for TrustedEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedEndpoint")
+            .field("base_url", &self.base_url)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InstanceReport {
+    pub instance_id: String,
+    pub version: String,
+    pub base_url: String,
+    pub pid: Option<u32>,
+}
+
+/// A catalog model entry as actually advertised by upstream. `variants` is copied verbatim;
+/// the LiteLLM GLM 5.4 model advertises none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOption {
+    pub provider_id: String,
+    pub id: String,
+    pub model_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub status: String,
+    pub variants: Vec<String>,
+    pub tools: bool,
+}
+
+impl ModelOption {
+    pub fn supports_variant(&self, variant: &str) -> bool {
+        variant == "default" || self.variants.iter().any(|v| v == variant)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub model: Option<ModelRef>,
+    pub location_directory: Option<String>,
+    pub title: Option<String>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+/// Stable, safe machine error categories exposed by the adapter. Raw upstream messages,
+/// response bodies, response headers and URLs are never kept in these values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeErrorCategory {
+    Auth,
+    RateLimited,
+    Provider,
+    InvalidRequest,
+    Aborted,
+    PermissionRejected,
+    Tool,
+    Http,
+    Unknown,
+}
+
+impl SafeErrorCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::RateLimited => "rate_limited",
+            Self::Provider => "provider",
+            Self::InvalidRequest => "invalid_request",
+            Self::Aborted => "aborted",
+            Self::PermissionRejected => "permission_rejected",
+            Self::Tool => "tool",
+            Self::Http => "http",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Sanitized upstream failure: only a stable category and an optional allowed HTTP status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeError {
+    pub category: SafeErrorCategory,
+    pub http_status: Option<u16>,
+}
+
+impl SafeError {
+    pub fn new(category: SafeErrorCategory, http_status: Option<u16>) -> Self {
+        Self {
+            category,
+            http_status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermissionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub action: String,
+    /// Raw upstream resources, unmodified (never reduced to basenames).
+    pub resources: Vec<String>,
+    pub save: Vec<String>,
+    pub metadata: Option<Value>,
+    pub source: Option<PermissionSource>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionSource {
+    pub message_id: String,
+    pub tool_call_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Once,
+    Always,
+    Reject,
+}
+
+impl PermissionDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Always => "always",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormField {
+    pub key: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub custom: bool,
+    pub options: Vec<FormOption>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormInfo {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub metadata: Option<Value>,
+    pub fields: Vec<FormField>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormState {
+    Pending,
+    Answered(Map<String, Value>),
+    Cancelled(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormDetail {
+    pub info: FormInfo,
+    pub state: FormState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryTool {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub input: Option<Value>,
+    pub content: Option<Value>,
+    pub error: Option<SafeError>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssistantContent {
+    Text(String),
+    Reasoning,
+    Tool(HistoryTool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryMessage {
+    User {
+        id: String,
+        text: String,
+    },
+    Assistant {
+        id: String,
+        model: Option<ModelRef>,
+        content: Vec<AssistantContent>,
+    },
+    Idle {
+        id: String,
+        outcome: String,
+        error: Option<SafeError>,
+    },
+    Other {
+        id: Option<String>,
+        kind: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionHistory {
+    pub messages: Vec<HistoryMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextDelta {
+    pub session_id: String,
+    pub assistant_message_id: String,
+    pub ordinal: u64,
+    pub delta: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextEnded {
+    pub session_id: String,
+    pub assistant_message_id: String,
+    pub ordinal: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub assistant_message_id: String,
+    pub name: Option<String>,
+    pub state: ToolState,
+    pub input: Option<Value>,
+    pub input_text: Option<String>,
+    pub executed: Option<bool>,
+    pub content: Option<Value>,
+    pub error: Option<SafeError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+    Pending,
+    Called,
+    Succeeded,
+    Failed,
+}
+
+/// Normalized adapter events. Unknown upstream event types are surfaced as `Unknown` and never
+/// contribute to success.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdapterEvent {
+    Connected {
+        stream: Option<String>,
+    },
+    InboxEnqueued {
+        session_id: String,
+        inbox_id: String,
+    },
+    InboxDelivered {
+        session_id: String,
+        inbox_id: String,
+    },
+    ExecutionStarted {
+        session_id: String,
+    },
+    ExecutionSucceeded {
+        session_id: String,
+    },
+    ExecutionFailed {
+        session_id: String,
+        error: SafeError,
+    },
+    ExecutionInterrupted {
+        session_id: String,
+        reason: String,
+    },
+    TextDelta {
+        session_id: String,
+        assistant_message_id: String,
+        ordinal: u64,
+        delta: String,
+    },
+    TextEnded {
+        session_id: String,
+        assistant_message_id: String,
+        ordinal: u64,
+        text: String,
+    },
+    ToolInputStarted {
+        session_id: String,
+        assistant_message_id: String,
+        tool_call_id: String,
+        name: String,
+    },
+    ToolCalled {
+        session_id: String,
+        assistant_message_id: String,
+        tool_call_id: String,
+        input: Value,
+        executed: Option<bool>,
+    },
+    ToolSuccess {
+        session_id: String,
+        assistant_message_id: String,
+        tool_call_id: String,
+        content: Value,
+    },
+    ToolFailed {
+        session_id: String,
+        assistant_message_id: String,
+        tool_call_id: String,
+        error: SafeError,
+    },
+    PermissionAsked(PermissionRequest),
+    PermissionReplied {
+        session_id: String,
+        request_id: String,
+        reply: String,
+    },
+    FormCreated(FormInfo),
+    FormReplied {
+        session_id: String,
+        form_id: String,
+        answer: Map<String, Value>,
+    },
+    FormCancelled {
+        session_id: String,
+        form_id: String,
+    },
+    Unknown {
+        event_type: String,
+        session_id: Option<String>,
+    },
+    Ignored {
+        event_type: String,
+        session_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnStatus {
+    Succeeded,
+    Failed {
+        error: SafeError,
+    },
+    Interrupted {
+        reason: String,
+    },
+    /// No complete terminal for this round (disconnect, timeout, crash, missing inbox delivery).
+    Incomplete {
+        reason: String,
+    },
+}
+
+impl TurnStatus {
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnResult {
+    pub session_id: String,
+    pub inbox_id: String,
+    pub status: TurnStatus,
+    /// Complete `session.text.ended` texts only; partial deltas are never presented as final.
+    pub final_texts: Vec<TextEnded>,
+    pub deltas: Vec<TextDelta>,
+    pub tools: Vec<ToolCall>,
+    pub permissions: Vec<PermissionRequest>,
+    pub forms: Vec<FormInfo>,
+    pub unknown_events: Vec<String>,
+}
+
+impl TurnResult {
+    pub fn is_success(&self) -> bool {
+        self.status.is_success()
+    }
+    pub fn final_text(&self) -> Option<&str> {
+        self.final_texts.last().map(|t| t.text.as_str())
+    }
+}
+
+/// SSE envelope as defined by the v2 event schema: `{type, data, id, ...}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireEvent {
+    pub id: Option<Value>,
+    pub event_type: String,
+    pub data: Value,
+}
+
+#[derive(Clone)]
+struct EndpointState {
+    base_url: String,
+    auth: String,
+}
+
+#[derive(Debug, Clone)]
+struct SessionBinding {
+    directory: PathBuf,
+    model: ModelRef,
+}
+
+pub struct OpenCodeAdapter {
+    cfg: InstanceConfig,
+    endpoint: Option<EndpointState>,
+    child: Option<Child>,
+    client: reqwest::Client,
+    owned_sessions: BTreeMap<String, SessionBinding>,
+    active_sessions: Arc<Mutex<HashSet<String>>>,
+    version: String,
+}
+
+impl OpenCodeAdapter {
+    pub fn new(cfg: InstanceConfig) -> Self {
+        // `no_proxy` avoids forwarding loopback requests through environment proxies.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest client");
+        Self {
+            cfg,
+            endpoint: None,
+            child: None,
+            client,
+            owned_sessions: BTreeMap::new(),
+            active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            version: String::new(),
+        }
+    }
+
+    /// Connect to an explicitly trusted loopback instance and verify its info/version.
+    pub async fn connect_trusted(
+        cfg: InstanceConfig,
+        trusted: TrustedEndpoint,
+    ) -> Result<Self, AdapterError> {
+        let base_url = validate_loopback_url(&trusted.base_url)?;
+        let auth = basic_auth(&trusted.password);
+        let mut adapter = Self::new(cfg);
+        adapter.endpoint = Some(EndpointState { base_url, auth });
+        let report = adapter.verify_instance().await?;
+        if report.version.split('.').next() != Some("2") {
+            return Err(AdapterError::VersionUnsupported {
+                found: report.version,
+            });
+        }
+        Ok(adapter)
+    }
+
+    /// Launch an isolated `opencode serve` child bound to loopback with isolated XDG roots,
+    /// a temporary password and only the authorized model environment passed through.
+    pub async fn launch(mut self) -> Result<Self, AdapterError> {
+        // Re-launching or replacing an instance must stop any prior child and clear old ownership.
+        if self.child.is_some() || self.endpoint.is_some() {
+            self.stop().await;
+        }
+        let root = &self.cfg.instance_root;
+        if !root.is_absolute() {
+            return Err(AdapterError::StartFailed(
+                "instance root must be absolute".into(),
+            ));
+        }
+        for dir in ["config", "data", "cache", "state", "tmp"] {
+            std::fs::create_dir_all(root.join(dir)).map_err(|e| {
+                AdapterError::StartFailed(format!("cannot create instance directory: {}", e.kind()))
+            })?;
+        }
+        let password = random_token()?;
+        let mut cmd = Command::new(&self.cfg.binary);
+        cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
+            )
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
+            .env("OPENCODE_FLAGS", "litellm")
+            .env("OPENCODE_PASSWORD", &password)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Only the authorized model variables are passed through; never copy user OpenCode config.
+        for key in ["LITELLM_API_KEY", "LITELLM_BASE_URL"] {
+            if let Some(value) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
+                cmd.env(key, value);
+            }
+        }
+        let spawned = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AdapterError::NotInstalled);
+            }
+            Err(e) => {
+                return Err(AdapterError::StartFailed(format!(
+                    "spawn failed: {}",
+                    e.kind()
+                )));
+            }
+        };
+        // The guard owns the child before any await so cancellation or early return
+        // always terminates and reaps it.
+        let mut child = ChildGuard::new(spawned);
+        let stdout = child.child_mut().stdout.take();
+        let stderr = child.child_mut().stderr.take();
+        // Upstream stderr is drained with bounded memory and discarded: it must never reach errors
+        // or logs because it can contain environment-derived data.
+        if let Some(mut stderr) = stderr {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(mut stdout) = stdout {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut line = Vec::new();
+                let mut reported = false;
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            for &byte in &buf[..n] {
+                                if byte == b'\n' {
+                                    if !reported {
+                                        let text = String::from_utf8_lossy(&line).into_owned();
+                                        if parse_listen_line(&text).is_some() {
+                                            reported = true;
+                                            let _ = tx.send(text);
+                                        }
+                                    }
+                                    line.clear();
+                                } else if line.len() < 8192 {
+                                    line.push(byte);
+                                } else {
+                                    // Drop oversized log lines to keep memory bounded.
+                                    line.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let deadline = Instant::now() + self.cfg.launch_timeout;
+        let mut base_url: Option<String> = None;
+        let mut stdout_closed = false;
+        while Instant::now() < deadline {
+            let line = if stdout_closed {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                None
+            } else {
+                match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                    Ok(Some(line)) => Some(line),
+                    Ok(None) => {
+                        stdout_closed = true;
+                        None
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(line) = line
+                && let Some(url) = parse_listen_line(&line)
+            {
+                base_url = Some(url);
+                break;
+            }
+            if let Ok(Some(status)) = child.child_mut().try_wait() {
+                return Err(AdapterError::StartFailed(format!(
+                    "exited before listening ({status})"
+                )));
+            }
+        }
+        let Some(base_url) = base_url else {
+            child.terminate().await;
+            return Err(AdapterError::StartFailed(
+                "server did not report a loopback listening URL".into(),
+            ));
+        };
+        let base_url = match validate_loopback_url(&base_url) {
+            Ok(url) => url,
+            Err(e) => {
+                child.terminate().await;
+                return Err(e);
+            }
+        };
+        self.endpoint = Some(EndpointState {
+            base_url,
+            auth: basic_auth(&password),
+        });
+        let report = match self.verify_instance().await {
+            Ok(report) => report,
+            Err(e) => {
+                child.terminate().await;
+                return Err(e);
+            }
+        };
+        if report.version.split('.').next() != Some("2") {
+            child.terminate().await;
+            return Err(AdapterError::VersionUnsupported {
+                found: report.version,
+            });
+        }
+        self.child = Some(child.into_child());
+        Ok(self)
+    }
+
+    /// Stop only the child process this adapter launched (SIGTERM, then SIGKILL after grace).
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = tokio::task::spawn_blocking(move || stop_child(&mut child)).await;
+        }
+        self.endpoint = None;
+        self.owned_sessions.clear();
+        self.version.clear();
+    }
+
+    pub fn report(&self) -> InstanceReport {
+        InstanceReport {
+            instance_id: self.cfg.instance_id.clone(),
+            version: self.version.clone(),
+            base_url: self
+                .endpoint
+                .as_ref()
+                .map(|e| e.base_url.clone())
+                .unwrap_or_default(),
+            pid: self.child.as_ref().map(|c| c.id()),
+        }
+    }
+
+    async fn verify_instance(&mut self) -> Result<InstanceReport, AdapterError> {
+        let (status, text) = self
+            .send_raw(reqwest::Method::GET, "/api/info", None)
+            .await?;
+        if status != 200 {
+            return Err(classify_http_failure(status, "GET /api/info", &text));
+        }
+        let info: Value = serde_json::from_str(&text)
+            .map_err(|_| AdapterError::Unknown("server info was not valid JSON".into()))?;
+        let version = info
+            .get("version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Unknown("server info did not report a version".into()))?
+            .to_string();
+        self.version = version.clone();
+        let pid = info.get("pid").and_then(Value::as_u64).map(|v| v as u32);
+        let base_url = self
+            .endpoint
+            .as_ref()
+            .map(|e| e.base_url.clone())
+            .unwrap_or_default();
+        Ok(InstanceReport {
+            instance_id: self.cfg.instance_id.clone(),
+            version,
+            base_url,
+            pid,
+        })
+    }
+
+    async fn send_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, String), AdapterError> {
+        self.send_raw_with_timeout(method, path, body, self.cfg.http_timeout)
+            .await
+    }
+
+    async fn send_raw_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(u16, String), AdapterError> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| AdapterError::Unknown("instance not started".into()))?;
+        let url = format!("{}{}", endpoint.base_url, path);
+        let auth = endpoint.auth.clone();
+        let request = async move {
+            let mut req = self
+                .client
+                .request(method, &url)
+                .header("Authorization", &auth);
+            if let Some(body) = body {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(serde_json::to_string(&body).unwrap_or_else(|_| "{}".into()));
+            }
+            let response = req
+                .send()
+                .await
+                .map_err(|_| AdapterError::Unknown("instance unreachable".into()))?;
+            let status = response.status().as_u16();
+            let text = response
+                .text()
+                .await
+                .map_err(|_| AdapterError::Unknown("failed to read instance response".into()))?;
+            Ok::<_, AdapterError>((status, text))
+        };
+        let (status, text) = match tokio::time::timeout(timeout, request).await {
+            Ok(result) => result?,
+            Err(_) => return Err(AdapterError::Unknown("instance request timed out".into())),
+        };
+        if status == 401 || status == 403 {
+            return Err(AdapterError::LoginUnavailable(
+                "instance rejected credentials".into(),
+            ));
+        }
+        Ok((status, text))
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value, AdapterError> {
+        self.get_json_with_timeout(path, self.cfg.http_timeout)
+            .await
+    }
+
+    async fn get_json_with_timeout(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Value, AdapterError> {
+        let (status, text) = self
+            .send_raw_with_timeout(reqwest::Method::GET, path, None, timeout)
+            .await?;
+        if status != 200 {
+            return Err(classify_http_failure(status, "GET", &text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| AdapterError::Protocol("response was not valid JSON".into()))
+    }
+
+    async fn post_json(&self, path: &str, body: Value) -> Result<Value, AdapterError> {
+        self.post_json_with_timeout(path, body, self.cfg.http_timeout)
+            .await
+    }
+
+    async fn post_json_with_timeout(
+        &self,
+        path: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Value, AdapterError> {
+        let (status, text) = self
+            .send_raw_with_timeout(reqwest::Method::POST, path, Some(body), timeout)
+            .await?;
+        if status == 204 || text.trim().is_empty() && status < 300 {
+            return Ok(Value::Null);
+        }
+        if !(200..300).contains(&status) {
+            return Err(classify_http_failure(status, "POST", &text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| AdapterError::Protocol("response was not valid JSON".into()))
+    }
+
+    /// Resolve and validate a working directory against the instance's allowed roots.
+    pub fn validate_directory(&self, path: &Path) -> Result<PathBuf, AdapterError> {
+        if !path.is_absolute() {
+            return Err(AdapterError::InvalidDirectory(
+                "path must be absolute".into(),
+            ));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|_| {
+            AdapterError::InvalidDirectory("path does not exist or is unreadable".into())
+        })?;
+        if !canonical.is_dir() {
+            return Err(AdapterError::InvalidDirectory(
+                "path is not a directory".into(),
+            ));
+        }
+        let mut roots = Vec::new();
+        for allowed in &self.cfg.allowed_directories {
+            let root = std::fs::canonicalize(allowed).map_err(|_| {
+                AdapterError::InvalidDirectory("allowed directory is not configured".into())
+            })?;
+            roots.push(root);
+        }
+        if roots.iter().any(|root| canonical.starts_with(root)) {
+            Ok(canonical)
+        } else {
+            Err(AdapterError::InvalidDirectory(
+                "path is outside the allowed directories".into(),
+            ))
+        }
+    }
+
+    /// Fetch the live model catalog for a validated directory.
+    pub async fn list_models(&self, directory: &Path) -> Result<Vec<ModelOption>, AdapterError> {
+        let dir = self.validate_directory(directory)?;
+        self.list_models_in(&dir, self.cfg.http_timeout).await
+    }
+
+    async fn list_models_in(
+        &self,
+        dir: &Path,
+        timeout: Duration,
+    ) -> Result<Vec<ModelOption>, AdapterError> {
+        let encoded = url_encode(&dir.to_string_lossy());
+        let value = self
+            .get_json_with_timeout(
+                &format!("/api/model?location%5Bdirectory%5D={encoded}"),
+                timeout,
+            )
+            .await?;
+        let list = match &value {
+            Value::Array(list) => list.clone(),
+            Value::Object(obj) => obj
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| AdapterError::Protocol("model catalog missing data array".into()))?,
+            _ => {
+                return Err(AdapterError::Protocol(
+                    "model catalog has unexpected shape".into(),
+                ));
+            }
+        };
+        let mut options = Vec::new();
+        for item in list {
+            if let Some(option) = parse_model_option(&item) {
+                options.push(option);
+            }
+        }
+        Ok(options)
+    }
+
+    /// Discover and validate the configured model, waiting for cold plugin activation but never
+    /// falling back to a different model. Classifies login vs model vs unverifiable states.
+    pub async fn discover_model(&self, directory: &Path) -> Result<ModelOption, AdapterError> {
+        let dir = self.validate_directory(directory)?;
+        let deadline = Instant::now() + self.cfg.model_discovery_timeout;
+        let mut catalog_reachable_missing = false;
+        let mut last_error: Option<AdapterError> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if catalog_reachable_missing {
+                    // Catalog was reachable; only now classify login vs missing model.
+                    self.classify_model_absence(&dir).await?;
+                    return Err(AdapterError::ModelUnavailable {
+                        model: self.cfg.model.display(),
+                        detail: "model not present in catalog".into(),
+                    });
+                }
+                if let Some(e) = last_error {
+                    return Err(AdapterError::Unknown(format!(
+                        "model catalog unavailable: {e}"
+                    )));
+                }
+            }
+            let request_timeout = remaining
+                .max(Duration::from_millis(1))
+                .min(self.cfg.http_timeout);
+            match self.list_models_in(&dir, request_timeout).await {
+                Ok(models) => {
+                    if let Some(model) = models.iter().find(|m| {
+                        m.provider_id == self.cfg.model.provider_id
+                            && (m.id == self.cfg.model.id || m.model_id == self.cfg.model.id)
+                    }) {
+                        if !model.enabled || model.status == "deprecated" {
+                            return Err(AdapterError::ModelUnavailable {
+                                model: self.cfg.model.display(),
+                                detail: "model is disabled or deprecated in the catalog".into(),
+                            });
+                        }
+                        if !model.supports_variant(&self.cfg.model.variant) {
+                            return Err(AdapterError::InvalidModelSelection {
+                                model: self.cfg.model.display(),
+                                detail: "variant is not offered by the model catalog".into(),
+                            });
+                        }
+                        return Ok(model.clone());
+                    }
+                    catalog_reachable_missing = true;
+                    last_error = None;
+                    if Instant::now() >= deadline {
+                        self.classify_model_absence(&dir).await?;
+                        return Err(AdapterError::ModelUnavailable {
+                            model: self.cfg.model.display(),
+                            detail: "model not present in catalog".into(),
+                        });
+                    }
+                }
+                Err(e @ AdapterError::LoginUnavailable(_))
+                | Err(e @ AdapterError::RateLimited)
+                | Err(e @ AdapterError::Protocol(_)) => return Err(e),
+                Err(e) => {
+                    catalog_reachable_missing = false;
+                    if Instant::now() >= deadline {
+                        return Err(AdapterError::Unknown(format!(
+                            "model catalog unavailable: {e}"
+                        )));
+                    }
+                    last_error = Some(e);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+        }
+    }
+
+    async fn classify_model_absence(&self, dir: &Path) -> Result<(), AdapterError> {
+        let encoded = url_encode(&dir.to_string_lossy());
+        let path = format!("/api/integration?location%5Bdirectory%5D={encoded}");
+        let value = match self.get_json(&path).await {
+            Ok(value) => value,
+            Err(e @ AdapterError::LoginUnavailable(_))
+            | Err(e @ AdapterError::RateLimited)
+            | Err(e @ AdapterError::Protocol(_)) => return Err(e),
+            Err(e) => {
+                return Err(AdapterError::Unknown(format!(
+                    "integration state unavailable: {e}"
+                )));
+            }
+        };
+        let list = match &value {
+            Value::Array(list) => list.clone(),
+            Value::Object(obj) => obj
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| AdapterError::Unknown("integration response missing data".into()))?,
+            _ => {
+                return Err(AdapterError::Unknown(
+                    "integration response has unexpected shape".into(),
+                ));
+            }
+        };
+        let integration = list.iter().find(|i| {
+            i.get("id").and_then(Value::as_str) == Some(self.cfg.model.provider_id.as_str())
+        });
+        let Some(integration) = integration else {
+            return Err(AdapterError::LoginUnavailable(format!(
+                "provider {} is not available for this instance",
+                self.cfg.model.provider_id
+            )));
+        };
+        let connected = integration
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(|c| !c.is_empty())
+            .unwrap_or(false);
+        if connected {
+            Err(AdapterError::ModelUnavailable {
+                model: self.cfg.model.display(),
+                detail: "provider connected but model not offered".into(),
+            })
+        } else {
+            Err(AdapterError::LoginUnavailable(format!(
+                "provider {} has no connection",
+                self.cfg.model.provider_id
+            )))
+        }
+    }
+
+    /// Create a session bound to the validated directory and explicitly verified model.
+    pub async fn create_session(&mut self, directory: &Path) -> Result<SessionInfo, AdapterError> {
+        let dir = self.validate_directory(directory)?;
+        let model = self.discover_model(&dir).await?;
+        if !model.supports_variant(&self.cfg.model.variant) {
+            return Err(AdapterError::InvalidModelSelection {
+                model: self.cfg.model.display(),
+                detail: "variant is not offered by the model catalog".into(),
+            });
+        }
+        let dir_text = dir.to_string_lossy().to_string();
+        let body = json!({
+            "location": {"directory": dir_text},
+            "model": {
+                "providerID": self.cfg.model.provider_id,
+                "id": self.cfg.model.id,
+                "variant": self.cfg.model.variant,
+            }
+        });
+        let value = self.post_json("/api/session", body).await?;
+        let info = parse_session_info(&value.get("data").cloned().unwrap_or(Value::Null))?;
+        let location = info.location_directory.as_deref().ok_or_else(|| {
+            AdapterError::Protocol("created session did not report a location".into())
+        })?;
+        let bound = Path::new(location);
+        let bound_canonical = std::fs::canonicalize(bound).map_err(|_| {
+            AdapterError::Protocol("created session location is not accessible".into())
+        })?;
+        if bound_canonical != dir {
+            return Err(AdapterError::Protocol(
+                "created session location does not match the requested directory".into(),
+            ));
+        }
+        let selected = info.model.as_ref().ok_or_else(|| {
+            AdapterError::Protocol("created session did not report its model".into())
+        })?;
+        let variant_ok = match selected.variant.as_deref() {
+            Some(v) => {
+                v == self.cfg.model.variant
+                    || (self.cfg.model.variant == "default" && v == "default")
+            }
+            None => self.cfg.model.variant == "default",
+        };
+        if selected.provider_id != self.cfg.model.provider_id
+            || selected.id != self.cfg.model.id
+            || !variant_ok
+        {
+            return Err(AdapterError::InvalidModelSelection {
+                model: self.cfg.model.display(),
+                detail: "upstream session selected a different model or variant".into(),
+            });
+        }
+        let actual_variant = selected
+            .variant
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        self.owned_sessions.insert(
+            info.id.clone(),
+            SessionBinding {
+                directory: bound_canonical,
+                model: ModelRef {
+                    provider_id: selected.provider_id.clone(),
+                    id: selected.id.clone(),
+                    variant: Some(actual_variant),
+                },
+            },
+        );
+        Ok(info)
+    }
+
+    fn ensure_owned(&self, session_id: &str) -> Result<(), AdapterError> {
+        if self.owned_sessions.contains_key(session_id) {
+            Ok(())
+        } else {
+            Err(AdapterError::SessionNotOwned(session_id.to_string()))
+        }
+    }
+
+    async fn fetch_session_info(&self, session_id: &str) -> Result<SessionInfo, AdapterError> {
+        let value = self
+            .get_json(&format!("/api/session/{}", url_encode_segment(session_id)))
+            .await?;
+        parse_session_info(&value.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, AdapterError> {
+        self.ensure_owned(session_id)?;
+        self.fetch_session_info(session_id).await
+    }
+
+    /// Re-read the session from the bound instance before an action and reject if upstream changed
+    /// its canonical working directory or explicit model/variant in place.
+    async fn verify_session_binding(&self, session_id: &str) -> Result<(), AdapterError> {
+        self.ensure_owned(session_id)?;
+        let binding = self
+            .owned_sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| AdapterError::SessionNotOwned(session_id.to_string()))?;
+        let info = self.fetch_session_info(session_id).await?;
+        let changed = || AdapterError::SessionBindingChanged(session_id.to_string());
+        let location = info.location_directory.ok_or_else(changed)?;
+        let canonical = std::fs::canonicalize(&location).map_err(|_| changed())?;
+        if canonical != binding.directory {
+            return Err(changed());
+        }
+        let model = info.model.ok_or_else(changed)?;
+        if model.provider_id != binding.model.provider_id
+            || model.id != binding.model.id
+            || model_variant_key(&model) != model_variant_key(&binding.model)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// Open the volatile SSE stream and wait for `server.connected` within the ready deadline.
+    async fn open_event_stream(&self) -> Result<EventStream, AdapterError> {
+        match tokio::time::timeout(self.cfg.sse_ready_timeout, self.open_event_stream_inner()).await
+        {
+            Ok(result) => result,
+            Err(_) => Err(AdapterError::Unknown("event stream ready timed out".into())),
+        }
+    }
+
+    async fn open_event_stream_inner(&self) -> Result<EventStream, AdapterError> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| AdapterError::Unknown("instance not started".into()))?;
+        let url = format!("{}/api/event", endpoint.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", &endpoint.auth)
+            .send()
+            .await
+            .map_err(|_| AdapterError::Unknown("event stream unreachable".into()))?;
+        let status = response.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(AdapterError::LoginUnavailable(
+                "instance rejected credentials".into(),
+            ));
+        }
+        if status != 200 {
+            return Err(AdapterError::Unknown(format!("event stream HTTP {status}")));
+        }
+        let mut stream = EventStream {
+            response,
+            buffer: Vec::new(),
+            eof: false,
+            pending: None,
+        };
+        loop {
+            match stream.next_wire().await? {
+                Some(event) if event.event_type == "server.connected" => {
+                    stream.pending = Some(event);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    return Err(AdapterError::Unknown(
+                        "event stream closed before server.connected".into(),
+                    ));
+                }
+            }
+        }
+        Ok(stream)
+    }
+
+    /// Prompt a session. Only queues the turn; callers must wait for a complete terminal event.
+    /// Rejects queueing while the same session already has an active turn consuming its stream.
+    pub async fn prompt(&self, session_id: &str, text: &str) -> Result<String, AdapterError> {
+        self.verify_session_binding(session_id).await?;
+        let _guard = self.acquire_session(session_id)?;
+        self.send_prompt(session_id, text).await
+    }
+
+    async fn send_prompt(&self, session_id: &str, text: &str) -> Result<String, AdapterError> {
+        let value = self
+            .post_json_with_timeout(
+                &format!("/api/session/{}/prompt", url_encode_segment(session_id)),
+                json!({"text": text}),
+                self.cfg.prompt_timeout,
+            )
+            .await?;
+        let data = value
+            .get("data")
+            .ok_or_else(|| AdapterError::Protocol("prompt response missing data".into()))?;
+        let inbox_id = data
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Protocol("prompt response missing inbox id".into()))?
+            .to_string();
+        if let Some(sid) = data.get("sessionID").and_then(Value::as_str)
+            && sid != session_id
+        {
+            return Err(AdapterError::Protocol(
+                "prompt response session mismatch".into(),
+            ));
+        }
+        Ok(inbox_id)
+    }
+
+    /// Open an SSE stream, prompt the session and return a correlated active turn.
+    pub async fn open_turn(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<ActiveTurn, AdapterError> {
+        self.verify_session_binding(session_id).await?;
+        let guard = self.acquire_session(session_id)?;
+        let stream = self.open_event_stream().await?;
+        let inbox_id = self.send_prompt(session_id, text).await?;
+        Ok(ActiveTurn {
+            session_id: session_id.to_string(),
+            inbox_id,
+            stream,
+            accumulator: TurnAccumulator::default(),
+            _session_guard: guard,
+        })
+    }
+
+    fn acquire_session(&self, session_id: &str) -> Result<ActiveSessionGuard, AdapterError> {
+        let mut active = self
+            .active_sessions
+            .lock()
+            .map_err(|_| AdapterError::Protocol("active session state poisoned".into()))?;
+        if !active.insert(session_id.to_string()) {
+            return Err(AdapterError::Protocol(
+                "session already has an active turn".into(),
+            ));
+        }
+        Ok(ActiveSessionGuard {
+            active: Arc::clone(&self.active_sessions),
+            session_id: session_id.to_string(),
+        })
+    }
+
+    /// Run a turn until its own complete terminal event or timeout/disconnect. Never auto-answers
+    /// permissions or forms; callers must respond while iterating an `ActiveTurn` if interactive.
+    pub async fn run_turn(&self, session_id: &str, text: &str) -> Result<TurnResult, AdapterError> {
+        let mut turn = self.open_turn(session_id, text).await?;
+        let deadline = Instant::now() + self.cfg.turn_timeout;
+        let outcome = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err("timed out waiting for execution terminal".to_string());
+            }
+            match tokio::time::timeout(remaining, turn.next_event()).await {
+                Ok(Ok(Some(_))) => {
+                    if turn.accumulator.terminal.is_some() {
+                        break Ok(());
+                    }
+                }
+                Ok(Ok(None)) => {
+                    break Err("event stream closed before execution terminal".to_string());
+                }
+                Ok(Err(e)) => break Err(format!("event stream error: {e}")),
+                Err(_) => break Err("timed out waiting for execution terminal".to_string()),
+            }
+        };
+        Ok(turn.finish(outcome.err()))
+    }
+
+    pub async fn interrupt(&self, session_id: &str) -> Result<bool, AdapterError> {
+        self.ensure_owned(session_id)?;
+        let value = self
+            .post_json(
+                &format!("/api/session/{}/interrupt", url_encode_segment(session_id)),
+                Value::Null,
+            )
+            .await?;
+        value
+            .get("interrupted")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                AdapterError::Protocol("interrupt response missing boolean interrupted".into())
+            })
+    }
+
+    /// GET list returns `{data: [Request]}`.
+    pub async fn list_permissions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PermissionRequest>, AdapterError> {
+        self.ensure_owned(session_id)?;
+        let value = self
+            .get_json(&format!(
+                "/api/session/{}/permission",
+                url_encode_segment(session_id)
+            ))
+            .await?;
+        let data = value.get("data").and_then(Value::as_array).ok_or_else(|| {
+            AdapterError::Protocol("permission list data must be an array".into())
+        })?;
+        data.iter().map(parse_permission_request).collect()
+    }
+
+    /// GET detail returns `{data: Request}` (different shape from the list endpoint).
+    pub async fn get_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<PermissionRequest, AdapterError> {
+        self.ensure_owned(session_id)?;
+        let value = self
+            .get_json(&format!(
+                "/api/session/{}/permission/{}",
+                url_encode_segment(session_id),
+                url_encode_segment(request_id)
+            ))
+            .await?;
+        let data = value.get("data").filter(|v| v.is_object()).ok_or_else(|| {
+            AdapterError::Protocol("permission detail data must be an object".into())
+        })?;
+        parse_permission_request(data)
+    }
+
+    /// Reply to a pending permission with an explicit caller decision. The adapter never chooses
+    /// a decision on its own and never writes persistent allow rules except when asked for `always`.
+    pub async fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: PermissionDecision,
+        message: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        self.verify_session_binding(session_id).await?;
+        let mut body = Map::new();
+        body.insert("decision".into(), Value::String(decision.as_str().into()));
+        if let Some(message) = message {
+            body.insert("message".into(), Value::String(message.into()));
+        }
+        self.post_json(
+            &format!(
+                "/api/session/{}/permission/{}/reply",
+                url_encode_segment(session_id),
+                url_encode_segment(request_id)
+            ),
+            Value::Object(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn list_forms(&self, session_id: &str) -> Result<Vec<FormInfo>, AdapterError> {
+        self.ensure_owned(session_id)?;
+        let value = self
+            .get_json(&format!(
+                "/api/session/{}/form",
+                url_encode_segment(session_id)
+            ))
+            .await?;
+        let data = value
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AdapterError::Protocol("form list data must be an array".into()))?;
+        data.iter().map(parse_form_info).collect()
+    }
+
+    pub async fn get_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+    ) -> Result<FormDetail, AdapterError> {
+        self.ensure_owned(session_id)?;
+        let value = self
+            .get_json(&format!(
+                "/api/session/{}/form/{}",
+                url_encode_segment(session_id),
+                url_encode_segment(form_id)
+            ))
+            .await?;
+        let data = value
+            .get("data")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| AdapterError::Protocol("form detail data must be an object".into()))?;
+        parse_form_detail(data)
+    }
+
+    /// Answer a pending form with values (`FormOption::value`), matching the displayed label.
+    pub async fn reply_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: Map<String, Value>,
+    ) -> Result<(), AdapterError> {
+        self.verify_session_binding(session_id).await?;
+        let detail = self.get_form(session_id, form_id).await?;
+        if !matches!(detail.state, FormState::Pending) {
+            return Err(AdapterError::Protocol("form is not pending".into()));
+        }
+        validate_form_answer(&detail.info, &answer)?;
+        self.post_json(
+            &format!(
+                "/api/session/{}/form/{}/reply",
+                url_encode_segment(session_id),
+                url_encode_segment(form_id)
+            ),
+            json!({"answer": Value::Object(answer)}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn cancel_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        message: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        self.verify_session_binding(session_id).await?;
+        let mut path = format!(
+            "/api/session/{}/form/{}",
+            url_encode_segment(session_id),
+            url_encode_segment(form_id)
+        );
+        if let Some(message) = message {
+            path.push_str("?message=");
+            path.push_str(&url_encode(message));
+        }
+        let (status, text) = self.send_raw(reqwest::Method::DELETE, &path, None).await?;
+        if !(200..300).contains(&status) {
+            return Err(classify_http_failure(status, "DELETE", &text));
+        }
+        Ok(())
+    }
+
+    pub async fn history(&self, session_id: &str) -> Result<SessionHistory, AdapterError> {
+        self.ensure_owned(session_id)?;
+        // Deliberately a single bounded page; cursor pagination is not implemented yet. If the
+        // current round falls outside this page, recovery fails closed as Incomplete below.
+        let value = self
+            .get_json(&format!(
+                "/api/session/{}/message?order=asc&limit=200",
+                url_encode_segment(session_id)
+            ))
+            .await?;
+        let data = value.get("data").and_then(Value::as_array).ok_or_else(|| {
+            AdapterError::Protocol("message history data must be an array".into())
+        })?;
+        let mut messages = Vec::new();
+        for item in data {
+            messages.push(parse_history_message(item)?);
+        }
+        Ok(SessionHistory { messages })
+    }
+
+    /// Rebuild this turn's state from history after a disconnect. Success requires the turn's own
+    /// user message and subsequent idle marker; a stale prior outcome or dangling tools are never
+    /// reported as success.
+    pub async fn recover_turn(
+        &self,
+        session_id: &str,
+        inbox_id: &str,
+    ) -> Result<TurnResult, AdapterError> {
+        let history = self.history(session_id).await?;
+        Ok(recover_turn_from_history(session_id, inbox_id, &history))
+    }
+}
+
+impl std::fmt::Debug for OpenCodeAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenCodeAdapter")
+            .field("instance_id", &self.cfg.instance_id)
+            .field("version", &self.version)
+            .field("running", &self.endpoint.is_some())
+            .field("owned_sessions", &self.owned_sessions.len())
+            .finish()
+    }
+}
+
+impl Drop for OpenCodeAdapter {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = stop_child(&mut child);
+        }
+    }
+}
+
+/// Releases the per-session active-turn reservation on drop.
+struct ActiveSessionGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    session_id: String,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.session_id);
+        }
+    }
+}
+
+/// Correlated live turn: filtered SSE stream plus accumulator for one prompt round.
+pub struct ActiveTurn {
+    // Bound for the lifetime of the turn so filtering, reservation cleanup and result
+    // attribution all use the original session and inbox ids.
+    session_id: String,
+    inbox_id: String,
+    stream: EventStream,
+    accumulator: TurnAccumulator,
+    _session_guard: ActiveSessionGuard,
+}
+
+impl ActiveTurn {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn inbox_id(&self) -> &str {
+        &self.inbox_id
+    }
+
+    /// Read the next event belonging to this session and turn, applying it to the accumulator.
+    /// Other sessions' events are skipped; stale same-session events before this round's inbox
+    /// delivery are neither returned nor accumulated.
+    pub async fn next_event(&mut self) -> Result<Option<AdapterEvent>, AdapterError> {
+        loop {
+            let wire = match self.stream.next_wire().await {
+                Ok(Some(wire)) => wire,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.accumulator.mark_incomplete("event stream error");
+                    return Err(e);
+                }
+            };
+            let event = match normalize_event(&wire) {
+                Ok(event) => event,
+                Err(e) => {
+                    self.accumulator.mark_incomplete("event parse error");
+                    return Err(e);
+                }
+            };
+            let had_terminal = self.accumulator.terminal.is_some();
+            self.accumulator
+                .apply(&self.session_id, &self.inbox_id, &event);
+            if !event_matches_session(&event, &self.session_id) {
+                continue;
+            }
+            if is_round_scoped(&event) && (had_terminal || !self.accumulator.has_delivered()) {
+                continue;
+            }
+            return Ok(Some(event));
+        }
+    }
+
+    pub fn terminal(&self) -> Option<&TurnStatus> {
+        self.accumulator.terminal.as_ref().map(|t| &t.status)
+    }
+
+    pub fn finish(self, incomplete_reason: Option<String>) -> TurnResult {
+        turn_result_from(
+            self.session_id,
+            self.inbox_id,
+            self.accumulator,
+            incomplete_reason,
+        )
+    }
+}
+
+fn event_matches_session(event: &AdapterEvent, session_id: &str) -> bool {
+    match event {
+        AdapterEvent::Connected { .. } => true,
+        AdapterEvent::InboxEnqueued { session_id: s, .. }
+        | AdapterEvent::InboxDelivered { session_id: s, .. }
+        | AdapterEvent::ExecutionStarted { session_id: s }
+        | AdapterEvent::ExecutionSucceeded { session_id: s }
+        | AdapterEvent::ExecutionFailed { session_id: s, .. }
+        | AdapterEvent::ExecutionInterrupted { session_id: s, .. }
+        | AdapterEvent::TextDelta { session_id: s, .. }
+        | AdapterEvent::TextEnded { session_id: s, .. }
+        | AdapterEvent::ToolInputStarted { session_id: s, .. }
+        | AdapterEvent::ToolCalled { session_id: s, .. }
+        | AdapterEvent::ToolSuccess { session_id: s, .. }
+        | AdapterEvent::ToolFailed { session_id: s, .. }
+        | AdapterEvent::PermissionReplied { session_id: s, .. }
+        | AdapterEvent::FormReplied { session_id: s, .. }
+        | AdapterEvent::FormCancelled { session_id: s, .. } => s == session_id,
+        AdapterEvent::PermissionAsked(request) => request.session_id == session_id,
+        AdapterEvent::FormCreated(form) => form.session_id == session_id,
+        AdapterEvent::Unknown {
+            session_id: Some(s),
+            ..
+        }
+        | AdapterEvent::Ignored {
+            session_id: Some(s),
+            ..
+        } => s == session_id,
+        AdapterEvent::Unknown {
+            session_id: None, ..
+        }
+        | AdapterEvent::Ignored {
+            session_id: None, ..
+        } => true,
+    }
+}
+
+fn is_round_scoped(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::ExecutionSucceeded { .. }
+            | AdapterEvent::ExecutionFailed { .. }
+            | AdapterEvent::ExecutionInterrupted { .. }
+            | AdapterEvent::TextDelta { .. }
+            | AdapterEvent::TextEnded { .. }
+            | AdapterEvent::ToolInputStarted { .. }
+            | AdapterEvent::ToolCalled { .. }
+            | AdapterEvent::ToolSuccess { .. }
+            | AdapterEvent::ToolFailed { .. }
+            | AdapterEvent::PermissionAsked(_)
+            | AdapterEvent::PermissionReplied { .. }
+            | AdapterEvent::FormCreated(_)
+            | AdapterEvent::FormReplied { .. }
+            | AdapterEvent::FormCancelled { .. }
+    )
+}
+
+/// Maximum buffered SSE frame or field size before failing closed as a protocol error.
+const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Private SSE frame reader for the OpenCode event feed. `pending` preserves the initial
+/// connected event observed while opening the stream. Frames are split on bytes and only then
+/// strictly decoded as UTF-8, so a multi-byte character split across HTTP chunks is preserved.
+struct EventStream {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+    eof: bool,
+    pending: Option<WireEvent>,
+}
+
+impl EventStream {
+    async fn next_wire(&mut self) -> Result<Option<WireEvent>, AdapterError> {
+        if let Some(event) = self.pending.take() {
+            return Ok(Some(event));
+        }
+        loop {
+            if let Some(frame) = take_sse_frame(&mut self.buffer)? {
+                if let Some(event) = parse_sse_frame(&frame)? {
+                    return Ok(Some(event));
+                }
+                continue;
+            }
+            if self.buffer.len() > MAX_SSE_FRAME_BYTES {
+                return Err(AdapterError::Protocol(
+                    "SSE field exceeds maximum size".into(),
+                ));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.response.chunk().await {
+                Ok(Some(bytes)) => {
+                    self.buffer.extend_from_slice(&bytes);
+                }
+                Ok(None) => {
+                    self.eof = true;
+                    if !self.buffer.is_empty() {
+                        terminate_trailing_frame(&mut self.buffer);
+                    }
+                }
+                Err(_) => {
+                    return Err(AdapterError::Unknown("event stream disconnected".into()));
+                }
+            }
+        }
+    }
+}
+
+fn terminate_trailing_frame(buffer: &mut Vec<u8>) {
+    if buffer.ends_with(b"\r\n\r\n") || buffer.ends_with(b"\n\n") {
+        return;
+    }
+    if buffer.ends_with(b"\r\n") {
+        buffer.extend_from_slice(b"\r\n");
+    } else if buffer.ends_with(b"\n") {
+        buffer.push(b'\n');
+    } else {
+        buffer.extend_from_slice(b"\n\n");
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn take_sse_frame(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>, AdapterError> {
+    let lf = find_bytes(buffer, b"\n\n");
+    let crlf = find_bytes(buffer, b"\r\n\r\n");
+    let (idx, sep_len) = match (lf, crlf) {
+        (Some(a), Some(b)) => {
+            if a <= b {
+                (a, 2)
+            } else {
+                (b, 4)
+            }
+        }
+        (Some(a), None) => (a, 2),
+        (None, Some(b)) => (b, 4),
+        (None, None) => return Ok(None),
+    };
+    if idx > MAX_SSE_FRAME_BYTES {
+        return Err(AdapterError::Protocol(
+            "SSE field exceeds maximum size".into(),
+        ));
+    }
+    let frame = buffer[..idx].to_vec();
+    buffer.drain(..idx + sep_len);
+    Ok(Some(frame))
+}
+
+fn parse_sse_frame(frame: &[u8]) -> Result<Option<WireEvent>, AdapterError> {
+    let text = std::str::from_utf8(frame)
+        .map_err(|_| AdapterError::Protocol("SSE frame was not valid UTF-8".into()))?;
+    let mut data_lines = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+    let payload = data_lines.join("\n");
+    let value: Value = serde_json::from_str(&payload)
+        .map_err(|_| AdapterError::Protocol("SSE data was not valid JSON".into()))?;
+    parse_wire_envelope(&value).map(Some)
+}
+
+/// Parse the v2 SSE envelope `{type, data, id, ...}`. Rejects projected research fixtures that
+/// lack the envelope instead of treating them as native wire data.
+pub fn parse_wire_envelope(value: &Value) -> Result<WireEvent, AdapterError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| AdapterError::Protocol("event envelope must be an object".into()))?;
+    let event_type = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::Protocol("event envelope missing string type".into()))?
+        .to_string();
+    let data = object
+        .get("data")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| AdapterError::Protocol("event envelope missing object data".into()))?;
+    Ok(WireEvent {
+        id: object.get("id").cloned(),
+        event_type,
+        data,
+    })
+}
+
+pub fn normalize_event(wire: &WireEvent) -> Result<AdapterEvent, AdapterError> {
+    let d = &wire.data;
+    let sid = || {
+        d.get("sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let need_sid = || {
+        sid()
+            .ok_or_else(|| AdapterError::Protocol(format!("{} missing sessionID", wire.event_type)))
+    };
+    let need_str = |key: &str| -> Result<String, AdapterError> {
+        d.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AdapterError::Protocol(format!("{} missing {key}", wire.event_type)))
+    };
+    match wire.event_type.as_str() {
+        "server.connected" => Ok(AdapterEvent::Connected {
+            stream: d.get("stream").and_then(Value::as_str).map(str::to_string),
+        }),
+        "session.inbox.enqueued" => Ok(AdapterEvent::InboxEnqueued {
+            session_id: need_sid()?,
+            inbox_id: need_str("inboxID")?,
+        }),
+        "session.inbox.delivered" => Ok(AdapterEvent::InboxDelivered {
+            session_id: need_sid()?,
+            inbox_id: need_str("inboxID")?,
+        }),
+        "session.execution.succeeded" => Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: need_sid()?,
+        }),
+        "session.execution.failed" => Ok(AdapterEvent::ExecutionFailed {
+            session_id: need_sid()?,
+            error: sanitize_error(d.get("error").unwrap_or(&Value::Null)),
+        }),
+        "session.execution.interrupted" => {
+            let reason = need_str("reason")?;
+            Ok(AdapterEvent::ExecutionInterrupted {
+                session_id: need_sid()?,
+                reason: sanitize_interrupt_reason(&reason),
+            })
+        }
+        "session.execution.started" => Ok(AdapterEvent::ExecutionStarted {
+            session_id: need_sid()?,
+        }),
+        "session.text.delta" => Ok(AdapterEvent::TextDelta {
+            session_id: need_sid()?,
+            assistant_message_id: need_str("assistantMessageID")?,
+            ordinal: d.get("ordinal").and_then(Value::as_u64).ok_or_else(|| {
+                AdapterError::Protocol("session.text.delta missing ordinal".into())
+            })?,
+            delta: need_str("delta")?,
+        }),
+        "session.text.ended" => Ok(AdapterEvent::TextEnded {
+            session_id: need_sid()?,
+            assistant_message_id: need_str("assistantMessageID")?,
+            ordinal: d.get("ordinal").and_then(Value::as_u64).ok_or_else(|| {
+                AdapterError::Protocol("session.text.ended missing ordinal".into())
+            })?,
+            text: need_str("text")?,
+        }),
+        "session.tool.input.started" => Ok(AdapterEvent::ToolInputStarted {
+            session_id: need_sid()?,
+            assistant_message_id: need_str("assistantMessageID")?,
+            tool_call_id: need_str("id")?,
+            name: need_str("name")?,
+        }),
+        "session.tool.called" => Ok(AdapterEvent::ToolCalled {
+            session_id: need_sid()?,
+            assistant_message_id: need_str("assistantMessageID")?,
+            tool_call_id: need_str("id")?,
+            input: d.get("input").cloned().unwrap_or(Value::Null),
+            executed: d.get("executed").and_then(Value::as_bool),
+        }),
+        "session.tool.success" => Ok(AdapterEvent::ToolSuccess {
+            session_id: need_sid()?,
+            assistant_message_id: need_str("assistantMessageID")?,
+            tool_call_id: need_str("id")?,
+            content: d.get("content").cloned().unwrap_or(Value::Null),
+        }),
+        "session.tool.failed" => Ok(AdapterEvent::ToolFailed {
+            session_id: need_sid()?,
+            assistant_message_id: need_str("assistantMessageID")?,
+            tool_call_id: need_str("id")?,
+            error: sanitize_error(d.get("error").unwrap_or(&Value::Null)),
+        }),
+        "permission.asked" => Ok(AdapterEvent::PermissionAsked(parse_permission_request(d)?)),
+        "permission.replied" => Ok(AdapterEvent::PermissionReplied {
+            session_id: need_sid()?,
+            request_id: need_str("requestID")?,
+            reply: need_str("reply")?,
+        }),
+        "form.created" => {
+            let form = d
+                .get("form")
+                .ok_or_else(|| AdapterError::Protocol("form.created missing data.form".into()))?;
+            Ok(AdapterEvent::FormCreated(parse_form_info(form)?))
+        }
+        "form.replied" => {
+            let answer = d
+                .get("answer")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| AdapterError::Protocol("form.replied missing answer".into()))?;
+            Ok(AdapterEvent::FormReplied {
+                session_id: need_sid()?,
+                form_id: need_str("id")?,
+                answer,
+            })
+        }
+        "form.cancelled" => Ok(AdapterEvent::FormCancelled {
+            session_id: need_sid()?,
+            form_id: need_str("id")?,
+        }),
+        // Known non-mapped session/step/reasoning/lifecycle events.
+        t if t.starts_with("session.") || t.contains('.') => {
+            let _ = (need_sid, need_str);
+            if [
+                "session.step.started",
+                "session.step.first-token",
+                "session.step.streamed",
+                "session.step.ended",
+                "session.step.failed",
+                "session.text.started",
+                "session.reasoning.started",
+                "session.reasoning.delta",
+                "session.reasoning.ended",
+                "session.tool.input.delta",
+                "session.tool.input.ended",
+                "session.tool.progress",
+                "session.usage.updated",
+                "session.renamed",
+                "session.created",
+                "session.model.selected",
+                "session.agent.selected",
+                "session.instructions.updated",
+                "session.synthetic",
+                "session.status",
+                "session.idle",
+                "session.deleted",
+                "session.viewed",
+                "session.permissions",
+                "session.metadata.updated",
+                "project.updated",
+                "model.updated",
+                "provider.updated",
+                "integration.updated",
+                "agent.updated",
+                "command.updated",
+                "skill.updated",
+                "artifact.updated",
+                "websearch.updated",
+                "reference.updated",
+                "plugin.updated",
+                "vcs.branch.updated",
+                "shell.created",
+                "shell.exited",
+                "server.heartbeat",
+            ]
+            .contains(&t)
+            {
+                Ok(AdapterEvent::Ignored {
+                    event_type: wire.event_type.clone(),
+                    session_id: sid(),
+                })
+            } else {
+                Ok(AdapterEvent::Unknown {
+                    event_type: wire.event_type.clone(),
+                    session_id: sid(),
+                })
+            }
+        }
+        _ => Ok(AdapterEvent::Unknown {
+            event_type: wire.event_type.clone(),
+            session_id: sid(),
+        }),
+    }
+}
+
+pub fn parse_permission_request(value: &Value) -> Result<PermissionRequest, AdapterError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AdapterError::Protocol("permission request must be an object".into()))?;
+    let string_field = |key: &str| -> Result<String, AdapterError> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AdapterError::Protocol(format!("permission request missing {key}")))
+    };
+    let resources = obj
+        .get("resources")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AdapterError::Protocol("permission request missing resources".into()))?
+        .iter()
+        .map(|r| {
+            r.as_str().map(str::to_string).ok_or_else(|| {
+                AdapterError::Protocol("permission resource must be a string".into())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let save = obj
+        .get("save")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let source = match obj.get("source") {
+        Some(Value::Null) | None => None,
+        Some(value) => {
+            let src = value.as_object().ok_or_else(|| {
+                AdapterError::Protocol("permission source must be an object".into())
+            })?;
+            if src.get("type").and_then(Value::as_str) != Some("tool") {
+                return Err(AdapterError::Protocol(
+                    "unsupported permission source type".into(),
+                ));
+            }
+            Some(PermissionSource {
+                message_id: src
+                    .get("messageID")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AdapterError::Protocol("permission source missing messageID".into())
+                    })?
+                    .to_string(),
+                tool_call_id: src
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AdapterError::Protocol("permission source missing id".into()))?
+                    .to_string(),
+            })
+        }
+    };
+    Ok(PermissionRequest {
+        id: string_field("id")?,
+        session_id: string_field("sessionID")?,
+        action: string_field("action")?,
+        resources,
+        save,
+        metadata: obj.get("metadata").cloned(),
+        source,
+        message: obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn parse_form_fields(fields: &Value) -> Result<Vec<FormField>, AdapterError> {
+    let fields = fields
+        .as_array()
+        .ok_or_else(|| AdapterError::Protocol("form fields must be an array".into()))?;
+    let mut out = Vec::new();
+    for field in fields {
+        let obj = field
+            .as_object()
+            .ok_or_else(|| AdapterError::Protocol("form field must be an object".into()))?;
+        let key = obj
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Protocol("form field missing key".into()))?
+            .to_string();
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Protocol("form field missing type".into()))?
+            .to_string();
+        let mut options = Vec::new();
+        if let Some(raw_options) = obj.get("options") {
+            let list = raw_options.as_array().ok_or_else(|| {
+                AdapterError::Protocol("form field options must be an array".into())
+            })?;
+            for opt in list {
+                // Wire shape is an array of objects with real label and value, never bare strings.
+                let opt = opt.as_object().ok_or_else(|| {
+                    AdapterError::Protocol("form option must be an object".into())
+                })?;
+                options.push(FormOption {
+                    value: opt
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AdapterError::Protocol("form option missing value".into()))?
+                        .to_string(),
+                    label: opt
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AdapterError::Protocol("form option missing label".into()))?
+                        .to_string(),
+                    description: opt
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+        }
+        out.push(FormField {
+            key,
+            kind,
+            title: obj.get("title").and_then(Value::as_str).map(str::to_string),
+            description: obj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            required: obj
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            custom: obj.get("custom").and_then(Value::as_bool).unwrap_or(false),
+            options,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_form_info(value: &Value) -> Result<FormInfo, AdapterError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AdapterError::Protocol("form must be an object".into()))?;
+    let string_field = |key: &str| -> Result<String, AdapterError> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AdapterError::Protocol(format!("form missing {key}")))
+    };
+    Ok(FormInfo {
+        id: string_field("id")?,
+        session_id: string_field("sessionID")?,
+        title: string_field("title")?,
+        metadata: obj.get("metadata").cloned(),
+        fields: parse_form_fields(
+            obj.get("fields")
+                .ok_or_else(|| AdapterError::Protocol("form missing fields".into()))?,
+        )?,
+    })
+}
+
+pub fn parse_form_detail(value: &Value) -> Result<FormDetail, AdapterError> {
+    let info = parse_form_info(value)?;
+    let state = value
+        .get("state")
+        .and_then(Value::as_object)
+        .ok_or_else(|| AdapterError::Protocol("form detail missing state".into()))?;
+    let state = match state.get("status").and_then(Value::as_str) {
+        Some("pending") => FormState::Pending,
+        Some("answered") => FormState::Answered(
+            state
+                .get("answer")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| AdapterError::Protocol("answered form missing answer".into()))?,
+        ),
+        Some("cancelled") => FormState::Cancelled(
+            state
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ),
+        _ => {
+            return Err(AdapterError::Protocol(
+                "form state has unknown status".into(),
+            ));
+        }
+    };
+    Ok(FormDetail { info, state })
+}
+
+fn validate_form_answer(form: &FormInfo, answer: &Map<String, Value>) -> Result<(), AdapterError> {
+    for (key, value) in answer {
+        let field = form
+            .fields
+            .iter()
+            .find(|f| &f.key == key)
+            .ok_or_else(|| AdapterError::Protocol(format!("unknown form field {key}")))?;
+        if matches!(field.kind.as_str(), "external") {
+            return Err(AdapterError::Protocol(format!(
+                "field {key} is not answerable"
+            )));
+        }
+        if field.options.is_empty() || field.custom {
+            continue;
+        }
+        let offered = |v: &str| field.options.iter().any(|o| o.value == v);
+        let valid = match (&field.kind[..], value) {
+            ("multiselect", Value::Array(items)) => items
+                .iter()
+                .all(|item| item.as_str().map(offered).unwrap_or(false)),
+            ("multiselect", _) => false,
+            (_, Value::String(s)) => offered(s),
+            _ => false,
+        };
+        if !valid {
+            return Err(AdapterError::Protocol(format!(
+                "answer for {key} must use an offered option value"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_model_option(value: &Value) -> Option<ModelOption> {
+    let obj = value.as_object()?;
+    let provider_id = obj.get("providerID")?.as_str()?.to_string();
+    let id = obj.get("id")?.as_str()?.to_string();
+    let model_id = obj
+        .get("modelID")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_string();
+    let variants = obj
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.get("id").and_then(Value::as_str).map(str::to_string))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ModelOption {
+        provider_id,
+        id,
+        model_id,
+        name: obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        status: obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        variants,
+        tools: obj
+            .get("capabilities")
+            .and_then(|c| c.get("tools"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn parse_model_ref(value: &Value) -> Option<ModelRef> {
+    let obj = value.as_object()?;
+    Some(ModelRef {
+        provider_id: obj.get("providerID")?.as_str()?.to_string(),
+        id: obj.get("id")?.as_str()?.to_string(),
+        variant: obj
+            .get("variant")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn parse_session_info(value: &Value) -> Result<SessionInfo, AdapterError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AdapterError::Protocol("session info must be an object".into()))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::Protocol("session info missing id".into()))?
+        .to_string();
+    let location_directory = obj
+        .get("location")
+        .and_then(|l| l.get("directory"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(SessionInfo {
+        id,
+        model: obj.get("model").and_then(parse_model_ref),
+        location_directory,
+        title: obj.get("title").and_then(Value::as_str).map(str::to_string),
+        outcome: obj
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn parse_history_message(value: &Value) -> Result<HistoryMessage, AdapterError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| AdapterError::Protocol("history message must be an object".into()))?;
+    let id = obj.get("id").and_then(Value::as_str).map(str::to_string);
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::Protocol("history message missing type".into()))?
+        .to_string();
+    match kind.as_str() {
+        "user" => Ok(HistoryMessage::User {
+            id: id.ok_or_else(|| AdapterError::Protocol("user message missing id".into()))?,
+            text: obj
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "assistant" => {
+            let id =
+                id.ok_or_else(|| AdapterError::Protocol("assistant message missing id".into()))?;
+            let mut content = Vec::new();
+            for item in obj
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let item_obj = item.as_object().ok_or_else(|| {
+                    AdapterError::Protocol("assistant content must be an object".into())
+                })?;
+                match item_obj.get("type").and_then(Value::as_str) {
+                    Some("text") => content.push(AssistantContent::Text(
+                        item_obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    )),
+                    Some("reasoning") => content.push(AssistantContent::Reasoning),
+                    Some("tool") => {
+                        let tool_id = item_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                AdapterError::Protocol("tool content missing id".into())
+                            })?
+                            .to_string();
+                        let name = item_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                AdapterError::Protocol("tool content missing name".into())
+                            })?
+                            .to_string();
+                        let state = item_obj
+                            .get("state")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| {
+                                AdapterError::Protocol("tool content missing state".into())
+                            })?;
+                        let status = state
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                AdapterError::Protocol("tool state missing status".into())
+                            })?
+                            .to_string();
+                        content.push(AssistantContent::Tool(HistoryTool {
+                            id: tool_id,
+                            name,
+                            status,
+                            input: state.get("input").cloned(),
+                            content: state.get("content").cloned(),
+                            error: state
+                                .get("error")
+                                .filter(|v| !v.is_null())
+                                .map(sanitize_error),
+                        }));
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err(AdapterError::Protocol(
+                            "assistant content missing type".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(HistoryMessage::Assistant {
+                id,
+                model: obj.get("model").and_then(parse_model_ref),
+                content,
+            })
+        }
+        "idle" => {
+            let id = id.ok_or_else(|| AdapterError::Protocol("idle message missing id".into()))?;
+            let outcome = obj
+                .get("outcome")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AdapterError::Protocol("idle message missing outcome".into()))?
+                .to_string();
+            Ok(HistoryMessage::Idle {
+                id,
+                outcome,
+                error: obj
+                    .get("error")
+                    .filter(|v| !v.is_null())
+                    .map(sanitize_error),
+            })
+        }
+        _ => Ok(HistoryMessage::Other { id, kind }),
+    }
+}
+
+/// Recover a turn's result from durable history. Success only when this turn's own user message
+/// is the only delivered user prompt in a segment ending in an idle marker with `succeeded`.
+/// Overlapping user prompts between idles are ambiguous and fail closed as `Incomplete`.
+pub fn recover_turn_from_history(
+    session_id: &str,
+    inbox_id: &str,
+    history: &SessionHistory,
+) -> TurnResult {
+    let incomplete = |reason: &str| TurnResult {
+        session_id: session_id.to_string(),
+        inbox_id: inbox_id.to_string(),
+        status: TurnStatus::Incomplete {
+            reason: reason.to_string(),
+        },
+        final_texts: Vec::new(),
+        deltas: Vec::new(),
+        tools: Vec::new(),
+        permissions: Vec::new(),
+        forms: Vec::new(),
+        unknown_events: Vec::new(),
+    };
+
+    let mut segments: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut segment_start = 0usize;
+    for (index, message) in history.messages.iter().enumerate() {
+        if matches!(message, HistoryMessage::Idle { .. }) {
+            segments.push((segment_start, Some(index)));
+            segment_start = index + 1;
+        }
+    }
+    if segment_start < history.messages.len() {
+        segments.push((segment_start, None));
+    }
+    let mut found: Option<(usize, usize, Option<usize>)> = None;
+    for &(seg_start, idle_idx) in &segments {
+        let seg_end = idle_idx.unwrap_or(history.messages.len());
+        for (index, message) in history
+            .messages
+            .iter()
+            .enumerate()
+            .take(seg_end)
+            .skip(seg_start)
+        {
+            if let HistoryMessage::User { id, .. } = message
+                && id == inbox_id
+            {
+                found = Some((seg_start, index, idle_idx));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((seg_start, target_idx, idle_idx)) = found else {
+        return incomplete("prompt user message not present in history");
+    };
+    let seg_end = idle_idx.unwrap_or(history.messages.len());
+    let user_count = history.messages[seg_start..seg_end]
+        .iter()
+        .filter(|m| matches!(m, HistoryMessage::User { .. }))
+        .count();
+    if user_count != 1 {
+        // Multiple delivered user prompts before one idle marker cannot be attributed to one
+        // particular round; never present partial messages as final output.
+        return incomplete("history round boundary is ambiguous");
+    }
+
+    let mut final_texts = Vec::new();
+    let mut tools: BTreeMap<String, ToolCall> = BTreeMap::new();
+    for message in &history.messages[target_idx..seg_end] {
+        let HistoryMessage::Assistant { id, content, .. } = message else {
+            continue;
+        };
+        for item in content {
+            match item {
+                AssistantContent::Text(text) => final_texts.push(TextEnded {
+                    session_id: session_id.to_string(),
+                    assistant_message_id: id.clone(),
+                    ordinal: final_texts.len() as u64,
+                    text: text.clone(),
+                }),
+                AssistantContent::Reasoning => {}
+                AssistantContent::Tool(tool) => {
+                    let state = match tool.status.as_str() {
+                        "completed" => ToolState::Succeeded,
+                        "error" => ToolState::Failed,
+                        _ => ToolState::Called,
+                    };
+                    tools.insert(
+                        tool.id.clone(),
+                        ToolCall {
+                            id: tool.id.clone(),
+                            assistant_message_id: id.clone(),
+                            name: Some(tool.name.clone()),
+                            state,
+                            input: tool.input.clone(),
+                            input_text: None,
+                            executed: None,
+                            content: tool.content.clone(),
+                            error: tool.error.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let status = match idle_idx.map(|i| &history.messages[i]) {
+        Some(HistoryMessage::Idle { outcome, error, .. }) => match outcome.as_str() {
+            "succeeded" => TurnStatus::Succeeded,
+            "failed" => TurnStatus::Failed {
+                error: error
+                    .clone()
+                    .unwrap_or(SafeError::new(SafeErrorCategory::Unknown, None)),
+            },
+            "interrupted" => TurnStatus::Interrupted {
+                reason: "interrupted".into(),
+            },
+            "cancelled" => TurnStatus::Interrupted {
+                reason: "interrupted".into(),
+            },
+            _ => TurnStatus::Incomplete {
+                reason: "unrecognized idle outcome".into(),
+            },
+        },
+        None => TurnStatus::Incomplete {
+            reason: "no idle marker for this turn".into(),
+        },
+        _ => TurnStatus::Incomplete {
+            reason: "invalid idle marker".into(),
+        },
+    };
+    let (final_texts, tools) = if matches!(status, TurnStatus::Incomplete { .. }) {
+        (Vec::new(), BTreeMap::new())
+    } else {
+        (final_texts, tools)
+    };
+    TurnResult {
+        session_id: session_id.to_string(),
+        inbox_id: inbox_id.to_string(),
+        status,
+        final_texts,
+        deltas: Vec::new(),
+        tools: tools.into_values().collect(),
+        permissions: Vec::new(),
+        forms: Vec::new(),
+        unknown_events: Vec::new(),
+    }
+}
+
+struct RoundTerminal {
+    status: TurnStatus,
+}
+
+#[derive(Default)]
+pub struct TurnAccumulator {
+    delivered: bool,
+    terminal: Option<RoundTerminal>,
+    pub deltas: Vec<TextDelta>,
+    pub final_texts: Vec<TextEnded>,
+    pub tools: BTreeMap<String, ToolCall>,
+    pub permissions: Vec<PermissionRequest>,
+    pub forms: Vec<FormInfo>,
+    pub unknown_events: Vec<String>,
+}
+
+impl TurnAccumulator {
+    pub fn has_delivered(&self) -> bool {
+        self.delivered
+    }
+
+    pub fn mark_incomplete(&mut self, reason: &str) {
+        if self.terminal.is_none() {
+            self.terminal = Some(RoundTerminal {
+                status: TurnStatus::Incomplete {
+                    reason: reason.to_string(),
+                },
+            });
+        }
+    }
+
+    fn accepts_content(&self) -> bool {
+        self.delivered && self.terminal.is_none()
+    }
+
+    pub fn apply(&mut self, session_id: &str, inbox_id: &str, event: &AdapterEvent) {
+        match event {
+            AdapterEvent::Connected { .. } => {}
+            AdapterEvent::InboxEnqueued { session_id: s, .. } if s == session_id => {}
+            AdapterEvent::InboxDelivered {
+                session_id: s,
+                inbox_id: delivered,
+            } if s == session_id => {
+                if delivered == inbox_id {
+                    self.delivered = true;
+                } else if self.delivered {
+                    self.mark_incomplete("another round delivered for this session");
+                }
+            }
+            AdapterEvent::ExecutionStarted { session_id: s } if s == session_id => {}
+            AdapterEvent::ExecutionSucceeded { session_id: s } if s == session_id => {
+                if self.accepts_content() {
+                    self.terminal = Some(RoundTerminal {
+                        status: TurnStatus::Succeeded,
+                    });
+                }
+            }
+            AdapterEvent::ExecutionFailed {
+                session_id: s,
+                error,
+            } if s == session_id => {
+                if self.accepts_content() {
+                    self.terminal = Some(RoundTerminal {
+                        status: TurnStatus::Failed {
+                            error: error.clone(),
+                        },
+                    });
+                }
+            }
+            AdapterEvent::ExecutionInterrupted {
+                session_id: s,
+                reason,
+            } if s == session_id => {
+                if self.accepts_content() {
+                    self.terminal = Some(RoundTerminal {
+                        status: TurnStatus::Interrupted {
+                            reason: reason.clone(),
+                        },
+                    });
+                }
+            }
+            AdapterEvent::TextDelta {
+                session_id: s,
+                assistant_message_id,
+                ordinal,
+                delta,
+            } if s == session_id && self.accepts_content() => {
+                self.deltas.push(TextDelta {
+                    session_id: s.clone(),
+                    assistant_message_id: assistant_message_id.clone(),
+                    ordinal: *ordinal,
+                    delta: delta.clone(),
+                });
+            }
+            AdapterEvent::TextEnded {
+                session_id: s,
+                assistant_message_id,
+                ordinal,
+                text,
+            } if s == session_id && self.accepts_content() => {
+                self.final_texts.push(TextEnded {
+                    session_id: s.clone(),
+                    assistant_message_id: assistant_message_id.clone(),
+                    ordinal: *ordinal,
+                    text: text.clone(),
+                });
+            }
+            AdapterEvent::ToolInputStarted {
+                session_id: s,
+                assistant_message_id,
+                tool_call_id,
+                name,
+            } if s == session_id && self.accepts_content() => {
+                let tool = self
+                    .tools
+                    .entry(tool_call_id.clone())
+                    .or_insert_with(|| ToolCall {
+                        id: tool_call_id.clone(),
+                        assistant_message_id: assistant_message_id.clone(),
+                        name: None,
+                        state: ToolState::Pending,
+                        input: None,
+                        input_text: None,
+                        executed: None,
+                        content: None,
+                        error: None,
+                    });
+                tool.name = Some(name.clone());
+            }
+            AdapterEvent::ToolCalled {
+                session_id: s,
+                assistant_message_id,
+                tool_call_id,
+                input,
+                executed,
+            } if s == session_id && self.accepts_content() => {
+                let tool = self
+                    .tools
+                    .entry(tool_call_id.clone())
+                    .or_insert_with(|| ToolCall {
+                        id: tool_call_id.clone(),
+                        assistant_message_id: assistant_message_id.clone(),
+                        name: None,
+                        state: ToolState::Called,
+                        input: None,
+                        input_text: None,
+                        executed: None,
+                        content: None,
+                        error: None,
+                    });
+                tool.input = Some(input.clone());
+                tool.executed = *executed;
+                if tool.state == ToolState::Pending {
+                    tool.state = ToolState::Called;
+                }
+            }
+            AdapterEvent::ToolSuccess {
+                session_id: s,
+                assistant_message_id,
+                tool_call_id,
+                content,
+            } if s == session_id && self.accepts_content() => {
+                let tool = self
+                    .tools
+                    .entry(tool_call_id.clone())
+                    .or_insert_with(|| ToolCall {
+                        id: tool_call_id.clone(),
+                        assistant_message_id: assistant_message_id.clone(),
+                        name: None,
+                        state: ToolState::Succeeded,
+                        input: None,
+                        input_text: None,
+                        executed: None,
+                        content: None,
+                        error: None,
+                    });
+                tool.state = ToolState::Succeeded;
+                tool.content = Some(content.clone());
+            }
+            AdapterEvent::ToolFailed {
+                session_id: s,
+                assistant_message_id,
+                tool_call_id,
+                error,
+            } if s == session_id && self.accepts_content() => {
+                let tool = self
+                    .tools
+                    .entry(tool_call_id.clone())
+                    .or_insert_with(|| ToolCall {
+                        id: tool_call_id.clone(),
+                        assistant_message_id: assistant_message_id.clone(),
+                        name: None,
+                        state: ToolState::Failed,
+                        input: None,
+                        input_text: None,
+                        executed: None,
+                        content: None,
+                        error: None,
+                    });
+                tool.state = ToolState::Failed;
+                tool.error = Some(error.clone());
+            }
+            AdapterEvent::PermissionAsked(request)
+                if request.session_id.as_str() == session_id && self.accepts_content() =>
+            {
+                self.permissions.push(request.clone());
+            }
+            AdapterEvent::FormCreated(form)
+                if form.session_id.as_str() == session_id && self.accepts_content() =>
+            {
+                self.forms.push(form.clone());
+            }
+            AdapterEvent::PermissionReplied {
+                session_id: s,
+                request_id,
+                ..
+            } if s == session_id && self.accepts_content() => {
+                if let Some(pos) = self.permissions.iter().position(|p| &p.id == request_id) {
+                    self.permissions.remove(pos);
+                }
+            }
+            AdapterEvent::FormReplied {
+                session_id: s,
+                form_id,
+                ..
+            } if s == session_id && self.accepts_content() => {
+                if let Some(pos) = self.forms.iter().position(|f| &f.id == form_id) {
+                    self.forms.remove(pos);
+                }
+            }
+            AdapterEvent::FormCancelled {
+                session_id: s,
+                form_id,
+            } if s == session_id && self.accepts_content() => {
+                if let Some(pos) = self.forms.iter().position(|f| &f.id == form_id) {
+                    self.forms.remove(pos);
+                }
+            }
+            AdapterEvent::Unknown {
+                event_type,
+                session_id: event_session,
+            } => {
+                let same_session = match event_session.as_deref() {
+                    Some(s) => s == session_id,
+                    None => true,
+                };
+                if same_session && self.accepts_content() {
+                    self.unknown_events.push(event_type.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn terminal_status(&self) -> Option<&TurnStatus> {
+        self.terminal.as_ref().map(|t| &t.status)
+    }
+}
+
+fn turn_result_from(
+    session_id: String,
+    inbox_id: String,
+    acc: TurnAccumulator,
+    incomplete_reason: Option<String>,
+) -> TurnResult {
+    let status = match acc.terminal {
+        Some(RoundTerminal { status }) => status,
+        None => TurnStatus::Incomplete {
+            reason: incomplete_reason
+                .unwrap_or_else(|| "no complete terminal for this round".into()),
+        },
+    };
+    TurnResult {
+        session_id,
+        inbox_id,
+        status,
+        final_texts: acc.final_texts,
+        deltas: acc.deltas,
+        tools: acc.tools.into_values().collect(),
+        permissions: acc.permissions,
+        forms: acc.forms,
+        unknown_events: acc.unknown_events,
+    }
+}
+
+const EXPLICIT_PATH_ACTIONS: &[&str] = &["read", "write", "edit", "patch", "delete"];
+
+fn has_glob_meta(resource: &str) -> bool {
+    resource
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\0'))
+}
+
+/// Resolve a raw permission resource against a bound session directory and confirm it stays inside.
+/// The adapter keeps raw resources untouched; callers use this to scope explicit decisions. Only
+/// verifiable explicit file paths inside the canonical directory resolve; wildcards, empty paths,
+/// traversal and symlink escapes (including dangling/unresolvable descendants) return `None`.
+pub fn resolve_resource_in_directory(workdir: &Path, resource: &str) -> Option<PathBuf> {
+    if resource.is_empty() || has_glob_meta(resource) {
+        return None;
+    }
+    let base = std::fs::canonicalize(workdir).ok()?;
+    if !base.is_dir() {
+        return None;
+    }
+    let raw = Path::new(resource);
+    let components: Vec<Component<'_>> = raw.components().collect();
+    let mut current = if raw.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        base.clone()
+    };
+    for (index, component) in components.iter().enumerate() {
+        let is_last = index + 1 == components.len();
+        match component {
+            Component::RootDir => current = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `current` is always the canonical existing path resolved so far, so `..` follows
+                // symlink targets exactly as the filesystem would.
+                if !current.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => {
+                let candidate = current.join(name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(_) => {
+                        // Canonicalize every existing component; dangling symlinks fail here.
+                        current = std::fs::canonicalize(&candidate).ok()?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && is_last => {
+                        // Only the final path component may be absent (a new explicit file inside
+                        // an already verified real directory).
+                        current.push(name);
+                    }
+                    Err(_) => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    current.starts_with(&base).then_some(current)
+}
+
+/// Decide whether an explicit permission request targets only verifiable explicit file paths for
+/// the session directory. Unknown actions, wildcards and unverifiable symlink descendants never
+/// receive an in-scope hint. This is a pure policy helper; it never sends a decision on its own.
+pub fn permission_in_scope(workdir: &Path, request: &PermissionRequest) -> bool {
+    EXPLICIT_PATH_ACTIONS.contains(&request.action.as_str())
+        && !request.resources.is_empty()
+        && request
+            .resources
+            .iter()
+            .all(|r| resolve_resource_in_directory(workdir, r).is_some())
+}
+
+fn basic_auth(password: &str) -> String {
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+    format!("Basic {token}")
+}
+
+fn random_token() -> Result<String, AdapterError> {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| {
+            AdapterError::StartFailed(format!("cannot generate instance password: {}", e.kind()))
+        })?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn validate_loopback_url(raw: &str) -> Result<String, AdapterError> {
+    let trimmed = raw.trim_end_matches('/');
+    let port = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| trimmed.strip_prefix("http://[::1]:"))
+        .ok_or_else(|| AdapterError::StartFailed("instance URL must be loopback http".into()))?;
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return Err(AdapterError::StartFailed(
+            "instance URL has an invalid loopback port".into(),
+        ));
+    }
+    let parsed: u16 = port
+        .parse()
+        .map_err(|_| AdapterError::StartFailed("instance URL port is out of range".into()))?;
+    if parsed == 0 {
+        return Err(AdapterError::StartFailed(
+            "instance URL port must be non-zero".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_listen_line(line: &str) -> Option<String> {
+    let marker = "server listening on ";
+    let idx = line.find(marker)?;
+    let rest = &line[idx + marker.len()..];
+    let url = rest.split_whitespace().next()?;
+    if url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn classify_http_failure(status: u16, action: &str, _body: &str) -> AdapterError {
+    match status {
+        401 | 403 => AdapterError::LoginUnavailable("instance rejected credentials".into()),
+        429 => AdapterError::RateLimited,
+        s => AdapterError::Unknown(format!("{action} failed with HTTP {s}")),
+    }
+}
+
+fn model_variant_key(model: &ModelRef) -> String {
+    model
+        .variant
+        .clone()
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn normalized_error_kind(kind: &str) -> String {
+    kind.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn categorize_error_kind(kind: &str) -> Option<SafeErrorCategory> {
+    match kind {
+        "auth" | "authentication" | "authorization" | "providerautherror" | "unauthorized"
+        | "forbidden" => Some(SafeErrorCategory::Auth),
+        "ratelimit" | "ratelimiterror" | "ratelimited" | "toomanyrequests" | "http429" => {
+            Some(SafeErrorCategory::RateLimited)
+        }
+        "permissionrejected" | "permissiondenied" | "permission" => {
+            Some(SafeErrorCategory::PermissionRejected)
+        }
+        "aborted" | "messageabortederror" | "cancelled" | "canceled" | "interrupted" => {
+            Some(SafeErrorCategory::Aborted)
+        }
+        "provider" | "providererror" | "modelerror" => Some(SafeErrorCategory::Provider),
+        "invalidrequest" | "badrequest" | "validationerror" => {
+            Some(SafeErrorCategory::InvalidRequest)
+        }
+        "tool" | "toolerror" | "toolexecution" => Some(SafeErrorCategory::Tool),
+        "http" | "httperror" | "apierror" | "api" | "servererror" => Some(SafeErrorCategory::Http),
+        _ => None,
+    }
+}
+
+fn extract_http_status(value: &Value, depth: usize) -> Option<u16> {
+    if depth > 4 {
+        return None;
+    }
+    let Value::Object(obj) = value else {
+        return None;
+    };
+    for key in ["status", "statusCode", "httpStatus", "status_code"] {
+        if let Some(status) = obj.get(key).and_then(Value::as_u64)
+            && (100..=599).contains(&status)
+        {
+            return Some(status as u16);
+        }
+    }
+    for key in ["response", "data", "error"] {
+        if let Some(found) = obj.get(key).and_then(|v| extract_http_status(v, depth + 1)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Convert an arbitrary upstream error object into a stable safe category and allowed HTTP status.
+/// Raw provider messages, response bodies, headers, URLs and nested configuration are discarded.
+pub fn sanitize_error(value: &Value) -> SafeError {
+    let mut kinds = Vec::new();
+    match value {
+        Value::String(kind) => kinds.push(normalized_error_kind(kind)),
+        Value::Object(obj) => {
+            let mut collect = |map: &Map<String, Value>| {
+                for key in ["type", "name", "code"] {
+                    if let Some(kind) = map.get(key).and_then(Value::as_str) {
+                        kinds.push(normalized_error_kind(kind));
+                    }
+                }
+            };
+            collect(obj);
+            if let Some(data) = obj.get("data").and_then(Value::as_object) {
+                collect(data);
+            }
+            if let Some(error) = obj.get("error").and_then(Value::as_object) {
+                collect(error);
+            }
+        }
+        _ => {}
+    }
+    let http_status = extract_http_status(value, 0);
+    let category = if http_status == Some(429) {
+        SafeErrorCategory::RateLimited
+    } else if matches!(http_status, Some(401) | Some(403)) {
+        SafeErrorCategory::Auth
+    } else if let Some(category) = kinds.iter().find_map(|k| categorize_error_kind(k)) {
+        category
+    } else if let Some(status) = http_status {
+        if (400..500).contains(&status) {
+            SafeErrorCategory::InvalidRequest
+        } else {
+            SafeErrorCategory::Http
+        }
+    } else {
+        SafeErrorCategory::Unknown
+    };
+    SafeError::new(category, http_status)
+}
+
+/// Only known interruption reasons are forwarded; unknown values collapse to a safe label.
+pub fn sanitize_interrupt_reason(reason: &str) -> String {
+    match reason {
+        "user" | "shutdown" | "superseded" | "inactivity" => reason.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Owns a spawned child during launch so cancellation or early errors cannot leak it.
+/// Ownership moves into the adapter only after startup verification succeeds.
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("guarded child")
+    }
+
+    fn into_child(mut self) -> Child {
+        self.child.take().expect("guarded child")
+    }
+
+    /// Graceful shutdown off the Tokio worker; the blocking task still completes if this
+    /// future is cancelled while waiting for it.
+    async fn terminate(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = tokio::task::spawn_blocking(move || stop_child(&mut child)).await;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Cancellation path: kill and reap immediately so no long graceful wait runs
+            // on a Tokio worker.
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn stop_child(child: &mut Child) -> std::io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn url_encode_segment(input: &str) -> String {
+    url_encode(input)
+}

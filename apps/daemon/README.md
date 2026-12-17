@@ -1,6 +1,6 @@
 # Daemon 守护进程
 
-每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。尚未读取 Agent 配置、发现工具或执行命令。
+每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。此外提供 OpenCode v2.5.1 原生适配器（见下文）；尚未读取其他 Agent 配置、发现工具或执行命令。
 
 ## 配对与接入
 
@@ -62,3 +62,33 @@ cargo test --locked -p clowder-daemon
 ```
 
 集成测试启动真实的 `clowder-daemon` 子进程和带临时 TLS 证书的测试服务，覆盖错误 CA/主机名（HTTPS 与 WSS 两条栈）、认领凭证隔离与失败路径、等待批准、拒绝/过期、默认受限状态目录与文件权限、既有不安全目录/符号链接拒绝且不改权限、两进程并发配对只发布一个身份、秘密不出现在输出和请求 URL、正常 pong、静默断网重连、普通断线重连、真实 401/错误 CA/错误主机名请求计数、撤销停止以及无效/权限过宽身份文件拒绝。
+
+## OpenCode v2 适配器
+
+`src/opencode.rs`（由 `src/lib.rs` 导出）提供 OpenCode v2.5.1 原生 HTTP/SSE 适配器：`opencode serve`
+隔离实例启动（独立 XDG 根目录、只绑定 `127.0.0.1`、临时 Basic auth、只透传
+`LITELLM_API_KEY`/`LITELLM_BASE_URL`，凭据不进日志）、显式模型与 variant 核对（不自动降级）、
+允许目录校验并绑定会话、SSE 事件与最终状态关联（未知事件不算成功、断线/历史恢复必须对应当前轮）、
+审批/表单/中断映射，以及只管理适配器创建会话的边界。控制面与 SSE 都只访问显式回环端点并禁用
+HTTP 重定向和代理；SSE 按字节切帧后严格解码 UTF-8（支持 LF/CRLF/EOF 尾帧，拒绝坏编码和超长帧）；
+公共轮次接口按所属会话和本轮 inbox 送达过滤，不暴露其他会话或旧轮内容；同会话活跃轮次互斥。
+上游 stderr 不进入错误或日志，启动失败只返回安全类别与状态；上游执行/工具/历史错误只暴露
+稳定安全类别与允许的 HTTP 状态，屏蔽原始 body、响应头和 provider message，HTTP 429 作为失败
+处理且不换账号；会话绑定 canonical 目录与明确模型/variant，续聊和审批前重查绑定，漂移拒绝且
+不发操作，stop/重复启动清除归属并停止旧子进程；普通 HTTP、模型发现、prompt、SSE ready 握手
+分别有明确截止时间，长期 SSE 流不设短全局超时。过程边界、历史保守范围与共享中心契约范围见
+[ADR-0014](../../docs/adr/0014-opencode-native-adapter.md)；真实表单 wire 证据见
+`docs/research/opencode-v2/fixtures/native-form-created-wire.json`（来自 #9 隔离探针
+`events-raw.json`，并与 #9 第二份自建隔离记录及本机 v2.5.1 `packages/schema/src/form.ts`
+核对一致）。
+
+测试与验收入口（只使用隔离临时目录，不读取用户现有会话或全局登录文件）：
+
+```bash
+cargo test -p clowder-daemon --test opencode_adapter
+# 真实双轮（需要已授权的本机 OpenCode v2.5.1 与 LiteLLM GLM 5.4 环境变量）
+LITELLM_API_KEY=... LITELLM_BASE_URL=... cargo test -p clowder-daemon --test opencode_real -- --ignored --nocapture
+# 可用 OPENCODE_BIN 指定已安装的 OpenCode v2.5.1 可执行文件（默认从 PATH 查找 opencode）
+```
+
+真实测试使用唯一临时 `instance/` XDG 根与 `work/` 目录，测试结束仅终止自己启动的子进程并删除临时根。
