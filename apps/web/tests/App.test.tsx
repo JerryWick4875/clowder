@@ -129,6 +129,13 @@ test('登录成功显示真实的空环境列表和连接状态，退出后停�
   await user.click(screen.getByRole('button', { name: '登录' }))
 
   expect(await screen.findByText('暂无运行环境')).toBeTruthy()
+  const draft = screen.getByRole('textbox', { name: '消息' })
+  await user.type(draft, '保留草稿')
+  expect(screen.queryByRole('region', { name: '配对邀请' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '环境与配对' }))
+  expect(screen.getByRole('region', { name: '配对邀请' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '返回对话' }))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '保留草稿')
   expect(screen.getByText('alice')).toBeTruthy()
   expect(await screen.findByRole('status')).toHaveProperty('textContent', '正在连接实时通道…')
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
@@ -248,6 +255,7 @@ test('运行环境加载遇到 5xx 显示系统暂时故障而不是会话过期
   vi.stubGlobal('fetch', fetchMock)
 
   render(<App />)
+  await userEvent.setup().click(await screen.findByRole('button', { name: '环境与配对' }))
   expect(await screen.findByText(/服务暂时不可用/)).toBeTruthy()
   expect(screen.queryByText('登录已失效，请重新登录')).toBeNull()
   expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
@@ -360,6 +368,7 @@ test('创建接入邀请时携带 CSRF，仅显示一次代码，失败时给出
 
   render(<App />)
   await signIn(user)
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   await screen.findByText('暂无配对邀请')
   const create = screen.getByRole('button', { name: '创建接入邀请' })
 
@@ -427,6 +436,7 @@ test('候选设备和系统账号在批准或拒绝前可见，批准与拒绝�
 
   render(<App />)
   await signIn(user)
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   expect(await screen.findByText('laptop · alice')).toBeTruthy()
   expect(screen.getByText('laptop · bob')).toBeTruthy()
   expect(screen.getAllByText('待核对确认')).toHaveLength(2)
@@ -473,6 +483,7 @@ test('批准或拒绝失效邀请显示明确失败提示并刷新列表', async
 
   render(<App />)
   await signIn(user)
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   await user.click(await screen.findByRole('button', { name: '批准 old-host alice' }))
   expect(await screen.findByRole('alert')).toHaveProperty(
     'textContent',
@@ -532,6 +543,7 @@ test('列表区分两台设备的同名账号与同机不同账号，在线离�
 
   render(<App />)
   await signIn(user)
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   expect(await screen.findByText('env_laptop_alice')).toBeTruthy()
   expect(screen.getByText('env_desktop_alice')).toBeTruthy()
   expect(screen.getByText('env_laptop_bob')).toBeTruthy()
@@ -583,6 +595,7 @@ test('撤销失败时保留列表并提示系统故障', async () => {
 
   render(<App />)
   await signIn(user)
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   const row = (await screen.findByText('env_keep')).closest('li')!
   await user.click(within(row).getByRole('button', { name: '撤销' }))
   await user.click(await screen.findByRole('button', { name: '确认撤销' }))
@@ -605,6 +618,7 @@ test('实时目录消息更新在线离线重连撤销和候选设备', async ()
   vi.stubGlobal('fetch', fetchMock)
 
   render(<App />)
+  await userEvent.setup().click(await screen.findByRole('button', { name: '环境与配对' }))
   await screen.findByText('暂无运行环境')
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
   const socket = FakeWebSocket.instances[0]!
@@ -681,6 +695,7 @@ test('配对邀请加载失败显示系统故障并可重试', async () => {
   vi.stubGlobal('fetch', fetchMock)
 
   render(<App />)
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   expect(await screen.findByText(/无法加载配对邀请/)).toBeTruthy()
   expect(screen.queryByText(/登录已失效/)).toBeNull()
   const retry = screen.getByRole('button', { name: '重试' })
@@ -2362,4 +2377,339 @@ test('实例查询 504 显示读取实例超时提示而不是目录校验提示
   ).toBeTruthy()
   expect(target.queryByText(/目录校验超时/)).toBeNull()
   expect(target.getByRole('button', { name: '重试' })).toBeTruthy()
+})
+
+test('同一渲染周期内连续多条 chat_event 不丢失，逐条合并到会话历史', async () => {
+  const sessionId = 'clw_ses_batch'
+  const requestId = 'req_batch_00000000001'
+  const sessionData = {
+    id: sessionId,
+    environment_id: 'env_batch',
+    device_name: 'laptop',
+    system_account: 'alice',
+    instance_id: 'opencode-work',
+    directory: '/work/batch',
+    canonical_directory: '/work/batch',
+    provider_id: 'litellm',
+    model_id: 'glm--glm-5.4',
+    variant: 'default',
+    created_at: 1,
+    updated_at: 1,
+    first_message: '批量事件会话',
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [
+          {
+            id: 'env_batch',
+            name: 'laptop',
+            device_name: 'laptop',
+            system_account: 'alice',
+            status: 'online',
+            schedulable: true,
+            connection_generation: 3,
+          },
+        ],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionData] })
+    }
+    if (url === `/api/sessions/${sessionId}`) {
+      return json(200, {
+        session: sessionData,
+        requests: [
+          {
+            request_id: requestId,
+            session_id: sessionId,
+            text: '批量事件请求',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<App />)
+  await user.click(await screen.findByRole('button', { name: /批量事件会话/ }))
+  expect(await screen.findByText('批量事件请求')).toBeTruthy()
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  await screen.findByText('实时连接正常')
+  act(() => {
+    socket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: requestId,
+      seq: 1,
+      event: { kind: 'delta', message_id: 'msg_batch', delta: '第一段' },
+    })
+    socket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: requestId,
+      seq: 2,
+      event: { kind: 'text', message_id: 'msg_batch', text: '完整中文回答' },
+    })
+    socket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: requestId,
+      seq: 3,
+      event: { kind: 'terminal', status: 'succeeded', error: null },
+    })
+  })
+  expect(await screen.findByText('完整中文回答')).toBeTruthy()
+  expect(screen.getAllByText('已完成').length).toBeGreaterThan(0)
+  // The consumed queue can accept later events without nonce regression.
+  act(() => {
+    socket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: requestId,
+      seq: 4,
+      event: { kind: 'text', message_id: 'msg_batch_2', text: '第二批事件' },
+    })
+  })
+  expect(await screen.findByText('第二批事件')).toBeTruthy()
+})
+
+test('首次实时连接建立前禁止发送，连接建立时刷新已打开会话并可收到回复和终态', async () => {
+  const sessionId = 'clw_ses_connect_wait'
+  const oldRequestId = 'req_connect_old_00001'
+  const newRequestId = 'req_connect_new_00001'
+  const sessionData = {
+    id: sessionId,
+    environment_id: 'env_connect',
+    device_name: 'laptop',
+    system_account: 'alice',
+    instance_id: 'opencode-work',
+    directory: '/work/connect',
+    canonical_directory: '/work/connect',
+    provider_id: 'litellm',
+    model_id: 'glm--glm-5.4',
+    variant: 'default',
+    created_at: 1,
+    updated_at: 1,
+    first_message: '连接等待会话',
+  }
+  const oldRequest = {
+    request_id: oldRequestId,
+    session_id: sessionId,
+    text: '旧问题',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  const newRequest = {
+    request_id: newRequestId,
+    session_id: sessionId,
+    text: '连接后发送',
+    state: 'accepted',
+    error: null,
+    created_at: 2,
+    updated_at: 2,
+  }
+  let detailCalls = 0
+  let accepted = false
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [
+          {
+            id: 'env_connect',
+            name: 'laptop',
+            device_name: 'laptop',
+            system_account: 'alice',
+            status: 'online',
+            schedulable: true,
+            connection_generation: 4,
+          },
+        ],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionData] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return json(202, { session: sessionData, request: newRequest })
+    }
+    if (url === `/api/sessions/${sessionId}`) {
+      detailCalls += 1
+      return json(200, {
+        session: sessionData,
+        requests: accepted ? [oldRequest, newRequest] : [oldRequest],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<App />)
+  await user.click(await screen.findByRole('button', { name: /连接等待会话/ }))
+  expect(await screen.findByText('旧问题')).toBeTruthy()
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '连接后发送')
+  const sendButton = screen.getByRole('button', { name: '发送' }) as HTMLButtonElement
+  expect(sendButton.disabled).toBe(true)
+  fireEvent.keyDown(textbox, { key: 'Enter', code: 'Enter' })
+  expect(posts.length).toBe(0)
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+  await waitFor(() =>
+    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(false),
+  )
+  accepted = true
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts.length).toBe(1))
+  act(() => {
+    socket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: newRequestId,
+      seq: 1,
+      event: { kind: 'text', message_id: 'msg_connect', text: '连接后回复' },
+    })
+    socket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: newRequestId,
+      seq: 2,
+      event: { kind: 'terminal', status: 'succeeded', error: null },
+    })
+  })
+  expect(await screen.findByText('连接后回复')).toBeTruthy()
+  expect(screen.getAllByText('已完成').length).toBeGreaterThan(0)
+})
+
+test('登录失效后重新登录，首条实时聊天事件正常显示', async () => {
+  const sessionId = 'clw_ses_relogin'
+  const requestId = 'req_relogin_00000001'
+  const sessionData = {
+    id: sessionId,
+    environment_id: 'env_relogin',
+    device_name: 'laptop',
+    system_account: 'alice',
+    instance_id: 'opencode-work',
+    directory: '/work/relogin',
+    canonical_directory: '/work/relogin',
+    provider_id: 'litellm',
+    model_id: 'glm--glm-5.4',
+    variant: 'default',
+    created_at: 1,
+    updated_at: 1,
+    first_message: '重登录会话',
+  }
+  let loginSucceeds = false
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') {
+      return loginSucceeds ? json(200, session) : json(401, { error: 'unauthenticated' })
+    }
+    if (url === '/api/auth/login' && init?.method === 'POST') {
+      loginSucceeds = true
+      return json(200, session)
+    }
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [
+          {
+            id: 'env_relogin',
+            name: 'laptop',
+            device_name: 'laptop',
+            system_account: 'alice',
+            status: 'online',
+            schedulable: true,
+            connection_generation: 2,
+          },
+        ],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionData] })
+    }
+    if (url === `/api/sessions/${sessionId}`) {
+      return json(200, {
+        session: sessionData,
+        requests: [
+          {
+            request_id: requestId,
+            session_id: sessionId,
+            text: '重登录请求',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '账号' }), 'alice')
+  await user.type(screen.getByLabelText('密码'), 'correct horse battery')
+  await user.click(screen.getByRole('button', { name: '登录' }))
+  await user.click(await screen.findByRole('button', { name: /重登录会话/ }))
+  expect(await screen.findByText('重登录请求')).toBeTruthy()
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const firstSocket = FakeWebSocket.instances[0]!
+  firstSocket.open()
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  act(() => {
+    firstSocket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: requestId,
+      seq: 1,
+      event: { kind: 'text', message_id: 'msg_first', text: '第一次登录事件' },
+    })
+  })
+  expect(await screen.findByText('第一次登录事件')).toBeTruthy()
+  firstSocket.serverClose(4401, 'session_revoked')
+  expect(await screen.findByRole('textbox', { name: '账号' })).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '账号' }), 'alice')
+  await user.type(screen.getByLabelText('密码'), 'correct horse battery')
+  await user.click(screen.getByRole('button', { name: '登录' }))
+  await user.click(await screen.findByRole('button', { name: /重登录会话/ }))
+  expect(await screen.findByText('重登录请求')).toBeTruthy()
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2))
+  const secondSocket = FakeWebSocket.instances[1]!
+  secondSocket.open()
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  act(() => {
+    secondSocket.serverMessage({
+      type: 'chat_event',
+      session_id: sessionId,
+      request_id: requestId,
+      seq: 2,
+      event: { kind: 'text', message_id: 'msg_second', text: '重新登录首条事件' },
+    })
+  })
+  expect(await screen.findByText('重新登录首条事件')).toBeTruthy()
 })
