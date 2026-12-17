@@ -1,0 +1,61 @@
+{
+  "note": "Sanitized real probe: benign shell command sleep 25 interrupted via session.interrupt; no real target touched.",
+  "interruptResponse": {
+    "interrupted": true
+  },
+  "idleInterruptResponse": {
+    "interrupted": false
+  },
+  "terminal": "session.execution.interrupted",
+  "terminalReason": "user",
+  "events": [
+    {
+      "type": "session.tool.called",
+      "id": "call_7417365f5d3743adbf47ad59",
+      "assistantMessageID": "msg_283c939b3001iRuWttnGxW12va",
+      "executed": false,
+      "inputKeys": []
+    },
+    {
+      "type": "session.tool.failed",
+      "id": "call_7417365f5d3743adbf47ad59",
+      "assistantMessageID": "msg_283c939b3001iRuWttnGxW12va"
+    },
+    {
+      "type": "session.step.failed",
+      "sessionID": "ses_d7c36c665ffeI3lXboUgILVRKi"
+    },
+    {
+      "type": "session.execution.interrupted",
+      "sessionID": "ses_d7c36c665ffeI3lXboUgILVRKi",
+      "reason": "user"
+    }
+  ],
+  "messages": [
+    {
+      "type": "user",
+      "id": "msg_283c939a0001e2ukhM08dG6oGx"
+    },
+    {
+      "type": "assistant",
+      "id": "msg_283c939b3001iRuWttnGxW12va",
+      "finish": "error",
+      "content": [
+        {
+          "type": "reasoning"
+        },
+        {
+          "type": "tool",
+          "name": "shell",
+          "status": "error",
+          "error": "tool.execution"
+        }
+      ]
+    },
+    {
+      "type": "idle",
+      "id": "msg_283c94c25001b6drhuHk9TpGGf",
+      "outcome": "interrupted"
+    }
+  ]
+}
