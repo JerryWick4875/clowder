@@ -7,6 +7,8 @@ pub mod db;
 pub mod error;
 pub mod init;
 pub mod limiter;
+pub mod pairing;
+pub mod presence;
 pub mod server;
 pub mod tls;
 pub mod web;

@@ -93,6 +93,7 @@ fn subcommand_help_documents_options_and_environment_variables() {
         "--key",
         "--web-dir",
         "--session-ttl-secs",
+        "--pairing-ttl-secs",
         "CLOWDER_DATABASE",
         "CLOWDER_BIND",
         "CLOWDER_PORT",
@@ -100,6 +101,7 @@ fn subcommand_help_documents_options_and_environment_variables() {
         "CLOWDER_TLS_KEY",
         "CLOWDER_WEB_DIR",
         "CLOWDER_SESSION_TTL_SECS",
+        "CLOWDER_PAIRING_TTL_SECS",
     ] {
         assert!(
             serve_help.contains(expected),

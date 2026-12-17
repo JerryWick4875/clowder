@@ -49,7 +49,7 @@ body {
 
 .content {
   margin: 0 auto;
-  width: min(600px, 90%);
+  width: min(760px, 92%);
   padding: clamp(48px, 12vh, 140px) 0 48px;
 }
 
@@ -143,5 +143,52 @@ body {
 
 .content .note {
   margin-top: 18px;
+  font-size: 13px;
+}
+
+.pairingPanel {
+  margin-top: 24px;
+}
+
+.environmentMeta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.environmentMeta strong {
+  overflow-wrap: anywhere;
+}
+
+.environmentMeta span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.rowActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inviteCode {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--highlight);
+}
+
+.inviteCode code {
+  font-family: var(--font-code);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.inviteCode span {
+  color: var(--muted);
   font-size: 13px;
 }

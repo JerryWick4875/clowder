@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::Handle;
+use clowder_protocol::PROTOCOL_VERSION;
 use serde_json::json;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -19,6 +21,8 @@ use crate::config::{ConfigError, ServeConfig};
 use crate::db::{LoginSession, Store, StoreError};
 use crate::error::CliError;
 use crate::limiter::{LoginRateLimiter, RateLimitDecision};
+use crate::pairing;
+use crate::presence::{EnvironmentEvent, Presence};
 use crate::tls;
 use crate::web::{self, WebState};
 
@@ -28,16 +32,20 @@ const RATE_LIMIT_WINDOW_SECS: u64 = 60;
 const RATE_LIMIT_MAX_ENTRIES: usize = 1024;
 const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const WS_SESSION_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
+const WS_LIVENESS_TIMEOUT: Duration = Duration::from_millis(3000);
 
 #[derive(Clone)]
 pub struct AppState {
     pub web: WebState,
     pub store: Arc<Store>,
     pub session_ttl_secs: u64,
+    pub pairing_ttl_secs: u64,
     pub limiter: Arc<LoginRateLimiter>,
     pub dummy_hash: Arc<String>,
     pub hash_semaphore: Arc<Semaphore>,
     pub revocations: broadcast::Sender<i64>,
+    pub presence: Arc<Presence>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +67,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/session", get(current_session))
         .route("/api/auth/logout", post(logout))
+        .route("/api/pairing", get(list_pairing_invitations))
+        .route("/api/pairing/invitations", post(create_pairing_invitation))
+        .route(
+            "/api/pairing/{id}/approve",
+            post(approve_pairing_invitation),
+        )
+        .route("/api/pairing/{id}/reject", post(reject_pairing_invitation))
         .route("/api/environments", get(list_environments))
+        .route("/api/environments/{id}/revoke", post(revoke_environment))
+        .route(
+            "/api/environments/{id}/schedulability",
+            get(environment_schedulability),
+        )
+        .route("/api/daemon/pairing/claim", post(daemon_claim))
+        .route("/api/daemon/pairing/status", post(daemon_status))
+        .route("/api/daemon/pairing/complete", post(daemon_complete))
+        .route("/api/daemon/ws", get(daemon_websocket))
         .route("/api/ws", get(websocket))
         .fallback(static_or_api_fallback)
         .layer(middleware::from_fn_with_state(state.clone(), api_guard))
@@ -76,7 +100,8 @@ async fn api_guard(
 ) -> Response {
     let path = request.uri().path();
     let is_api = path == "/api" || path.starts_with("/api/");
-    if !is_api || path == "/api/auth/login" {
+    let is_daemon_api = path == "/api/daemon" || path.starts_with("/api/daemon/");
+    if !is_api || path == "/api/auth/login" || is_daemon_api {
         return next.run(request).await;
     }
     match session_from_headers(&state, request.headers()) {
@@ -288,23 +313,556 @@ async fn logout(
     response
 }
 
+fn require_browser_mutation(
+    headers: &HeaderMap,
+    uri: &Uri,
+    context: &AuthContext,
+) -> Result<(), Response> {
+    if !same_origin(headers, uri) {
+        return Err(error_response(StatusCode::FORBIDDEN, "cross_origin"));
+    }
+    let provided = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(provided.as_bytes(), context.csrf_token.as_bytes()) {
+        return Err(error_response(StatusCode::FORBIDDEN, "invalid_csrf"));
+    }
+    Ok(())
+}
+
+fn environment_status(record: &crate::db::DirectoryRecord, presence: &Presence) -> &'static str {
+    match record.identity_status.as_deref() {
+        Some("revoked") => "revoked",
+        Some("active") if presence.is_online(&record.id) => "online",
+        _ => "offline",
+    }
+}
+
+fn environment_entry(
+    record: &crate::db::DirectoryRecord,
+    presence: &Presence,
+) -> serde_json::Value {
+    let status = environment_status(record, presence);
+    json!({
+        "id": record.id,
+        "name": record.name,
+        "device_name": record.device_name,
+        "system_account": record.system_account,
+        "status": status,
+        "schedulable": status == "online",
+    })
+}
+
+fn environment_entries(state: &AppState) -> Result<Vec<serde_json::Value>, StoreError> {
+    let records = state.store.list_directory()?;
+    Ok(records
+        .iter()
+        .map(|record| environment_entry(record, &state.presence))
+        .collect())
+}
+
+fn invitation_entries(state: &AppState) -> Result<Vec<serde_json::Value>, StoreError> {
+    let invitations = state
+        .store
+        .list_pairing_invitations(auth::now_unix_secs())?;
+    Ok(invitations
+        .into_iter()
+        .map(|invitation| {
+            json!({
+                "id": invitation.id,
+                "status": invitation.status.as_str(),
+                "created_at": invitation.created_at,
+                "expires_at": invitation.expires_at,
+                "device_name": invitation.device_name,
+                "system_account": invitation.system_account,
+                "environment_id": invitation.environment_id,
+            })
+        })
+        .collect())
+}
+
+fn directory_snapshot(state: &AppState) -> Result<serde_json::Value, StoreError> {
+    Ok(json!({
+        "type": "directory",
+        "environments": environment_entries(state)?,
+        "invitations": invitation_entries(state)?,
+    }))
+}
+
+fn invitation_error(err: StoreError) -> Response {
+    match err {
+        StoreError::InvitationNotFound => error_response(StatusCode::NOT_FOUND, "not_found"),
+        StoreError::InvitationExpired => error_response(StatusCode::CONFLICT, "invitation_expired"),
+        StoreError::InvitationUnavailable => {
+            error_response(StatusCode::CONFLICT, "invitation_unavailable")
+        }
+        StoreError::InvitationConsumed => {
+            error_response(StatusCode::CONFLICT, "invitation_consumed")
+        }
+        _ => {
+            tracing::error!("pairing storage failure");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
 async fn list_environments(
     State(state): State<AppState>,
     Extension(_context): Extension<AuthContext>,
 ) -> Response {
-    match state.store.list_environments() {
-        Ok(environments) => {
-            let items: Vec<_> = environments
-                .into_iter()
-                .map(|environment| json!({ "id": environment.id, "name": environment.name }))
-                .collect();
-            Json(json!({ "environments": items })).into_response()
-        }
+    match environment_entries(&state) {
+        Ok(items) => Json(json!({ "environments": items })).into_response(),
         Err(_) => {
             tracing::error!("environment listing failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     }
+}
+
+async fn list_pairing_invitations(
+    State(state): State<AppState>,
+    Extension(_context): Extension<AuthContext>,
+) -> Response {
+    match invitation_entries(&state) {
+        Ok(items) => Json(json!({ "invitations": items })).into_response(),
+        Err(_) => {
+            tracing::error!("invitation listing failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn create_pairing_invitation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let now = auth::now_unix_secs();
+    let ttl = i64::try_from(state.pairing_ttl_secs).unwrap_or(i64::MAX);
+    let expires_at = now.saturating_add(ttl);
+    let id = pairing::generate_invitation_id();
+    let code = pairing::generate_invitation_code();
+    let token_hash = auth::hash_token(&code);
+    if state
+        .store
+        .create_pairing_invitation(&id, &token_hash, context.account_id, now, expires_at)
+        .is_err()
+    {
+        tracing::error!("invitation creation failed");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    }
+    state.presence.notify_changed();
+    tracing::info!("pairing invitation created");
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "invitation": {
+                "id": id,
+                "status": "pending",
+                "created_at": now,
+                "expires_at": expires_at,
+            },
+            "code": code,
+        })),
+    )
+        .into_response()
+}
+
+async fn approve_pairing_invitation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    match state
+        .store
+        .approve_pairing_invitation(&id, auth::now_unix_secs())
+    {
+        Ok(()) => {
+            state.presence.notify_changed();
+            tracing::info!("pairing invitation approved");
+            Json(json!({ "invitation": { "id": id, "status": "approved" } })).into_response()
+        }
+        Err(err) => invitation_error(err),
+    }
+}
+
+async fn reject_pairing_invitation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    match state
+        .store
+        .reject_pairing_invitation(&id, auth::now_unix_secs())
+    {
+        Ok(()) => {
+            state.presence.notify_changed();
+            tracing::info!("pairing invitation rejected");
+            Json(json!({ "invitation": { "id": id, "status": "rejected" } })).into_response()
+        }
+        Err(err) => invitation_error(err),
+    }
+}
+
+async fn revoke_environment(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    match state.store.revoke_environment(&id, auth::now_unix_secs()) {
+        Ok(()) => {
+            state.presence.revoke(&id);
+            tracing::info!("environment revoked");
+            Json(json!({ "environment": { "id": id, "status": "revoked" } })).into_response()
+        }
+        Err(StoreError::EnvironmentNotFound) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!("environment revocation failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn environment_schedulability(
+    State(state): State<AppState>,
+    Extension(_context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.store.find_directory(&id) {
+        Ok(Some(record)) => {
+            let status = environment_status(&record, &state.presence);
+            Json(json!({
+                "environment_id": record.id,
+                "status": status,
+                "schedulable": status == "online",
+            }))
+            .into_response()
+        }
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!("environment schedulability lookup failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn daemon_claim(
+    State(state): State<AppState>,
+    payload: Result<Json<clowder_protocol::DaemonClaimRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !pairing::is_valid_device_name(&request.device_name)
+        || !pairing::is_valid_system_account(&request.system_account)
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_candidate");
+    }
+    let token_hash = auth::hash_token(&request.invite);
+    let claim_credential = pairing::generate_credential();
+    let claim_token_hash = auth::hash_token(&claim_credential);
+    match state.store.claim_pairing_invitation(
+        &token_hash,
+        &claim_token_hash,
+        &request.device_name,
+        &request.system_account,
+        auth::now_unix_secs(),
+    ) {
+        Ok(()) => {
+            state.presence.notify_changed();
+            tracing::info!("pairing candidate claimed");
+            Json(json!({
+                "status": "claimed",
+                "claim_credential": claim_credential,
+            }))
+            .into_response()
+        }
+        Err(StoreError::InvitationNotFound) => {
+            error_response(StatusCode::NOT_FOUND, "invitation_unavailable")
+        }
+        Err(StoreError::InvitationExpired) => {
+            error_response(StatusCode::CONFLICT, "invitation_expired")
+        }
+        Err(StoreError::InvitationUnavailable) => {
+            error_response(StatusCode::CONFLICT, "invitation_unavailable")
+        }
+        Err(_) => {
+            tracing::error!("pairing claim failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn daemon_status(
+    State(state): State<AppState>,
+    payload: Result<Json<clowder_protocol::DaemonClaimAuthRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !(32..=256).contains(&request.claim_credential.len()) {
+        return error_response(StatusCode::NOT_FOUND, "claim_unavailable");
+    }
+    let claim_token_hash = auth::hash_token(&request.claim_credential);
+    match state
+        .store
+        .pairing_status_by_claim(&claim_token_hash, auth::now_unix_secs())
+    {
+        Ok(Some(status)) => Json(json!({ "status": status.as_str() })).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "claim_unavailable"),
+        Err(_) => {
+            tracing::error!("pairing status lookup failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn daemon_complete(
+    State(state): State<AppState>,
+    payload: Result<Json<clowder_protocol::DaemonClaimAuthRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !(32..=256).contains(&request.claim_credential.len()) {
+        return error_response(StatusCode::NOT_FOUND, "claim_unavailable");
+    }
+    let claim_token_hash = auth::hash_token(&request.claim_credential);
+    let environment_id = pairing::generate_environment_id();
+    let credential = pairing::generate_credential();
+    let credential_hash = auth::hash_token(&credential);
+    match state.store.complete_pairing_invitation(
+        &claim_token_hash,
+        &environment_id,
+        &credential_hash,
+        auth::now_unix_secs(),
+    ) {
+        Ok(completed) => {
+            state.presence.notify_changed();
+            tracing::info!("pairing completed");
+            Json(json!({
+                "environment_id": completed.environment_id,
+                "credential": credential,
+                "device_name": completed.device_name,
+                "system_account": completed.system_account,
+            }))
+            .into_response()
+        }
+        Err(StoreError::InvitationNotFound) => {
+            error_response(StatusCode::NOT_FOUND, "claim_unavailable")
+        }
+        Err(StoreError::InvitationExpired) => {
+            error_response(StatusCode::CONFLICT, "invitation_expired")
+        }
+        Err(StoreError::InvitationConsumed) => {
+            error_response(StatusCode::CONFLICT, "invitation_consumed")
+        }
+        Err(StoreError::InvitationUnavailable) => {
+            error_response(StatusCode::CONFLICT, "invitation_unavailable")
+        }
+        Err(_) => {
+            tracing::error!("pairing completion failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if !value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+    {
+        return None;
+    }
+    let token = value.get(7..)?.trim();
+    if token.is_empty() || token.len() > 256 {
+        return None;
+    }
+    Some(token)
+}
+
+async fn daemon_websocket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(credential) = bearer_token(&headers) else {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid_credential");
+    };
+    if credential.len() < 32 {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid_credential");
+    }
+    let credential_hash = auth::hash_token(credential);
+    let identity = match state.store.find_daemon_by_credential(&credential_hash) {
+        Ok(Some(identity)) if identity.status == "active" => identity,
+        Ok(_) => return error_response(StatusCode::UNAUTHORIZED, "invalid_credential"),
+        Err(_) => {
+            tracing::error!("daemon credential lookup failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    let environment_id = identity.environment_id;
+    upgrade
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_daemon_socket(socket, state, environment_id))
+}
+
+async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environment_id: String) {
+    let mut events = state.presence.subscribe();
+
+    // Re-check after subscribing so a revocation between auth and upgrade cannot slip through.
+    match state.store.environment_identity_status(&environment_id) {
+        Ok(Some(status)) if status == "active" => {}
+        Ok(_) => {
+            close_environment_revoked(&mut socket).await;
+            return;
+        }
+        Err(_) => {
+            tracing::error!("daemon identity check failed");
+            close_internal(&mut socket).await;
+            return;
+        }
+    }
+    let generation = state.presence.register(&environment_id);
+    if send_json(
+        &mut socket,
+        json!({
+            "type": "daemon_ready",
+            "protocol": PROTOCOL_VERSION,
+            "environment_id": environment_id,
+        }),
+    )
+    .await
+    .is_err()
+    {
+        state.presence.release(&environment_id, generation);
+        return;
+    }
+
+    let mut poll = tokio::time::interval(WS_SESSION_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_HEARTBEAT_INTERVAL,
+        WS_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_rx = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                match event {
+                    Ok(EnvironmentEvent::Revoked(id)) if id == environment_id => {
+                        close_environment_revoked(&mut socket).await;
+                        break;
+                    }
+                    Ok(EnvironmentEvent::Replaced { environment_id: id, generation: replaced })
+                        if id == environment_id && replaced == generation =>
+                    {
+                        close_connection_replaced(&mut socket).await;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        match state.store.environment_identity_status(&environment_id) {
+                            Ok(Some(status)) if status == "active" => {
+                                if state.presence.current_generation(&environment_id) != Some(generation) {
+                                    close_connection_replaced(&mut socket).await;
+                                    break;
+                                }
+                            }
+                            Ok(_) => {
+                                close_environment_revoked(&mut socket).await;
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::error!("daemon identity check failed");
+                                close_internal(&mut socket).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = poll.tick() => {
+                match state.store.environment_identity_status(&environment_id) {
+                    Ok(Some(status)) if status == "active" => {
+                        if state.presence.current_generation(&environment_id) != Some(generation) {
+                            close_connection_replaced(&mut socket).await;
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        close_environment_revoked(&mut socket).await;
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::error!("daemon identity check failed");
+                        close_internal(&mut socket).await;
+                        break;
+                    }
+                }
+            }
+            _ = heartbeat.tick() => {
+                if last_rx.elapsed() >= WS_LIVENESS_TIMEOUT {
+                    close_liveness_timeout(&mut socket).await;
+                    break;
+                }
+                if socket
+                    .send(Message::Text("ping".to_owned().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        last_rx = tokio::time::Instant::now();
+                        if text.trim() == "ping"
+                            && send_json(&mut socket, json!({ "type": "pong" })).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_rx = tokio::time::Instant::now();
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_rx = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+    state.presence.release(&environment_id, generation);
 }
 
 async fn websocket(
@@ -335,6 +893,7 @@ async fn websocket(
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthContext) {
     let mut revocations = state.revocations.subscribe();
+    let mut environment_events = state.presence.subscribe();
 
     // Re-check after subscribing so a logout between middleware and upgrade cannot slip through.
     if !handle_session_check(&mut socket, check_session(&state, context.session_id)).await {
@@ -345,6 +904,18 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
         .is_err()
     {
         return;
+    }
+    match directory_snapshot(&state) {
+        Ok(snapshot) => {
+            if send_json(&mut socket, snapshot).await.is_err() {
+                return;
+            }
+        }
+        Err(_) => {
+            tracing::error!("directory snapshot failed");
+            close_internal(&mut socket).await;
+            return;
+        }
     }
 
     let mut poll = tokio::time::interval(WS_SESSION_POLL_INTERVAL);
@@ -376,6 +947,27 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
                         .await;
                         return;
                     }
+                }
+            }
+            event = environment_events.recv() => {
+                match event {
+                    Ok(EnvironmentEvent::Changed)
+                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        match directory_snapshot(&state) {
+                            Ok(snapshot) => {
+                                if send_json(&mut socket, snapshot).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(_) => {
+                                tracing::error!("directory snapshot failed");
+                                close_internal(&mut socket).await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
             _ = poll.tick() => {
@@ -448,11 +1040,38 @@ async fn close_revoked(socket: &mut WebSocket) {
         .await;
 }
 
+async fn close_environment_revoked(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: 4403,
+            reason: "environment_revoked".into(),
+        })))
+        .await;
+}
+
+async fn close_connection_replaced(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: 4409,
+            reason: "connection_replaced".into(),
+        })))
+        .await;
+}
+
 async fn close_internal(socket: &mut WebSocket) {
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code: 1011,
             reason: "internal_error".into(),
+        })))
+        .await;
+}
+
+async fn close_liveness_timeout(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: 4408,
+            reason: "liveness_timeout".into(),
         })))
         .await;
 }
@@ -670,6 +1289,11 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
 
     ensure_private_paths_outside_web_root(&config)?;
 
+    // Validate TLS configuration before opening any database.
+    let tls_config = tls::load_tls_config(&config.cert, &config.key)
+        .await
+        .map_err(|ConfigError(message)| CliError::usage(message))?;
+
     let store = Store::open_initialized(&config.database).map_err(|err| match err {
         StoreError::Uninitialized => CliError::usage(format!(
             "数据库尚未初始化：{}。请先在本机运行 clowder-server init。",
@@ -678,22 +1302,23 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         StoreError::UnsupportedSchema(found) => CliError::usage(
             crate::db::unsupported_schema_message(&config.database, found),
         ),
+        StoreError::WalMode => {
+            CliError::usage(crate::db::wal_unsupported_message(&config.database))
+        }
         StoreError::ForeignObjects => {
             CliError::usage(crate::db::foreign_objects_message(&config.database))
         }
         StoreError::InvalidSchema => {
             CliError::usage(crate::db::invalid_schema_message(&config.database))
         }
+        StoreError::UnsafePath(reason) => {
+            CliError::usage(crate::db::unsafe_path_message(&config.database, &reason))
+        }
         other => CliError::runtime(format!(
             "无法打开数据库 {}：{other}",
             config.database.display()
         )),
     })?;
-
-    let tls_config = tls::load_tls_config(&config.cert, &config.key)
-        .await
-        .map_err(|ConfigError(message)| CliError::usage(message))?;
-
     let dummy_hash = tokio::task::spawn_blocking(|| {
         auth::hash_password(&auth::generate_token()).expect("Argon2id dummy hash")
     })
@@ -717,6 +1342,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         },
         store: Arc::new(store),
         session_ttl_secs: config.session_ttl.as_secs(),
+        pairing_ttl_secs: config.pairing_ttl.as_secs(),
         limiter: Arc::new(LoginRateLimiter::new(
             RATE_LIMIT_ATTEMPTS,
             Duration::from_secs(RATE_LIMIT_WINDOW_SECS),
@@ -725,6 +1351,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         dummy_hash: Arc::new(dummy_hash),
         hash_semaphore: Arc::new(Semaphore::new(4)),
         revocations,
+        presence: Arc::new(Presence::new()),
     };
     let app = build_router(state);
     let handle = Handle::new();

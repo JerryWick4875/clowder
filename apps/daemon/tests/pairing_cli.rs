@@ -1,0 +1,1090 @@
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
+};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+const BIN: &str = env!("CARGO_BIN_EXE_clowder-daemon");
+
+#[derive(Clone)]
+enum WsControl {
+    Drop,
+    Close(u16, &'static str),
+}
+
+fn random_token(prefix: &str) -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .expect("OS random source for isolated test values");
+    let mut token = prefix.to_owned();
+    for byte in bytes {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    token
+}
+
+struct StubState {
+    invite: Mutex<String>,
+    status: Mutex<String>,
+    device: Mutex<Option<String>>,
+    account: Mutex<Option<String>>,
+    claim_credential: Mutex<Option<String>>,
+    credential: String,
+    environment_id: String,
+    issued: Mutex<bool>,
+    mute: AtomicUsize,
+    request_paths: Mutex<Vec<String>>,
+    request_bodies: Mutex<Vec<(String, Value)>>,
+    auth_headers: Mutex<Vec<Option<String>>>,
+    ws_connections: AtomicUsize,
+    control: broadcast::Sender<WsControl>,
+}
+
+impl StubState {
+    fn new(invite: &str) -> Arc<Self> {
+        let (control, _) = broadcast::channel(16);
+        Arc::new(Self {
+            invite: Mutex::new(invite.to_owned()),
+            status: Mutex::new("pending".to_owned()),
+            device: Mutex::new(None),
+            account: Mutex::new(None),
+            claim_credential: Mutex::new(None),
+            credential: random_token("daemon-credential-"),
+            environment_id: random_token("env-"),
+            issued: Mutex::new(false),
+            mute: AtomicUsize::new(0),
+            request_paths: Mutex::new(Vec::new()),
+            request_bodies: Mutex::new(Vec::new()),
+            auth_headers: Mutex::new(Vec::new()),
+            ws_connections: AtomicUsize::new(0),
+            control,
+        })
+    }
+
+    fn is_muted(&self) -> bool {
+        self.mute.load(Ordering::SeqCst) != 0
+    }
+
+    fn set_status(&self, value: &str) {
+        *self.status.lock().unwrap() = value.to_owned();
+    }
+
+    fn status(&self) -> String {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn record_path(&self, path: &str) {
+        self.request_paths.lock().unwrap().push(path.to_owned());
+    }
+}
+
+struct StubServer {
+    addr: SocketAddr,
+    state: Arc<StubState>,
+    ca_path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StubServer {
+    async fn start(dir: &Path, invite: &str) -> Self {
+        Self::start_with_names(dir, invite, &["127.0.0.1"]).await
+    }
+
+    async fn start_with_names(dir: &Path, invite: &str, names: &[&str]) -> Self {
+        let state = StubState::new(invite);
+        let (ca_pem, cert_pem, key_pem) = generate_server_cert(names);
+        let suffix = random_token("");
+        let cert_path = dir.join(format!("stub-server-{suffix}.pem"));
+        let key_path = dir.join(format!("stub-server-{suffix}.key"));
+        let ca_path = dir.join(format!("stub-ca-{suffix}.pem"));
+        std::fs::write(&cert_path, cert_pem).unwrap();
+        std::fs::write(&key_path, key_pem).unwrap();
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/api/daemon/pairing/claim", post(claim))
+            .route("/api/daemon/pairing/status", post(status))
+            .route("/api/daemon/pairing/complete", post(complete))
+            .route("/api/daemon/ws", get(ws))
+            .with_state(state.clone());
+        let handle = axum_server::Handle::new();
+        let server_handle = handle.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum_server::from_tcp_rustls(listener, tls)
+                .unwrap()
+                .handle(server_handle)
+                .serve(app.into_make_service())
+                .await;
+        });
+        Self {
+            addr,
+            state,
+            ca_path,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+}
+
+impl Drop for StubServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn generate_server_cert(names: &[&str]) -> (String, String, String) {
+    let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let issuer = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+    let ca_pem = issuer.pem();
+    let mut params = CertificateParams::new(
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let key = KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    (ca_pem, cert.pem(), key.serialize_pem())
+}
+
+async fn claim(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    record_request(&state, "/api/daemon/pairing/claim", &headers);
+    state
+        .request_bodies
+        .lock()
+        .unwrap()
+        .push(("/api/daemon/pairing/claim".to_owned(), payload.clone()));
+    if payload["invite"] != json!(state.invite.lock().unwrap().as_str()) {
+        return error(StatusCode::NOT_FOUND, "invitation_unavailable");
+    }
+    let mut current = state.status.lock().unwrap();
+    if *current != "pending" {
+        return error(StatusCode::CONFLICT, "invitation_unavailable");
+    }
+    *current = "claimed".to_owned();
+    *state.device.lock().unwrap() = payload["device_name"].as_str().map(ToOwned::to_owned);
+    *state.account.lock().unwrap() = payload["system_account"].as_str().map(ToOwned::to_owned);
+    let claim_credential = random_token("claim-");
+    *state.claim_credential.lock().unwrap() = Some(claim_credential.clone());
+    Json(json!({ "status": "claimed", "claim_credential": claim_credential })).into_response()
+}
+
+fn claim_authorized(state: &StubState, payload: &Value) -> bool {
+    let expected = state.claim_credential.lock().unwrap().clone();
+    let provided = payload.get("claim_credential").and_then(Value::as_str);
+    expected.is_some() && provided == expected.as_deref() && payload.get("invite").is_none()
+}
+
+async fn status(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    record_request(&state, "/api/daemon/pairing/status", &headers);
+    state
+        .request_bodies
+        .lock()
+        .unwrap()
+        .push(("/api/daemon/pairing/status".to_owned(), payload.clone()));
+    if !claim_authorized(&state, &payload) {
+        return error(StatusCode::NOT_FOUND, "claim_unavailable");
+    }
+    Json(json!({ "status": state.status() })).into_response()
+}
+
+async fn complete(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    record_request(&state, "/api/daemon/pairing/complete", &headers);
+    state
+        .request_bodies
+        .lock()
+        .unwrap()
+        .push(("/api/daemon/pairing/complete".to_owned(), payload.clone()));
+    if !claim_authorized(&state, &payload) {
+        return error(StatusCode::NOT_FOUND, "claim_unavailable");
+    }
+    let mut issued = state.issued.lock().unwrap();
+    if state.status() != "approved" || *issued {
+        return error(StatusCode::CONFLICT, "invitation_unavailable");
+    }
+    *issued = true;
+    state.set_status("consumed");
+    Json(json!({
+        "environment_id": state.environment_id,
+        "credential": state.credential,
+        "device_name": state.device.lock().unwrap().clone().unwrap_or_default(),
+        "system_account": state.account.lock().unwrap().clone().unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+async fn ws(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    record_request(&state, "/api/daemon/ws", &headers);
+    let authorization = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    if authorization != Some(format!("Bearer {}", state.credential)) {
+        return error(StatusCode::UNAUTHORIZED, "invalid_credential");
+    }
+    upgrade.on_upgrade(move |socket| ws_handler(socket, state))
+}
+
+async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
+    state.ws_connections.fetch_add(1, Ordering::SeqCst);
+    let _ = socket
+        .send(Message::Text(
+            json!({
+                "type": "daemon_ready",
+                "protocol": 1,
+                "environment_id": state.environment_id,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let mut control = state.control.subscribe();
+    loop {
+        tokio::select! {
+            event = control.recv() => {
+                match event {
+                    Ok(WsControl::Drop) | Err(broadcast::error::RecvError::Closed) => return,
+                    Ok(WsControl::Close(code, reason)) => {
+                        let _ = socket
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code,
+                                reason: reason.into(),
+                            })))
+                            .await;
+                        return;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) if text.trim() == "ping" => {
+                        if state.is_muted() {
+                            continue;
+                        }
+                        if socket.send(Message::Text(json!({ "type": "pong" }).to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+fn record_request(state: &StubState, path: &str, headers: &HeaderMap) {
+    state.record_path(path);
+    if path == "/api/daemon/ws" {
+        let authorization = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        state.auth_headers.lock().unwrap().push(authorization);
+    }
+}
+
+fn error(status: StatusCode, code: &'static str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+fn clean_env(cmd: &mut Command) {
+    for key in [
+        "CLOWDER_DAEMON_STATE_DIR",
+        "CLOWDER_DAEMON_CA_CERT",
+        "XDG_STATE_HOME",
+        "CLOWDER_PAIRING_TTL_SECS",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+fn spawn_daemon(args: &[String], envs: &[(&str, &str)]) -> (Child, std::process::ChildStdin) {
+    let mut cmd = Command::new(BIN);
+    clean_env(&mut cmd);
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    (child, stdin)
+}
+
+fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => return child.wait_with_output().unwrap(),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "daemon process did not exit within {timeout:?}: stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {what}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn pair_args(server_url: &str, ca: &Path, state_dir: &Path) -> Vec<String> {
+    vec![
+        "pair".into(),
+        "--server".into(),
+        server_url.into(),
+        "--ca-cert".into(),
+        ca.display().to_string(),
+        "--device".into(),
+        "test-laptop".into(),
+        "--account".into(),
+        "test-account".into(),
+        "--state-dir".into(),
+        state_dir.display().to_string(),
+    ]
+}
+
+fn connect_args(server_url: &str, ca: &Path, state_dir: &Path) -> Vec<String> {
+    vec![
+        "connect".into(),
+        "--server".into(),
+        server_url.into(),
+        "--ca-cert".into(),
+        ca.display().to_string(),
+        "--state-dir".into(),
+        state_dir.display().to_string(),
+    ]
+}
+
+fn write_identity(dir: &Path, server_url: &str, credential: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.join("identity.json");
+    let body = json!({
+        "server": server_url,
+        "environment_id": "env-randomized",
+        "device_name": "test-laptop",
+        "system_account": "test-account",
+        "credential": credential,
+    });
+    std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_rejects_untrusted_ca_and_wrong_hostname_without_saving_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let other_ca_dir = tempfile::tempdir().unwrap();
+    let (other_ca, _, _) = generate_server_cert(&["127.0.0.1"]);
+    let wrong_ca = other_ca_dir.path().join("other-ca.pem");
+    std::fs::write(&wrong_ca, other_ca).unwrap();
+
+    // Untrusted CA: fail before claiming and create no local credential.
+    let state_dir = dir.path().join("state-wrong-ca");
+    let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &wrong_ca, &state_dir), &[]);
+    stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+    drop(stdin);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains(&invite));
+    assert!(!stderr.contains(&invite));
+    assert!(!state_dir.join("identity.json").exists());
+    assert!(
+        stub.state.request_paths.lock().unwrap().is_empty(),
+        "TLS failure must happen before claiming the invitation"
+    );
+
+    // Trusted CA but wrong hostname ("localhost" is not in the certificate SAN).
+    let localhost_url = format!("https://localhost:{}", stub.addr.port());
+    let state_dir = dir.path().join("state-wrong-host");
+    let (child, mut stdin) =
+        spawn_daemon(&pair_args(&localhost_url, &stub.ca_path, &state_dir), &[]);
+    stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+    drop(stdin);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(&invite));
+    assert!(!state_dir.join("identity.json").exists());
+    assert!(stub.state.request_paths.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_waits_for_user_approval_and_saves_restricted_identity_without_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let xdg = dir.path().join("xdg-state");
+    let envs = [("XDG_STATE_HOME", xdg.to_str().unwrap())];
+    let args = vec![
+        "pair".into(),
+        "--server".into(),
+        stub.url(),
+        "--ca-cert".into(),
+        stub.ca_path.display().to_string(),
+        "--device".into(),
+        "test-laptop".into(),
+        "--account".into(),
+        "test-account".into(),
+    ];
+    let (child, mut stdin) = spawn_daemon(&args, &envs);
+    stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+    drop(stdin);
+
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.status() == "claimed",
+        "candidate claim",
+    );
+    let device = stub.state.device.lock().unwrap().clone().unwrap();
+    let account = stub.state.account.lock().unwrap().clone().unwrap();
+    assert_eq!(device, "test-laptop");
+    assert_eq!(account, "test-account");
+    // Still waiting: no identity file until the logged-in user approves.
+    assert!(!xdg.join("clowder/daemon/identity.json").exists());
+    stub.state.set_status("approved");
+
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let claim_credential = stub
+        .state
+        .claim_credential
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("claim credential issued");
+    let bodies = stub.state.request_bodies.lock().unwrap().clone();
+    for (path, body) in &bodies {
+        if path == "/api/daemon/pairing/claim" {
+            assert_eq!(body["invite"], json!(invite));
+            assert!(body.get("claim_credential").is_none());
+        } else {
+            assert_eq!(body["claim_credential"], json!(claim_credential), "{path}");
+            assert!(
+                body.get("invite").is_none(),
+                "{path} must not reuse the original invitation code"
+            );
+        }
+    }
+    let identity_path = xdg.join("clowder/daemon/identity.json");
+    assert!(identity_path.is_file());
+    let stored: Value = serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
+    assert_eq!(stored["environment_id"], json!(stub.state.environment_id));
+    assert_eq!(stored["device_name"], json!("test-laptop"));
+    assert_eq!(stored["system_account"], json!("test-account"));
+    assert_eq!(stored["server"], json!(stub.url()));
+    assert_eq!(stored["credential"], json!(stub.state.credential));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(identity_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&identity_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "default state directory must be owner-only"
+        );
+        assert_eq!(file_mode, 0o600, "credential file must be owner-only");
+    }
+
+    // Temporary proof and long-term credential never appear in output or request URLs.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in [
+        invite.as_str(),
+        claim_credential.as_str(),
+        stub.state.credential.as_str(),
+    ] {
+        assert!(!stdout.contains(secret), "daemon stdout leaked a secret");
+        assert!(!stderr.contains(secret), "daemon stderr leaked a secret");
+    }
+    let paths = stub.state.request_paths.lock().unwrap().clone();
+    assert!(!paths.is_empty());
+    for path in paths {
+        assert!(!path.contains(&invite));
+        assert!(!path.contains(&claim_credential));
+        assert!(!path.contains(&stub.state.credential));
+        assert!(!path.contains('?'));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_exits_nonzero_for_rejected_and_expired_invitations_without_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    for outcome in ["rejected", "expired"] {
+        let invite = random_token("inv-");
+        let stub = StubServer::start(dir.path(), &invite).await;
+        let state_dir = dir.path().join(format!("state-{outcome}"));
+        let (child, mut stdin) =
+            spawn_daemon(&pair_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+        stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+        drop(stdin);
+        wait_until(
+            Duration::from_secs(10),
+            || stub.state.status() == "claimed",
+            "candidate claim",
+        );
+        stub.state.set_status(outcome);
+        let output = wait_child(child, Duration::from_secs(10));
+        assert_ne!(output.status.code(), Some(0), "outcome={outcome}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stdout.contains(&invite), "invitation must not be echoed");
+        assert!(!stderr.contains(&invite), "invitation must not be echoed");
+        assert!(!stderr.contains(&stub.state.credential));
+        if let Some(claim) = stub.state.claim_credential.lock().unwrap().clone() {
+            assert!(!stdout.contains(&claim));
+            assert!(!stderr.contains(&claim));
+        }
+        assert!(!state_dir.join("identity.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("connect-state");
+    write_identity(&state_dir, &stub.url(), &stub.state.credential);
+
+    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_connections.load(Ordering::SeqCst) >= 1,
+        "first websocket connection",
+    );
+    // The credential travels in the Authorization header, never in the URL or browser cookies.
+    {
+        let paths = stub.state.request_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths.len(),
+            1,
+            "one valid connect attempt must issue exactly one WSS request: {paths:?}"
+        );
+        assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 1);
+        for path in &paths {
+            assert!(!path.contains(&stub.state.credential));
+            assert!(!path.contains('?'));
+            assert!(path.starts_with("/api/daemon/ws"));
+        }
+        let headers = stub.state.auth_headers.lock().unwrap().clone();
+        assert!(
+            headers
+                .iter()
+                .flatten()
+                .all(|header| header == &format!("Bearer {}", stub.state.credential))
+        );
+        assert!(!headers.is_empty());
+    }
+
+    // Simulate a dropped connection/network cut: daemon reconnects with the same stored credential.
+    let _ = stub.state.control.send(WsControl::Drop);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_connections.load(Ordering::SeqCst) >= 2,
+        "reconnect after drop",
+    );
+    assert_eq!(stub.state.status(), "pending");
+
+    // Revocation closes the active socket with 4403 and the daemon exits without reconnecting.
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in [invite.as_str(), stub.state.credential.as_str()] {
+        assert!(!stdout.contains(secret));
+        assert!(!stderr.contains(secret));
+    }
+    assert!(stderr.contains("撤销"), "stderr: {stderr}");
+    let connections_after = stub.state.ws_connections.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        stub.state.ws_connections.load(Ordering::SeqCst),
+        connections_after,
+        "revoked daemon must not keep reconnecting"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("state-bad-credential");
+    // A well-formed random credential must actually reach the TLS/HTTP layer
+    // and receive a real 401 (not be rejected locally for being too short).
+    let wrong_credential = random_token("wrong-credential-");
+    write_identity(&state_dir, &stub.url(), &wrong_credential);
+    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(&wrong_credential));
+    assert!(
+        stderr.contains("凭据") || stderr.contains("拒绝"),
+        "actionable 401 error expected, got: {stderr}"
+    );
+    assert!(stub.state.ws_connections.load(Ordering::SeqCst) == 0);
+    assert_eq!(
+        stub.state.request_paths.lock().unwrap().clone(),
+        vec!["/api/daemon/ws".to_owned()],
+        "real 401 must be requested exactly once (no reconnect loop)"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let loose_dir = dir.path().join("state-loose");
+        write_identity(&loose_dir, &stub.url(), &stub.state.credential);
+        std::fs::set_permissions(
+            loose_dir.join("identity.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let (child, _stdin) =
+            spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &loose_dir), &[]);
+        let output = wait_child(child, Duration::from_secs(10));
+        assert_ne!(output.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(&stub.state.credential));
+        assert!(stub.state.ws_connections.load(Ordering::SeqCst) == 0);
+    }
+
+    // Missing identity file is a clear failure.
+    let empty_dir = dir.path().join("state-empty");
+    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &empty_dir), &[]);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+
+    // Wrong CA for connect is also rejected with a valid identity file.
+    let other_dir = tempfile::tempdir().unwrap();
+    let (other_ca, _, _) = generate_server_cert(&["127.0.0.1"]);
+    let wrong_ca = other_dir.path().join("other-ca.pem");
+    std::fs::write(&wrong_ca, other_ca).unwrap();
+    let wrong_ca_state = dir.path().join("state-wrong-ca");
+    write_identity(&wrong_ca_state, &stub.url(), &stub.state.credential);
+    let requests_before_wrong_ca = stub.state.request_paths.lock().unwrap().len();
+    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &wrong_ca, &wrong_ca_state), &[]);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(&stub.state.credential));
+    assert!(
+        stderr.contains("证书") || stderr.contains("主机名"),
+        "actionable certificate error expected, got: {stderr}"
+    );
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        stub.state.request_paths.lock().unwrap().len(),
+        requests_before_wrong_ca,
+        "wrong CA must fail during TLS before any HTTP request"
+    );
+
+    // Trusted CA but wrong hostname must fail the WSS TLS handshake too.
+    let host_mismatch_stub =
+        StubServer::start_with_names(dir.path(), &random_token("inv-"), &["other-host.example"])
+            .await;
+    let wrong_host_state = dir.path().join("state-wrong-host");
+    write_identity(
+        &wrong_host_state,
+        &host_mismatch_stub.url(),
+        &host_mismatch_stub.state.credential,
+    );
+    let (child, _stdin) = spawn_daemon(
+        &connect_args(
+            &host_mismatch_stub.url(),
+            &host_mismatch_stub.ca_path,
+            &wrong_host_state,
+        ),
+        &[],
+    );
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(&host_mismatch_stub.state.credential));
+    assert!(
+        stderr.contains("证书") || stderr.contains("主机名"),
+        "actionable hostname error expected, got: {stderr}"
+    );
+    assert_eq!(
+        host_mismatch_stub
+            .state
+            .ws_connections
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(
+        host_mismatch_stub
+            .state
+            .request_paths
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "wrong hostname must fail during TLS before any HTTP request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("connect-liveness");
+    write_identity(&state_dir, &stub.url(), &stub.state.credential);
+
+    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_connections.load(Ordering::SeqCst) >= 1,
+        "first websocket connection",
+    );
+
+    // Normal ping/pong keeps the same connection alive past a heartbeat interval.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(
+        stub.state.ws_connections.load(Ordering::SeqCst),
+        1,
+        "pong response must keep the connection"
+    );
+
+    // Silent peer: stop answering daemon pings. The daemon must reconnect within
+    // its bounded liveness window without re-pairing or losing its credential.
+    stub.state.mute.store(1, Ordering::SeqCst);
+    wait_until(
+        Duration::from_secs(8),
+        || stub.state.ws_connections.load(Ordering::SeqCst) >= 2,
+        "daemon reconnect after silent server timeout",
+    );
+    stub.state.mute.store(0, Ordering::SeqCst);
+
+    // The credential is still the stored one after reconnecting.
+    {
+        let headers = stub.state.auth_headers.lock().unwrap().clone();
+        assert!(
+            headers
+                .iter()
+                .flatten()
+                .all(|header| header == &format!("Bearer {}", stub.state.credential))
+        );
+    }
+
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in [invite.as_str(), stub.state.credential.as_str()] {
+        assert!(!stdout.contains(secret));
+        assert!(!stderr.contains(secret));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Existing non-exclusive directory: reject, never chmod, never overwrite marker.
+    let loose = dir.path().join("state-loose");
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let marker = loose.join("keep.txt");
+    std::fs::write(&marker, b"keep").unwrap();
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &stub.ca_path, &loose), &[]);
+    stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+    drop(stdin);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.status() == "claimed",
+        "candidate claim",
+    );
+    stub.state.set_status("approved");
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("权限") && stderr.contains("不会擅自修改"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing directory permissions must not be changed"
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+    assert!(!loose.join("identity.json").exists());
+
+    // Symlinked state directory: reject without touching the target.
+    let target = dir.path().join("state-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("state-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &stub.ca_path, &link), &[]);
+    stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+    drop(stdin);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.status() == "claimed",
+        "candidate claim",
+    );
+    stub.state.set_status("approved");
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("符号链接"), "stderr: {stderr}");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(!target.join("identity.json").exists());
+
+    // Existing identity file is never overwritten.
+    let secure = dir.path().join("state-existing");
+    std::fs::create_dir(&secure).unwrap();
+    std::fs::set_permissions(&secure, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let existing = secure.join("identity.json");
+    std::fs::write(&existing, b"original identity bytes").unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &stub.ca_path, &secure), &[]);
+    stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
+    drop(stdin);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("不会覆盖"), "stderr: {stderr}");
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"original identity bytes"
+    );
+    assert_eq!(stub.state.status(), "pending");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_pair_publishes_exactly_one_identity_without_leaking_temps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state-race");
+    let invite_a = random_token("inv-");
+    let invite_b = random_token("inv-");
+    let stub_a = StubServer::start(dir.path(), &invite_a).await;
+    let stub_b = StubServer::start(dir.path(), &invite_b).await;
+    let (child_a, mut stdin_a) =
+        spawn_daemon(&pair_args(&stub_a.url(), &stub_a.ca_path, &state_dir), &[]);
+    let (child_b, mut stdin_b) =
+        spawn_daemon(&pair_args(&stub_b.url(), &stub_b.ca_path, &state_dir), &[]);
+    stdin_a
+        .write_all(format!("{invite_a}\n").as_bytes())
+        .unwrap();
+    stdin_b
+        .write_all(format!("{invite_b}\n").as_bytes())
+        .unwrap();
+    drop(stdin_a);
+    drop(stdin_b);
+    wait_until(
+        Duration::from_secs(10),
+        || stub_a.state.status() == "claimed" && stub_b.state.status() == "claimed",
+        "both candidates claimed",
+    );
+    stub_a.state.set_status("approved");
+    stub_b.state.set_status("approved");
+    let output_a = wait_child(child_a, Duration::from_secs(10));
+    let output_b = wait_child(child_b, Duration::from_secs(10));
+    let codes = [output_a.status.code(), output_b.status.code()];
+    assert_eq!(
+        codes.iter().filter(|code| **code == Some(0)).count(),
+        1,
+        "exactly one concurrent pair may publish an identity: {codes:?}"
+    );
+    assert_eq!(
+        codes.iter().filter(|code| **code != Some(0)).count(),
+        1,
+        "the losing concurrent pair must fail: {codes:?}"
+    );
+    let identity_path = state_dir.join("identity.json");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
+    let stored_credential = stored["credential"].as_str().unwrap();
+    assert!(
+        stored_credential == stub_a.state.credential
+            || stored_credential == stub_b.state.credential,
+        "published identity must belong to exactly one completed pair"
+    );
+    assert_eq!(
+        std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&identity_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".identity.tmp")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary identity files must be cleaned up"
+    );
+}
+
+#[test]
+fn cli_help_documents_pair_and_connect_without_echoing_secret_inputs() {
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let text = String::from_utf8(help.stdout).unwrap();
+    for expected in [
+        "pair",
+        "connect",
+        "--server",
+        "--ca-cert",
+        "--state-dir",
+        "标准输入",
+    ] {
+        assert!(text.contains(expected), "help missing {expected}: {text}");
+    }
+    for command in ["pair", "connect"] {
+        let output = Command::new(BIN)
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{command} --help");
+        let sub = String::from_utf8(output.stdout).unwrap();
+        assert!(sub.contains("--server"));
+        assert!(sub.contains("--ca-cert"));
+        assert!(sub.contains("--state-dir"));
+    }
+    // Invitation input is no longer accepted as a command-line argument.
+    let secret = random_token("inv-");
+    let output = Command::new(BIN)
+        .args(["pair", "--invite", &secret])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains(&secret));
+    assert!(stderr.contains("--help"));
+}

@@ -21,6 +21,9 @@ fn run_init(db: &std::path::Path, args: &[&str], stdin: &str) -> std::process::O
 }
 
 fn hash_for(db: &std::path::Path, username: &str) -> Option<String> {
+    if !db.exists() {
+        return None;
+    }
     let conn = Connection::open(db).unwrap();
     conn.query_row(
         "SELECT password_hash FROM accounts WHERE username = ?1",
@@ -219,7 +222,7 @@ fn set_file_mode(path: &std::path::Path, mode: u32) {
 }
 
 #[test]
-fn init_initializes_existing_empty_file_and_sets_private_mode() {
+fn init_rejects_existing_empty_file_without_changing_content_or_mode() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("empty.db");
     std::fs::write(&db, b"").unwrap();
@@ -227,20 +230,16 @@ fn init_initializes_existing_empty_file_and_sets_private_mode() {
     set_file_mode(&db, 0o644);
 
     let output = run_init(&db, &["--username", "alice"], "a valid password");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("拒绝") && stderr.contains("保持不变"),
+        "stderr: {stderr}"
     );
-    assert!(hash_for(&db, "alice").is_some());
-    let conn = Connection::open(&db).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 1);
+    assert!(hash_for(&db, "alice").is_none());
+    assert_eq!(std::fs::read(&db).unwrap(), b"");
     #[cfg(unix)]
-    assert_eq!(file_mode(&db), 0o600);
+    assert_eq!(file_mode(&db), 0o644, "existing file mode must not change");
 }
 
 #[test]
@@ -394,11 +393,150 @@ fn concurrent_init_allows_only_one_success_without_unknown_version_error() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     let accounts: i64 = conn
         .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(accounts, 1);
     #[cfg(unix)]
     assert_eq!(file_mode(&db), 0o600);
+}
+
+#[cfg(unix)]
+fn wal_file_mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn sqlite_sidecar(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+#[test]
+fn init_rejects_wal_unrelated_database_without_checkpointing_or_removing_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("wal-unrelated.db");
+    let wal = sqlite_sidecar(&db, "-wal");
+    let shm = sqlite_sidecar(&db, "-shm");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE keep_me (id INTEGER PRIMARY KEY, note TEXT);
+         INSERT INTO keep_me (note) VALUES ('main');
+         PRAGMA user_version = 1;
+         PRAGMA wal_checkpoint(TRUNCATE);
+         INSERT INTO keep_me (note) VALUES ('in-wal');",
+    )
+    .unwrap();
+    assert!(
+        wal.is_file() && shm.is_file(),
+        "WAL fixture sidecars must exist"
+    );
+    #[cfg(unix)]
+    {
+        set_file_mode(&db, 0o640);
+        set_file_mode(&wal, 0o600);
+        set_file_mode(&shm, 0o644);
+    }
+    let before = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    #[cfg(unix)]
+    let modes_before = [wal_file_mode(&db), wal_file_mode(&wal), wal_file_mode(&shm)];
+
+    let output = run_init(&db, &["--username", "alice"], "a valid password");
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("拒绝") && stderr.contains("保持不变"),
+        "stderr: {stderr}"
+    );
+    assert!(wal.exists(), "existing -wal sidecar must not be deleted");
+    assert!(shm.exists(), "existing -shm sidecar must not be deleted");
+    let after = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    assert_eq!(
+        after, before,
+        "init must not checkpoint or modify WAL database"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        [wal_file_mode(&db), wal_file_mode(&wal), wal_file_mode(&shm)],
+        modes_before,
+        "existing permissions must be preserved"
+    );
+    drop(conn);
+}
+
+#[test]
+fn init_rejects_wal_current_v2_database_with_future_wal_version_without_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("wal-current-v2.db");
+    let created = run_init(&db, &["--username", "alice"], "a valid password");
+    assert_eq!(created.status.code(), Some(0));
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("DELETE FROM accounts;").unwrap();
+    }
+    let wal = sqlite_sidecar(&db, "-wal");
+    let shm = sqlite_sidecar(&db, "-shm");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    assert!(
+        wal.is_file() && shm.is_file(),
+        "WAL fixture sidecars must exist"
+    );
+    let main_header = std::fs::read(&db).unwrap();
+    assert_eq!(&main_header[18..20], &[2, 2], "main header must be WAL");
+    #[cfg(unix)]
+    {
+        set_file_mode(&db, 0o640);
+        set_file_mode(&wal, 0o600);
+        set_file_mode(&shm, 0o644);
+    }
+    let before = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    #[cfg(unix)]
+    let modes_before = [wal_file_mode(&db), wal_file_mode(&wal), wal_file_mode(&shm)];
+
+    let output = run_init(&db, &["--username", "bob"], "another valid password");
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("WAL"), "stderr: {stderr}");
+    assert!(stderr.contains("不支持"), "stderr: {stderr}");
+    assert!(stderr.contains("保持不变"), "stderr: {stderr}");
+    assert!(wal.exists(), "existing -wal sidecar must not be deleted");
+    assert!(shm.exists(), "existing -shm sidecar must not be deleted");
+    let after = [
+        std::fs::read(&db).unwrap(),
+        std::fs::read(&wal).unwrap(),
+        std::fs::read(&shm).unwrap(),
+    ];
+    assert_eq!(
+        after, before,
+        "init must not checkpoint or modify a WAL database"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        [wal_file_mode(&db), wal_file_mode(&wal), wal_file_mode(&shm)],
+        modes_before,
+        "existing permissions must be preserved"
+    );
+    drop(conn);
 }
