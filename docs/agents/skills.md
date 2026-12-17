@@ -17,3 +17,14 @@
 - 客户端不自动发现 `.agents/skills/` 时，直接读相应 `SKILL.md` 按步骤执行
 - 仓库自带 skill `run-and-prove`（`.agents/skills/run-and-prove/SKILL.md`，非上游 Matt，不在 `skills-lock.json`）：UI、后端 / CLI、CI 工作流等有可观察行为的改动完成后，按 `verification.md` 做一次性端到端验证并产出 PR 验证报告；不提交临时脚本或数据
 - 更新上游：`npx skills@latest update`，或 `npx skills@latest add mattpocock/skills --skill=<name> -a codex -y`，提交 `skills-lock.json`；许可证 `.agents/skills/LICENSE`
+
+## 交互原型
+
+本仓库的 `prototype` 技能按以下约定归档，覆盖上游仅在临时分支保留原型的做法。
+
+1. **探索**。已有界面优先在分支上复用正式组件和模拟数据。全新界面可以先在本地 `.scratch/` 做独立原型。
+2. **确认**。需要留给后续开发参考的独立原型，经维护者确认后通过文档 PR 放入 `docs/prototypes/<入口>/`，例如 `web/`。保留可直接打开的 HTML、可编辑的源码、构建脚本、依赖清单与锁文件，在仓库 README 添加入口。生产代码不得依赖原型。
+3. **对照**。Spec 或 Ticket 用合入 `main` 后的完整提交 SHA 链接到对应原型，注明场景，把关键交互写成可验证的验收标准。实现 PR 说明与原型的差异，实质性变化交维护者确认。
+4. **移除**。同一份原型覆盖的功能全部验收后，通过 PR 删除该原型和对应的 README 入口。部分功能仍在开发时保留整份原型。历史版本通过固定链接查阅，后续迭代从正式界面开始。
+
+修改独立原型时，先按原型 README 在浏览器中体验对应场景，再按需阅读和修改 `src/`。重新构建后用浏览器验证，提交前按原型 README 检查源码与产物一致，并一同提交。不要直接修改生成的 HTML。
