@@ -19,12 +19,17 @@ use rcgen::{
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+// Shared fake-server helper exposes more methods than this test binary uses.
+#[allow(dead_code)]
+mod support;
+
 const BIN: &str = env!("CARGO_BIN_EXE_clowder-daemon");
 
 #[derive(Clone)]
 enum WsControl {
     Drop,
     Close(u16, &'static str),
+    Text(String),
 }
 
 fn random_token(prefix: &str) -> String {
@@ -54,6 +59,8 @@ struct StubState {
     request_bodies: Mutex<Vec<(String, Value)>>,
     auth_headers: Mutex<Vec<Option<String>>>,
     ws_connections: AtomicUsize,
+    ws_subscribed: AtomicUsize,
+    target_responses: Mutex<Vec<Value>>,
     control: broadcast::Sender<WsControl>,
 }
 
@@ -74,6 +81,8 @@ impl StubState {
             request_bodies: Mutex::new(Vec::new()),
             auth_headers: Mutex::new(Vec::new()),
             ws_connections: AtomicUsize::new(0),
+            ws_subscribed: AtomicUsize::new(0),
+            target_responses: Mutex::new(Vec::new()),
             control,
         })
     }
@@ -284,6 +293,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
         ))
         .await;
     let mut control = state.control.subscribe();
+    state.ws_subscribed.fetch_add(1, Ordering::SeqCst);
     loop {
         tokio::select! {
             event = control.recv() => {
@@ -298,17 +308,32 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
                             .await;
                         return;
                     }
+                    Ok(WsControl::Text(text)) => {
+                        if socket
+                            .send(Message::Text(text.into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) if text.trim() == "ping" => {
-                        if state.is_muted() {
-                            continue;
-                        }
-                        if socket.send(Message::Text(json!({ "type": "pong" }).to_string().into())).await.is_err() {
-                            return;
+                    Some(Ok(Message::Text(text))) => {
+                        if text.trim() == "ping" {
+                            if state.is_muted() {
+                                continue;
+                            }
+                            if socket.send(Message::Text(json!({ "type": "pong" }).to_string().into())).await.is_err() {
+                                return;
+                            }
+                        } else if let Ok(value) = serde_json::from_str::<Value>(&text)
+                            && value.get("type").and_then(Value::as_str) == Some("target_response")
+                        {
+                            state.target_responses.lock().unwrap().push(value);
                         }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
@@ -338,6 +363,7 @@ fn clean_env(cmd: &mut Command) {
     for key in [
         "CLOWDER_DAEMON_STATE_DIR",
         "CLOWDER_DAEMON_CA_CERT",
+        "CLOWDER_DAEMON_PROBE_TIMEOUT_SECS",
         "XDG_STATE_HOME",
         "CLOWDER_PAIRING_TTL_SECS",
     ] {
@@ -625,6 +651,29 @@ async fn pair_exits_nonzero_for_rejected_and_expired_invitations_without_identit
             assert!(!stderr.contains(&claim));
         }
         assert!(!state_dir.join("identity.json").exists());
+    }
+}
+
+fn write_identity_with_account(dir: &Path, server_url: &str, credential: &str, account: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.join("identity.json");
+    let body = json!({
+        "server": server_url,
+        "environment_id": "env-randomized",
+        "device_name": "test-laptop",
+        "system_account": account,
+        "credential": credential,
+    });
+    std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
 
@@ -1087,4 +1136,918 @@ fn cli_help_documents_pair_and_connect_without_echoing_secret_inputs() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!stderr.contains(&secret));
     assert!(stderr.contains("--help"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_exits_on_single_sigterm_during_reconnect_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ca_pem, _cert, _key) = generate_server_cert(&["127.0.0.1"]);
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, ca_pem).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let server_url = format!("https://127.0.0.1:{port}");
+    let state_dir = dir.path().join("signal-state");
+    write_identity(&state_dir, &server_url, &random_token("daemon-credential-"));
+
+    let (mut child, _stdin) = spawn_daemon(&connect_args(&server_url, &ca_path, &state_dir), &[]);
+    let pid = child.id() as i32;
+    let stderr = child.stderr.take().unwrap();
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr);
+        for line in (&mut reader).lines().map_while(Result::ok) {
+            if line.contains("正在重连") {
+                let _ = line_tx.send(());
+                break;
+            }
+        }
+        // Keep draining so the child never blocks on a full stderr pipe.
+        for _ in reader.lines() {}
+    });
+    line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("daemon should report reconnect wait");
+    // The signal arrives during the reconnect sleep, outside the connection select.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let output = wait_child(child, Duration::from_secs(2));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "single SIGTERM during reconnect wait must exit cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_cancels_queued_target_probe_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("probe-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let slow_marker = dir.path().join("slow-started");
+    let slow_script = dir.path().join("slow-probe.sh");
+    std::fs::write(
+        &slow_script,
+        format!(
+            "#!/bin/sh\necho started > '{}'\nsleep 0.8\nexit 1\n",
+            slow_marker.display()
+        ),
+    )
+    .unwrap();
+    let marker_started = dir.path().join("second-started");
+    let marker_script = dir.path().join("second-probe.sh");
+    std::fs::write(
+        &marker_script,
+        format!(
+            "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+            marker_started.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for script in [&slow_script, &marker_script] {
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [
+            {
+                "id": "slow", "tool": "opencode", "binary": slow_script,
+                "root": dir.path().join("root-slow"),
+                "allowed_directories": [work],
+                "system_account": account.clone(),
+            },
+            {
+                "id": "second", "tool": "opencode", "binary": marker_script,
+                "root": dir.path().join("root-second"),
+                "allowed_directories": [work],
+                "system_account": account.clone(),
+            },
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let daemon_log = dir.path().join("daemon-probe.log");
+    let mut cmd = Command::new(BIN);
+    clean_env(&mut cmd);
+    let log_out = std::fs::File::create(&daemon_log).unwrap();
+    let log_err = log_out.try_clone().unwrap();
+    let child = cmd
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .unwrap();
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "first websocket subscription",
+    );
+    let directory = work.display().to_string();
+    let slow_request = json!({
+        "type": "target_request",
+        "request_id": "tgt_slow",
+        "environment_id": "env-randomized",
+        "action": "check_directory",
+        "instance_id": "slow",
+        "directory": directory,
+        "expected_system_account": account.clone(),
+    });
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Text(slow_request.to_string()));
+    wait_until(
+        Duration::from_secs(5),
+        || slow_marker.exists(),
+        "first probe acquired the registry lock and started",
+    );
+    let second_request = json!({
+        "type": "target_request",
+        "request_id": "tgt_second",
+        "environment_id": "env-randomized",
+        "action": "check_directory",
+        "instance_id": "second",
+        "directory": directory,
+        "expected_system_account": account.clone(),
+    });
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Text(second_request.to_string()));
+    // The second request has no response when correctly queued behind the registry lock;
+    // give the daemon task a bounded scheduling slice before disconnecting.
+    std::thread::sleep(Duration::from_millis(50));
+    // Disconnect while the first probe holds the registry lock and the second is queued.
+    let _ = stub.state.control.send(WsControl::Drop);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "reconnect after dropping the connection",
+    );
+    // Negative observation window: a buggy queued probe would launch after the first
+    // script's 0.8s delay and create the marker. Explicitly poll with a bounded deadline.
+    let deadline = Instant::now() + Duration::from_millis(900);
+    while !marker_started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !marker_started.exists(),
+        "queued probe must be cancelled after disconnect instead of starting later; marker={} dir={} log={}",
+        marker_started.display(),
+        dir.path().display(),
+        String::from_utf8_lossy(&std::fs::read(&daemon_log).unwrap_or_default())
+    );
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
+}
+
+fn process_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(found) = stub
+            .state
+            .target_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|value| value["request_id"] == json!(request_id))
+            .cloned()
+        {
+            return found;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for target response {request_id}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("model-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    let pid_file = dir.path().join("tool.pid");
+    let script = dir.path().join("opencode-ok.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            pid_file.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "opencode-work",
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join("root"),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "first websocket subscription",
+    );
+    let directory = work.display().to_string();
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_first",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let first = wait_target_response(&stub, "tgt_first", Duration::from_secs(15));
+    assert_eq!(first["ok"], json!(true), "{first}");
+    let old_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        process_alive(old_pid),
+        "tool instance should be running after query"
+    );
+
+    // Drop the WSS connection while keeping the Daemon alive; it reconnects automatically.
+    let _ = stub.state.control.send(WsControl::Drop);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "daemon reconnect after disconnect",
+    );
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(old_pid),
+        "launched tool instance stops after connection teardown",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_after",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let after = wait_target_response(&stub, "tgt_after", Duration::from_secs(15));
+    assert_eq!(after["ok"], json!(true), "{after}");
+    let new_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        new_pid, old_pid,
+        "reconnected connection launches a fresh instance"
+    );
+    assert!(
+        process_alive(new_pid),
+        "fresh tool instance should be running"
+    );
+
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(new_pid),
+        "fresh tool instance stops when daemon exits",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("sigterm-tool-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    let pid_file = dir.path().join("sigterm-tool.pid");
+    let script = dir.path().join("opencode-sigterm.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            pid_file.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "opencode-work",
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join("root"),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    let daemon_pid = child.id() as i32;
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_sigterm",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let response = wait_target_response(&stub, "tgt_sigterm", Duration::from_secs(15));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let tool_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_alive(tool_pid), "tool instance should be running");
+
+    unsafe {
+        libc::kill(daemon_pid, libc::SIGTERM);
+    }
+    let output = wait_child(child, Duration::from_secs(5));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "SIGTERM with active connection must exit cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(tool_pid),
+        "tool instance stops after SIGTERM",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_probe_verifies_effective_os_account_and_tool_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    let state_dir = dir.path().join("uid-state");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    let uid_file = dir.path().join("tool.uid");
+    let script = dir.path().join("opencode-uid.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nid -u > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            uid_file.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "opencode-work",
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join("root"),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_list_uid",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "tgt_list_uid", Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    assert_eq!(listed["instances"][0]["system_account"], json!(account));
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_check_uid",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let checked = wait_target_response(&stub, "tgt_check_uid", Duration::from_secs(15));
+    assert_eq!(checked["ok"], json!(true), "{checked}");
+    let actual_uid: u32 = std::fs::read_to_string(&uid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(actual_uid, unsafe { libc::geteuid() });
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_model_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let actual_account =
+        clowder_daemon::targets::current_system_account().expect("effective account");
+    let paired_account = format!("{actual_account}-mismatch");
+    let state_dir = dir.path().join("mismatch-state");
+    write_identity_with_account(
+        &state_dir,
+        &stub.url(),
+        &stub.state.credential,
+        &paired_account,
+    );
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    let marker = dir.path().join("tool-launched");
+    let script = dir.path().join("opencode-mismatch.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            marker.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "opencode-work",
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join("root"),
+            "allowed_directories": [work],
+            "system_account": paired_account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_list_mismatch",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": paired_account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "tgt_list_mismatch", Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(false), "{listed}");
+    assert_eq!(listed["error"], json!("execution_account_mismatch"));
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_check_mismatch",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": paired_account.clone(),
+        })
+        .to_string(),
+    ));
+    let checked = wait_target_response(&stub, "tgt_check_mismatch", Duration::from_secs(5));
+    assert_eq!(checked["ok"], json!(false), "{checked}");
+    assert_eq!(checked["error"], json!("execution_account_mismatch"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !marker.exists(),
+        "mismatched execution account must not launch tool"
+    );
+    assert!(
+        fake.requests().is_empty(),
+        "mismatched execution account must not query model catalog"
+    );
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(5));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warning = stderr
+        .lines()
+        .find(|line| line.contains("实际系统账号核对未通过"))
+        .unwrap_or_else(|| panic!("local redacted account warning missing: {stderr}"));
+    assert_eq!(
+        warning.trim(),
+        "警告：当前运行环境实际系统账号核对未通过（execution_account_mismatch），已拒绝目标探测。"
+    );
+    assert!(
+        !stderr.lines().any(|line| line.contains(&paired_account)),
+        "stderr leaked paired account: {stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_check_rejects_server_expected_account_mismatch_before_tool_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let actual_account =
+        clowder_daemon::targets::current_system_account().expect("effective account");
+    let server_paired_account = format!("{actual_account}-server-paired");
+    let state_dir = dir.path().join("server-account-mismatch-state");
+    write_identity_with_account(
+        &state_dir,
+        &stub.url(),
+        &stub.state.credential,
+        &actual_account,
+    );
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    let marker = dir.path().join("b24-tool-launched");
+    let script = dir.path().join("b24-opencode.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            marker.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "opencode-work",
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join("root"),
+            "allowed_directories": [work],
+            "system_account": actual_account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_b24_check",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": server_paired_account.clone(),
+        })
+        .to_string(),
+    ));
+    let checked = wait_target_response(&stub, "tgt_b24_check", Duration::from_secs(5));
+    assert_eq!(checked["ok"], json!(false), "{checked}");
+    assert_eq!(checked["error"], json!("execution_account_mismatch"));
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_b24_list",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": server_paired_account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "tgt_b24_list", Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(false), "{listed}");
+    assert_eq!(listed["error"], json!("execution_account_mismatch"));
+
+    // S36: omitted expected_system_account must also fail closed on real WSS requests.
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_missing_list",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+        })
+        .to_string(),
+    ));
+    let missing_list = wait_target_response(&stub, "tgt_missing_list", Duration::from_secs(5));
+    assert_eq!(missing_list["ok"], json!(false), "{missing_list}");
+    assert_eq!(missing_list["error"], json!("execution_account_mismatch"));
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_missing_check",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": work.display().to_string(),
+        })
+        .to_string(),
+    ));
+    let missing_check = wait_target_response(&stub, "tgt_missing_check", Duration::from_secs(5));
+    assert_eq!(missing_check["ok"], json!(false), "{missing_check}");
+    assert_eq!(missing_check["error"], json!("execution_account_mismatch"));
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !marker.exists(),
+        "expected-account mismatch/missing must not launch tool"
+    );
+    assert!(fake.requests().is_empty());
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    let state_dir = dir.path().join("probe-deadline-state");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    fake.state
+        .lock()
+        .unwrap()
+        .stall_prefixes
+        .push("/api/model".to_owned());
+    let pid_file = dir.path().join("deadline-tool.pid");
+    let script = dir.path().join("opencode-deadline.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            pid_file.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "opencode-work",
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join("root"),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", "1")]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let directory = work.display().to_string();
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_hang",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let hung = wait_target_response(&stub, "tgt_hang", Duration::from_secs(10));
+    assert_eq!(hung["ok"], json!(false), "{hung}");
+    assert_eq!(hung["error"], json!("query_failed"));
+    let first_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(first_pid),
+        "timed out adapter process cleared",
+    );
+    fake.state.lock().unwrap().stall_prefixes.clear();
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_retry",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "opencode-work",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let retried = wait_target_response(&stub, "tgt_retry", Duration::from_secs(10));
+    assert_eq!(retried["ok"], json!(true), "{retried}");
+    let second_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(second_pid, first_pid);
+    assert!(process_alive(second_pid));
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(second_pid),
+        "retried tool stops on daemon exit",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extreme_probe_timeout_configuration_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    let state_dir = dir.path().join("extreme-timeout-state");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": []}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(
+        &args,
+        &[("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", &u64::MAX.to_string())],
+    );
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "tgt_extreme",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account,
+        })
+        .to_string(),
+    ));
+    let response = wait_target_response(&stub, "tgt_extreme", Duration::from_secs(5));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
 }
