@@ -49,8 +49,13 @@ fn map_store_error(path: &Path, err: StoreError) -> CliError {
         StoreError::UnsupportedSchema(found) => {
             CliError::runtime(crate::db::unsupported_schema_message(path, found))
         }
+        StoreError::WalMode => CliError::runtime(crate::db::wal_unsupported_message(path)),
         StoreError::ForeignObjects => CliError::runtime(crate::db::foreign_objects_message(path)),
+        StoreError::ExistingEmptyFile => CliError::runtime(crate::db::existing_empty_message(path)),
         StoreError::InvalidSchema => CliError::runtime(crate::db::invalid_schema_message(path)),
+        StoreError::UnsafePath(reason) => {
+            CliError::runtime(crate::db::unsafe_path_message(path, &reason))
+        }
         other => CliError::runtime(format!("无法读写数据库 {}：{other}", path.display())),
     }
 }
