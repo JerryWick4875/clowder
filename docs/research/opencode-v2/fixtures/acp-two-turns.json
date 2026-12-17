@@ -1,0 +1,505 @@
+{
+  "note": "Sanitized real probe of opencode acp (stdio JSON-RPC). Model defaults to an opencode hosted free model and must be selected explicitly; effort option absent for glm--glm-5.4. Model thinking text is omitted; agent_thought_chunk entries keep event type and messageId.",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "mcpCapabilities": {
+        "http": true,
+        "sse": false
+      },
+      "promptCapabilities": {
+        "embeddedContext": true,
+        "image": true
+      },
+      "sessionCapabilities": {
+        "additionalDirectories": {},
+        "close": {},
+        "delete": {},
+        "fork": {},
+        "list": {},
+        "resume": {}
+      },
+      "_meta": {
+        "opencode/child-session-updates": true
+      }
+    },
+    "authMethods": [
+      {
+        "description": "Run `opencode auth login` in the terminal",
+        "name": "Login with opencode",
+        "id": "opencode-login"
+      }
+    ],
+    "_meta": {
+      "steering": {
+        "supported": true
+      }
+    },
+    "agentInfo": {
+      "name": "OpenCode",
+      "version": "2.5.1"
+    }
+  },
+  "sessionNew": {
+    "sessionId": "ses_d7c326234ffeB8uAvhojz63Z45",
+    "configOptionIds": [
+      "model",
+      "effort",
+      "mode"
+    ],
+    "defaultModel": "opencode/muse-ember-1.1-free",
+    "modelOptionCount": 23,
+    "litellmModelPresent": true
+  },
+  "setModel": {
+    "configOptionIds": [
+      "model",
+      "mode"
+    ],
+    "currentModel": "litellm/glm--glm-5.4",
+    "effortOption": null,
+    "setEffortHigh": {
+      "ok": false,
+      "code": -32602,
+      "message": "Invalid params: effort not found: high"
+    }
+  },
+  "turn1": {
+    "response": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 217,
+        "outputTokens": 72,
+        "totalTokens": 9795,
+        "thoughtTokens": 98,
+        "cachedReadTokens": 9408
+      },
+      "_meta": {}
+    },
+    "events": [
+      {
+        "sessionUpdate": "config_option_update",
+        "keys": [
+          "sessionUpdate",
+          "configOptions"
+        ]
+      },
+      {
+        "sessionUpdate": "session_info_update",
+        "title": "probe-note.txt marker file"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_d52fd5dff2034a48a4e45eeb",
+        "name": "write",
+        "status": "pending",
+        "kind": "edit",
+        "title": "write",
+        "rawInputKeys": [],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_d52fd5dff2034a48a4e45eeb",
+        "name": null,
+        "status": "in_progress",
+        "kind": "edit",
+        "title": "write",
+        "rawInputKeys": [
+          "path",
+          "content"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_d52fd5dff2034a48a4e45eeb",
+        "name": null,
+        "status": "completed",
+        "kind": null,
+        "title": null,
+        "rawInputKeys": null,
+        "contentTypes": [
+          "content"
+        ]
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "TURN1_OK T1-265B46",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV"
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "2A",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV"
+      },
+      {
+        "sessionUpdate": "usage_update",
+        "used": 4926,
+        "size": 1048576,
+        "cost": {
+          "amount": 0,
+          "currency": "USD"
+        }
+      }
+    ]
+  },
+  "turn2": {
+    "response": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 288,
+        "outputTokens": 42,
+        "totalTokens": 10179,
+        "thoughtTokens": 57,
+        "cachedReadTokens": 9792
+      },
+      "_meta": {}
+    },
+    "events": [
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb8ff0013txAZb4lGuKdP2:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb8ff0013txAZb4lGuKdP2:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb8ff0013txAZb4lGuKdP2:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb8ff0013txAZb4lGuKdP2:reasoning:0"
+      },
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_2a300f0ba64c48989b6ca299",
+        "name": "read",
+        "status": "pending",
+        "kind": "read",
+        "title": "read",
+        "rawInputKeys": [],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_2a300f0ba64c48989b6ca299",
+        "name": null,
+        "status": "in_progress",
+        "kind": "read",
+        "title": "read",
+        "rawInputKeys": [
+          "path"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_2a300f0ba64c48989b6ca299",
+        "name": null,
+        "status": "completed",
+        "kind": null,
+        "title": null,
+        "rawInputKeys": null,
+        "contentTypes": [
+          "content"
+        ]
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "TURN2_OK MARK-5F826",
+        "messageId": "msg_283cdc58f0015egV0l5d7PDI1B"
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "902 T2-8BC11BDC",
+        "messageId": "msg_283cdc58f0015egV0l5d7PDI1B"
+      },
+      {
+        "sessionUpdate": "usage_update",
+        "used": 5129,
+        "size": 1048576,
+        "cost": {
+          "amount": 0,
+          "currency": "USD"
+        }
+      }
+    ]
+  },
+  "historyLoadReplay": {
+    "responseConfigOptionIds": [
+      "model",
+      "mode"
+    ],
+    "updateSequence": [
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_message_chunk",
+      "available_commands_update"
+    ],
+    "updates": [
+      {
+        "sessionUpdate": "user_message_chunk",
+        "content": "Use the write tool to create a file named probe-note.txt in the current working directory. The file must contain exactly one line: MARKER=MARK-5F826902\nThen reply with exactly this text and nothing else: TURN1_OK T1-265B462A",
+        "messageId": "msg_283cd9e5e001RxYGkBIZRYmupT"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cd9e7f001Q7pNj4Ex1srWVw:reasoning:0"
+      },
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_d52fd5dff2034a48a4e45eeb",
+        "name": "write",
+        "status": "pending",
+        "kind": "edit",
+        "title": "write",
+        "rawInputKeys": [
+          "path",
+          "content"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_d52fd5dff2034a48a4e45eeb",
+        "name": null,
+        "status": "completed",
+        "kind": null,
+        "title": null,
+        "rawInputKeys": null,
+        "contentTypes": [
+          "content"
+        ]
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "TURN1_OK T1-265B462A",
+        "messageId": "msg_283cdb185001Cf6UyU2J0aZuAV"
+      },
+      {
+        "sessionUpdate": "user_message_chunk",
+        "content": "Use the read tool to read probe-note.txt in the current working directory. Then reply with exactly this text and nothing else: TURN2_OK <the marker value from the file> T2-8BC11BDC",
+        "messageId": "msg_283cdb8ee001v2mZ3lcOlAY7BU"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283cdb8ff0013txAZb4lGuKdP2:reasoning:0"
+      },
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_2a300f0ba64c48989b6ca299",
+        "name": "read",
+        "status": "pending",
+        "kind": "read",
+        "title": "read",
+        "rawInputKeys": [
+          "path"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_2a300f0ba64c48989b6ca299",
+        "name": null,
+        "status": "completed",
+        "kind": null,
+        "title": null,
+        "rawInputKeys": null,
+        "contentTypes": [
+          "content"
+        ]
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "TURN2_OK MARK-5F826902 T2-8BC11BDC",
+        "messageId": "msg_283cdc58f0015egV0l5d7PDI1B"
+      },
+      {
+        "sessionUpdate": "available_commands_update",
+        "keys": [
+          "sessionUpdate",
+          "availableCommands"
+        ]
+      }
+    ]
+  },
+  "sessionList": {
+    "count": 1,
+    "fields": [
+      "cwd",
+      "sessionId",
+      "title",
+      "updatedAt"
+    ],
+    "hasTitle": true
+  },
+  "directoryChecks": {
+    "relativeCwdError": {
+      "ok": false,
+      "code": -32602,
+      "message": "Invalid params: cwd must be an absolute path: relative/path"
+    },
+    "loadWrongProjectCwdError": {
+      "ok": false,
+      "code": -32602,
+      "message": "Invalid params: session ses_d7c326234ffeB8uAvhojz63Z45 does not belong to cwd: <other-repo>"
+    }
+  },
+  "sessionOps": {
+    "fork": {
+      "ok": true,
+      "sessionId": "ses_d7c31b5feffeOr9r35KGInPpo0"
+    },
+    "close": {
+      "ok": true,
+      "v": {}
+    },
+    "resumeConfigOptionIds": [
+      "model",
+      "mode"
+    ]
+  },
+  "reconnectNewProcess": {
+    "initializeAgentInfo": {
+      "name": "OpenCode",
+      "version": "2.5.1"
+    },
+    "listHasSession": true,
+    "loadUpdateCount": 25,
+    "loadSequenceHead": [
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_thought_chunk",
+      "agent_message_chunk",
+      "user_message_chunk",
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_message_chunk",
+      "user_message_chunk"
+    ],
+    "turnResponse": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 80,
+        "outputTokens": 14,
+        "totalTokens": 5768,
+        "thoughtTokens": 42,
+        "cachedReadTokens": 5632
+      },
+      "_meta": {}
+    },
+    "turnEvents": [
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283ce3cbc0018XsmG7sG4lzT5v:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283ce3cbc0018XsmG7sG4lzT5v:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283ce3cbc0018XsmG7sG4lzT5v:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283ce3cbc0018XsmG7sG4lzT5v:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "msg_283ce3cbc0018XsmG7sG4lzT5v:reasoning:0"
+      },
+      {
+        "sessionUpdate": "agent_message_chunk",
+        "content": "PROCESS2_OK T3-2EA4606C",
+        "messageId": "msg_283ce3cbc0018XsmG7sG4lzT5v"
+      },
+      {
+        "sessionUpdate": "usage_update",
+        "used": 5768,
+        "size": 1048576,
+        "cost": {
+          "amount": 0,
+          "currency": "USD"
+        }
+      }
+    ],
+    "exitCodes": {
+      "process1": {
+        "code": 143,
+        "signal": null
+      },
+      "process2": {
+        "code": 143,
+        "signal": null
+      },
+      "process3": {
+        "code": 143,
+        "signal": null
+      }
+    }
+  }
+}

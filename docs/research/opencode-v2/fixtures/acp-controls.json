@@ -1,0 +1,497 @@
+{
+  "note": "Sanitized real probe of ACP permission, elicitation/question, cancel, and capability differences.",
+  "permission": {
+    "requestShape": {
+      "sessionId": "ses_d7c321407ffe3NdAiYbL9N0FlN",
+      "toolCall": {
+        "toolCallId": "call_8c7508faae53437aa01dfff1",
+        "name": "read",
+        "title": ".env",
+        "kind": "read",
+        "status": "pending",
+        "locations": [
+          {
+            "path": "<workdir>/.env"
+          }
+        ],
+        "rawInput": {
+          "path": ".env"
+        }
+      },
+      "options": [
+        {
+          "optionId": "once",
+          "kind": "allow_once",
+          "name": "Allow once"
+        },
+        {
+          "optionId": "always",
+          "kind": "allow_always",
+          "name": "Always allow"
+        },
+        {
+          "optionId": "reject",
+          "kind": "reject_once",
+          "name": "Reject"
+        }
+      ]
+    },
+    "reject": {
+      "response": {
+        "stopReason": "cancelled",
+        "usage": {
+          "inputTokens": 53,
+          "outputTokens": 11,
+          "totalTokens": 4773,
+          "thoughtTokens": 37,
+          "cachedReadTokens": 4672
+        },
+        "_meta": {}
+      },
+      "events": [
+        {
+          "sessionUpdate": "available_commands_update",
+          "keys": [
+            "sessionUpdate",
+            "availableCommands"
+          ]
+        },
+        {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_8c7508faae53437aa01dfff1",
+          "name": "read",
+          "status": "pending",
+          "kind": "read",
+          "title": "read",
+          "rawInputKeys": [],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_8c7508faae53437aa01dfff1",
+          "name": null,
+          "status": "in_progress",
+          "kind": "read",
+          "title": "read",
+          "rawInputKeys": [
+            "path"
+          ],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_8c7508faae53437aa01dfff1",
+          "name": null,
+          "status": "failed",
+          "kind": "read",
+          "title": "read",
+          "rawInputKeys": [
+            "path"
+          ],
+          "contentTypes": [
+            "content"
+          ]
+        },
+        {
+          "sessionUpdate": "usage_update",
+          "used": 4773,
+          "size": 1048576,
+          "cost": {
+            "amount": 0,
+            "currency": "USD"
+          }
+        }
+      ],
+      "followUpModelText": null
+    },
+    "allowOnce": {
+      "response": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 297,
+          "outputTokens": 12,
+          "totalTokens": 9847,
+          "thoughtTokens": 66,
+          "cachedReadTokens": 9472
+        },
+        "_meta": {}
+      },
+      "events": [
+        {
+          "sessionUpdate": "session_info_update",
+          "title": "Read .env test file"
+        },
+        {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_b9d506d7e0ca442da2dc69e6",
+          "name": "read",
+          "status": "pending",
+          "kind": "read",
+          "title": "read",
+          "rawInputKeys": [],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_b9d506d7e0ca442da2dc69e6",
+          "name": null,
+          "status": "in_progress",
+          "kind": "read",
+          "title": "read",
+          "rawInputKeys": [
+            "path"
+          ],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_b9d506d7e0ca442da2dc69e6",
+          "name": null,
+          "status": "completed",
+          "kind": null,
+          "title": null,
+          "rawInputKeys": null,
+          "contentTypes": [
+            "content"
+          ]
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "ENV_OK PROBE_DUMMY=MARK-5F",
+          "messageId": "msg_283ce003f001pTxnh0xyFrSrU4"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "826902",
+          "messageId": "msg_283ce003f001pTxnh0xyFrSrU4"
+        },
+        {
+          "sessionUpdate": "usage_update",
+          "used": 4947,
+          "size": 1048576,
+          "cost": {
+            "amount": 0,
+            "currency": "USD"
+          }
+        }
+      ]
+    }
+  },
+  "question": {
+    "withFormElicitation": {
+      "response": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 306,
+          "outputTokens": 67,
+          "totalTokens": 10712,
+          "thoughtTokens": 99,
+          "cachedReadTokens": 10240
+        },
+        "_meta": {}
+      },
+      "elicitationRequest": {
+        "mode": "form",
+        "sessionId": "ses_d7c326234ffeB8uAvhojz63Z45",
+        "message": "Questions",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "q0": {
+              "type": "string",
+              "title": "Color",
+              "description": "Pick a color",
+              "oneOf": [
+                {
+                  "const": "red",
+                  "title": "red",
+                  "description": "The color red"
+                },
+                {
+                  "const": "blue",
+                  "title": "blue",
+                  "description": "The color blue"
+                }
+              ]
+            },
+            "q0_custom": {
+              "type": "string",
+              "title": "Color (other)",
+              "description": "Type your own answer"
+            }
+          },
+          "required": []
+        },
+        "toolCallId": "call_a708d82b759247fd88799307"
+      },
+      "events": [
+        {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_a708d82b759247fd88799307",
+          "name": "question",
+          "status": "pending",
+          "kind": "other",
+          "title": "question",
+          "rawInputKeys": [],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_a708d82b759247fd88799307",
+          "name": null,
+          "status": "in_progress",
+          "kind": "other",
+          "title": "question",
+          "rawInputKeys": [
+            "questions"
+          ],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_a708d82b759247fd88799307",
+          "name": null,
+          "status": "completed",
+          "kind": null,
+          "title": null,
+          "rawInputKeys": null,
+          "contentTypes": [
+            "content"
+          ]
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "QUESTION_OK blue",
+          "messageId": "msg_283cde147001gRK8gfHsDO20ig"
+        },
+        {
+          "sessionUpdate": "usage_update",
+          "used": 5384,
+          "size": 1048576,
+          "cost": {
+            "amount": 0,
+            "currency": "USD"
+          }
+        }
+      ]
+    },
+    "withoutFormElicitation": {
+      "response": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 313,
+          "outputTokens": 117,
+          "totalTokens": 10167,
+          "thoughtTokens": 329,
+          "cachedReadTokens": 9408
+        },
+        "_meta": {}
+      },
+      "elicitationRequests": [],
+      "events": [
+        {
+          "sessionUpdate": "available_commands_update",
+          "keys": [
+            "sessionUpdate",
+            "availableCommands"
+          ]
+        },
+        {
+          "sessionUpdate": "session_info_update",
+          "title": "Color picker question"
+        },
+        {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_df0961f495e04dc0995bf82c",
+          "name": "question",
+          "status": "pending",
+          "kind": "other",
+          "title": "question",
+          "rawInputKeys": [],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_df0961f495e04dc0995bf82c",
+          "name": null,
+          "status": "in_progress",
+          "kind": "other",
+          "title": "question",
+          "rawInputKeys": [
+            "questions"
+          ],
+          "contentTypes": null
+        },
+        {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_df0961f495e04dc0995bf82c",
+          "name": null,
+          "status": "failed",
+          "kind": "other",
+          "title": "question",
+          "rawInputKeys": [
+            "questions"
+          ],
+          "contentTypes": [
+            "content"
+          ]
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "The question dialog couldn't be displayed in this client,",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": " so I can't wait on",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": " the tool result. I won",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "'t pick for you.\n\nPlease reply with either",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": " **red** or **blue**, and I'll answer",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": " with exactly `QUESTION_OK <your",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": " choice>`.",
+          "messageId": "msg_283ce5f9c001dbNpbw5lvl3N5c"
+        },
+        {
+          "sessionUpdate": "usage_update",
+          "used": 5243,
+          "size": 1048576,
+          "cost": {
+            "amount": 0,
+            "currency": "USD"
+          }
+        }
+      ]
+    }
+  },
+  "cancel": {
+    "response": {
+      "stopReason": "cancelled",
+      "usage": {
+        "inputTokens": 103,
+        "outputTokens": 13,
+        "totalTokens": 5489,
+        "thoughtTokens": 61,
+        "cachedReadTokens": 5312
+      },
+      "_meta": {}
+    },
+    "events": [
+      {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_ece4153e4639428195ba8345",
+        "name": "shell",
+        "status": "pending",
+        "kind": "execute",
+        "title": "shell",
+        "rawInputKeys": [
+          "cwd"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_ece4153e4639428195ba8345",
+        "name": null,
+        "status": "in_progress",
+        "kind": "execute",
+        "title": "sleep 25",
+        "rawInputKeys": [
+          "command",
+          "cwd"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_ece4153e4639428195ba8345",
+        "name": null,
+        "status": "in_progress",
+        "kind": "execute",
+        "title": "sleep 25",
+        "rawInputKeys": [
+          "command",
+          "cwd"
+        ],
+        "contentTypes": null
+      },
+      {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_ece4153e4639428195ba8345",
+        "name": null,
+        "status": "failed",
+        "kind": "execute",
+        "title": "sleep 25",
+        "rawInputKeys": [
+          "command",
+          "cwd"
+        ],
+        "contentTypes": [
+          "content"
+        ]
+      },
+      {
+        "sessionUpdate": "usage_update",
+        "used": 5489,
+        "size": 1048576,
+        "cost": {
+          "amount": 0,
+          "currency": "USD"
+        }
+      }
+    ],
+    "sessionStillUsable": {
+      "response": {
+        "stopReason": "end_turn",
+        "usage": {
+          "inputTokens": 267,
+          "outputTokens": 12,
+          "totalTokens": 5695,
+          "thoughtTokens": 40,
+          "cachedReadTokens": 5376
+        },
+        "_meta": {}
+      },
+      "events": [
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "CANCEL_CONTINUE T2-8BC11B",
+          "messageId": "msg_283ce1979001fItl6KsKXzPe0D"
+        },
+        {
+          "sessionUpdate": "agent_message_chunk",
+          "content": "DC",
+          "messageId": "msg_283ce1979001fItl6KsKXzPe0D"
+        },
+        {
+          "sessionUpdate": "usage_update",
+          "used": 5695,
+          "size": 1048576,
+          "cost": {
+            "amount": 0,
+            "currency": "USD"
+          }
+        }
+      ]
+    }
+  }
+}

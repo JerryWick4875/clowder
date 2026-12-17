@@ -1,0 +1,222 @@
+{
+  "note": "Sanitized excerpts of real isolated probes using the question tool (form kind=question).",
+  "answered": {
+    "form": {
+      "type": "form.created",
+      "id": "frm_283c90905001ig1vpnPvdXW1Te",
+      "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+      "title": "Questions",
+      "metadata": {
+        "kind": "question",
+        "tool": {
+          "messageID": "msg_283c8f3f9001FSIhWH3pxWWy5G",
+          "id": "call_8a2484f560f947ac94fd6119"
+        }
+      },
+      "fields": [
+        {
+          "key": "q0",
+          "type": "string",
+          "title": "Color",
+          "description": "Pick a color",
+          "options": [
+            "red",
+            "blue"
+          ],
+          "custom": true
+        }
+      ]
+    },
+    "pendingListCountWhileOpen": 1,
+    "stateWhilePending": {
+      "status": "pending"
+    },
+    "events": [
+      {
+        "type": "form.created",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+        "id": "frm_283c90905001ig1vpnPvdXW1Te",
+        "metadata": {
+          "kind": "question",
+          "tool": {
+            "messageID": "msg_283c8f3f9001FSIhWH3pxWWy5G",
+            "id": "call_8a2484f560f947ac94fd6119"
+          }
+        },
+        "form": {
+          "id": "frm_283c90905001ig1vpnPvdXW1Te",
+          "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+          "title": "Questions",
+          "metadata": {
+            "kind": "question",
+            "tool": {
+              "messageID": "msg_283c8f3f9001FSIhWH3pxWWy5G",
+              "id": "call_8a2484f560f947ac94fd6119"
+            }
+          },
+          "fields": [
+            {
+              "key": "q0",
+              "type": "string",
+              "title": "Color",
+              "description": "Pick a color",
+              "options": [
+                "red",
+                "blue"
+              ],
+              "custom": true
+            }
+          ]
+        }
+      },
+      {
+        "type": "form.replied",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+        "id": "frm_283c90905001ig1vpnPvdXW1Te",
+        "answer": {
+          "q0": "blue"
+        }
+      },
+      {
+        "type": "session.tool.success",
+        "id": "call_8a2484f560f947ac94fd6119",
+        "assistantMessageID": "msg_283c8f3f9001FSIhWH3pxWWy5G"
+      },
+      {
+        "type": "session.execution.succeeded",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM"
+      }
+    ],
+    "messages": [
+      {
+        "type": "user",
+        "id": "msg_283c8f3e50014fOr3jeWQelCcn"
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c8f3f9001FSIhWH3pxWWy5G",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "name": "question",
+            "status": "completed"
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c9092b001oY6zAUtt7yrH0d",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "text",
+            "text": "QUESTION_OK blue"
+          }
+        ]
+      },
+      {
+        "type": "idle",
+        "id": "msg_283c913b8001qePn9hDwXvO3rG",
+        "outcome": "succeeded"
+      }
+    ]
+  },
+  "cancelledWithMessage": {
+    "events": [
+      {
+        "type": "form.created",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+        "id": "frm_283c9289c001CyrTYGw2sF8xOh",
+        "metadata": {
+          "kind": "question",
+          "tool": {
+            "messageID": "msg_283c914ee001c57k00Kmnh1s0g",
+            "id": "call_e00ac5ec66094624a8e60006"
+          }
+        },
+        "form": {
+          "id": "frm_283c9289c001CyrTYGw2sF8xOh",
+          "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+          "title": "Questions",
+          "metadata": {
+            "kind": "question",
+            "tool": {
+              "messageID": "msg_283c914ee001c57k00Kmnh1s0g",
+              "id": "call_e00ac5ec66094624a8e60006"
+            }
+          },
+          "fields": [
+            {
+              "key": "q0",
+              "type": "string",
+              "title": "Color",
+              "description": "Pick a color",
+              "options": [
+                "red",
+                "blue"
+              ],
+              "custom": true
+            }
+          ]
+        }
+      },
+      {
+        "type": "form.cancelled",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+        "id": "frm_283c9289c001CyrTYGw2sF8xOh"
+      },
+      {
+        "type": "session.tool.failed",
+        "id": "call_e00ac5ec66094624a8e60006",
+        "assistantMessageID": "msg_283c914ee001c57k00Kmnh1s0g"
+      },
+      {
+        "type": "session.execution.succeeded",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM"
+      }
+    ],
+    "messages": [
+      {
+        "type": "assistant",
+        "id": "msg_283c914ee001c57k00Kmnh1s0g",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "name": "question",
+            "status": "error"
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c928c9001F403yWd0mcfEsD",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "text",
+            "text": "The question tool was called once as instructed, but the probe cancelled it before an answer was given, so there is no chosen label to report. I won't guess one. If you'd like, I can ask the question again."
+          }
+        ]
+      },
+      {
+        "type": "idle",
+        "id": "msg_283c93879001H3g09KNL25YCJQ",
+        "outcome": "succeeded"
+      }
+    ]
+  }
+}

@@ -1,0 +1,240 @@
+{
+  "note": "Sanitized real probes of SIGKILL during a benign shell command. Standalone serve left a dangling running tool; isolated managed service auto-resumed with a synthetic restart notice.",
+  "standaloneServe": {
+    "turn1Terminal": "session.execution.succeeded",
+    "beforeKillActive": {
+      "ses_d7c359477ffeTQwxPdonfA6p3q": {
+        "type": "running"
+      }
+    },
+    "beforeKillEvents": [
+      "session.inbox.enqueued",
+      "session.execution.started",
+      "session.inbox.delivered",
+      "session.step.started",
+      "session.step.first-token",
+      "session.reasoning.started",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.reasoning.delta",
+      "session.tool.input.started",
+      "session.reasoning.ended",
+      "session.tool.input.ended",
+      "session.tool.called",
+      "session.step.streamed",
+      "session.tool.progress"
+    ],
+    "afterRestart": {
+      "sessionOutcome": "succeeded",
+      "active": {},
+      "eventsAfterRestart": [],
+      "messageTypes": [
+        "user",
+        "assistant",
+        "idle",
+        "user",
+        "assistant"
+      ],
+      "danglingTool": [
+        {
+          "type": "tool",
+          "id": "call_ba45993ea27c4176be4f032c",
+          "name": "shell",
+          "status": "running"
+        }
+      ]
+    },
+    "turn3AfterRestart": {
+      "terminal": "session.execution.succeeded",
+      "lastTexts": [
+        "TURN1 R1-00E4A9C3",
+        "AFTER_RESTART R3-160F4B71"
+      ],
+      "messageTypes": [
+        "user",
+        "assistant",
+        "idle",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "idle"
+      ]
+    }
+  },
+  "managedService": {
+    "info": {
+      "version": "2.5.1",
+      "pid": 27,
+      "urls": [
+        "http://127.0.0.1:<port>"
+      ]
+    },
+    "beforeKillEvents": [
+      "session.inbox.enqueued",
+      "session.execution.started",
+      "session.inbox.delivered",
+      "session.usage.updated",
+      "session.renamed",
+      "session.step.started",
+      "session.step.first-token",
+      "session.reasoning.started",
+      "session.tool.input.started",
+      "session.reasoning.ended",
+      "session.tool.input.ended",
+      "session.tool.called",
+      "session.step.streamed",
+      "session.tool.progress"
+    ],
+    "afterRestart": {
+      "seconds": 22,
+      "events": [
+        "project.updated",
+        "session.synthetic",
+        "session.execution.started",
+        "integration.updated",
+        "provider.updated",
+        "model.updated",
+        "vcs.branch.updated",
+        "agent.updated",
+        "command.updated",
+        "skill.updated",
+        "artifact.updated",
+        "websearch.updated",
+        "reference.updated",
+        "plugin.updated",
+        "session.tool.failed",
+        "session.step.failed",
+        "session.step.started",
+        "session.step.first-token",
+        "session.reasoning.started",
+        "session.tool.input.started",
+        "session.reasoning.ended",
+        "session.tool.input.ended",
+        "session.tool.called",
+        "session.step.streamed",
+        "shell.created",
+        "session.tool.progress",
+        "shell.exited",
+        "session.tool.success",
+        "experimental.job.updated",
+        "session.step.ended",
+        "session.usage.updated",
+        "session.step.started",
+        "session.step.first-token",
+        "session.reasoning.started",
+        "session.text.started",
+        "session.text.delta",
+        "session.text.delta",
+        "session.reasoning.ended",
+        "session.text.ended",
+        "session.step.streamed",
+        "session.step.ended",
+        "session.usage.updated",
+        "session.execution.succeeded"
+      ],
+      "messages": [
+        {
+          "type": "user",
+          "id": "msg_283cfdc4b001dMgEr7LmHxdIos",
+          "text": "Reply exactly: BEFORE_KILL c8bd7c"
+        },
+        {
+          "type": "assistant",
+          "id": "msg_283cfde13001FsSKuYcm7kUeA7",
+          "finish": "stop",
+          "content": [
+            {
+              "type": "reasoning"
+            },
+            {
+              "type": "text",
+              "text": "BEFORE_KILL c8bd7c"
+            }
+          ]
+        },
+        {
+          "type": "idle",
+          "id": "msg_283cfea09001nbRNt06E6jrB00",
+          "outcome": "succeeded"
+        },
+        {
+          "type": "user",
+          "id": "msg_283cfea83001DQzvrVdKt2DdzT",
+          "text": "Use the shell tool to run: sleep 8\nAfter it finishes reply exactly: AFTER_RESTART KILL2-4c66c6"
+        },
+        {
+          "type": "assistant",
+          "id": "msg_283cfea91001I1XxQVVfLNeeCF",
+          "finish": "error",
+          "content": [
+            {
+              "type": "reasoning"
+            },
+            {
+              "type": "tool",
+              "name": "shell",
+              "status": "error"
+            }
+          ]
+        },
+        {
+          "type": "synthetic",
+          "id": "msg_283d01324001ROBgK5eSkcWvUR",
+          "text": "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+          "description": "Continuing after restart",
+          "metadata": {
+            "notice": "restart"
+          }
+        },
+        {
+          "type": "assistant",
+          "id": "msg_283d0149d001AevGRUiq6tWWWE",
+          "finish": "tool-calls",
+          "content": [
+            {
+              "type": "reasoning"
+            },
+            {
+              "type": "tool",
+              "name": "shell",
+              "status": "completed"
+            }
+          ]
+        },
+        {
+          "type": "assistant",
+          "id": "msg_283d04e8e001sVTj1LFyZJ9Qnt",
+          "finish": "stop",
+          "content": [
+            {
+              "type": "reasoning"
+            },
+            {
+              "type": "text",
+              "text": "AFTER_RESTART KILL2-4c66c6"
+            }
+          ]
+        },
+        {
+          "type": "idle",
+          "id": "msg_283d06533001gEsJ5ZuRolxyi0",
+          "outcome": "succeeded"
+        }
+      ],
+      "log": [
+        {
+          "type": "log.synced",
+          "seq": 49
+        }
+      ]
+    },
+    "serviceStop": {
+      "status": 0,
+      "stderr": ""
+    }
+  }
+}
