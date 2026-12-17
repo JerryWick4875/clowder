@@ -72,5 +72,6 @@ Server 和各 Daemon 分别持有本地 SQLite 数据库。工作文件和工具
 - [ADR-0008 · TypeScript、React、Vite 与移动端 PWA](adr/0008-web-client.md)
 - [ADR-0009 · HTTPS 和 WebSocket 通信](adr/0009-https-websocket.md)
 - [ADR-0010 · 内置账号登录、运行环境配对与可选 OIDC](adr/0010-login-and-pairing.md)
+- [ADR-0011 · Web 入口与组件预览共用 React 组件（提案）](adr/0011-web-components.md)
 
 [产品方向](brief.md)说明使用场景和范围。[技术调研](research/README.md)保留候选方案、源码依据和实验边界。
