@@ -67,3 +67,86 @@ pub struct DaemonReady {
     pub protocol: u16,
     pub environment_id: String,
 }
+
+/// Shared instance identifier validation for Server and Daemon. Instance ids
+/// must be one ordinary path-safe component and may not be `.` or `..`.
+pub fn is_valid_instance_id(value: &str) -> bool {
+    let count = value.chars().count();
+    (1..=64).contains(&count)
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Server -> Daemon target directory request. Every frame names the
+/// environment, action and (when applicable) instance and directory so a
+/// response can only satisfy the exact target it was bound to.
+pub const TARGET_REQUEST_TYPE: &str = "target_request";
+pub const TARGET_RESPONSE_TYPE: &str = "target_response";
+pub const TARGET_ACTION_LIST_INSTANCES: &str = "list_instances";
+pub const TARGET_ACTION_CHECK_DIRECTORY: &str = "check_directory";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetRequest {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub environment_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub directory: Option<String>,
+    /// System account expected by the Server for this paired environment.
+    /// Request-only: supplied by the Server from its pairing record (never by
+    /// the browser), and never echoed in `TargetResponse`. The Daemon must match
+    /// it against its local pairing and effective OS account before any probe.
+    #[serde(default)]
+    pub expected_system_account: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetInstanceView {
+    pub id: String,
+    pub tool: String,
+    pub tool_label: String,
+    pub system_account: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetModelView {
+    pub provider_id: String,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    pub tools: bool,
+}
+
+/// Daemon response echoes JSON `type` (Rust `message_type`), request_id, environment_id, action, ok, instances,
+/// instance_id, directory, canonical_directory, models and error. The request's
+/// `expected_system_account` is intentionally not part of this response shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetResponse {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub environment_id: String,
+    pub action: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub instances: Vec<TargetInstanceView>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default)]
+    pub canonical_directory: Option<String>,
+    #[serde(default)]
+    pub models: Vec<TargetModelView>,
+    #[serde(default)]
+    pub error: Option<String>,
+}

@@ -1,5 +1,7 @@
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { flushSync } from 'react-dom'
+import { useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { App } from '../src/App'
 
@@ -522,7 +524,7 @@ test('列表区分两台设备的同名账号与同机不同账号，在线离�
       environments = environments.map((env) =>
         env.id === 'env_laptop_alice' ? { ...env, status: 'revoked', schedulable: false } : env,
       )
-      return json(200, { environment: { id: 'env_laptop_alice', status: 'revoked' } })
+      return json(200, { environment: { id: 'env_laptop_alice', status: 'revoked', connection_generation: 1 } })
     }
     throw new Error('unexpected request ' + url)
   })
@@ -835,4 +837,1529 @@ test('重连后使用新的 WSS 目录快照恢复可见状态', async () => {
   expect(
     within(screen.getByText('env_reconnect').closest('li')!).queryByRole('button', { name: '撤销' }),
   ).toBeNull()
+})
+
+const targetEnvironments = [
+  {
+    id: 'env_laptop_alice',
+    name: 'laptop',
+    device_name: 'laptop',
+    system_account: 'alice',
+    status: 'online',
+    schedulable: true,
+    connection_generation: 1,
+  },
+  {
+    id: 'env_desktop_alice',
+    name: 'desktop',
+    device_name: 'desktop',
+    system_account: 'alice',
+    status: 'online',
+    schedulable: true,
+    connection_generation: 1,
+  },
+  {
+    id: 'env_laptop_bob',
+    name: 'laptop',
+    device_name: 'laptop',
+    system_account: 'bob',
+    status: 'offline',
+    schedulable: false,
+    connection_generation: null,
+  },
+]
+
+function targetFetch(options?: {
+  disallowCheck?: boolean
+  onCheck?: (body: { instance_id: string; directory: string }, init: RequestInit | undefined) => Promise<Response> | Response
+  instancesFor?: (environmentId: string) => unknown
+}) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments: targetEnvironments })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    const instancesMatch = /^\/api\/environments\/([^/]+)\/instances$/.exec(url)
+    if (instancesMatch) {
+      const environmentId = decodeURIComponent(instancesMatch[1]!)
+      const body = options?.instancesFor
+        ? options.instancesFor(environmentId)
+        : {
+            environment: { id: environmentId, connection_generation: 1 },
+            instances: [
+              {
+                id: 'opencode-work',
+                tool: 'opencode',
+                tool_label: 'OpenCode',
+                system_account: 'alice',
+                status: 'available',
+              },
+            ],
+          }
+      return json(200, body)
+    }
+    const checkMatch = /^\/api\/environments\/([^/]+)\/target\/check$/.exec(url)
+    if (checkMatch && init?.method === 'POST') {
+      const environmentId = decodeURIComponent(checkMatch[1]!)
+      expect(init.credentials).toBe('same-origin')
+      expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf-token-123')
+      const body = JSON.parse(String(init.body)) as { instance_id: string; directory: string }
+      if (options?.onCheck) return options.onCheck(body, init)
+      return json(200, {
+        target: {
+          environment_id: environmentId,
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: body.directory === '/work/a' ? '/real/work/a' : body.directory,
+          connection_generation: 1,
+        },
+        models: [
+          {
+            provider_id: 'litellm',
+            id: 'glm--glm-5.4',
+            name: 'GLM 5.4',
+            variants: [],
+            tools: true,
+          },
+          {
+            provider_id: 'litellm',
+            id: 'claude-sonnet',
+            name: 'Claude Sonnet',
+            variants: ['low', 'high'],
+            tools: false,
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+}
+
+test('发送前目标选择按真实环境核对设备账号与实例，只展示实际模型和思考强度', async () => {
+  const user = userEvent.setup()
+  vi.stubGlobal('fetch', targetFetch())
+
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  const envSelect = await target.findByRole('combobox', { name: '运行环境' })
+  await user.click(envSelect)
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+
+  expect(await target.findByText('env_laptop_alice')).toBeTruthy()
+  expect(target.getAllByText('系统账号：alice').length).toBeGreaterThanOrEqual(1)
+  const instanceList = await target.findByRole('list', { name: '实例核对' })
+  expect(within(instanceList).getByText('OpenCode · opencode-work')).toBeTruthy()
+  expect(within(instanceList).getByText('系统账号：alice')).toBeTruthy()
+
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/a')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+
+  expect(await target.findByText('实际目录：「/real/work/a」')).toBeTruthy()
+  const modelSelect = await target.findByRole('combobox', { name: '模型' })
+  await user.click(modelSelect)
+  await user.click(await screen.findByRole('option', { name: /GLM 5\.4.*提供方：litellm.*模型 ID：glm--glm-5\.4/ }))
+  expect(target.getByText('该模型声明支持工具调用。')).toBeTruthy()
+  expect(target.getByText('该模型未声明思考强度选项，不提供额外参数。')).toBeTruthy()
+  expect(target.queryByRole('combobox', { name: '思考强度' })).toBeNull()
+
+  await user.click(target.getByRole('combobox', { name: '模型' }))
+  await user.click(await screen.findByRole('option', { name: /Claude Sonnet.*提供方：litellm.*模型 ID：claude-sonnet/ }))
+  expect(target.getByText('该模型未声明工具调用能力，不提供相关选项。')).toBeTruthy()
+  await user.click(await target.findByRole('combobox', { name: '思考强度' }))
+  expect(await screen.findByRole('option', { name: 'low' })).toBeTruthy()
+  expect(screen.getByRole('option', { name: 'high' })).toBeTruthy()
+  expect(screen.queryByRole('option', { name: 'default' })).toBeNull()
+  await user.click(screen.getByRole('option', { name: 'high' }))
+  expect(target.getByRole('combobox', { name: '思考强度' }).textContent).toContain('high')
+})
+
+test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不污染当前目标', async () => {
+  const user = userEvent.setup()
+  let resolveOldCheck!: (response: Response) => void
+  const oldCheck = new Promise<Response>((resolve) => {
+    resolveOldCheck = resolve
+  })
+  let checkCalls = 0
+  const fetchMock = targetFetch({
+    instancesFor: (environmentId) => ({
+      environment: { id: environmentId, connection_generation: 1 },
+      instances: [
+        {
+          id: 'opencode-work',
+          tool: 'opencode',
+          tool_label: 'OpenCode',
+          system_account: 'alice',
+          status: 'available',
+        },
+        {
+          id: 'opencode-alt',
+          tool: 'opencode',
+          tool_label: 'OpenCode',
+          system_account: 'alice',
+          status: 'available',
+        },
+      ],
+    }),
+    onCheck: () => {
+      checkCalls += 1
+      if (checkCalls === 1) return oldCheck
+      return json(200, {
+        target: {
+          environment_id: 'env_desktop_alice',
+          instance_id: 'opencode-work',
+          directory: '/work/b',
+          canonical_directory: '/real/work/b',
+          connection_generation: 1,
+        },
+        models: [
+          {
+            provider_id: 'litellm',
+            id: 'desktop-model',
+            name: 'Desktop Model',
+            variants: [],
+            tools: true,
+          },
+        ],
+      })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/a')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(target.getByRole('button', { name: '校验目录' }).getAttribute('aria-busy')).toBe('true')
+
+  // Switch to another environment before the old response arrives.
+  await user.click(target.getByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /desktop · alice.*env_desktop_alice/ }))
+  await act(async () => {
+    resolveOldCheck(
+      json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: 'opencode-work',
+          directory: '/work/a',
+          canonical_directory: '/old/work/a',
+          connection_generation: 1,
+        },
+        models: [
+          {
+            provider_id: 'litellm',
+            id: 'stale-model',
+            name: 'Stale Model',
+            variants: ['stale-variant'],
+            tools: true,
+          },
+        ],
+      }),
+    )
+    await oldCheck
+  })
+  expect(target.queryByText('实际目录：「/old/work/a」')).toBeNull()
+  expect(target.queryByText(/Stale Model/)).toBeNull()
+  expect(target.queryByRole('combobox', { name: '思考强度' })).toBeNull()
+
+  // Validate desktop, then switch instance: old validated options must disappear.
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/b')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/real/work/b」')).toBeTruthy()
+  expect(target.getByRole('combobox', { name: '模型' })).toBeTruthy()
+
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-alt/ }))
+  expect(target.queryByText('实际目录：「/real/work/b」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+
+  // Re-select and validate, then push a WSS status change for the selected environment.
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  const directory = target.getByLabelText('工作目录')
+  await user.clear(directory)
+  await user.type(directory, '/work/b')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByRole('combobox', { name: '模型' })).toBeTruthy()
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  await act(async () => {
+    socket.serverMessage({
+      type: 'directory',
+      environments: targetEnvironments.map((env) =>
+        env.id === 'env_desktop_alice' ? { ...env, status: 'offline', schedulable: false } : env,
+      ),
+      invitations: [],
+    })
+  })
+  expect(await target.findByText(/该运行环境已离线，无法查询实例或校验目录/)).toBeTruthy()
+  expect(target.queryByText('实际目录：「/real/work/b」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+})
+
+test('目标选择显示空列表与未安装工具提示，键盘选择和深浅色可用', async () => {
+  const user = userEvent.setup()
+  let environments: unknown[] = []
+  const instances = (environmentId: string) => ({
+    environment: { id: environmentId, connection_generation: 1 },
+    instances: [
+      {
+        id: 'opencode-work',
+        tool: 'opencode',
+        tool_label: 'OpenCode',
+        system_account: 'alice',
+        status: 'available',
+      },
+      {
+        id: 'opencode-missing',
+        tool: 'opencode',
+        tool_label: 'OpenCode',
+        system_account: 'alice',
+        status: 'not_installed',
+      },
+    ],
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    const match = /^\/api\/environments\/([^/]+)\/instances$/.exec(url)
+    if (match) return json(200, instances(decodeURIComponent(match[1]!)))
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<App />)
+  const emptyTarget = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  expect(await emptyTarget.findByText('暂无可选运行环境')).toBeTruthy()
+  expect(emptyTarget.queryByRole('combobox', { name: '运行环境' })).toBeNull()
+
+  cleanup()
+  environments = targetEnvironments
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  const envSelect = await target.findByRole('combobox', { name: '运行环境' })
+  envSelect.focus()
+  await user.keyboard('{Enter}')
+  const offline = await screen.findByRole('option', { name: /laptop · bob.*离线/ })
+  expect(offline.getAttribute('aria-disabled')).toBe('true')
+  const firstOption = await screen.findByRole('option', {
+    name: /laptop · alice.*env_laptop_alice/,
+  })
+  await waitFor(() => expect(document.activeElement).toBe(firstOption))
+  await user.keyboard('{Enter}')
+  await waitFor(() => expect(target.getByText('env_laptop_alice')).toBeTruthy())
+
+  const instanceList = await target.findByRole('list', { name: '实例核对' })
+  expect(within(instanceList).getByText('OpenCode · opencode-missing')).toBeTruthy()
+  expect(within(instanceList).getByText('工具未安装')).toBeTruthy()
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  const missing = await screen.findByRole('option', { name: /OpenCode · opencode-missing.*工具未安装/ })
+  expect(missing.getAttribute('aria-disabled')).toBe('true')
+  await user.keyboard('{Escape}')
+
+  const theme = screen.getByRole('switch', { name: '深色模式' })
+  await user.click(theme)
+  expect(document.documentElement.dataset.theme).toBe('dark')
+  await user.click(theme)
+  expect(document.documentElement.dataset.theme).toBe('light')
+})
+
+test('无效目录、工具未登录、网络失败和未登录会话分别给出明确提示', async () => {
+  const user = userEvent.setup()
+  let mode: 'invalid' | 'login_required' | 'network' | 'tool_login' = 'invalid'
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments: [targetEnvironments[0]] })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: 1 },
+        instances: [
+          {
+            id: 'opencode-work',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      if (mode === 'invalid') return json(422, { error: 'invalid_directory' })
+      if (mode === 'tool_login') return json(409, { error: 'login_unavailable' })
+      if (mode === 'network') throw new TypeError('Failed to fetch')
+      return json(401, { error: 'unauthenticated' })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  const directory = target.getByLabelText('工作目录')
+  await user.type(directory, '/outside')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('目录无效、不存在或不在该实例允许的范围内。')).toBeTruthy()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+
+  mode = 'tool_login'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText(/Agent 工具未登录或上游凭据不可用/)).toBeTruthy()
+
+  mode = 'network'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText(/无法连接服务器，目录校验失败/)).toBeTruthy()
+
+  mode = 'login_required'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await screen.findByText('登录已失效，请重新登录')).toBeTruthy()
+  expect(await screen.findByRole('textbox', { name: '账号' })).toBeTruthy()
+})
+
+test('切换环境后迟到的实例错误体不会覆盖新环境实例（B04）', async () => {
+  const user = userEvent.setup()
+  let resolveDelayedError!: (value: { error: string }) => void
+  const delayedErrorBody = new Promise<{ error: string }>((resolve) => {
+    resolveDelayedError = resolve
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments: targetEnvironments })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    const match = /^\/api\/environments\/([^/]+)\/instances$/.exec(url)
+    if (match) {
+      const envId = decodeURIComponent(match[1]!)
+      if (envId === 'env_laptop_alice') {
+        return {
+          ok: false,
+          status: 502,
+          json: () => delayedErrorBody,
+        } as unknown as Response
+      }
+      return json(200, {
+        environment: { id: envId, connection_generation: 1 },
+        instances: [
+          {
+            id: 'desktop-instance',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await waitFor(() =>
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('env_laptop_alice/instances'))).toBe(true),
+  )
+  // Switch to environment B before environment A's error body resolves.
+  await user.click(target.getByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /desktop · alice.*env_desktop_alice/ }))
+  const listB = await target.findByRole('list', { name: '实例核对' })
+  expect(within(listB).getByText('OpenCode · desktop-instance')).toBeTruthy()
+  await act(async () => {
+    resolveDelayedError({ error: 'query_failed' })
+    await delayedErrorBody
+    await Promise.resolve()
+  })
+  expect(within(target.getByRole('list', { name: '实例核对' })).getByText('OpenCode · desktop-instance')).toBeTruthy()
+  expect(target.queryByText(/查询失败/)).toBeNull()
+})
+
+test('实时连接中断清空旧实例与模型，重连后重新加载实例并要求重新校验（B03）', async () => {
+  const user = userEvent.setup()
+  let instancesCalls = 0
+  let checkCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments: [targetEnvironments[0]] })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      instancesCalls += 1
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: 1 },
+        instances: [
+          {
+            id: 'opencode-work',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+          ...(instancesCalls > 1
+            ? [
+                {
+                  id: 'opencode-new',
+                  tool: 'opencode',
+                  tool_label: 'OpenCode',
+                  system_account: 'alice',
+                  status: 'available',
+                },
+              ]
+            : []),
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      checkCalls += 1
+      const body = JSON.parse(String(init.body)) as { instance_id: string; directory: string }
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: body.directory,
+          connection_generation: 1,
+        },
+        models: [
+          {
+            provider_id: 'litellm',
+            id: `model-${checkCalls}`,
+            name: `Model ${checkCalls}`,
+            variants: [],
+            tools: true,
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const firstSocket = FakeWebSocket.instances[0]!
+  firstSocket.open()
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/reconnect')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/reconnect」')).toBeTruthy()
+  await user.click(await target.findByRole('combobox', { name: '模型' }))
+  await user.click(await screen.findByRole('option', { name: /Model 1/ }))
+  expect(target.getByText('该模型声明支持工具调用。')).toBeTruthy()
+
+  firstSocket.serverClose(1006, '')
+  expect(await target.findByText(/实时连接已断开，目录状态可能过期/)).toBeTruthy()
+  expect(target.queryByText('实际目录：「/work/reconnect」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.queryByRole('combobox', { name: 'Agent 实例' })).toBeNull()
+  expect(target.queryByText(/正在读取该运行环境的 Agent 实例/)).toBeNull()
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 4000 })
+  const secondSocket = FakeWebSocket.instances[1]!
+  secondSocket.open()
+  await act(async () => {
+    secondSocket.serverMessage({
+      type: 'directory',
+      environments: [targetEnvironments[0]],
+      invitations: [],
+    })
+  })
+  const list = await target.findByRole('list', { name: '实例核对' })
+  expect(within(list).getByText('OpenCode · opencode-new')).toBeTruthy()
+  expect(target.queryByText('实际目录：「/work/reconnect」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(instancesCalls).toBeGreaterThanOrEqual(2)
+
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/reconnect」')).toBeTruthy()
+  await user.click(await target.findByRole('combobox', { name: '模型' }))
+  await user.click(await screen.findByRole('option', { name: /Model 2/ }))
+  expect(checkCalls).toBe(2)
+})
+
+test('工作目录首尾空格原样发送并用于绑定，不静默修改路径（B05）', async () => {
+  const user = userEvent.setup()
+  const sent: string[] = []
+  const fetchMock = targetFetch({
+    onCheck: (body) => {
+      sent.push(body.directory)
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: `/real${body.directory}`,
+          connection_generation: 1,
+        },
+        models: [],
+      })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  const directory = target.getByLabelText('工作目录')
+  await user.type(directory, '/work/project ')
+  expect((directory as HTMLInputElement).value).toBe('/work/project ')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  await waitFor(() =>
+    expect(target.getByText(/实际目录：「\/real\/work\/project/).textContent).toBe(
+      '实际目录：「/real/work/project 」',
+    ),
+  )
+  expect(sent).toEqual(['/work/project '])
+
+  await user.clear(directory)
+  await user.type(directory, '/work/project')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  await waitFor(() =>
+    expect(target.getByText(/实际目录：「\/real\/work\/project/).textContent).toBe(
+      '实际目录：「/real/work/project」',
+    ),
+  )
+  expect(sent).toEqual(['/work/project ', '/work/project'])
+})
+
+test('空实例、已撤销环境过滤与工具暂时不可用提示（S2/N2/S6）', async () => {
+  const user = userEvent.setup()
+  const environments = [
+    { ...targetEnvironments[0] },
+    { ...targetEnvironments[2], id: 'env_revoked_target', status: 'revoked', schedulable: false },
+  ]
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      return json(200, { environment: { id: 'env_laptop_alice', connection_generation: 1 }, instances: [] })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      return json(409, { error: 'tool_unavailable' })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  const envSelect = await target.findByRole('combobox', { name: '运行环境' })
+  await user.click(envSelect)
+  expect(await screen.findByRole('option', { name: /laptop · alice/ })).toBeTruthy()
+  expect(screen.queryByRole('option', { name: /env_revoked_target/ })).toBeNull()
+  await user.click(screen.getByRole('option', { name: /laptop · alice/ }))
+  expect(await target.findByText('暂无 Agent 实例')).toBeTruthy()
+  expect(target.queryByRole('combobox', { name: 'Agent 实例' })).toBeNull()
+
+  // All-revoked environments render the empty state; the management list still keeps records.
+  cleanup()
+  fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, { environments: [{ ...environments[1] }] })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    throw new Error('unexpected request ' + url)
+  })
+  render(<App />)
+  const target2 = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  expect(await target2.findByText('暂无可选运行环境')).toBeTruthy()
+  expect(target2.queryByRole('combobox', { name: '运行环境' })).toBeNull()
+  cleanup()
+
+  // Tool start failure is a distinct error category/message from not installed.
+  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, { environments: [targetEnvironments[0]] })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: 1 },
+        instances: [
+          {
+            id: 'opencode-broken',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      return json(409, { error: 'tool_unavailable' })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  render(<App />)
+  const target3 = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target3.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice/ }))
+  await target3.findByRole('list', { name: '实例核对' })
+  await user.click(target3.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-broken/ }))
+  await user.type(target3.getByLabelText('工作目录'), '/work')
+  await user.click(target3.getByRole('button', { name: '校验目录' }))
+  expect(await target3.findByText('Agent 工具暂时不可用或启动失败，请稍后重试。')).toBeTruthy()
+})
+
+
+test('Daemon 连接代次变化时浏览器清空旧实例与校验，迟到响应不能恢复旧结果（B09）', async () => {
+  const user = userEvent.setup()
+  let generation = 1
+  let resolveLateCheck!: (response: Response) => void
+  const lateCheck = new Promise<Response>((resolve) => {
+    resolveLateCheck = resolve
+  })
+  let checkCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [{ ...targetEnvironments[0], connection_generation: generation }],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: generation },
+        instances: [
+          {
+            id: generation === 1 ? 'opencode-old' : generation === 2 ? 'opencode-new' : 'opencode-newest',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      checkCalls += 1
+      const body = JSON.parse(String(init.body)) as { instance_id: string; directory: string }
+      if (checkCalls === 1) {
+        return json(200, {
+          target: {
+            environment_id: 'env_laptop_alice',
+            instance_id: body.instance_id,
+            directory: body.directory,
+            canonical_directory: body.directory,
+            connection_generation: 1,
+          },
+          models: [
+            { provider_id: 'litellm', id: 'old-model', name: 'Old Model', variants: [], tools: true },
+          ],
+        })
+      }
+      return lateCheck
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  let list = await target.findByRole('list', { name: '实例核对' })
+  expect(within(list).getByText('OpenCode · opencode-old')).toBeTruthy()
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-old/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/gen')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/gen」')).toBeTruthy()
+  expect(target.getByRole('combobox', { name: '模型' })).toBeTruthy()
+
+  // Replace the Daemon connection: same environment id and still online, new generation.
+  generation = 2
+  await act(async () => {
+    socket.serverMessage({
+      type: 'directory',
+      environments: [{ ...targetEnvironments[0], connection_generation: 2 }],
+      invitations: [],
+    })
+  })
+  expect(target.queryByText('实际目录：「/work/gen」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  await waitFor(() => expect(target.queryByText('实际目录：「/work/gen」')).toBeNull())
+  list = await target.findByRole('list', { name: '实例核对' })
+  expect(within(list).getByText('OpenCode · opencode-new')).toBeTruthy()
+  expect(within(list).queryByText('OpenCode · opencode-old')).toBeNull()
+
+  // Start a validation under generation 2, then replace again; its late response must be ignored.
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-new/ }))
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  await waitFor(() => expect(checkCalls).toBe(2))
+  generation = 3
+  await act(async () => {
+    socket.serverMessage({
+      type: 'directory',
+      environments: [{ ...targetEnvironments[0], connection_generation: 3 }],
+      invitations: [],
+    })
+  })
+  list = await target.findByRole('list', { name: '实例核对' })
+  expect(within(list).getByText('OpenCode · opencode-newest')).toBeTruthy()
+  await act(async () => {
+    resolveLateCheck(
+      json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: 'opencode-new',
+          directory: '/work/gen',
+          canonical_directory: '/work/gen',
+          connection_generation: 2,
+        },
+        models: [
+          { provider_id: 'litellm', id: 'late-model', name: 'Late Model', variants: [], tools: true },
+        ],
+      }),
+    )
+    await lateCheck
+    await Promise.resolve()
+  })
+  expect(target.queryByText('实际目录：「/work/gen」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+})
+
+test('超长目录和含控制字符目录给出明确字段错误，不误报网络失败且清空旧选项（B12）', async () => {
+  const user = userEvent.setup()
+  let checkCalls = 0
+  const fetchMock = targetFetch({
+    onCheck: () => {
+      checkCalls += 1
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: 'opencode-work',
+          directory: '/work/a',
+          canonical_directory: '/real/work/a',
+          connection_generation: 1,
+        },
+        models: [
+          { provider_id: 'litellm', id: 'glm--glm-5.4', name: 'GLM 5.4', variants: [], tools: true },
+        ],
+      })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  const directory = target.getByLabelText('工作目录')
+  await user.type(directory, '/work/a')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByRole('combobox', { name: '模型' })).toBeTruthy()
+  expect(checkCalls).toBe(1)
+
+  fireEvent.change(directory, { target: { value: '/' + 'a'.repeat(4096) } })
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(
+    await target.findByText('工作目录过长（最多 4096 个字符），请缩短后重试。'),
+  ).toBeTruthy()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.queryByText(/查询失败/)).toBeNull()
+  expect(checkCalls).toBe(1)
+
+  fireEvent.change(directory, { target: { value: '/work/\u0007bad' } })
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('工作目录不能包含控制字符，请检查输入。')).toBeTruthy()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.queryByText(/查询失败/)).toBeNull()
+  expect(checkCalls).toBe(1)
+
+  // N3: C1 control character U+0085 is also rejected locally.
+  fireEvent.change(directory, { target: { value: '/work/\u0085bad' } })
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('工作目录不能包含控制字符，请检查输入。')).toBeTruthy()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.queryByText(/查询失败/)).toBeNull()
+  expect(checkCalls).toBe(1)
+})
+
+test('模型选择值对 provider_id/id 含斜杠的组合无歧义（S8）', async () => {
+  const user = userEvent.setup()
+  const fetchMock = targetFetch({
+    onCheck: () => {
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: 'opencode-work',
+          directory: '/work/a',
+          canonical_directory: '/real/work/a',
+          connection_generation: 1,
+        },
+        models: [
+          { provider_id: 'a/b', id: 'c', name: 'Same Model', variants: [], tools: true },
+          { provider_id: 'a', id: 'b/c', name: 'Same Model', variants: [], tools: false },
+        ],
+      })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/a')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  await target.findByRole('combobox', { name: '模型' })
+  await user.click(target.getByRole('combobox', { name: '模型' }))
+  const firstOption = await screen.findByRole('option', {
+    name: /Same Model.*提供方：a\/b.*模型 ID：c/,
+  })
+  const secondOption = screen.getByRole('option', {
+    name: /Same Model.*提供方：a.*模型 ID：b\/c/,
+  })
+  expect(firstOption).toBeTruthy()
+  expect(secondOption).toBeTruthy()
+  await user.click(firstOption)
+  expect(target.getByText('已选模型：提供方 a/b · 模型 ID c')).toBeTruthy()
+  expect(target.getByText('该模型声明支持工具调用。')).toBeTruthy()
+  await user.click(target.getByRole('combobox', { name: '模型' }))
+  await user.click(await screen.findByRole('option', { name: /Same Model.*提供方：a.*模型 ID：b\/c/ }))
+  expect(target.getByText('已选模型：提供方 a · 模型 ID b/c')).toBeTruthy()
+  expect(target.getByText('该模型未声明工具调用能力，不提供相关选项。')).toBeTruthy()
+})
+
+
+test('目录校验请求携带并核对浏览器选定的连接代次，代次冲突作废选择并重载（B13）', async () => {
+  const user = userEvent.setup()
+  let generation = 1
+  const checkBodies: { instance_id: string; directory: string; connection_generation: number }[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [{ ...targetEnvironments[0], connection_generation: generation }],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: generation },
+        instances: [
+          {
+            id: 'opencode-work',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as {
+        instance_id: string
+        directory: string
+        connection_generation: number
+      }
+      checkBodies.push(body)
+      if (body.connection_generation === 1) {
+        return json(409, { error: 'target_generation_mismatch' })
+      }
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: body.directory,
+          connection_generation: 2,
+        },
+        models: [
+          { provider_id: 'litellm', id: 'gen2-model', name: 'Gen2 Model', variants: [], tools: true },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/b13')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText(/运行环境连接已变化，旧选择已作废/)).toBeTruthy()
+  expect(checkBodies[0]).toEqual({
+    instance_id: 'opencode-work',
+    directory: '/work/b13',
+    connection_generation: 1,
+  })
+  expect(target.getByRole('combobox', { name: 'Agent 实例' }).textContent).toContain('请选择')
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+
+  // Server generation is now 2; WSS directory update triggers reload and rebind.
+  generation = 2
+  await act(async () => {
+    socket.serverMessage({
+      type: 'directory',
+      environments: [{ ...targetEnvironments[0], connection_generation: 2 }],
+      invitations: [],
+    })
+  })
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/b13」')).toBeTruthy()
+  expect(checkBodies[1]?.connection_generation).toBe(2)
+})
+
+test('相同实例 ID 跨连接代次变化时仍无条件清空实例选择（N5）', async () => {
+  const user = userEvent.setup()
+  let generation = 1
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [{ ...targetEnvironments[0], connection_generation: generation }],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: generation },
+        instances: [
+          {
+            id: 'opencode-work',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { instance_id: string; directory: string }
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: body.directory,
+          connection_generation: generation,
+        },
+        models: [{ provider_id: 'litellm', id: 'm1', name: 'Model 1', variants: [], tools: true }],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  expect(target.getByRole('combobox', { name: 'Agent 实例' }).textContent).toContain('opencode-work')
+  await user.type(target.getByLabelText('工作目录'), '/work/n5')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/n5」')).toBeTruthy()
+
+  generation = 2
+  await act(async () => {
+    socket.serverMessage({
+      type: 'directory',
+      environments: [{ ...targetEnvironments[0], connection_generation: 2 }],
+      invitations: [],
+    })
+  })
+  await target.findByRole('list', { name: '实例核对' })
+  expect(target.queryByText('实际目录：「/work/n5」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.getByRole('combobox', { name: 'Agent 实例' }).textContent).toContain('请选择')
+  expect(target.getByRole('combobox', { name: 'Agent 实例' }).textContent).not.toContain('opencode-work')
+})
+
+
+test('缺失、零、负数、非整数及非安全整数连接代次禁止实例请求和目录提交，且不显示读取中（S15）', async () => {
+  const user = userEvent.setup()
+  const invalidGenerations: (number | string | null | undefined)[] = [
+    undefined,
+    null,
+    0,
+    -1,
+    1.5,
+    '1',
+    Number.MAX_SAFE_INTEGER + 1,
+  ]
+  for (const invalid of invalidGenerations) {
+    let instancesCalls = 0
+    let checkCalls = 0
+    const environment = { ...targetEnvironments[0] }
+    if (invalid === undefined) {
+      delete (environment as { connection_generation?: unknown }).connection_generation
+    } else {
+      ;(environment as { connection_generation?: unknown }).connection_generation = invalid
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/auth/session') return json(200, session)
+      if (url === '/api/environments') return json(200, { environments: [environment] })
+      if (url === '/api/pairing') return json(200, emptyPairing)
+      if (url.endsWith('/instances')) {
+        instancesCalls += 1
+        return json(200, {
+          environment: { id: 'env_laptop_alice', connection_generation: 1 },
+          instances: [],
+        })
+      }
+      if (url.endsWith('/target/check') && init?.method === 'POST') {
+        checkCalls += 1
+        return json(500, { error: 'unexpected' })
+      }
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+    await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+    await user.click(await screen.findByRole('option', { name: /laptop · alice/ }))
+    expect(
+      await target.findByText(/该运行环境缺少有效的连接代次/),
+    ).toBeTruthy()
+    expect(target.queryByText(/正在读取该运行环境的 Agent 实例/)).toBeNull()
+    expect(target.queryByRole('combobox', { name: 'Agent 实例' })).toBeNull()
+    expect(target.queryByRole('button', { name: '校验目录' })).toBeNull()
+    expect(instancesCalls).toBe(0)
+    expect(checkCalls).toBe(0)
+    cleanup()
+  }
+})
+
+
+test('同环境同实例 ID 代次切换首次渲染隐藏旧实例与校验，且不能产生新代次请求（B20）', async () => {
+  const user = userEvent.setup()
+  let generation = 1
+  let instancesCalls = 0
+  let checkCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [{ ...targetEnvironments[0], connection_generation: generation }],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) {
+      instancesCalls += 1
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: generation },
+        instances: [
+          {
+            id: 'opencode-work',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url.endsWith('/target/check') && init?.method === 'POST') {
+      checkCalls += 1
+      const body = JSON.parse(String(init.body)) as {
+        instance_id: string
+        directory: string
+        connection_generation: number
+      }
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: body.directory,
+          connection_generation: body.connection_generation,
+        },
+        models: [
+          {
+            provider_id: 'litellm',
+            id: `model-${body.connection_generation}`,
+            name: `Model ${body.connection_generation}`,
+            variants: [],
+            tools: true,
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  type LayoutSnapshot = {
+    text: string
+    forms: number
+    validateButtons: number
+    instanceList: boolean
+    instanceSelect: boolean
+    modelSelect: boolean
+    instancesCalls: number
+  }
+  const layoutSnapshots: LayoutSnapshot[] = []
+  let probeVersion = 0
+  const probeListeners = new Set<() => void>()
+  function bumpProbe() {
+    probeVersion += 1
+    for (const listener of probeListeners) listener()
+  }
+  function CommitProbe({ children }: { children: ReactNode }) {
+    useSyncExternalStore(
+      (listener) => {
+        probeListeners.add(listener)
+        return () => probeListeners.delete(listener)
+      },
+      () => probeVersion,
+    )
+    const ref = useRef<HTMLDivElement>(null)
+    useLayoutEffect(() => {
+      const root = ref.current
+      if (!root) return
+      layoutSnapshots.push({
+        text: root.textContent ?? '',
+        forms: root.querySelectorAll('form').length,
+        validateButtons: Array.from(root.querySelectorAll('button')).filter((button) =>
+          button.textContent?.includes('校验目录'),
+        ).length,
+        instanceList: root.querySelector('[aria-label="实例核对"]') !== null,
+        instanceSelect: Array.from(root.querySelectorAll('span')).some(
+          (span) => span.textContent === 'Agent 实例',
+        ),
+        modelSelect: Array.from(root.querySelectorAll('span')).some(
+          (span) => span.textContent === '模型',
+        ),
+        instancesCalls,
+      })
+    })
+    return <div ref={ref}>{children}</div>
+  }
+  vi.stubGlobal('fetch', fetchMock)
+  render(
+    <CommitProbe>
+      <App />
+    </CommitProbe>,
+  )
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const socket = FakeWebSocket.instances[0]!
+  socket.open()
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/b20')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/b20」')).toBeTruthy()
+  await user.click(await target.findByRole('combobox', { name: '模型' }))
+  await user.click(await screen.findByRole('option', { name: /Model 1/ }))
+  expect(target.getByText('已选模型：提供方 litellm · 模型 ID model-1')).toBeTruthy()
+  const oldForm = target.getByRole('button', { name: '校验目录' }).closest('form')!
+  const oldInstancesCalls = instancesCalls
+  layoutSnapshots.length = 0
+
+  // Commit the G2 snapshot synchronously so this is the first render before passive effects run.
+  generation = 2
+  flushSync(() => {
+    bumpProbe()
+    socket.serverMessage({
+      type: 'directory',
+      environments: [{ ...targetEnvironments[0], connection_generation: 2 }],
+      invitations: [],
+    })
+  })
+  // Layout-effect snapshot is captured in the first commit before passive cleanup effects/fetch.
+  expect(layoutSnapshots.length).toBeGreaterThanOrEqual(1)
+  const firstCommit = layoutSnapshots[0]!
+  expect(firstCommit.instancesCalls).toBe(oldInstancesCalls)
+  expect(firstCommit.forms).toBe(0)
+  expect(firstCommit.validateButtons).toBe(0)
+  expect(firstCommit.instanceList).toBe(false)
+  expect(firstCommit.instanceSelect).toBe(false)
+  expect(firstCommit.modelSelect).toBe(false)
+  expect(firstCommit.text).not.toContain('实际目录：「/work/b20」')
+  expect(firstCommit.text).not.toContain('已选模型')
+
+  // DOM first commit independently shows old form/controls are gone, and submit logic is inert.
+  expect(target.queryByText('实际目录：「/work/b20」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.queryByText(/已选模型/)).toBeNull()
+  expect(target.queryByRole('list', { name: '实例核对' })).toBeNull()
+  expect(target.queryByRole('combobox', { name: 'Agent 实例' })).toBeNull()
+  expect(target.queryByRole('button', { name: '校验目录' })).toBeNull()
+  fireEvent.submit(oldForm)
+  expect(checkCalls).toBe(1)
+
+  // Passive effects finish: old validation stays cleared, G2 catalog loads, re-select and revalidate.
+  await waitFor(() => expect(instancesCalls).toBeGreaterThan(oldInstancesCalls))
+  const list = await target.findByRole('list', { name: '实例核对' })
+  expect(within(list).getByText('OpenCode · opencode-work')).toBeTruthy()
+  expect(target.queryByText('实际目录：「/work/b20」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.getByRole('combobox', { name: 'Agent 实例' }).textContent).toContain('请选择')
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「/work/b20」')).toBeTruthy()
+  expect(target.getByRole('combobox', { name: '模型' })).toBeTruthy()
+  expect(checkCalls).toBe(2)
+})
+
+test('超时、目标不可用、目标不一致与执行账号错误分别显示明确文案（S16/S1）', async () => {
+  const user = userEvent.setup()
+  let mode:
+    | 'timeout'
+    | 'unavailable'
+    | 'mismatch'
+    | 'account_mismatch'
+    | 'account_unavailable' = 'timeout'
+  const fetchMock = targetFetch({
+    onCheck: () => {
+      if (mode === 'timeout') return json(504, { error: 'target_timeout' })
+      if (mode === 'unavailable') return json(503, { error: 'target_unavailable' })
+      if (mode === 'account_mismatch') return json(409, { error: 'execution_account_mismatch' })
+      if (mode === 'account_unavailable') {
+        return json(409, { error: 'execution_account_unavailable' })
+      }
+      return json(502, { error: 'target_mismatch' })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/s16')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(
+    await target.findByText('目录校验超时，目标 Agent 工具未在时限内返回结果，请稍后重试。'),
+  ).toBeTruthy()
+  expect(target.queryByText(/无法连接服务器|请检查网络/)).toBeNull()
+  mode = 'unavailable'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(
+    await target.findByText('目标运行环境当前不可用或连接已断开，请稍后重试。'),
+  ).toBeTruthy()
+  mode = 'mismatch'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(
+    await target.findByText('返回结果与当前选择的目标不一致，已停止使用该结果，请重新校验目录。'),
+  ).toBeTruthy()
+  mode = 'account_mismatch'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(
+    await target.findByText('运行环境实际系统账号与配对账号不一致，已拒绝目标探测。'),
+  ).toBeTruthy()
+  mode = 'account_unavailable'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(
+    await target.findByText('无法确认运行环境的实际系统账号，已拒绝目标探测。'),
+  ).toBeTruthy()
+})
+
+
+test('空、相对和含控制字符的规范目录响应被拒绝展示（S23）', async () => {
+  const user = userEvent.setup()
+  let badCanonical = ''
+  const fetchMock = targetFetch({
+    onCheck: (body) => {
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: badCanonical,
+          connection_generation: 1,
+        },
+        models: [
+          { provider_id: 'litellm', id: 'm1', name: 'Model 1', variants: [], tools: true },
+        ],
+      })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/s23')
+  for (const invalid of ['', 'relative/path', '/bad\u0007path', '/bad\u0085path']) {
+    badCanonical = invalid
+    await user.click(target.getByRole('button', { name: '校验目录' }))
+    expect(await target.findByText('查询失败：返回的目标与当前选择不一致。')).toBeTruthy()
+    expect(target.queryByText(/实际目录：/)).toBeNull()
+    expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  }
+})
+
+
+test('模型 name/variants 空白、控制字符、超长或重复时拒绝展示（S25）', async () => {
+  const user = userEvent.setup()
+  const badModels = [
+    { provider_id: 'litellm', id: 'm1', name: ' ', variants: [], tools: true },
+    { provider_id: 'litellm', id: 'm1', name: ' Bad', variants: [], tools: true },
+    { provider_id: 'litellm', id: 'm1', name: 'Bad\u0007Name', variants: [], tools: true },
+    { provider_id: 'litellm', id: 'm1', name: 'Model', variants: ['high', 'high'], tools: true },
+    { provider_id: 'litellm', id: 'm1', name: 'Model', variants: [' high'], tools: true },
+    { provider_id: 'litellm', id: 'm1', name: 'Model', variants: ['a'.repeat(129)], tools: true },
+  ]
+  let currentModels = badModels[0]!
+  const fetchMock = targetFetch({
+    onCheck: (body) => {
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: '/real/work',
+          connection_generation: 1,
+        },
+        models: [currentModels],
+      })
+    },
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await target.findByRole('list', { name: '实例核对' })
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/s25')
+  for (const bad of badModels) {
+    currentModels = bad
+    await user.click(target.getByRole('button', { name: '校验目录' }))
+    expect(await target.findByText('查询失败：返回的目标与当前选择不一致。')).toBeTruthy()
+    expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  }
+})
+
+
+test('实例目录 tool/tool_label/status 不在白名单时拒绝展示（N11）', async () => {
+  const user = userEvent.setup()
+  const baseInstance = {
+    id: 'opencode-work',
+    tool: 'opencode',
+    tool_label: 'OpenCode',
+    system_account: 'alice',
+    status: 'available',
+  }
+  for (const bad of [
+    { ...baseInstance, tool: 'shell' },
+    { ...baseInstance, tool_label: 'OtherTool' },
+    { ...baseInstance, status: 'mystery' },
+  ]) {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/auth/session') return json(200, session)
+      if (url === '/api/environments') {
+        return json(200, { environments: [targetEnvironments[0]] })
+      }
+      if (url === '/api/pairing') return json(200, emptyPairing)
+      if (url.endsWith('/instances')) {
+        return json(200, {
+          environment: { id: 'env_laptop_alice', connection_generation: 1 },
+          instances: [bad],
+        })
+      }
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+    await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+    await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+    expect(
+      await target.findByText('查询失败：实例目录响应不属于当前运行环境。'),
+    ).toBeTruthy()
+    expect(target.queryByRole('list', { name: '实例核对' })).toBeNull()
+    expect(target.queryByRole('combobox', { name: 'Agent 实例' })).toBeNull()
+    cleanup()
+  }
+})
+
+
+test('实例查询 504 显示读取实例超时提示而不是目录校验提示（S41）', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, { environments: [targetEnvironments[0]] })
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url.endsWith('/instances')) return json(504, { error: 'target_timeout' })
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+  const target = within(await screen.findByRole('region', { name: '发送前目标选择' }))
+  await user.click(await target.findByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  expect(
+    await target.findByText('读取实例超时，目标运行环境未在时限内返回实例目录，请稍后重试。'),
+  ).toBeTruthy()
+  expect(target.queryByText(/目录校验超时/)).toBeNull()
+  expect(target.getByRole('button', { name: '重试' })).toBeTruthy()
 })
