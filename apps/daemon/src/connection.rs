@@ -1,8 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use clowder_protocol::{DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION};
+use clowder_protocol::{
+    DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION, TARGET_REQUEST_TYPE, TargetRequest,
+};
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -12,11 +16,23 @@ use crate::cli::ConnectArgs;
 use crate::error::DaemonError;
 use crate::state;
 use crate::tls;
+use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
 const LIVENESS_TIMEOUT: Duration = Duration::from_millis(3000);
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(35);
+
+fn probe_timeout() -> Duration {
+    std::env::var("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT)
+}
 
 const CERTIFICATE_ERROR: &str = "无法验证服务器证书或主机名。请确认 --server 地址与 --ca-cert 指向正确的服务端和 CA 证书后重试。";
 
@@ -67,11 +83,31 @@ fn classify_connect_error(error: WsError) -> ConnectFailure {
     }
 }
 
+async fn send_outbound<F, T, E>(timeout: Duration, future: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
 async fn connect_once(
     url: &str,
     credential: &str,
     tls_config: Arc<rustls::ClientConfig>,
+    identity_environment_id: &str,
+    identity_system_account: &str,
+    definitions: Vec<InstanceDef>,
 ) -> Result<(), ConnectFailure> {
+    // The probe registry is scoped to this single connection; dropping it after
+    // all connection tasks exit stops every isolated tool instance it launched.
+    let registry = Arc::new(Mutex::new(TargetRegistry::new(
+        identity_environment_id,
+        identity_system_account,
+        definitions,
+    )));
     let mut request = url
         .into_client_request()
         .map_err(|_| ConnectFailure::Protocol)?;
@@ -102,13 +138,26 @@ async fn connect_once(
         return Err(ConnectFailure::Protocol);
     }
     println!("运行环境 {} 已连接中心服务。", ready.environment_id);
+    let account_error = registry.lock().await.account_error();
+    if let Some(error) = account_error {
+        eprintln!(
+            "警告：当前运行环境实际系统账号核对未通过（{}），已拒绝目标探测。",
+            error
+        );
+    }
+
+    let (mut sink, mut stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut probe_tasks: JoinSet<()> = JoinSet::new();
 
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
         HEARTBEAT_INTERVAL,
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_rx = std::time::Instant::now();
+    let mut last_rx = tokio::time::Instant::now();
+    let outcome: Result<(), ConnectFailure> = async {
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
@@ -117,11 +166,25 @@ async fn connect_once(
                         "中心服务探活响应超时，正在重连…".to_owned(),
                     ));
                 }
-                if socket.send(Message::Text("ping".into())).await.is_err() {
+                if out_tx.send(Message::Text("ping".into())).is_err() {
                     return Ok(());
                 }
             }
-            frame = socket.next() => {
+            outgoing = out_rx.recv() => {
+                match outgoing {
+                    Some(message) => {
+                        if send_outbound(OUTBOUND_SEND_TIMEOUT, sink.send(message))
+                            .await
+                            .is_err()
+                        {
+                            eprintln!("中心服务出站写入超时或失败，正在重连…");
+                            return Ok(());
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+            frame = stream.next() => {
                 match frame {
                     Some(Ok(Message::Close(frame))) => {
                         if let Some(frame) = frame {
@@ -135,31 +198,108 @@ async fn connect_once(
                         return Ok(());
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        last_rx = std::time::Instant::now();
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        last_rx = tokio::time::Instant::now();
+                        if out_tx.send(Message::Pong(payload)).is_err() {
                             return Ok(());
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
-                        last_rx = std::time::Instant::now();
+                        last_rx = tokio::time::Instant::now();
                         if text.trim() == "ping" {
                             let pong = serde_json::json!({ "type": "pong" }).to_string();
-                            if socket.send(Message::Text(pong.into())).await.is_err() {
+                            if out_tx.send(Message::Text(pong.into())).is_err() {
                                 return Ok(());
                             }
+                        } else if let Ok(request) = serde_json::from_str::<TargetRequest>(text.as_str())
+                            && request.message_type == TARGET_REQUEST_TYPE
+                        {
+                            // Target probing may start an isolated tool process; keep the
+                            // connection loop responsive to heartbeats while it runs.
+                            // Tasks are scoped to this connection and cancelled on disconnect.
+                            let registry = Arc::clone(&registry);
+                            let replies = out_tx.clone();
+                            let mut cancelled = cancel_rx.clone();
+                            let now = tokio::time::Instant::now();
+                            let deadline = now
+                                .checked_add(probe_timeout())
+                                .unwrap_or(now + DEFAULT_PROBE_TIMEOUT);
+                            probe_tasks.spawn(async move {
+                                if *cancelled.borrow() {
+                                    return;
+                                }
+                                let wait_failure = request.clone();
+                                let mut guard = tokio::select! {
+                                    biased;
+                                    _ = cancelled.changed() => return,
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        let response = targets::query_failed_response(&wait_failure);
+                                        if let Ok(serialized) = serde_json::to_string(&response) {
+                                            let _ = replies.send(Message::Text(serialized.into()));
+                                        }
+                                        return;
+                                    }
+                                    guard = registry.lock() => guard,
+                                };
+                                if *cancelled.borrow() {
+                                    return;
+                                }
+                                let run_failure = request.clone();
+                                let response = tokio::select! {
+                                    biased;
+                                    _ = cancelled.changed() => return,
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        if let Some(instance_id) = run_failure.instance_id.as_deref() {
+                                            guard.clear_adapter(instance_id).await;
+                                        }
+                                        targets::query_failed_response(&run_failure)
+                                    }
+                                    response = guard.handle(request) => response,
+                                };
+                                if let Ok(serialized) = serde_json::to_string(&response) {
+                                    let _ = replies.send(Message::Text(serialized.into()));
+                                }
+                            });
                         }
                     }
                     Some(Ok(Message::Binary(_)))
                     | Some(Ok(Message::Pong(_)))
                     | Some(Ok(Message::Frame(_))) => {
-                        last_rx = std::time::Instant::now();
+                        last_rx = tokio::time::Instant::now();
                     }
                     Some(Err(WsError::ConnectionClosed)) => return Ok(()),
                     Some(Err(error)) => return Err(classify_connect_error(error)),
                     None => return Ok(()),
                 }
             }
+            Some(_) = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
         }
+    }
+    }.await;
+    let _ = cancel_tx.send(true);
+    probe_tasks.abort_all();
+    while probe_tasks.join_next().await.is_some() {}
+    outcome
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -174,12 +314,32 @@ pub async fn run_connect(
             "身份文件绑定的服务器地址与 --server 不一致，拒绝发送凭据。",
         ));
     }
+    let definitions = match &args.instances {
+        Some(path) => targets::load_instances(path).map_err(DaemonError::runtime)?,
+        None => Vec::new(),
+    };
     let tls_config = tls::wss_client_config(&args.ca_cert).map_err(DaemonError::runtime)?;
     let wss_origin = origin.replacen("https://", "wss://", 1);
     let url = format!("{wss_origin}{DAEMON_WS_PATH}");
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        match connect_once(&url, &identity.credential, tls_config.clone()).await {
+        let result = tokio::select! {
+            _ = &mut shutdown => {
+                // Dropping the current connection future stops its registry and isolated instances.
+                return Ok(());
+            }
+            result = connect_once(
+                &url,
+                &identity.credential,
+                tls_config.clone(),
+                &identity.environment_id,
+                &identity.system_account,
+                definitions.clone(),
+            ) => result,
+        };
+        match result {
             Ok(()) => {
                 eprintln!("与中心服务的连接已断开，正在重连…");
             }
@@ -206,6 +366,26 @@ pub async fn run_connect(
                 eprintln!("{message}");
             }
         }
-        tokio::time::sleep(RECONNECT_DELAY).await;
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod outbound_timeout_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_outbound_send_times_out_when_write_stays_pending() {
+        // Real 20ms bound with a pending future is deterministic enough here; avoiding
+        // wall-clock upper-bound assertions prevents load-related flakes.
+        let result = send_outbound(
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), ()>>(),
+        )
+        .await;
+        assert!(result.is_err());
     }
 }
