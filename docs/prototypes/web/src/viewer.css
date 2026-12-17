@@ -1,0 +1,474 @@
+dialog.filebox {
+  width: min(980px, 94vw);
+  padding: 0;
+  overflow: hidden;
+  border-radius: 14px;
+}
+.viewer.preview {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+  background: var(--surface);
+  container-type: inline-size;
+  color: var(--ink);
+}
+.viewer.large {
+  height: min(74vh, 670px);
+}
+.viewer svg {
+  width: 16px;
+  height: 16px;
+}
+.file-title,
+.grid-tools,
+.file-foot,
+.file-find,
+.grid-pages,
+.file-modes {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+}
+.file-title {
+  padding: 10px 15px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  min-height: 48px;
+}
+.file-title > svg {
+  color: var(--green);
+  width: 18px;
+  height: 18px;
+}
+.file-title .file-choice {
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 14px;
+  padding: 4px 8px 4px 0;
+  border: 0;
+  background: var(--surface);
+}
+.file-title b {
+  font-weight: 600;
+}
+.file-modes {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  padding: 2px;
+  gap: 0;
+  border-radius: 8px;
+}
+.file-modes button,
+.grid-tools > button {
+  font-size: 12px;
+  padding: 3px 11px;
+  color: var(--gray);
+  border-radius: 6px;
+}
+.file-modes button[aria-pressed='true'] {
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: 0 1px 4px #10183222;
+  font-weight: 600;
+}
+.grid-tools {
+  padding: 10px 15px;
+  justify-content: space-between;
+}
+.file-find {
+  height: 31px;
+  border: 1px solid var(--line);
+  padding: 0 8px;
+  flex: 1;
+  min-width: 0;
+  max-width: 300px;
+  gap: 6px;
+  color: var(--gray);
+  border-radius: 7px;
+}
+.file-find:focus-within {
+  border-color: var(--accent);
+}
+.file-find input {
+  outline: none;
+  flex: 1;
+  background: transparent;
+  padding: 3px;
+  border: 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+.file-find input::-webkit-search-cancel-button {
+  display: none;
+}
+.file-find button {
+  padding: 1px;
+}
+.file-find button[hidden] {
+  display: none;
+}
+.grid-tools > button {
+  gap: 6px;
+  border: 1px solid var(--line);
+  padding: 5px 8px;
+}
+.grid-tools > button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--lite);
+  border-color: transparent;
+}
+.file-foot {
+  background: var(--soft);
+  padding: 5px 13px;
+  min-height: 30px;
+  color: var(--gray);
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  gap: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.grid-results {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.sheet-scroll {
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+  overscroll-behavior: contain;
+}
+.csv-grid {
+  border-spacing: 0;
+  min-width: 100%;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.csv-grid td,
+.csv-grid th {
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  padding: 0;
+  min-width: 78px;
+}
+.csv-grid td:last-child,
+.csv-grid th:last-child {
+  border-right: none;
+}
+.csv-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--soft);
+  font-weight: 550;
+}
+.csv-grid th:first-child {
+  position: sticky;
+  left: 0;
+  min-width: 40px;
+  width: 40px;
+  padding: 0 10px;
+  z-index: 1;
+  background: var(--soft);
+  font-size: 11px;
+  color: var(--gray);
+  font-weight: 400;
+  text-align: center;
+}
+.csv-grid th.counter {
+  z-index: 3;
+}
+.csv-grid button {
+  justify-content: space-between;
+  width: 100%;
+  padding: 0 14px;
+  border-radius: 0;
+  height: 37px;
+}
+.csv-grid th button {
+  font-size: 12px;
+  color: var(--gray);
+  font-weight: 550;
+}
+.csv-grid th button span {
+  max-width: 260px;
+}
+.csv-grid th button svg {
+  width: 13px;
+  height: 13px;
+  opacity: 0.6;
+}
+.csv-grid th:not([aria-sort='none']) button,
+.csv-grid th button:hover {
+  background: var(--lite);
+  color: var(--accent);
+}
+.csv-grid th:not([aria-sort='none']) button svg {
+  opacity: 1;
+}
+.csv-grid .data-cell {
+  display: block;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+  font-size: 13px;
+  min-width: 100%;
+}
+.csv-grid .number button {
+  text-align: right;
+}
+.csv-grid tr:hover td {
+  background: var(--soft);
+}
+.csv-grid .selected-cell {
+  background: var(--lite);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.csv-grid button:focus-visible {
+  outline-offset: -2px;
+}
+.cell-info {
+  padding: 5px 14px 10px;
+  border-top: 1px solid var(--line);
+}
+.cell-info b {
+  font-size: 11px;
+  color: var(--gray);
+  font-weight: 500;
+}
+.cell-value {
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 92px;
+  user-select: text;
+}
+.grid-pages {
+  gap: 4px;
+}
+.grid-pages button {
+  padding: 2px;
+}
+.grid-pages button[disabled] {
+  opacity: 0.3;
+}
+.file-empty {
+  text-align: center;
+  padding: 24px;
+  color: var(--gray);
+}
+.file-warn {
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--lite);
+  padding: 5px 12px;
+}
+.viewer .file-text,
+.md-doc {
+  flex: 1;
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+.viewer .file-text pre {
+  margin: 0;
+  padding: 12px 0 14px;
+  line-height: 0;
+  white-space: pre;
+  background: transparent;
+}
+.file-text .code-row {
+  display: flex;
+  line-height: 1.9;
+  padding-right: 15px;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  min-width: 100%;
+  width: max-content;
+}
+.code-row:hover {
+  background: var(--soft);
+}
+.code-row i {
+  width: 44px;
+  text-align: right;
+  margin-right: 16px;
+  user-select: none;
+  color: var(--gray);
+  font-style: normal;
+  opacity: 0.8;
+  padding-right: 9px;
+  border-right: 1px solid var(--line);
+}
+.code-key,
+.md-doc .md-ref {
+  color: var(--accent);
+}
+.code-comment {
+  color: var(--gray);
+}
+.code-value {
+  color: var(--green);
+}
+.code-num {
+  color: var(--red);
+}
+.md-doc {
+  padding: 18px max(20px, calc((100% - 740px) / 2)) 28px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.8;
+}
+.md-doc h1 {
+  font-size: 23px;
+  line-height: 1.35;
+  margin: 4px 0 18px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.md-doc h2 {
+  font-size: 17px;
+  margin: 22px 0 11px;
+}
+.md-doc p {
+  margin: 9px 0;
+}
+.md-doc ul,
+.md-doc ol {
+  padding-left: 24px;
+}
+.md-doc table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+}
+.md-doc th,
+.md-doc td {
+  border: 1px solid var(--line);
+  padding: 6px 11px;
+}
+.md-doc th {
+  background: var(--soft);
+  text-align: left;
+}
+.md-doc blockquote {
+  margin: 15px 0;
+  color: var(--gray);
+  padding: 2px 14px;
+  border-left: 3px solid var(--accent);
+  background: var(--soft);
+}
+.md-doc code {
+  padding: 2px 5px;
+  background: var(--lite);
+  color: var(--accent);
+  border-radius: 5px;
+}
+.md-doc pre {
+  padding: 12px;
+  background: var(--soft);
+}
+.md-doc pre code {
+  background: none;
+  padding: 0;
+}
+@container (max-width:520px) {
+  .file-title,
+  .grid-tools {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+  .file-title {
+    min-height: 41px;
+  }
+  .grid-tools > button span,
+  .file-foot .encoding {
+    display: none;
+  }
+  .file-foot {
+    padding: 4px 10px;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .csv-grid button {
+    height: 32px;
+    padding: 0 8px;
+    gap: 5px;
+  }
+  .csv-grid .data-cell {
+    font-size: 12px;
+  }
+  .csv-grid td,
+  .csv-grid th {
+    min-width: 64px;
+  }
+  .csv-grid th:first-child {
+    min-width: 30px;
+    width: 30px;
+    padding: 0 6px;
+  }
+  .file-modes button {
+    padding: 2px 7px;
+  }
+  .md-doc {
+    padding: 12px 14px;
+  }
+  .md-doc h1 {
+    font-size: 20px;
+  }
+  .md-doc td,
+  .md-doc th {
+    padding: 5px;
+  }
+  .code-row i {
+    width: 30px;
+    margin-right: 9px;
+  }
+}
+@container (max-width:295px) {
+  .file-title > svg,
+  .file-foot .lock {
+    display: none;
+  }
+  .file-modes button {
+    padding: 2px 5px;
+  }
+  .file-title {
+    font-size: 12px;
+    gap: 3px;
+  }
+  .file-foot {
+    font-size: 10px;
+  }
+}
+.load-error:empty {
+  display: none;
+}
+.open-local {
+  color: var(--gray);
+  font-size: 12px;
+}
+.open-local:hover {
+  color: var(--accent);
+}
+@container (max-width:530px) {
+  .open-local span {
+    display: none;
+  }
+  .open-local {
+    padding: 4px;
+  }
+}
+@container (max-width:360px) {
+  .file-title .file-choice {
+    max-width: 110px;
+  }
+}

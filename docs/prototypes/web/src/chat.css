@@ -1,0 +1,462 @@
+.demo-trigger {
+  font-size: 13px;
+  color: var(--accent);
+  background: var(--lite);
+}
+.demo-card {
+  border: 1px solid var(--line);
+  margin: 9px 0;
+  padding: 14px;
+  gap: 14px;
+}
+.demo-card > svg {
+  color: var(--accent);
+}
+.demo-card small {
+  font-size: 12px;
+}
+.dot.ask {
+  background: #e69b32;
+}
+.dot.denied,
+.dot.stop {
+  background: #c68383;
+}
+.dot.idle {
+  background: var(--gray);
+}
+.dot.run {
+  background: var(--accent);
+  animation: breathe 1.45s infinite;
+}
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+.fresh {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 9vh 0 15px;
+  gap: 8px;
+}
+.fresh strong {
+  font-size: 18px;
+}
+.fresh .oc {
+  height: 34px;
+  width: 34px;
+  margin-bottom: 5px;
+}
+.prompts {
+  display: flex;
+  justify-content: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.prompts button {
+  font-size: 12px;
+  color: var(--gray);
+}
+.bubble {
+  line-height: 1.7;
+  padding: 10px 15px;
+  margin-bottom: 18px;
+}
+.message-tag {
+  display: block;
+  font-size: 11px;
+  color: var(--accent);
+  margin-bottom: 3px;
+}
+.name {
+  margin-bottom: 6px;
+}
+.name small:last-child {
+  font-size: 11px;
+}
+.chat .reply {
+  margin-bottom: 18px;
+  line-height: 1.75;
+}
+.origin {
+  font-size: 11px;
+  color: var(--gray);
+  display: block;
+  margin: -3px 0 6px;
+}
+.response {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.response code {
+  background: var(--lite);
+  color: var(--accent);
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.response.typing:after {
+  content: '';
+  display: inline-block;
+  background: var(--accent);
+  height: 1em;
+  width: 5px;
+  vertical-align: -2px;
+  animation: breathe 0.8s infinite;
+}
+.event-note {
+  font-size: 12px;
+  color: var(--gray);
+  margin: 16px 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.event-note:before,
+.event-note:after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.trace {
+  margin: 2px 0;
+  color: var(--gray);
+}
+.trace summary {
+  font-size: 12px;
+  padding: 3px 0;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+}
+.trace summary svg {
+  width: 15px;
+  height: 15px;
+}
+.trace summary svg:nth-of-type(2) {
+  width: 13px;
+  height: 13px;
+}
+.trace[open] summary svg:nth-of-type(2) {
+  transform: rotate(90deg);
+}
+.trace summary svg:first-child:has(use[href='#i-brain']),
+.trace.live summary svg:first-child {
+  color: var(--accent);
+}
+.trace pre,
+.snippet pre {
+  margin: 5px 0;
+  line-height: 1.65;
+  color: var(--ink);
+  font-size: 12px;
+}
+.trace summary small {
+  font-size: 11px;
+}
+.trace .brief {
+  border-left: 2px solid var(--line);
+  margin: 5px 0 9px 6px;
+  padding: 4px 12px;
+  font-size: 13px;
+}
+.snippet {
+  background: var(--bg);
+  padding: 8px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  margin-top: 9px;
+}
+.snippet pre {
+  padding: 4px 0;
+}
+.snippet .row {
+  color: var(--gray);
+  font-size: 12px;
+}
+.chat .permit {
+  margin: 10px 0 4px 34px;
+  padding: 12px 15px;
+}
+.permit .end {
+  margin-top: 6px;
+}
+.permit .resource {
+  padding: 2px 0;
+  justify-content: flex-start;
+  white-space: normal;
+  max-width: 100%;
+  text-align: left;
+}
+.permit code {
+  overflow-wrap: anywhere;
+}
+.permit .resource svg {
+  width: 15px;
+}
+.permit p {
+  margin: 4px 0 2px;
+}
+.chat .question {
+  background: var(--soft);
+  border-color: var(--line);
+}
+.chat .question .row > b,
+.chat .question svg {
+  color: var(--accent);
+}
+.dock {
+  max-height: 52%;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  overflow: auto;
+}
+.dock .compose {
+  width: 100%;
+  margin-top: 3px;
+  padding: 9px 12px 10px;
+  flex: none;
+}
+.dock textarea {
+  height: 49px;
+  line-height: 1.55;
+}
+.runBox:empty,
+.queueBox:empty,
+#pendingCount:empty {
+  display: none;
+}
+.queueBox {
+  min-height: 0;
+  overflow: auto;
+  flex: 0 1 auto;
+}
+.backlog {
+  background: var(--soft);
+  padding: 7px 13px;
+  border-radius: 12px 12px 0 0;
+  margin: 0 9px -1px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+}
+.backlog .row {
+  gap: 6px;
+}
+.backlog .row button {
+  padding: 2px 5px;
+  font-size: 12px;
+}
+.backlog svg {
+  width: 14px;
+  height: 14px;
+}
+.backlog small {
+  font-size: 11px;
+}
+.pending-messages {
+  max-height: 80px;
+}
+.progress {
+  padding: 0 3px 6px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--gray);
+  gap: 5px;
+}
+.progress button {
+  padding: 3px 6px;
+  font-size: 12px;
+  gap: 5px;
+}
+.progress button svg {
+  width: 13px;
+  height: 13px;
+}
+.progress .stop-action {
+  color: #bb4652;
+}
+:root[data-theme='dark'] .progress .stop-action {
+  color: #ff9b9e;
+}
+.dock .tool {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dock .tool select:disabled {
+  opacity: 0.74;
+  cursor: default;
+}
+.switches,
+.actions {
+  gap: 5px;
+}
+.actions button {
+  padding: 6px 10px;
+}
+.actions svg {
+  width: 15px;
+  height: 15px;
+}
+.actions .send {
+  padding: 8px;
+}
+@container (max-width:650px) {
+  .chat .permit {
+    margin-left: 0;
+  }
+  .origin {
+    margin-top: 1px;
+  }
+  .switches {
+    gap: 2px;
+  }
+  .tool .switches select {
+    max-width: 108px;
+  }
+  .tool .actions button {
+    padding: 5px 8px;
+  }
+  .dock .compose {
+    padding: 7px;
+  }
+  .tool .actions {
+    margin-left: auto;
+  }
+}
+@container (max-width:455px) {
+  .switches {
+    flex: 1;
+    overflow: hidden;
+  }
+  .switches select {
+    flex: 1;
+  }
+  .switches select:nth-child(2) {
+    flex: 1.7;
+  }
+  .switches select {
+    padding: 4px 0;
+  }
+  .actions svg {
+    display: none;
+  }
+  .actions .send svg {
+    display: block;
+  }
+  .dock .tool {
+    gap: 2px;
+  }
+  .tool .actions button {
+    padding: 4px 6px;
+  }
+  .chat .permit {
+    padding: 9px;
+  }
+  .permit .end {
+    flex-wrap: wrap;
+  }
+  .dock .switches {
+    min-width: 170px;
+  }
+  .fresh {
+    padding: 10px 0;
+  }
+}
+@container (max-width:320px) {
+  .dock .switches {
+    width: 100%;
+  }
+  .tool .actions {
+    margin-left: auto;
+  }
+  .dock .tool {
+    gap: 4px;
+  }
+  .dock textarea {
+    height: 36px;
+  }
+  .tr {
+    font-size: 11px;
+  }
+  .chat .permit {
+    overflow-wrap: anywhere;
+  }
+  .progress button {
+    padding: 2px;
+  }
+  .progress {
+    gap: 2px;
+  }
+}
+.compact .dock {
+  max-height: 50%;
+  display: block;
+  flex-shrink: 0;
+}
+.compact .dock .compose {
+  padding: 3px 5px;
+  margin: 0 0 3px;
+}
+.compact .dock textarea {
+  height: 28px;
+}
+.compact .progress {
+  padding: 0;
+  margin: 0;
+}
+.compact .dock .switches {
+  display: none;
+}
+.compact .actions button {
+  padding: 3px 6px;
+}
+.compact .dock .tool {
+  position: relative;
+}
+.compact .dock .tool .actions {
+  margin-left: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.run,
+  .typing:after {
+    animation: none;
+  }
+}
+:root .chat .permit.question {
+  background: var(--soft);
+  border-color: var(--line);
+}
+:root .chat .permit.question .row > b,
+:root .chat .permit.question svg {
+  color: var(--accent);
+}
+:root .chat .dot.ask,
+.item .dot.ask {
+  background: var(--accent);
+}
+#pendingCount .badge {
+  display: inline-block;
+}
+.chat .trace pre,
+.chat .snippet pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1100px) {
+  nav.top {
+    gap: 4px;
+  }
+  .top .layout,
+  .demo-trigger {
+    padding: 5px 6px;
+  }
+}
