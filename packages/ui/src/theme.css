@@ -1,0 +1,102 @@
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --canvas: #f5f7fa;
+  --surface: #fff;
+  --text: #192335;
+  --muted: #516076;
+  --divider: #dce2eb;
+  --control-edge: #7d8a9d;
+  --accent: #2858c6;
+  --on-accent: white;
+  --highlight: #edf3ff;
+  --shadow: 0 8px 32px rgb(21 40 72 / 9%);
+  --font-ui: system-ui, 'Noto Sans CJK SC', sans-serif;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --canvas: #13161b;
+  --surface: #1d2129;
+  --text: #f2f5f9;
+  --muted: #a9b5c6;
+  --divider: #343c49;
+  --control-edge: #717e92;
+  --accent: #9cbaff;
+  --on-accent: #142246;
+  --highlight: #263858;
+  --shadow: 0 10px 32px rgb(0 0 0 / 26%);
+}
+
+:root {
+  --font-code: ui-monospace, 'Cascadia Code', monospace;
+  --size-caption: 12px;
+  --size-body: 14px;
+  --size-title: 18px;
+  --size-display: 26px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-sm: 5px;
+  --radius: 8px;
+  --radius-lg: 14px;
+  --control-height: 36px;
+  --row-gap: 8px;
+  --fast: 120ms;
+  --normal: 180ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --icon-size: 16px;
+}
+[data-density='compact'] {
+  --control-height: 30px;
+  --row-gap: 4px;
+}
+:root,
+[data-theme='light'] {
+  --success: #09694a;
+  --warning: #965007;
+  --danger: #b92b36;
+  --on-danger: #fff;
+  --scrim: rgb(16 25 40 / 36%);
+}
+[data-theme='dark'] {
+  --success: #6adeb0;
+  --warning: #ffc275;
+  --danger: #ff969c;
+  --on-danger: #381014;
+  --scrim: rgb(0 0 0 / 60%);
+}
+[data-palette='pine'] {
+  --canvas: #f1f2ec;
+  --surface: #fdfdf9;
+  --text: #20322d;
+  --muted: #50655c;
+  --divider: #d6dfd6;
+  --control-edge: #74867a;
+  --accent: #126653;
+  --highlight: #deeee5;
+  --radius-sm: 3px;
+  --radius: 4px;
+  --radius-lg: 7px;
+  --shadow: 0 3px 10px rgb(18 47 34 / 6%);
+}
+[data-palette='pine'][data-theme='dark'] {
+  --canvas: #111b19;
+  --surface: #192723;
+  --text: #edf5ed;
+  --muted: #afc3ba;
+  --divider: #33463f;
+  --control-edge: #71887d;
+  --accent: #8ddbbf;
+  --on-accent: #122f24;
+  --highlight: #26463d;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --fast: 0ms;
+    --normal: 0ms;
+  }
+}
