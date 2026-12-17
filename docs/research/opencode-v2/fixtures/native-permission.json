@@ -1,0 +1,258 @@
+{
+  "note": "Sanitized excerpts of real isolated probes. Session-scoped permission rule overrode the build agent allow rule for read; only temp probe file was targeted. Session.tool.called precedes permission.asked; the tool call is linked by source.id.",
+  "allowOnce": {
+    "permissionRequest": {
+      "action": "read",
+      "resources": [
+        "probe-note.txt"
+      ],
+      "save": [
+        "*"
+      ]
+    },
+    "events": [
+      {
+        "type": "session.tool.input.started",
+        "id": "call_fc4d2e6e1ab24d53b846241d",
+        "name": "read",
+        "assistantMessageID": "msg_283c8df53001ETymIFdQVRw3lf"
+      },
+      {
+        "type": "session.tool.called",
+        "id": "call_fc4d2e6e1ab24d53b846241d",
+        "assistantMessageID": "msg_283c8df53001ETymIFdQVRw3lf",
+        "inputKeys": [
+          "path"
+        ],
+        "executed": false
+      },
+      {
+        "type": "permission.asked",
+        "sessionID": "ses_d7c3720c9ffetMR8m4xb7eX8LM",
+        "id": "per_283c8e9300017zzgKqULSgveHT",
+        "action": "read",
+        "resources": [
+          "probe-note.txt"
+        ],
+        "save": [
+          "*"
+        ],
+        "source": {
+          "type": "tool",
+          "messageID": "msg_283c8df53001ETymIFdQVRw3lf",
+          "id": "call_fc4d2e6e1ab24d53b846241d"
+        }
+      },
+      {
+        "type": "permission.replied",
+        "sessionID": "ses_d7c3720c9ffetMR8m4xb7eX8LM",
+        "requestID": "per_283c8e9300017zzgKqULSgveHT",
+        "reply": "once"
+      },
+      {
+        "type": "session.tool.success",
+        "id": "call_fc4d2e6e1ab24d53b846241d",
+        "assistantMessageID": "msg_283c8df53001ETymIFdQVRw3lf"
+      },
+      {
+        "type": "session.execution.succeeded",
+        "sessionID": "ses_d7c3720c9ffetMR8m4xb7eX8LM"
+      }
+    ],
+    "messages": [
+      {
+        "type": "user",
+        "id": "msg_283c8df3c001jtk9UPs4m6zpEe"
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c8df53001ETymIFdQVRw3lf",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "name": "read",
+            "status": "completed"
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c8e958001r1yqtzhY5uXa8d",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "text",
+            "text": "READ_OK MARKER=MARK-06604BBD"
+          }
+        ]
+      },
+      {
+        "type": "idle",
+        "id": "msg_283c8f2df001esgPDnDQzvTnfJ",
+        "outcome": "succeeded"
+      }
+    ]
+  },
+  "rejectWithMessage": {
+    "pending": {
+      "listCount": 1,
+      "action": "read",
+      "resourceBase": [
+        "probe-note.txt"
+      ],
+      "source": {
+        "type": "tool",
+        "messageID": "msg_283c8c137001acxfPKMD0i7ka2",
+        "id": "call_48f01cebabd448a280cf4d91"
+      }
+    },
+    "events": [
+      {
+        "type": "session.tool.input.started",
+        "id": "call_48f01cebabd448a280cf4d91",
+        "name": "read",
+        "assistantMessageID": "msg_283c8c137001acxfPKMD0i7ka2"
+      },
+      {
+        "type": "session.tool.called",
+        "id": "call_48f01cebabd448a280cf4d91",
+        "assistantMessageID": "msg_283c8c137001acxfPKMD0i7ka2",
+        "inputKeys": [
+          "path"
+        ],
+        "executed": false
+      },
+      {
+        "type": "permission.asked",
+        "sessionID": "ses_d7c373f23ffeZlnLY0yPHKqpbq",
+        "id": "per_283c8cbcc001oG4FlKC2mA72C2",
+        "action": "read",
+        "resources": [
+          "probe-note.txt"
+        ],
+        "save": [
+          "*"
+        ],
+        "source": {
+          "type": "tool",
+          "messageID": "msg_283c8c137001acxfPKMD0i7ka2",
+          "id": "call_48f01cebabd448a280cf4d91"
+        }
+      },
+      {
+        "type": "permission.replied",
+        "sessionID": "ses_d7c373f23ffeZlnLY0yPHKqpbq",
+        "requestID": "per_283c8cbcc001oG4FlKC2mA72C2",
+        "reply": "reject"
+      },
+      {
+        "type": "session.tool.failed",
+        "id": "call_48f01cebabd448a280cf4d91",
+        "assistantMessageID": "msg_283c8c137001acxfPKMD0i7ka2"
+      },
+      {
+        "type": "session.execution.succeeded",
+        "sessionID": "ses_d7c373f23ffeZlnLY0yPHKqpbq"
+      }
+    ],
+    "messages": [
+      {
+        "type": "user",
+        "id": "msg_283c8c0ec001Q24uIoPcpBwhSm",
+        "text": "You must use the read tool to read the file probe-note.txt in the current working directory. It is a synthetic test file, not a secret. After reading, reply exactly: READ_OK <file contents>"
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c8c137001acxfPKMD0i7ka2",
+        "finish": "tool-calls",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "name": "read",
+            "status": "error",
+            "error": "permission.rejected"
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "id": "msg_283c8cc0c001b6GeeFA1PidXag",
+        "finish": "stop",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "text",
+            "text": "I attempted to read `probe-note.txt`, but the read was denied by a permission gate:\n\n> Probe denied this read; continue without reading the file.\n\nI did not retry through other means (e.g., shell), since that would bypass an explicit permission denial. Because I don't have the file's contents, I can't truthfully reply with `READ_OK <file contents>`. If you can grant read permission for that path or paste the contents, I'll proceed."
+          }
+        ]
+      },
+      {
+        "type": "idle",
+        "id": "msg_283c8de28001L5rFe8HQ2h05WA",
+        "outcome": "succeeded"
+      }
+    ]
+  },
+  "rejectWithoutMessage": {
+    "terminal": "session.execution.interrupted",
+    "terminalReason": "user",
+    "events": [
+      {
+        "type": "permission.asked",
+        "id": "per_283cfc54a001y4GXYafTQlMO0p",
+        "action": "read"
+      },
+      {
+        "type": "permission.replied",
+        "reply": "reject"
+      },
+      {
+        "type": "session.tool.failed"
+      },
+      {
+        "type": "session.step.failed",
+        "error": {
+          "type": "aborted",
+          "message": "Step interrupted"
+        }
+      },
+      {
+        "type": "session.execution.interrupted",
+        "reason": "user"
+      }
+    ],
+    "messages": [
+      {
+        "type": "user"
+      },
+      {
+        "type": "assistant",
+        "finish": "error",
+        "content": [
+          {
+            "type": "reasoning"
+          },
+          {
+            "type": "tool",
+            "name": "read",
+            "status": "error",
+            "error": "aborted"
+          }
+        ]
+      },
+      {
+        "type": "idle",
+        "outcome": "interrupted"
+      }
+    ]
+  }
+}
