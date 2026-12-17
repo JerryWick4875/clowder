@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
-import { TargetSelection } from './TargetSelection'
+import { MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
+import { Chat, type ChatEventMessage } from './Chat'
+import { TargetSelection, type ChatTarget } from './TargetSelection'
 import styles from './App.module.css'
 
 interface Account {
@@ -225,6 +227,7 @@ export function App({ location = window.location }: { location?: AppLocation } =
 }
 
 function SecureApp({ location }: { location: AppLocation }) {
+  const [managing, setManaging] = useState(false)
   const [dark, setDark] = useState(false)
   const [phase, setPhase] = useState<Phase>('checking')
   const [sessionCheck, setSessionCheck] = useState(0)
@@ -249,6 +252,17 @@ function SecureApp({ location }: { location: AppLocation }) {
   const [invitationActionBusy, setInvitationActionBusy] = useState<string | null>(null)
   const [revokingId, setRevokingId] = useState<string | null>(null)
   const [connection, setConnection] = useState<Connection>('connecting')
+  const [chatTarget, setChatTarget] = useState<ChatTarget | null>(null)
+  const [chatEvents, setChatEvents] = useState<ChatEventMessage[]>([])
+  const chatEventNonce = useRef(0)
+  const [chatResync, setChatResync] = useState(0)
+  const consumeChatEvents = useCallback((throughNonce: number) => {
+    setChatEvents((current) => {
+      if (current.length === 0) return current
+      const next = current.filter((item) => item.nonce > throughNonce)
+      return next.length === current.length ? current : next
+    })
+  }, [])
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
   // Incremented whenever the realtime channel delivers a directory snapshot.
@@ -258,6 +272,7 @@ function SecureApp({ location }: { location: AppLocation }) {
   useDocumentTheme(dark ? 'dark' : 'light')
 
   const clearSessionState = useCallback(() => {
+    setManaging(false)
     setPhase('login')
     setAccount(null)
     setCsrfToken('')
@@ -271,6 +286,10 @@ function SecureApp({ location }: { location: AppLocation }) {
     setInvitationActionBusy(null)
     setRevokingId(null)
     setConnection('connecting')
+    setChatTarget(null)
+    setChatEvents([])
+    chatEventNonce.current = 0
+    setChatResync(0)
     setLogoutError('')
   }, [])
 
@@ -403,7 +422,18 @@ function SecureApp({ location }: { location: AppLocation }) {
         if (disposed || typeof event.data !== 'string') return
         try {
           const message: unknown = JSON.parse(event.data)
-          if (!isRecord(message) || message.type !== 'directory') return
+          if (!isRecord(message)) return
+          if (message.type === 'chat_event') {
+            chatEventNonce.current += 1
+            const nonce = chatEventNonce.current
+            setChatEvents((current) => [...current, { nonce, data: message }])
+            return
+          }
+          if (message.type === 'chat_resync') {
+            setChatResync((value) => value + 1)
+            return
+          }
+          if (message.type !== 'directory') return
           directoryEpoch.current += 1
           if (Array.isArray(message.environments)) {
             setEnvironments(parseEnvironmentList({ environments: message.environments }))
@@ -684,6 +714,7 @@ function SecureApp({ location }: { location: AppLocation }) {
               <Input
                 label="账号"
                 name="username"
+                aria-describedby={loginError ? 'login-error' : undefined}
                 autoComplete="username"
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
@@ -692,6 +723,7 @@ function SecureApp({ location }: { location: AppLocation }) {
               <Input
                 label="密码"
                 name="password"
+                aria-describedby={loginError ? 'login-error' : undefined}
                 type="password"
                 autoComplete="current-password"
                 value={password}
@@ -699,7 +731,7 @@ function SecureApp({ location }: { location: AppLocation }) {
                 disabled={submitting}
               />
               {loginError && (
-                <p role="alert" className={styles.error}>
+                <p id="login-error" role="alert" className={styles.error}>
                   {loginError}
                 </p>
               )}
@@ -713,14 +745,31 @@ function SecureApp({ location }: { location: AppLocation }) {
     )
   }
 
-  const connectionTone =
-    connection === 'connected' ? 'success' : connection === 'reconnecting' ? 'warning' : 'neutral'
+  const managementNotice =
+    environmentError || invitationError
+      ? '加载失败'
+      : invitations?.some((item) => item.status === 'claimed')
+        ? '待确认'
+        : ''
 
   return (
-    <div className={styles.page}>
+    <div className={`${styles.page} ${styles.workspace}`}>
       <header className={styles.bar}>
-        <Brand />
         <div className={styles.accountBar}>
+          <Brand />
+          <span role="status" className={styles.connection} data-state={connection}>
+            {connection === 'connected' ? <Wifi aria-hidden /> : <WifiOff aria-hidden />}
+            {CONNECTION_LABEL[connection]}
+          </span>
+        </div>
+        <div className={styles.accountBar}>
+          <Button variant="quiet" onClick={() => setManaging(!managing)}>
+            {managing ? <MessagesSquare aria-hidden /> : <Server aria-hidden />}
+            {managing ? '返回对话' : '环境与配对'}
+          </Button>
+          {!managing && managementNotice && (
+            <span className={styles.warning}>{managementNotice}</span>
+          )}
           <span className={styles.username}>{account.username}</span>
           <Switch label="深色模式" checked={dark} onCheckedChange={setDark} />
           <Button onClick={handleLogout} busy={loggingOut}>
@@ -728,22 +777,37 @@ function SecureApp({ location }: { location: AppLocation }) {
           </Button>
         </div>
       </header>
-      <main className={styles.content}>
-        <div className={styles.eyebrow}>Web 工作台</div>
+      {logoutError && (
+        <p role="alert" className={styles.error}>
+          {logoutError}
+        </p>
+      )}
+
+      <main hidden={managing} className={styles.desk}>
+        <Chat
+          environments={environments}
+          csrfToken={csrfToken}
+          connection={connection}
+          target={chatTarget}
+          targetPanel={
+            <TargetSelection
+              environments={environments}
+              csrfToken={csrfToken}
+              connection={connection}
+              onSessionExpired={expireSession}
+              onTargetChange={setChatTarget}
+            />
+          }
+          chatEvents={chatEvents}
+          chatResync={chatResync}
+          onChatEventsConsumed={consumeChatEvents}
+          onSessionExpired={expireSession}
+        />
+      </main>
+      <main hidden={!managing} className={styles.content}>
         <h1>运行环境</h1>
         <p>每个运行环境对应一台设备和该设备上的一个系统账号。离线或已撤销的目标不能接收新工作。</p>
         <section className={styles.panel} aria-label="运行环境">
-          <div className={styles.statusRow}>
-            <span>实时连接</span>
-            <span role="status" className={styles.connection} data-state={connection}>
-              <Badge tone={connectionTone}>{CONNECTION_LABEL[connection]}</Badge>
-            </span>
-          </div>
-          {logoutError && (
-            <p role="alert" className={styles.error}>
-              {logoutError}
-            </p>
-          )}
           {environmentActionError && (
             <p role="alert" className={styles.error}>
               {environmentActionError}
@@ -786,20 +850,15 @@ function SecureApp({ location }: { location: AppLocation }) {
                         }}
                       />
                     )}
-                    {revokingId === environment.id && <span className={styles.note}>正在撤销…</span>}
+                    {revokingId === environment.id && (
+                      <span className={styles.note}>正在撤销…</span>
+                    )}
                   </div>
                 </li>
               ))}
             </ul>
           )}
         </section>
-
-        <TargetSelection
-          environments={environments}
-          csrfToken={csrfToken}
-          connection={connection}
-          onSessionExpired={expireSession}
-        />
 
         <section className={`${styles.panel} ${styles.pairingPanel}`} aria-label="配对邀请">
           <div className={styles.statusRow}>
@@ -809,7 +868,8 @@ function SecureApp({ location }: { location: AppLocation }) {
             </Button>
           </div>
           <p className={styles.note}>
-            邀请有时限且只能使用一次。在目标账号下运行 Daemon 提交邀请代码后，先核对设备与系统账号再批准。
+            邀请有时限且只能使用一次。在目标账号下运行 Daemon
+            提交邀请代码后，先核对设备与系统账号再批准。
           </p>
           {invitationActionError && (
             <p role="alert" className={styles.error}>
@@ -881,7 +941,9 @@ function SecureApp({ location }: { location: AppLocation }) {
             </ul>
           )}
         </section>
-        <p className={styles.note}>当前登录账号：{account.username}。连接状态会随服务端会话变化更新。</p>
+        <p className={styles.note}>
+          当前登录账号：{account.username}。连接状态会随服务端会话变化更新。
+        </p>
       </main>
     </div>
   )

@@ -1,0 +1,1728 @@
+//! Daemon-side direct chat execution and its local SQLite recovery state.
+//!
+//! Each submitted Clowder request is bound to the environment, instance,
+//! validated canonical directory and model selection. The Clowder session id
+//! to native OpenCode session id mapping stays only in this daemon's local
+//! SQLite database and is never sent to Server or the browser. Requests are
+//! persisted before acknowledgement so a retransmit with the same stable
+//! request id is answered from the stored result and never executes twice.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use clowder_protocol::{
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame,
+    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, MAX_CHAT_EVENT_TEXT_BYTES,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::opencode::{
+    AdapterError, AdapterEvent, InstanceConfig, ModelSelection, OpenCodeAdapter, TurnStatus,
+};
+use crate::targets::{InstanceDef, current_system_account};
+
+const MAX_ID_CHARS: usize = 200;
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_DIRECTORY_CHARS: usize = 4096;
+const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(180);
+const DEFAULT_PENDING_WAIT: Duration = Duration::from_secs(15);
+
+/// Independent, safe local-state failure categories for connection logs/stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatStoreError {
+    UnsafePath,
+    Permission,
+    WalUnsupported,
+    UnsupportedSchema,
+    InvalidSchema,
+    InitFailed,
+    QueryFailed,
+}
+
+impl ChatStoreError {
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::UnsafePath => "chat_state_unsafe_path",
+            Self::Permission => "chat_state_permission_failed",
+            Self::WalUnsupported => "chat_state_wal_unsupported",
+            Self::UnsupportedSchema => "chat_state_unsupported_version",
+            Self::InvalidSchema => "chat_state_invalid_schema",
+            Self::InitFailed => "chat_state_init_failed",
+            Self::QueryFailed => "chat_state_query_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for ChatStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.category())
+    }
+}
+
+impl std::error::Error for ChatStoreError {}
+
+fn valid_opaque(value: &str, max_chars: usize) -> bool {
+    !value.is_empty() && value.chars().count() <= max_chars && !value.chars().any(char::is_control)
+}
+
+fn valid_request_id(value: &str) -> bool {
+    (16..=128).contains(&value.len())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
+fn valid_directory(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= MAX_DIRECTORY_CHARS
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_model_label(value: &str, max_chars: usize) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= max_chars
+        && !value.chars().any(char::is_control)
+}
+
+fn sanitize_action(raw: &str) -> String {
+    match raw {
+        "read" | "write" | "edit" | "patch" | "delete" | "command" | "webfetch" => raw.to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn sanitize_terminal_category(raw: &str) -> &'static str {
+    match raw {
+        "auth" => "auth",
+        "rate_limited" => "rate_limited",
+        "provider" => "provider",
+        "invalid_request" => "invalid_request",
+        "aborted" => "aborted",
+        "permission_rejected" => "permission_rejected",
+        "tool" => "tool",
+        "http" => "http",
+        _ => "unknown",
+    }
+}
+
+fn sanitize_reason(raw: &str) -> String {
+    match raw {
+        "user" | "shutdown" | "superseded" | "inactivity" => raw.to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionRow {
+    clowder_session_id: String,
+    environment_id: String,
+    instance_id: String,
+    native_session_id: String,
+    directory: String,
+    provider_id: String,
+    model_id: String,
+    variant: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct RequestRow {
+    request_id: String,
+    clowder_session_id: String,
+    environment_id: String,
+    instance_id: String,
+    _native_session_id: Option<String>,
+    directory: String,
+    provider_id: String,
+    model_id: String,
+    variant: String,
+    text: String,
+    status: String,
+    error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl RequestRow {
+    fn matches_submit(&self, submit: &ChatSubmit) -> bool {
+        self.clowder_session_id == submit.session_id
+            && self.environment_id == submit.environment_id
+            && self.instance_id == submit.instance_id
+            && self.directory == submit.directory
+            && self.provider_id == submit.provider_id
+            && self.model_id == submit.model_id
+            && self.variant == submit.variant
+            && self.text == submit.text
+    }
+}
+
+enum BeginOutcome {
+    Created,
+    Existing(Box<RequestRow>),
+}
+
+struct ChatStore {
+    conn: Mutex<Connection>,
+}
+
+const CHAT_SESSIONS_TABLE_SQL: &str = "CREATE TABLE chat_sessions (
+        clowder_session_id TEXT PRIMARY KEY,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )";
+const CHAT_REQUESTS_TABLE_SQL: &str = "CREATE TABLE chat_requests (
+        request_id TEXT PRIMARY KEY,
+        clowder_session_id TEXT NOT NULL,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        native_session_id TEXT,
+        directory TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'failed')),
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )";
+const SCHEMA_SQL: &str = "
+    CREATE TABLE chat_sessions (
+        clowder_session_id TEXT PRIMARY KEY,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE chat_requests (
+        request_id TEXT PRIMARY KEY,
+        clowder_session_id TEXT NOT NULL,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        native_session_id TEXT,
+        directory TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'failed')),
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
+";
+
+fn encode_sqlite_path(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let raw = path.to_string_lossy();
+    for &byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'/'
+            | b':'
+            | b'\\' => uri.push(byte as char),
+            _ => {
+                uri.push('%');
+                uri.push(HEX[(byte >> 4) as usize] as char);
+                uri.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    uri
+}
+
+fn reject_wal_sidecars(path: &Path) -> Result<(), ChatStoreError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(_) => return Err(ChatStoreError::WalUnsupported),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ChatStoreError::UnsafePath),
+        }
+    }
+    Ok(())
+}
+
+fn reject_wal(path: &Path) -> Result<(), ChatStoreError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::symlink_metadata(&sidecar) {
+            Ok(_) => return Err(ChatStoreError::WalUnsupported),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ChatStoreError::UnsafePath),
+        }
+    }
+    match std::fs::File::open(path) {
+        Ok(mut file) => {
+            use std::io::Read;
+            let mut header = [0u8; 20];
+            match file.read_exact(&mut header) {
+                Ok(()) => {
+                    if header[18] == 2 || header[19] == 2 {
+                        return Err(ChatStoreError::WalUnsupported);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(_) => return Err(ChatStoreError::UnsafePath),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ChatStoreError::UnsafePath),
+    }
+    Ok(())
+}
+
+fn check_table(
+    conn: &Connection,
+    table: &str,
+    expected: &[(&str, &str, bool, i64)],
+) -> Result<(), ChatStoreError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let actual = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|_| ChatStoreError::InvalidSchema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    if actual.len() != expected.len() {
+        return Err(ChatStoreError::InvalidSchema);
+    }
+    for (got, want) in actual.iter().zip(expected) {
+        if got.0 != want.0
+            || !got.1.eq_ignore_ascii_case(want.1)
+            || got.2 != want.2
+            || got.3 != want.3
+        {
+            return Err(ChatStoreError::InvalidSchema);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_sql(sql: &str) -> String {
+    let mut out = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push(chars.next().unwrap_or('\''));
+                } else {
+                    in_string = false;
+                }
+            }
+        } else if ch == '\'' {
+            out.push(ch);
+            in_string = true;
+        } else if !ch.is_whitespace() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out.trim_end_matches(';').to_string()
+}
+
+fn actual_table_sql(conn: &Connection, table: &str) -> Result<String, ChatStoreError> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get::<_, String>(0),
+    )
+    .map_err(|_| ChatStoreError::InvalidSchema)
+}
+
+fn index_key_columns(conn: &Connection, index_name: &str) -> Result<Vec<String>, ChatStoreError> {
+    let quoted = index_name.replace('"', "\"\"");
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA index_xinfo(\"{quoted}\")"))
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let mut entries = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|_| ChatStoreError::InvalidSchema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    entries.sort_by_key(|entry| entry.0);
+    let mut columns = Vec::new();
+    for (_, cid, name, is_key) in entries {
+        if is_key == 0 {
+            continue;
+        }
+        let Some(name) = name else {
+            return Err(ChatStoreError::InvalidSchema);
+        };
+        if cid < 0 {
+            return Err(ChatStoreError::InvalidSchema);
+        }
+        columns.push(name);
+    }
+    Ok(columns)
+}
+
+fn validate_table_indexes(
+    conn: &Connection,
+    table: &str,
+    pk_column: &str,
+    extra: Option<(&str, &str)>,
+) -> Result<(), ChatStoreError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA index_list(\"{table}\")"))
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let indexes = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })
+        .map_err(|_| ChatStoreError::InvalidSchema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let mut pk_count = 0;
+    let mut extra_count = 0;
+    for (name, unique, origin, partial) in indexes {
+        if origin == "pk" {
+            pk_count += 1;
+            if !unique || partial {
+                return Err(ChatStoreError::InvalidSchema);
+            }
+            let columns = index_key_columns(conn, &name)?;
+            if columns != vec![pk_column.to_owned()] {
+                return Err(ChatStoreError::InvalidSchema);
+            }
+        } else if let Some((expected_name, expected_column)) = extra
+            && name == expected_name
+        {
+            extra_count += 1;
+            if unique || origin != "c" || partial {
+                return Err(ChatStoreError::InvalidSchema);
+            }
+            let columns = index_key_columns(conn, &name)?;
+            if columns != vec![expected_column.to_owned()] {
+                return Err(ChatStoreError::InvalidSchema);
+            }
+        } else {
+            return Err(ChatStoreError::InvalidSchema);
+        }
+    }
+    if pk_count != 1 || (extra.is_some() && extra_count != 1) {
+        return Err(ChatStoreError::InvalidSchema);
+    }
+    Ok(())
+}
+
+fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    if version != 1 {
+        return Err(ChatStoreError::UnsupportedSchema);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name FROM sqlite_schema
+             WHERE name NOT GLOB 'sqlite_*' ORDER BY name",
+        )
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let objects = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| ChatStoreError::InvalidSchema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let expected = [
+        ("table", "chat_requests"),
+        ("table", "chat_sessions"),
+        ("index", "idx_chat_requests_session"),
+    ];
+    if objects.len() != expected.len()
+        || objects
+            .iter()
+            .zip(expected)
+            .any(|((got_type, got_name), (want_type, want_name))| {
+                got_type != want_type || got_name != want_name
+            })
+    {
+        return Err(ChatStoreError::InvalidSchema);
+    }
+    check_table(
+        conn,
+        "chat_sessions",
+        &[
+            ("clowder_session_id", "TEXT", false, 1),
+            ("environment_id", "TEXT", true, 0),
+            ("instance_id", "TEXT", true, 0),
+            ("native_session_id", "TEXT", true, 0),
+            ("directory", "TEXT", true, 0),
+            ("provider_id", "TEXT", true, 0),
+            ("model_id", "TEXT", true, 0),
+            ("variant", "TEXT", true, 0),
+            ("created_at", "INTEGER", true, 0),
+            ("updated_at", "INTEGER", true, 0),
+        ],
+    )?;
+    check_table(
+        conn,
+        "chat_requests",
+        &[
+            ("request_id", "TEXT", false, 1),
+            ("clowder_session_id", "TEXT", true, 0),
+            ("environment_id", "TEXT", true, 0),
+            ("instance_id", "TEXT", true, 0),
+            ("native_session_id", "TEXT", false, 0),
+            ("directory", "TEXT", true, 0),
+            ("provider_id", "TEXT", true, 0),
+            ("model_id", "TEXT", true, 0),
+            ("variant", "TEXT", true, 0),
+            ("text", "TEXT", true, 0),
+            ("status", "TEXT", true, 0),
+            ("error", "TEXT", false, 0),
+            ("created_at", "INTEGER", true, 0),
+            ("updated_at", "INTEGER", true, 0),
+        ],
+    )?;
+    let sessions_sql = actual_table_sql(conn, "chat_sessions")?;
+    let requests_sql = actual_table_sql(conn, "chat_requests")?;
+    if normalize_sql(&sessions_sql) != normalize_sql(CHAT_SESSIONS_TABLE_SQL)
+        || normalize_sql(&requests_sql) != normalize_sql(CHAT_REQUESTS_TABLE_SQL)
+    {
+        return Err(ChatStoreError::InvalidSchema);
+    }
+    validate_table_indexes(conn, "chat_sessions", "clowder_session_id", None)?;
+    validate_table_indexes(
+        conn,
+        "chat_requests",
+        "request_id",
+        Some(("idx_chat_requests_session", "clowder_session_id")),
+    )?;
+    Ok(())
+}
+
+fn read_request_row(row: &rusqlite::Row<'_>) -> Result<RequestRow, rusqlite::Error> {
+    Ok(RequestRow {
+        request_id: row.get(0)?,
+        clowder_session_id: row.get(1)?,
+        environment_id: row.get(2)?,
+        instance_id: row.get(3)?,
+        _native_session_id: row.get(4)?,
+        directory: row.get(5)?,
+        provider_id: row.get(6)?,
+        model_id: row.get(7)?,
+        variant: row.get(8)?,
+        text: row.get(9)?,
+        status: row.get(10)?,
+        error: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+const REQUEST_SELECT: &str = "SELECT request_id, clowder_session_id, environment_id, instance_id,
+            native_session_id, directory, provider_id, model_id, variant,
+            text, status, error, created_at, updated_at
+     FROM chat_requests";
+
+fn read_session_row(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Error> {
+    Ok(SessionRow {
+        clowder_session_id: row.get(0)?,
+        environment_id: row.get(1)?,
+        instance_id: row.get(2)?,
+        native_session_id: row.get(3)?,
+        directory: row.get(4)?,
+        provider_id: row.get(5)?,
+        model_id: row.get(6)?,
+        variant: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+impl ChatStore {
+    fn open(state_dir: &Path) -> Result<Self, ChatStoreError> {
+        let path = state_dir.join("chat.sqlite");
+        reject_wal_sidecars(&path)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ChatStoreError::UnsafePath);
+                }
+                Self::open_existing(&path)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::create_new(&path),
+            Err(_) => Err(ChatStoreError::UnsafePath),
+        }
+    }
+
+    fn open_existing(path: &Path) -> Result<Self, ChatStoreError> {
+        reject_wal(path)?;
+        let uri = format!("{}?mode=ro&immutable=1", encode_sqlite_path(path));
+        let readonly = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+        validate_schema(&readonly)?;
+        drop(readonly);
+        reject_wal(path)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        // A pending row left by a previous process has unknown upstream effect;
+        // fail it closed instead of creating a duplicate native session.
+        conn.execute(
+            "UPDATE chat_requests SET status = 'failed', error = 'query_failed', updated_at = ?1
+             WHERE status = 'pending'",
+            params![Self::now()],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn create_new(path: &Path) -> Result<Self, ChatStoreError> {
+        reject_wal_sidecars(path)?;
+        #[cfg(unix)]
+        let options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            options
+        };
+        #[cfg(not(unix))]
+        let options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            options
+        };
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return match std::fs::symlink_metadata(path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                        Self::open_existing(path)
+                    }
+                    _ => Err(ChatStoreError::UnsafePath),
+                };
+            }
+            Err(_) => return Err(ChatStoreError::InitFailed),
+        };
+        drop(file);
+        if let Err(error) = reject_wal_sidecars(path) {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_err() {
+                let _ = std::fs::remove_file(path);
+                return Err(ChatStoreError::Permission);
+            }
+        }
+        let result = (|| -> Result<Self, ChatStoreError> {
+            let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|_| ChatStoreError::InitFailed)?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .map_err(|_| ChatStoreError::InitFailed)?;
+            {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| ChatStoreError::InitFailed)?;
+                tx.execute_batch(SCHEMA_SQL)
+                    .map_err(|_| ChatStoreError::InitFailed)?;
+                tx.execute_batch("PRAGMA user_version = 1;")
+                    .map_err(|_| ChatStoreError::InitFailed)?;
+                validate_schema(&tx)?;
+                tx.commit().map_err(|_| ChatStoreError::InitFailed)?;
+            }
+            Ok(Self {
+                conn: Mutex::new(conn),
+            })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    fn now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn find_request(&self, request_id: &str) -> Result<Option<RequestRow>, ChatStoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            &format!("{REQUEST_SELECT} WHERE request_id = ?1"),
+            params![request_id],
+            read_request_row,
+        )
+        .optional()
+        .map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn find_session(&self, session_id: &str) -> Result<Option<SessionRow>, ChatStoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            "SELECT clowder_session_id, environment_id, instance_id, native_session_id,
+                    directory, provider_id, model_id, variant, created_at, updated_at
+             FROM chat_sessions WHERE clowder_session_id = ?1",
+            params![session_id],
+            read_session_row,
+        )
+        .optional()
+        .map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn begin_request(&self, request: &RequestRow) -> Result<BeginOutcome, ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let existing = tx
+            .query_row(
+                &format!("{REQUEST_SELECT} WHERE request_id = ?1"),
+                params![request.request_id],
+                read_request_row,
+            )
+            .optional()
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        if let Some(existing) = existing {
+            tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+            return Ok(BeginOutcome::Existing(Box::new(existing)));
+        }
+        tx.execute(
+            "INSERT INTO chat_requests
+                (request_id, clowder_session_id, environment_id, instance_id,
+                 native_session_id, directory, provider_id, model_id, variant,
+                 text, status, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?11)",
+            params![
+                request.request_id,
+                request.clowder_session_id,
+                request.environment_id,
+                request.instance_id,
+                request.directory,
+                request.provider_id,
+                request.model_id,
+                request.variant,
+                request.text,
+                request.created_at,
+                request.updated_at
+            ],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(BeginOutcome::Created)
+    }
+
+    fn finish_failed(&self, request_id: &str, error: &str) -> Result<(), ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.execute(
+            "UPDATE chat_requests SET status = 'failed', error = ?1, updated_at = ?2
+             WHERE request_id = ?3 AND status = 'pending'",
+            params![error, Self::now(), request_id],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn record_failed_new(&self, request: &RequestRow, error: &str) -> Result<(), ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO chat_requests
+                (request_id, clowder_session_id, environment_id, instance_id,
+                 native_session_id, directory, provider_id, model_id, variant,
+                 text, status, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'failed', ?10, ?11, ?12)",
+            params![
+                request.request_id,
+                request.clowder_session_id,
+                request.environment_id,
+                request.instance_id,
+                request.directory,
+                request.provider_id,
+                request.model_id,
+                request.variant,
+                request.text,
+                error,
+                request.created_at,
+                request.updated_at
+            ],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn finish_accepted(
+        &self,
+        request_id: &str,
+        native_session_id: &str,
+        session: Option<&SessionRow>,
+    ) -> Result<(), ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let changed = tx
+            .execute(
+                "UPDATE chat_requests
+                 SET status = 'accepted', error = NULL, native_session_id = ?1, updated_at = ?2
+                 WHERE request_id = ?3 AND status = 'pending'",
+                params![native_session_id, Self::now(), request_id],
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        if changed != 1 {
+            return Err(ChatStoreError::QueryFailed);
+        }
+        if let Some(session) = session {
+            tx.execute(
+                "INSERT INTO chat_sessions
+                    (clowder_session_id, environment_id, instance_id, native_session_id,
+                     directory, provider_id, model_id, variant, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    session.clowder_session_id,
+                    session.environment_id,
+                    session.instance_id,
+                    session.native_session_id,
+                    session.directory,
+                    session.provider_id,
+                    session.model_id,
+                    session.variant,
+                    session.created_at,
+                    session.updated_at
+                ],
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        }
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)
+    }
+}
+
+pub struct ChatService {
+    environment_id: String,
+    paired_system_account: String,
+    actual_account: Option<String>,
+    account_error: Option<&'static str>,
+    definitions: Vec<InstanceDef>,
+    store: ChatStore,
+    adapters: tokio::sync::Mutex<HashMap<String, std::sync::Arc<OpenCodeAdapter>>>,
+    adapter_launch_locks:
+        tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    session_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    native_turn_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    turn_timeout: Duration,
+    pending_wait: Duration,
+}
+
+impl ChatService {
+    pub fn new(
+        environment_id: impl Into<String>,
+        paired_system_account: impl Into<String>,
+        definitions: Vec<InstanceDef>,
+        state_dir: &Path,
+    ) -> Result<Self, ChatStoreError> {
+        let paired = paired_system_account.into();
+        let (actual_account, account_error) = match current_system_account() {
+            Ok(actual) if actual == paired => (Some(actual), None),
+            Ok(_) => (None, Some("execution_account_mismatch")),
+            Err(_) => (None, Some("execution_account_unavailable")),
+        };
+        Ok(Self {
+            environment_id: environment_id.into(),
+            paired_system_account: paired,
+            actual_account,
+            account_error,
+            definitions,
+            store: ChatStore::open(state_dir)?,
+            adapters: tokio::sync::Mutex::new(HashMap::new()),
+            adapter_launch_locks: tokio::sync::Mutex::new(HashMap::new()),
+            session_locks: tokio::sync::Mutex::new(HashMap::new()),
+            native_turn_locks: tokio::sync::Mutex::new(HashMap::new()),
+            turn_timeout: DEFAULT_TURN_TIMEOUT,
+            pending_wait: DEFAULT_PENDING_WAIT,
+        })
+    }
+
+    /// Test/operator-controlled turn timeout. Silent streams and waits that
+    /// depend on a pending permission end as `incomplete(timeout)`.
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout;
+        self
+    }
+
+    pub fn with_pending_wait(mut self, wait: Duration) -> Self {
+        self.pending_wait = wait;
+        self
+    }
+
+    fn ack_frame(&self, submit: &ChatSubmit, ok: bool, error: Option<&str>) -> ChatAck {
+        ChatAck {
+            message_type: CHAT_ACK_TYPE.to_owned(),
+            request_id: submit.request_id.clone(),
+            environment_id: self.environment_id.clone(),
+            session_id: submit.session_id.clone(),
+            ok,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    fn send_ack(&self, replies: &mpsc::UnboundedSender<Message>, ack: ChatAck) {
+        if let Ok(serialized) = serde_json::to_string(&ack) {
+            let _ = replies.send(Message::Text(serialized.into()));
+        }
+    }
+
+    fn send_event(
+        &self,
+        replies: &mpsc::UnboundedSender<Message>,
+        submit: &ChatSubmit,
+        event: ChatEventData,
+    ) -> bool {
+        let mut frame = ChatEventFrame {
+            message_type: CHAT_EVENT_TYPE.to_owned(),
+            request_id: submit.request_id.clone(),
+            environment_id: self.environment_id.clone(),
+            session_id: submit.session_id.clone(),
+            event,
+        };
+        let oversized = match &frame.event {
+            ChatEventData::Delta { delta: text, .. } | ChatEventData::Text { text, .. } => {
+                text.len() > MAX_CHAT_EVENT_TEXT_BYTES
+            }
+            _ => false,
+        };
+        if !oversized
+            && let Ok(serialized) = serde_json::to_string(&frame)
+            && serialized.len() <= DAEMON_WS_MAX_MESSAGE_BYTES
+        {
+            return replies.send(Message::Text(serialized.into())).is_ok();
+        }
+
+        // Never enqueue an oversized frame or send a later success for a
+        // response whose content the Server cannot persist.
+        frame.event = ChatEventData::Terminal {
+            status: "incomplete".to_owned(),
+            error: Some("stream_error".to_owned()),
+        };
+        if let Ok(serialized) = serde_json::to_string(&frame)
+            && serialized.len() <= DAEMON_WS_MAX_MESSAGE_BYTES
+        {
+            let _ = replies.send(Message::Text(serialized.into()));
+        }
+        false
+    }
+
+    fn request_row(submit: &ChatSubmit, native: Option<String>, now: i64) -> RequestRow {
+        RequestRow {
+            request_id: submit.request_id.clone(),
+            clowder_session_id: submit.session_id.clone(),
+            environment_id: submit.environment_id.clone(),
+            instance_id: submit.instance_id.clone(),
+            _native_session_id: native,
+            directory: submit.directory.clone(),
+            provider_id: submit.provider_id.clone(),
+            model_id: submit.model_id.clone(),
+            variant: submit.variant.clone(),
+            text: submit.text.clone(),
+            status: "pending".to_owned(),
+            error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn validate_identity(&self, submit: &ChatSubmit) -> Result<(), &'static str> {
+        if submit.message_type != CHAT_SUBMIT_TYPE {
+            return Err("invalid_request");
+        }
+        if submit.environment_id != self.environment_id {
+            return Err("environment_mismatch");
+        }
+        if let Some(error) = self.account_error {
+            return Err(error);
+        }
+        let Some(expected) = submit.expected_system_account.as_deref() else {
+            return Err("execution_account_mismatch");
+        };
+        let Some(actual) = self.actual_account.as_deref() else {
+            return Err("execution_account_unavailable");
+        };
+        if expected != self.paired_system_account || self.paired_system_account != actual {
+            return Err("execution_account_mismatch");
+        }
+        if !valid_request_id(&submit.request_id) || !valid_opaque(&submit.session_id, MAX_ID_CHARS)
+        {
+            return Err("invalid_request");
+        }
+        Ok(())
+    }
+
+    fn validate_binding_fields(&self, submit: &ChatSubmit) -> Result<(), &'static str> {
+        if !clowder_protocol::is_valid_instance_id(&submit.instance_id)
+            || !valid_directory(&submit.directory)
+            || !valid_model_label(&submit.provider_id, 256)
+            || !valid_model_label(&submit.model_id, 256)
+            || !valid_model_label(&submit.variant, 128)
+            || submit.text.trim().is_empty()
+            || submit.text.len() > MAX_TEXT_BYTES
+            || submit.text.contains('\0')
+        {
+            return Err("invalid_request");
+        }
+        Ok(())
+    }
+
+    fn validate_local_target(
+        &self,
+        submit: &ChatSubmit,
+    ) -> Result<(InstanceDef, PathBuf, ModelSelection), &'static str> {
+        let Some(actual) = self.actual_account.as_deref() else {
+            return Err("execution_account_unavailable");
+        };
+        let Some(def) = self
+            .definitions
+            .iter()
+            .find(|item| item.id == submit.instance_id)
+            .cloned()
+        else {
+            return Err("instance_not_found");
+        };
+        if def
+            .system_account
+            .as_deref()
+            .is_some_and(|account| account != actual)
+        {
+            return Err("account_mismatch");
+        }
+        let model = ModelSelection::new(
+            submit.provider_id.clone(),
+            submit.model_id.clone(),
+            submit.variant.clone(),
+        );
+        let cfg = self.instance_config(&def, &submit.instance_id, &model);
+        let canonical =
+            match OpenCodeAdapter::new(cfg).validate_directory(Path::new(&submit.directory)) {
+                Ok(path) => path,
+                Err(AdapterError::InvalidDirectory(_)) => return Err("invalid_directory"),
+                Err(_) => return Err("query_failed"),
+            };
+        let Some(canonical_text) = canonical.to_str() else {
+            return Err("invalid_directory");
+        };
+        if canonical_text != submit.directory {
+            return Err("invalid_directory");
+        }
+        Ok((def, canonical, model))
+    }
+
+    fn instance_config(
+        &self,
+        def: &InstanceDef,
+        instance_id: &str,
+        model: &ModelSelection,
+    ) -> InstanceConfig {
+        let root = def.root.join(format!(
+            "chat-{instance_id}-{}",
+            stable_tag(&model.display())
+        ));
+        InstanceConfig::new(
+            instance_id,
+            def.binary.clone(),
+            root,
+            def.allowed_directories.clone(),
+            model.clone(),
+        )
+    }
+
+    fn adapter_key(instance_id: &str, model: &ModelSelection) -> String {
+        format!("{instance_id}\0{}", model.display())
+    }
+
+    async fn adapter_launch_lock(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.adapter_launch_locks.lock().await;
+        let entry = locks
+            .entry(key.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        std::sync::Arc::clone(entry)
+    }
+
+    async fn adapter_for(
+        &self,
+        def: &InstanceDef,
+        instance_id: &str,
+        model: &ModelSelection,
+    ) -> Result<std::sync::Arc<OpenCodeAdapter>, AdapterError> {
+        let key = Self::adapter_key(instance_id, model);
+        {
+            let adapters = self.adapters.lock().await;
+            if let Some(existing) = adapters.get(&key) {
+                return Ok(std::sync::Arc::clone(existing));
+            }
+        }
+        // Launch per adapter key so different instances/models may start
+        // concurrently while the same key is serialized and reused.
+        let launch_lock = self.adapter_launch_lock(&key).await;
+        let _launch_guard = launch_lock.lock().await;
+        {
+            let adapters = self.adapters.lock().await;
+            if let Some(existing) = adapters.get(&key) {
+                return Ok(std::sync::Arc::clone(existing));
+            }
+        }
+        let cfg = self.instance_config(def, instance_id, model);
+        let launched = OpenCodeAdapter::new(cfg).launch().await?;
+        let adapter = std::sync::Arc::new(launched);
+        let mut adapters = self.adapters.lock().await;
+        if let Some(existing) = adapters.get(&key) {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        adapters.insert(key, std::sync::Arc::clone(&adapter));
+        Ok(adapter)
+    }
+
+    async fn session_lock(&self, session_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.session_locks.lock().await;
+        let entry = locks
+            .entry(session_id.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        std::sync::Arc::clone(entry)
+    }
+
+    async fn native_turn_lock(
+        &self,
+        instance_id: &str,
+        native_session_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{instance_id}\0{native_session_id}");
+        let mut locks = self.native_turn_locks.lock().await;
+        let entry = locks
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        std::sync::Arc::clone(entry)
+    }
+
+    fn map_error(error: &AdapterError) -> &'static str {
+        match error {
+            AdapterError::NotInstalled => "tool_unavailable",
+            AdapterError::InvalidDirectory(_) => "invalid_directory",
+            AdapterError::LoginUnavailable(_) => "login_unavailable",
+            AdapterError::RateLimited => "rate_limited",
+            AdapterError::SessionNotOwned(_) => "session_not_owned",
+            AdapterError::SessionBindingChanged(_) => "session_binding_changed",
+            AdapterError::InvalidModelSelection { .. } | AdapterError::ModelUnavailable { .. } => {
+                "tool_unavailable"
+            }
+            _ => "query_failed",
+        }
+    }
+
+    fn respond_row(
+        &self,
+        replies: &mpsc::UnboundedSender<Message>,
+        submit: &ChatSubmit,
+        existing: RequestRow,
+    ) {
+        if !existing.matches_submit(submit) {
+            self.send_ack(
+                replies,
+                self.ack_frame(submit, false, Some("request_conflict")),
+            );
+        } else if existing.status == "accepted" {
+            self.send_ack(replies, self.ack_frame(submit, true, None));
+        } else if existing.status == "failed" {
+            self.send_ack(
+                replies,
+                self.ack_frame(
+                    submit,
+                    false,
+                    Some(existing.error.as_deref().unwrap_or("query_failed")),
+                ),
+            );
+        } else {
+            self.send_ack(
+                replies,
+                self.ack_frame(submit, false, Some("request_in_progress")),
+            );
+        }
+    }
+
+    async fn respond_existing(
+        &self,
+        replies: &mpsc::UnboundedSender<Message>,
+        submit: &ChatSubmit,
+        existing: RequestRow,
+    ) {
+        if !existing.matches_submit(submit) {
+            self.send_ack(
+                replies,
+                self.ack_frame(submit, false, Some("request_conflict")),
+            );
+            return;
+        }
+        if existing.status != "pending" {
+            self.respond_row(replies, submit, existing);
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + self.pending_wait;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                self.respond_row(replies, submit, existing);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            match self.store.find_request(&submit.request_id) {
+                Ok(Some(row)) if row.status != "pending" => {
+                    self.respond_row(replies, submit, row);
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    self.send_ack(
+                        replies,
+                        self.ack_frame(submit, false, Some("request_unverified")),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    self.send_ack(
+                        replies,
+                        self.ack_frame(submit, false, Some("request_unverified")),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    pub async fn handle_submit(
+        self: std::sync::Arc<Self>,
+        submit: ChatSubmit,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        if let Err(code) = self.validate_identity(&submit) {
+            self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+            return;
+        }
+        if let Err(code) = self.validate_binding_fields(&submit) {
+            let row = Self::request_row(&submit, None, ChatStore::now());
+            let _ = self.store.record_failed_new(&row, code);
+            self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+            return;
+        }
+        // Existing requests are answered from persisted state before any
+        // current directory/instance availability checks (B03).
+        match self.store.find_request(&submit.request_id) {
+            Ok(Some(existing)) => {
+                self.respond_existing(&replies, &submit, existing).await;
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.send_ack(
+                    &replies,
+                    self.ack_frame(&submit, false, Some("request_unverified")),
+                );
+                return;
+            }
+        }
+        let request = Self::request_row(&submit, None, ChatStore::now());
+        match self.store.begin_request(&request) {
+            Ok(BeginOutcome::Existing(existing)) => {
+                self.respond_existing(&replies, &submit, *existing).await;
+                return;
+            }
+            Ok(BeginOutcome::Created) => {}
+            Err(_) => {
+                self.send_ack(
+                    &replies,
+                    self.ack_frame(&submit, false, Some("request_unverified")),
+                );
+                return;
+            }
+        }
+
+        let (def, canonical, model) = match self.validate_local_target(&submit) {
+            Ok(valid) => valid,
+            Err(code) => {
+                let _ = self.store.finish_failed(&submit.request_id, code);
+                self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                return;
+            }
+        };
+
+        // Serialize the first native mapping creation for one Clowder session.
+        let session_lock = self.session_lock(&submit.session_id).await;
+        let session_guard = session_lock.lock().await;
+        let stored_session = match self.store.find_session(&submit.session_id) {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = self.store.finish_failed(&submit.request_id, "query_failed");
+                drop(session_guard);
+                self.send_ack(
+                    &replies,
+                    self.ack_frame(&submit, false, Some("query_failed")),
+                );
+                return;
+            }
+        };
+        let (native_session_id, session_row, new_session) = if let Some(session) = stored_session {
+            let binding_matches = session.environment_id == submit.environment_id
+                && session.instance_id == submit.instance_id
+                && session.directory == submit.directory
+                && session.provider_id == submit.provider_id
+                && session.model_id == submit.model_id
+                && session.variant == submit.variant;
+            if !binding_matches {
+                let _ = self
+                    .store
+                    .finish_failed(&submit.request_id, "session_mismatch");
+                drop(session_guard);
+                self.send_ack(
+                    &replies,
+                    self.ack_frame(&submit, false, Some("session_mismatch")),
+                );
+                return;
+            }
+            (session.native_session_id.clone(), session, false)
+        } else {
+            if !submit.allow_create_session {
+                let _ = self
+                    .store
+                    .finish_failed(&submit.request_id, "session_mapping_missing");
+                drop(session_guard);
+                self.send_ack(
+                    &replies,
+                    self.ack_frame(&submit, false, Some("session_mapping_missing")),
+                );
+                return;
+            }
+            let adapter = match self.adapter_for(&def, &submit.instance_id, &model).await {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    let code = Self::map_error(&error);
+                    let _ = self.store.finish_failed(&submit.request_id, code);
+                    drop(session_guard);
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                    return;
+                }
+            };
+            match self.validate_local_target(&submit) {
+                Ok((_, revalidated, _)) if revalidated == canonical => {}
+                Ok((_, _, _)) | Err("invalid_directory") => {
+                    let _ = self
+                        .store
+                        .finish_failed(&submit.request_id, "invalid_directory");
+                    drop(session_guard);
+                    self.send_ack(
+                        &replies,
+                        self.ack_frame(&submit, false, Some("invalid_directory")),
+                    );
+                    return;
+                }
+                Err(code) => {
+                    let _ = self.store.finish_failed(&submit.request_id, code);
+                    drop(session_guard);
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                    return;
+                }
+            }
+            let info = match adapter.create_session(&canonical).await {
+                Ok(info) => info,
+                Err(error) => {
+                    let code = Self::map_error(&error);
+                    let _ = self.store.finish_failed(&submit.request_id, code);
+                    drop(session_guard);
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                    return;
+                }
+            };
+            if !valid_opaque(&info.id, MAX_ID_CHARS) {
+                let _ = self.store.finish_failed(&submit.request_id, "query_failed");
+                drop(session_guard);
+                self.send_ack(
+                    &replies,
+                    self.ack_frame(&submit, false, Some("query_failed")),
+                );
+                return;
+            }
+            let now = ChatStore::now();
+            let session = SessionRow {
+                clowder_session_id: submit.session_id.clone(),
+                environment_id: submit.environment_id.clone(),
+                instance_id: submit.instance_id.clone(),
+                native_session_id: info.id.clone(),
+                directory: submit.directory.clone(),
+                provider_id: submit.provider_id.clone(),
+                model_id: submit.model_id.clone(),
+                variant: submit.variant.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            (info.id, session, true)
+        };
+        if self
+            .store
+            .finish_accepted(
+                &submit.request_id,
+                &native_session_id,
+                if new_session {
+                    Some(&session_row)
+                } else {
+                    None
+                },
+            )
+            .is_err()
+        {
+            let _ = self.store.finish_failed(&submit.request_id, "query_failed");
+            drop(session_guard);
+            self.send_ack(
+                &replies,
+                self.ack_frame(&submit, false, Some("query_failed")),
+            );
+            return;
+        }
+        drop(session_guard);
+        self.send_ack(&replies, self.ack_frame(&submit, true, None));
+        self.run_turn(
+            &submit,
+            &def,
+            &canonical,
+            &model,
+            &native_session_id,
+            replies,
+        )
+        .await;
+    }
+
+    async fn run_turn(
+        self: &std::sync::Arc<Self>,
+        submit: &ChatSubmit,
+        def: &InstanceDef,
+        canonical: &Path,
+        model: &ModelSelection,
+        native_session_id: &str,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        // Cross-adapter per-native-session mutual exclusion lives at the
+        // service layer so adapter cache eviction can never bypass it.
+        let turn_lock = self
+            .native_turn_lock(&submit.instance_id, native_session_id)
+            .await;
+        let _turn_guard = turn_lock.lock().await;
+        let adapter = match self.adapter_for(def, &submit.instance_id, model).await {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                self.send_event(
+                    &replies,
+                    submit,
+                    ChatEventData::Terminal {
+                        status: "failed".to_owned(),
+                        error: Some(Self::map_error(&error).to_owned()),
+                    },
+                );
+                return;
+            }
+        };
+        // Re-verify the persisted native session binding before every turn,
+        // including after a Daemon restart when the adapter has no in-memory
+        // ownership entry yet.
+        if let Err(error) = adapter
+            .adopt_session(native_session_id, canonical, model)
+            .await
+        {
+            self.send_event(
+                &replies,
+                submit,
+                ChatEventData::Terminal {
+                    status: "failed".to_owned(),
+                    error: Some(Self::map_error(&error).to_owned()),
+                },
+            );
+            return;
+        }
+        let mut turn = match adapter.open_turn(native_session_id, &submit.text).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.send_event(
+                    &replies,
+                    submit,
+                    ChatEventData::Terminal {
+                        status: "failed".to_owned(),
+                        error: Some(Self::map_error(&error).to_owned()),
+                    },
+                );
+                return;
+            }
+        };
+        let mut running_sent = false;
+        let mut tool_names: HashMap<String, Option<String>> = HashMap::new();
+        let mut terminal_sent = false;
+        loop {
+            let next = match tokio::time::timeout(self.turn_timeout, turn.next_event()).await {
+                Ok(Ok(Some(event))) => event,
+                Ok(Ok(None)) => {
+                    self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: "incomplete".to_owned(),
+                            error: Some("stream_closed".to_owned()),
+                        },
+                    );
+                    break;
+                }
+                Ok(Err(_)) => {
+                    self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: "incomplete".to_owned(),
+                            error: Some("stream_error".to_owned()),
+                        },
+                    );
+                    break;
+                }
+                Err(_) => {
+                    self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: "incomplete".to_owned(),
+                            error: Some("timeout".to_owned()),
+                        },
+                    );
+                    break;
+                }
+            };
+            if !running_sent {
+                running_sent = true;
+                if !self.send_event(
+                    &replies,
+                    submit,
+                    ChatEventData::Status {
+                        status: "running".to_owned(),
+                    },
+                ) {
+                    return;
+                }
+            }
+            let outgoing = match next {
+                AdapterEvent::TextDelta {
+                    assistant_message_id,
+                    delta,
+                    ..
+                } => Some(ChatEventData::Delta {
+                    message_id: assistant_message_id,
+                    delta,
+                }),
+                AdapterEvent::TextEnded {
+                    assistant_message_id,
+                    text,
+                    ..
+                } => Some(ChatEventData::Text {
+                    message_id: assistant_message_id,
+                    text,
+                }),
+                AdapterEvent::ToolInputStarted {
+                    assistant_message_id,
+                    tool_call_id,
+                    name,
+                    ..
+                } => {
+                    tool_names.insert(tool_call_id.clone(), Some(name.clone()));
+                    Some(ChatEventData::Tool {
+                        message_id: assistant_message_id,
+                        tool_call_id,
+                        name: Some(name),
+                        state: "pending".to_owned(),
+                    })
+                }
+                AdapterEvent::ToolCalled {
+                    assistant_message_id,
+                    tool_call_id,
+                    ..
+                } => {
+                    let name = tool_names.get(&tool_call_id).cloned().flatten();
+                    Some(ChatEventData::Tool {
+                        message_id: assistant_message_id,
+                        tool_call_id,
+                        name,
+                        state: "called".to_owned(),
+                    })
+                }
+                AdapterEvent::ToolSuccess {
+                    assistant_message_id,
+                    tool_call_id,
+                    ..
+                } => {
+                    let name = tool_names.get(&tool_call_id).cloned().flatten();
+                    Some(ChatEventData::Tool {
+                        message_id: assistant_message_id,
+                        tool_call_id,
+                        name,
+                        state: "succeeded".to_owned(),
+                    })
+                }
+                AdapterEvent::ToolFailed {
+                    assistant_message_id,
+                    tool_call_id,
+                    ..
+                } => {
+                    let name = tool_names.get(&tool_call_id).cloned().flatten();
+                    Some(ChatEventData::Tool {
+                        message_id: assistant_message_id,
+                        tool_call_id,
+                        name,
+                        state: "failed".to_owned(),
+                    })
+                }
+                AdapterEvent::PermissionAsked(request) => Some(ChatEventData::Permission {
+                    permission_id: request.id,
+                    action: sanitize_action(&request.action),
+                }),
+                AdapterEvent::ExecutionSucceeded { .. } => {
+                    terminal_sent = true;
+                    let _ = self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: "succeeded".to_owned(),
+                            error: None,
+                        },
+                    );
+                    None
+                }
+                AdapterEvent::ExecutionFailed { error, .. } => {
+                    terminal_sent = true;
+                    let safe = sanitize_terminal_category(error.category.as_str());
+                    let _ = self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: "failed".to_owned(),
+                            error: Some(safe.to_owned()),
+                        },
+                    );
+                    None
+                }
+                AdapterEvent::ExecutionInterrupted { reason, .. } => {
+                    terminal_sent = true;
+                    let _ = self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: "interrupted".to_owned(),
+                            error: Some(sanitize_reason(&reason)),
+                        },
+                    );
+                    None
+                }
+                _ => None,
+            };
+            if let Some(outgoing) = outgoing
+                && !self.send_event(&replies, submit, outgoing)
+            {
+                return;
+            }
+            if terminal_sent || turn.terminal().is_some() {
+                if !terminal_sent {
+                    let status = match turn.terminal() {
+                        Some(TurnStatus::Succeeded) => ("succeeded".to_owned(), None),
+                        Some(TurnStatus::Failed { error }) => (
+                            "failed".to_owned(),
+                            Some(sanitize_terminal_category(error.category.as_str()).to_owned()),
+                        ),
+                        Some(TurnStatus::Interrupted { reason }) => {
+                            ("interrupted".to_owned(), Some(sanitize_reason(reason)))
+                        }
+                        Some(TurnStatus::Incomplete { .. }) => {
+                            ("incomplete".to_owned(), Some("stream_error".to_owned()))
+                        }
+                        None => ("incomplete".to_owned(), Some("stream_closed".to_owned())),
+                    };
+                    let _ = self.send_event(
+                        &replies,
+                        submit,
+                        ChatEventData::Terminal {
+                            status: status.0,
+                            error: status.1,
+                        },
+                    );
+                }
+                break;
+            }
+        }
+        let _ = turn.finish(None);
+    }
+}
+
+/// FNV-1a is a fixed, cross-version stable tag for deriving an isolated
+/// instance root from the model selection; Rust's DefaultHasher is not stable.
+fn stable_tag(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}

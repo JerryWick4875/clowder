@@ -2,6 +2,22 @@ import { Badge, Button, ChoiceSelect, Empty, Input } from '@clowder/ui'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import styles from './App.module.css'
 
+export interface ChatTarget {
+  environmentId: string
+  deviceName: string
+  systemAccount: string
+  instanceId: string
+  toolLabel: string
+  directory: string
+  canonicalDirectory: string
+  connectionGeneration: number
+  model: {
+    provider_id: string
+    id: string
+    variant: string
+  }
+}
+
 export interface TargetEnvironment {
   id: string
   device_name: string
@@ -290,11 +306,13 @@ export function TargetSelection({
   csrfToken,
   connection,
   onSessionExpired,
+  onTargetChange,
 }: {
   environments: TargetEnvironment[] | null
   csrfToken: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  onTargetChange?: (target: ChatTarget | null) => void
 }) {
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null)
   const [catalog, setCatalog] = useState<InstanceCatalog | null>(null)
@@ -615,6 +633,44 @@ export function TargetSelection({
     ? visibleValidation.models.find((model) => modelSelectionValue(model) === selectedModel)
     : undefined
 
+  const resolvedVariant = activeModel
+    ? activeModel.variants.length === 0
+      ? 'default'
+      : selectedVariant && activeModel.variants.includes(selectedVariant)
+        ? selectedVariant
+        : null
+    : null
+  const sendTarget: ChatTarget | null =
+    visibleValidation &&
+    selectedEnvironment &&
+    selectedInstance &&
+    activeModel &&
+    resolvedVariant !== null
+      ? {
+          environmentId: selectedEnvironment.id,
+          deviceName: selectedEnvironment.device_name,
+          systemAccount: selectedEnvironment.system_account,
+          instanceId: selectedInstance.id,
+          toolLabel: selectedInstance.tool_label,
+          directory: visibleValidation.binding.directory,
+          canonicalDirectory: visibleValidation.canonicalDirectory,
+          connectionGeneration: visibleValidation.binding.connectionGeneration,
+          model: {
+            provider_id: activeModel.provider_id,
+            id: activeModel.id,
+            variant: resolvedVariant,
+          },
+        }
+      : null
+  const targetKey = sendTarget ? JSON.stringify(sendTarget) : ''
+  const targetRef = useRef<ChatTarget | null>(sendTarget)
+  const onTargetChangeRef = useRef(onTargetChange)
+  targetRef.current = sendTarget
+  onTargetChangeRef.current = onTargetChange
+  useEffect(() => {
+    onTargetChangeRef.current?.(targetRef.current)
+  }, [targetKey])
+
   const canValidate =
     Boolean(selectedEnvironment) &&
     selectedEnvironment?.status === 'online' &&
@@ -627,13 +683,10 @@ export function TargetSelection({
     validation.status !== 'validating'
 
   return (
-    <section className={`${styles.panel} ${styles.targetPanel}`} aria-label="发送前目标选择">
+    <section className={styles.targetPanel} aria-label="发送前目标选择">
       <div>
         <h2>发送前选择目标</h2>
-        <p className={styles.note}>
-          只显示当前登录账号获准且未撤销的运行环境。选定设备与系统账号后，再核对 Agent
-          工具实例与工作目录；模型和参数只来自该实例的实际返回。
-        </p>
+        <p className={styles.note}>先选择设备、系统账号和 Agent 实例，再校验工作目录并选择模型。</p>
       </div>
       {connection === 'reconnecting' && (
         <p role="status" className={styles.notice}>
@@ -655,29 +708,6 @@ export function TargetSelection({
         />
       )}
 
-      {selectedEnvironment && (
-        <div className={styles.targetSummary} aria-label="已选运行环境">
-          <div className={styles.environmentMeta}>
-            <strong>
-              {selectedEnvironment.device_name} · {selectedEnvironment.system_account}
-            </strong>
-            <span>系统账号：{selectedEnvironment.system_account}</span>
-            <code>{selectedEnvironment.id}</code>
-          </div>
-          <Badge
-            tone={
-              selectedEnvironment.status === 'online'
-                ? 'success'
-                : selectedEnvironment.status === 'revoked'
-                  ? 'danger'
-                  : 'warning'
-            }
-          >
-            {ENVIRONMENT_STATUS_LABEL[selectedEnvironment.status]}
-          </Badge>
-        </div>
-      )}
-
       {selectedEnvironment && selectedEnvironment.status !== 'online' && (
         <p role="alert" className={styles.error}>
           {selectedEnvironment.status === 'revoked'
@@ -686,61 +716,42 @@ export function TargetSelection({
         </p>
       )}
 
-      {selectedEnvironment &&
-        selectedEnvironment.status === 'online' &&
-        !hasValidGeneration && (
-          <p role="alert" className={styles.error}>
-            该运行环境缺少有效的连接代次，暂时不能加载实例或校验目录，请等待目录更新后重试。
-          </p>
-        )}
+      {selectedEnvironment && selectedEnvironment.status === 'online' && !hasValidGeneration && (
+        <p role="alert" className={styles.error}>
+          该运行环境缺少有效的连接代次，暂时不能加载实例或校验目录，请等待目录更新后重试。
+        </p>
+      )}
 
       {selectedEnvironment &&
         selectedEnvironment.status === 'online' &&
         hasValidGeneration &&
         realtimeUsable && (
-        <>
-          {instancesError ? (
-            <div className={styles.environmentError}>
-              <p role="alert" className={styles.error}>
-                {instancesError}
+          <>
+            {instancesError ? (
+              <div className={styles.environmentError}>
+                <p role="alert" className={styles.error}>
+                  {instancesError}
+                </p>
+                <Button onClick={() => setInstancesReload((value) => value + 1)}>重试</Button>
+              </div>
+            ) : instancesLoading || instances === null ? (
+              <p role="status" className={styles.note}>
+                正在读取该运行环境的 Agent 实例…
               </p>
-              <Button onClick={() => setInstancesReload((value) => value + 1)}>重试</Button>
-            </div>
-          ) : instancesLoading || instances === null ? (
-            <p role="status" className={styles.note}>
-              正在读取该运行环境的 Agent 实例…
-            </p>
-          ) : instances.length === 0 ? (
-            <Empty title="暂无 Agent 实例">
-              <span>该运行环境未配置当前账号可用的 Agent 工具实例。</span>
-            </Empty>
-          ) : (
-            <>
+            ) : instances.length === 0 ? (
+              <Empty title="暂无 Agent 实例">
+                <span>该运行环境未配置当前账号可用的 Agent 工具实例。</span>
+              </Empty>
+            ) : (
               <ChoiceSelect
                 label="Agent 实例"
                 options={instanceOptions}
                 value={selectedInstanceId}
                 onChange={chooseInstance}
               />
-              <ul className={styles.instanceList} aria-label="实例核对">
-                {instances.map((instance) => (
-                  <li key={instance.id}>
-                    <div className={styles.environmentMeta}>
-                      <strong>
-                        {instance.tool_label} · {instance.id}
-                      </strong>
-                      <span>系统账号：{instance.system_account}</span>
-                    </div>
-                    <Badge tone={instance.status === 'available' ? 'success' : 'warning'}>
-                      {INSTANCE_STATUS_LABEL[instance.status] ?? '工具不可用'}
-                    </Badge>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </>
-      )}
+            )}
+          </>
+        )}
 
       {selectedEnvironment &&
         selectedEnvironment.status === 'online' &&
@@ -759,11 +770,12 @@ export function TargetSelection({
         realtimeUsable &&
         selectedInstance &&
         selectedInstance.status === 'available' && (
-          <form className={styles.form} onSubmit={validateDirectory}>
+          <form className={styles.directoryForm} onSubmit={validateDirectory}>
             <Input
               label="工作目录"
               name="directory"
-              placeholder="/path/to/project"
+              placeholder="输入工作目录的绝对路径"
+              aria-describedby={validation.status === 'error' ? 'directory-error' : undefined}
               value={directory}
               onChange={(event) => {
                 setDirectory(event.target.value)
@@ -776,32 +788,32 @@ export function TargetSelection({
             />
             <Button
               type="submit"
-              variant="primary"
+              variant={visibleValidation ? 'secondary' : 'primary'}
               busy={activeValidating}
               disabled={!canValidate}
+              aria-describedby={!directory.trim() ? 'directory-hint' : undefined}
             >
               校验目录
             </Button>
           </form>
         )}
 
+      {selectedInstance?.status === 'available' && !directory.trim() && (
+        <p className={styles.note} id="directory-hint">输入工作目录后可校验。</p>
+      )}
       {activeValidating && (
         <p role="status" className={styles.note}>
           正在校验该实例的工作目录并读取实际模型列表…
         </p>
       )}
       {validation.status === 'error' && (
-        <p role="alert" className={styles.error}>
+        <p role="alert" className={styles.error} id="directory-error">
           {validation.error}
         </p>
       )}
       {visibleValidation && (
         <div className={styles.targetResult} aria-label="目录校验结果">
           <div className={styles.environmentMeta}>
-            <strong>
-              {selectedEnvironment?.device_name} · {selectedInstance?.tool_label} ·{' '}
-              {selectedInstance?.id}
-            </strong>
             <span className={styles.directoryPath}>
               {`实际目录：「${visibleValidation.canonicalDirectory}」`}
             </span>
@@ -821,9 +833,6 @@ export function TargetSelection({
               />
               {activeModel && (
                 <>
-                  <p className={styles.note}>
-                    {`已选模型：提供方 ${activeModel.provider_id} · 模型 ID ${activeModel.id}`}
-                  </p>
                   <p className={styles.note}>
                     {activeModel.tools
                       ? '该模型声明支持工具调用。'
@@ -847,6 +856,54 @@ export function TargetSelection({
             </>
           )}
         </div>
+      )}
+
+      {selectedEnvironment && (
+        <details className={styles.identifiers}>
+          <summary>查看环境与实例详情</summary>
+          <div className={styles.targetSummary} aria-label="已选运行环境">
+            <div className={styles.environmentMeta}>
+              <strong>
+                {selectedEnvironment.device_name} · {selectedEnvironment.system_account}
+              </strong>
+              <span>系统账号：{selectedEnvironment.system_account}</span>
+              <code>{selectedEnvironment.id}</code>
+            </div>
+            <Badge
+              tone={
+                selectedEnvironment.status === 'online'
+                  ? 'success'
+                  : selectedEnvironment.status === 'revoked'
+                    ? 'danger'
+                    : 'warning'
+              }
+            >
+              {ENVIRONMENT_STATUS_LABEL[selectedEnvironment.status]}
+            </Badge>
+          </div>
+          {instances && instances.length > 0 && (
+            <ul className={styles.instanceList} aria-label="实例核对">
+              {instances.map((instance) => (
+                <li key={instance.id}>
+                  <div className={styles.environmentMeta}>
+                    <strong>
+                      {instance.tool_label} · {instance.id}
+                    </strong>
+                    <span>系统账号：{instance.system_account}</span>
+                  </div>
+                  <Badge tone={instance.status === 'available' ? 'success' : 'warning'}>
+                    {INSTANCE_STATUS_LABEL[instance.status] ?? '工具不可用'}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          )}
+          {activeModel && (
+            <p className={styles.note}>
+              {`已选模型：提供方 ${activeModel.provider_id} · 模型 ID ${activeModel.id}`}
+            </p>
+          )}
+        </details>
       )}
     </section>
   )

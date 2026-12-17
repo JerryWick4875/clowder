@@ -1,0 +1,2541 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, expect, test, vi } from 'vitest'
+import { Chat, type ChatEventMessage } from '../src/Chat'
+import type { ChatTarget, TargetEnvironment } from '../src/TargetSelection'
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+function json(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+const environments: TargetEnvironment[] = [
+  {
+    id: 'env_laptop_alice',
+    device_name: 'laptop',
+    system_account: 'alice',
+    status: 'online',
+    connection_generation: 7,
+  },
+]
+
+const target: ChatTarget = {
+  environmentId: 'env_laptop_alice',
+  deviceName: 'laptop',
+  systemAccount: 'alice',
+  instanceId: 'opencode-work',
+  toolLabel: 'OpenCode',
+  directory: '/work/project',
+  canonicalDirectory: '/work/project',
+  connectionGeneration: 7,
+  model: { provider_id: 'litellm', id: 'glm--glm-5.4', variant: 'default' },
+}
+
+const targetTwo: ChatTarget = {
+  ...target,
+  directory: '/work/other',
+  canonicalDirectory: '/work/other',
+}
+
+function session(id: string, first: string) {
+  return {
+    id,
+    environment_id: 'env_laptop_alice',
+    device_name: 'laptop',
+    system_account: 'alice',
+    instance_id: 'opencode-work',
+    directory: '/work/project',
+    canonical_directory: '/work/project',
+    provider_id: 'litellm',
+    model_id: 'glm--glm-5.4',
+    variant: 'default',
+    created_at: 1,
+    updated_at: 1,
+    first_message: first,
+  }
+}
+
+const sessionA = session('clw_ses_a', '会话甲的问题')
+const sessionB = session('clw_ses_b', '会话乙的问题')
+
+const detailA = {
+  session: sessionA,
+  requests: [
+    {
+      request_id: 'req_a_detail_0000001',
+      session_id: 'clw_ses_a',
+      text: '甲的完整问题',
+      state: 'accepted',
+      error: null,
+      created_at: 1,
+      updated_at: 1,
+    },
+  ],
+  events: [
+    {
+      request_id: 'req_a_detail_0000001',
+      seq: 1,
+      event: { kind: 'delta', message_id: 'msg_1', delta: '甲的' },
+    },
+    {
+      request_id: 'req_a_detail_0000001',
+      seq: 2,
+      event: { kind: 'text', message_id: 'msg_1', text: '甲的中文回答' },
+    },
+    {
+      request_id: 'req_a_detail_0000001',
+      seq: 3,
+      event: {
+        kind: 'tool',
+        message_id: 'msg_1',
+        tool_call_id: 'tool_1',
+        name: 'read',
+        state: 'succeeded',
+      },
+    },
+    {
+      request_id: 'req_a_detail_0000001',
+      seq: 4,
+      event: { kind: 'terminal', status: 'succeeded', error: null },
+    },
+  ],
+}
+
+const detailB = {
+  session: sessionB,
+  requests: [
+    {
+      request_id: 'req_b_detail_0000002',
+      session_id: 'clw_ses_b',
+      text: '乙的完整问题',
+      state: 'accepted',
+      error: null,
+      created_at: 2,
+      updated_at: 2,
+    },
+  ],
+  events: [
+    {
+      request_id: 'req_b_detail_0000002',
+      seq: 1,
+      event: { kind: 'text', message_id: 'msg_2', text: '乙的中文回答' },
+    },
+    {
+      request_id: 'req_b_detail_0000002',
+      seq: 2,
+      event: { kind: 'terminal', status: 'incomplete', error: 'stream_closed' },
+    },
+  ],
+}
+
+const props = {
+  environments,
+  csrfToken: 'csrf-token-123',
+  connection: 'connected' as const,
+  target,
+  chatEvents: [] as ChatEventMessage[],
+  chatResync: 0,
+  onSessionExpired: vi.fn(),
+}
+
+test('会话列表可重新打开历史、显示工具终态但不在界面展示原生标识，切换会话保留各自草稿且不串消息', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const { unmount } = render(<Chat {...props} />)
+
+  const buttonA = await screen.findByRole('button', { name: /会话甲的问题/ })
+  expect(await screen.findByText('clw_ses_a')).toBeTruthy()
+  expect(screen.queryByText(/原生会话/)).toBeNull()
+  await user.click(buttonA)
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(screen.getByText('甲的中文回答')).toBeTruthy()
+  expect(screen.getByText('工具调用：read')).toBeTruthy()
+  expect(screen.getAllByText('已完成').length).toBeGreaterThan(0)
+  expect(screen.queryByText(/原生会话/)).toBeNull()
+
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '甲的草稿')
+  expect(textbox).toHaveProperty('value', '甲的草稿')
+
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByText('甲的中文回答')).toBeNull()
+  expect(screen.getByText('流已中断，未确认完成')).toBeTruthy()
+  expect(screen.queryByText('已完成')).toBeNull()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙的草稿')
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的中文回答')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '甲的草稿')
+
+  unmount()
+  expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('cancel'))).toBe(true)
+  expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('interrupt'))).toBe(true)
+})
+
+test('中文输入法组词与 Shift+Enter 不发送，Enter 发送保留换行中文与目标绑定并清空草稿', async () => {
+  let firstPost = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      firstPost += 1
+      return json(202, {
+        session: { ...sessionA, first_message: '第一行\n第二行 中文' },
+        request: { request_id: 'req_test', session_id: 'clw_ses_a', text: '', state: 'accepted' },
+      })
+    }
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, {
+        session: { ...sessionA, first_message: '第一行\n第二行 中文' },
+        requests: [
+          {
+            request_id: 'req_placeholder',
+            session_id: 'clw_ses_a',
+            text: '第一行\n第二行 中文',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await waitFor(() => expect((textbox as HTMLTextAreaElement).disabled).toBe(false))
+
+  fireEvent.compositionStart(textbox)
+  fireEvent.change(textbox, { target: { value: '中文组词' } })
+  fireEvent.keyDown(textbox, { key: 'Enter', code: 'Enter' })
+  expect(firstPost).toBe(0)
+  fireEvent.compositionEnd(textbox)
+  fireEvent.keyDown(textbox, { key: 'Enter', code: 'Enter', shiftKey: true })
+  expect(firstPost).toBe(0)
+
+  fireEvent.change(textbox, { target: { value: '第一行\n第二行 中文' } })
+  fireEvent.keyDown(textbox, { key: 'Enter', code: 'Enter' })
+  await waitFor(() => expect(firstPost).toBe(1))
+  const postCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')
+  const body = JSON.parse(String(postCall?.[1]?.body)) as Record<string, unknown>
+  expect(body.text).toBe('第一行\n第二行 中文')
+  expect(body.environment_id).toBe('env_laptop_alice')
+  expect(body.instance_id).toBe('opencode-work')
+  expect(body.directory).toBe('/work/project')
+  expect(body.canonical_directory).toBe('/work/project')
+  expect(body.connection_generation).toBe(7)
+  expect(body.model).toEqual({
+    provider_id: 'litellm',
+    id: 'glm--glm-5.4',
+    variant: 'default',
+  })
+  expect(String(body.request_id).length).toBeGreaterThanOrEqual(16)
+  expect(await screen.findByText('消息已提交，页面关闭后任务仍会继续。')).toBeTruthy()
+  expect(screen.queryByText(/原生会话/)).toBeNull()
+  await waitFor(() =>
+    expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', ''),
+  )
+})
+
+test.each([
+  {
+    name: '409/failed 明确失败',
+    status: 409,
+    body: { error: 'request_conflict', state: 'failed' },
+    alert: '消息未提交',
+    button: '发送',
+    sameId: false,
+  },
+  {
+    name: '409/uncertain 结果不确定',
+    status: 409,
+    body: { error: 'target_generation_mismatch', state: 'uncertain' },
+    alert: '提交结果不确定',
+    button: '重试提交',
+    sameId: true,
+  },
+  {
+    name: '409/submitting 仍在提交',
+    status: 409,
+    body: { error: 'request_in_flight', state: 'submitting' },
+    alert: '请求仍在提交中',
+    button: '继续提交',
+    sameId: true,
+  },
+  {
+    name: '502/failed 明确失败',
+    status: 502,
+    body: { error: 'query_failed', state: 'failed' },
+    alert: '消息未提交',
+    button: '发送',
+    sameId: false,
+  },
+  {
+    name: '422/failed 明确失败',
+    status: 422,
+    body: { error: 'invalid_directory', state: 'failed' },
+    alert: '工作目录无效',
+    button: '发送',
+    sameId: false,
+  },
+])(
+  '提交错误状态解析：$name 保留草稿并明确按钮/提示/请求 ID 规则',
+  async ({ status, body, alert, button, sameId }) => {
+    const posts: Record<string, unknown>[] = []
+    let attempt = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+        return json(200, { sessions: [] })
+      }
+      if (url === '/api/sessions' && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        attempt += 1
+        if (attempt === 1) return json(status, body)
+        return json(202, { session: sessionA, request: {} })
+      }
+      if (url === '/api/sessions/clw_ses_a') {
+        return json(200, { session: sessionA, requests: [], events: [] })
+      }
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<Chat {...props} />)
+    await screen.findByText('暂无会话')
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.type(textbox, '错误状态中文消息')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByRole('alert')).toHaveProperty(
+      'textContent',
+      expect.stringContaining(alert),
+    )
+    expect(textbox).toHaveProperty('value', '错误状态中文消息')
+    expect(screen.getByRole('button', { name: button })).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toContain(alert)
+    const retryNotice = screen.queryByText(/复用请求 ID/)
+    if (sameId) {
+      expect(retryNotice).toBeTruthy()
+    } else {
+      expect(retryNotice).toBeNull()
+      expect(screen.getByRole('alert').textContent).toContain('消息未提交')
+    }
+    await user.click(screen.getByRole('button', { name: button }))
+    await waitFor(() => expect(posts.length).toBe(2))
+    expect(posts[0]?.request_id === posts[1]?.request_id).toBe(sameId)
+  },
+)
+
+test('新会话提交结果不确定后更换目标不复用旧请求 ID；切换会话保留各自不确定请求', async () => {
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionA, sessionB] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      posts.push(body)
+      if (posts.length <= 3)
+        return json(503, { error: 'request_timeout', state: 'uncertain' })
+      return json(202, {
+        session: body.session_id === 'clw_ses_b' ? sessionB : sessionA,
+        request: {},
+      })
+    }
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByRole('button', { name: /会话甲的问题/ })
+  await user.click(screen.getByRole('button', { name: '新会话' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '换目标测试')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  const firstId = posts[0]?.request_id
+
+  rerender(<Chat {...props} target={targetTwo} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeTruthy())
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts.length).toBe(2))
+  expect(posts[1]?.request_id).not.toBe(firstId)
+  expect(posts[1]?.canonical_directory).toBe('/work/other')
+
+  // Session A has its own uncertain retry record, preserved across switching.
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '会话内不确定')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts.length).toBe(3))
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  const sessionRequestId = posts[2]?.request_id
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '会话内不确定')
+  await user.click(screen.getByRole('button', { name: '重试提交' }))
+  await waitFor(() => expect(posts.length).toBe(4))
+  expect(posts[3]?.request_id).toBe(sessionRequestId)
+})
+
+test('晚到的成功或失败 POST 响应不会切回旧会话或覆盖当前会话历史、草稿与提示', async () => {
+  const pendingResponses = new Map<string, ReturnType<typeof deferred<Response>>>()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionA, sessionB] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      const gate = deferred<Response>()
+      pendingResponses.set(String(body.request_id), gate)
+      return gate.promise
+    }
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '甲的慢消息')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(pendingResponses.size).toBe(1))
+  const successId = [...pendingResponses.keys()][0]!
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙的草稿')
+  pendingResponses.get(successId)!.resolve(
+    json(202, { session: { ...sessionA, first_message: '甲的慢消息' }, request: {} }),
+  )
+  await waitFor(() => expect(pendingResponses.size).toBe(1))
+  // Still on B; A's late success did not switch the view or touch B's draft.
+  expect(screen.getByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByText('甲的完整问题')).toBeNull()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '乙的草稿')
+  expect(screen.getByRole('button', { name: /会话乙的问题/ }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+  expect(screen.queryByText('消息已提交，页面关闭后任务仍会继续。')).toBeNull()
+
+  expect(screen.getByRole('button', { name: /甲的慢消息/ })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: /甲的慢消息/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.clear(screen.getByRole('textbox', { name: '消息' }))
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '甲的失败消息')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(pendingResponses.size).toBe(2))
+  const failureId = [...pendingResponses.keys()].find((key) => key !== successId)!
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  pendingResponses.get(failureId)!.resolve(
+    json(409, { error: 'target_generation_mismatch', state: 'uncertain' }),
+  )
+  await waitFor(() => expect(screen.queryByRole('button', { name: '发送' })).toBeTruthy())
+  expect(screen.getByText('乙的中文回答')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '乙的草稿')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.queryByText(/复用请求 ID/)).toBeNull()
+})
+
+test('会话详情未返回时先到的实时事件会缓存，同批多事件与交错会话不丢不串，旧快照不覆盖已合并事件', async () => {
+  let detailResolve = deferred<Response>()
+  let detailCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      detailCalls += 1
+      if (detailCalls === 1) return detailResolve.promise
+      return json(200, {
+        session: sessionA,
+        requests: [
+          {
+            request_id: 'req_a_detail_0000001',
+            session_id: 'clw_ses_a',
+            text: '等待授权与工具',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  const batch: ChatEventMessage[] = [
+    {
+      nonce: 1,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: 'req_a_detail_0000001',
+        seq: 1,
+        event: { kind: 'permission', permission_id: 'per_1', action: 'write' },
+      },
+    },
+    {
+      nonce: 2,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_b',
+        request_id: 'req_b_detail_0000002',
+        seq: 99,
+        event: { kind: 'text', message_id: 'msg_b', text: '不应出现在甲' },
+      },
+    },
+    {
+      nonce: 3,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: 'req_a_detail_0000001',
+        seq: 2,
+        event: {
+          kind: 'tool',
+          message_id: 'msg_1',
+          tool_call_id: 'call_live',
+          name: 'write',
+          state: 'called',
+        },
+      },
+    },
+  ]
+  rerender(<Chat {...props} chatEvents={batch} />)
+  detailResolve.resolve(
+    json(200, {
+      session: sessionA,
+      requests: [
+        {
+          request_id: 'req_a_detail_0000001',
+          session_id: 'clw_ses_a',
+          text: '等待授权与工具',
+          state: 'accepted',
+          error: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      ],
+      events: [],
+    }),
+  )
+  expect(await screen.findByText('等待授权')).toBeTruthy()
+  expect(screen.getByText('操作：写入文件')).toBeTruthy()
+  expect(await screen.findByText('工具调用：write')).toBeTruthy()
+  expect(screen.getByText('执行中')).toBeTruthy()
+  expect(screen.queryByText('不应出现在甲')).toBeNull()
+
+  // A stale snapshot reload triggered by chat_resync must merge by seq and
+  // preserve the live events already rendered.
+  const allEvents: ChatEventMessage[] = [
+    ...batch,
+    {
+      nonce: 4,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: 'req_a_detail_0000001',
+        seq: 3,
+        event: { kind: 'terminal', status: 'incomplete', error: 'stream_closed' },
+      },
+    },
+  ]
+  rerender(<Chat {...props} chatEvents={allEvents} chatResync={1} />)
+  await waitFor(() => expect(detailCalls).toBe(2))
+  expect(await screen.findByText('流已中断，未确认完成')).toBeTruthy()
+  expect(screen.getByText('工具调用：write')).toBeTruthy()
+  expect(screen.getByText('操作：写入文件')).toBeTruthy()
+  expect(await screen.findByText(/实时事件存在缺口/)).toBeTruthy()
+  expect(screen.queryByText('乙的中文回答')).toBeNull()
+  expect(screen.queryByText('不应出现在甲')).toBeNull()
+})
+
+test('真实事件显示等待授权并保留状态，断流终态不显示为完成', async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, {
+        session: sessionA,
+        requests: [
+          {
+            request_id: 'req_live_00000000001',
+            session_id: 'clw_ses_a',
+            text: '等待授权与断流',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const { rerender } = render(<Chat {...props} />)
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('等待授权与断流')).toBeTruthy()
+  expect(screen.getByText(/已提交，等待上游输出/)).toBeTruthy()
+
+  const permissionEvent: ChatEventMessage = {
+    nonce: 1,
+    data: {
+      type: 'chat_event',
+      session_id: 'clw_ses_a',
+      request_id: 'req_live_00000000001',
+      seq: 1,
+      event: { kind: 'permission', permission_id: 'per_1', action: 'write' },
+    },
+  }
+  rerender(<Chat {...props} chatEvents={[permissionEvent]} />)
+  expect(await screen.findByText('等待授权')).toBeTruthy()
+  expect(screen.getByText('操作：写入文件')).toBeTruthy()
+  expect(screen.getByText(/本轮不会自动批准/)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /批准/ })).toBeNull()
+
+  const terminalEvent: ChatEventMessage = {
+    nonce: 2,
+    data: {
+      type: 'chat_event',
+      session_id: 'clw_ses_a',
+      request_id: 'req_live_00000000001',
+      seq: 2,
+      event: { kind: 'terminal', status: 'incomplete', error: 'stream_closed' },
+    },
+  }
+  rerender(<Chat {...props} chatEvents={[permissionEvent, terminalEvent]} />)
+  expect(await screen.findByText('流已中断，未确认完成')).toBeTruthy()
+  expect(screen.queryByText('已完成')).toBeNull()
+})
+
+test.each([
+  { name: '修改顶部目标', nextTarget: targetTwo },
+  { name: '清空顶部目标', nextTarget: null },
+])(
+  '已有会话收到 uncertain 后$name仍复用同一 session_id 绑定的请求 ID',
+  async ({ nextTarget }) => {
+    const posts: Record<string, unknown>[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+        return json(200, { sessions: [sessionA] })
+      }
+      if (url === '/api/sessions' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        posts.push(body)
+        if (posts.length === 1) {
+          return json(409, { error: 'request_timeout', state: 'uncertain' })
+        }
+        return json(202, { session: sessionA, request: {} })
+      }
+      if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const { rerender } = render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '已有会话重试')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+    rerender(<Chat {...props} target={nextTarget} />)
+    await waitFor(() => expect(screen.getByRole('button', { name: '重试提交' })).toBeTruthy())
+    expect(screen.getByText(/复用请求 ID/)).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '重试提交' }))
+    await waitFor(() => expect(posts.length).toBe(2))
+    expect(posts[0]?.request_id).toBe(posts[1]?.request_id)
+    expect(posts[0]?.session_id).toBe('clw_ses_a')
+  },
+)
+
+test('已有会话延迟 POST 成功期间修改顶部目标仍刷新当前会话并展示新问题与实时回复', async () => {
+  const gate = deferred<Response>()
+  let accepted = false
+  let detailCalls = 0
+  const newRequest = {
+    request_id: 'req_delayed_00000001',
+    session_id: 'clw_ses_a',
+    text: '延迟问题',
+    state: 'accepted',
+    error: null,
+    created_at: 3,
+    updated_at: 3,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionA] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return gate.promise
+    if (url === '/api/sessions/clw_ses_a') {
+      detailCalls += 1
+      return json(200, {
+        session: sessionA,
+        requests: accepted ? [newRequest] : [],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '延迟问题')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  // Change the top target picker while the existing-session POST is pending.
+  rerender(<Chat {...props} target={targetTwo} />)
+  accepted = true
+  gate.resolve(json(202, { session: sessionA, request: newRequest }))
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+  expect(await screen.findByText('延迟问题')).toBeTruthy()
+  const events: ChatEventMessage[] = [
+    {
+      nonce: 1,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: newRequest.request_id,
+        seq: 1,
+        event: { kind: 'delta', message_id: 'msg_d', delta: '延迟' },
+      },
+    },
+    {
+      nonce: 2,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: newRequest.request_id,
+        seq: 2,
+        event: { kind: 'text', message_id: 'msg_d', text: '延迟回答' },
+      },
+    },
+    {
+      nonce: 3,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: newRequest.request_id,
+        seq: 3,
+        event: { kind: 'terminal', status: 'succeeded', error: null },
+      },
+    },
+  ]
+  rerender(<Chat {...props} target={targetTwo} chatEvents={events} />)
+  expect(await screen.findByText('延迟回答')).toBeTruthy()
+  expect(screen.getAllByText('已完成').length).toBeGreaterThan(0)
+  expect(screen.getByRole('button', { name: /会话甲的问题/ }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+})
+
+test('大量连续 delta 同一批次完整合并，消费回调释放队列游标', async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, {
+        session: sessionA,
+        requests: [
+          {
+            request_id: 'req_many_delta_000001',
+            session_id: 'clw_ses_a',
+            text: '大量增量',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const consumed = vi.fn()
+  const events: ChatEventMessage[] = Array.from({ length: 1000 }, (_, index) => ({
+    nonce: index + 1,
+    data: {
+      type: 'chat_event',
+      session_id: 'clw_ses_a',
+      request_id: 'req_many_delta_000001',
+      seq: index + 1,
+      event: { kind: 'delta', message_id: 'msg_many', delta: '中' },
+    },
+  }))
+  const user = userEvent.setup()
+  const { rerender } = render(
+    <Chat {...props} chatEvents={[]} onChatEventsConsumed={consumed} />,
+  )
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('大量增量')
+  rerender(<Chat {...props} chatEvents={events} onChatEventsConsumed={consumed} />)
+  await waitFor(() => expect(consumed).toHaveBeenCalledWith(1000))
+  expect(await screen.findByText('中'.repeat(1000))).toBeTruthy()
+})
+
+test('首次会话列表 GET 慢返回不会覆盖期间 POST 已创建的会话', async () => {
+  const listGate = deferred<Response>()
+  let listCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      listCalls += 1
+      if (listCalls === 1) return listGate.promise
+      return json(200, { sessions: [sessionA] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      return json(202, {
+        session: { ...sessionA, first_message: '新建会话问题' },
+        request: {
+          request_id: 'req_new_race_0000001',
+          session_id: 'clw_ses_a',
+          text: '新建会话问题',
+          state: 'accepted',
+          error: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      })
+    }
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, {
+        session: { ...sessionA, first_message: '新建会话问题' },
+        requests: [
+          {
+            request_id: 'req_new_race_0000001',
+            session_id: 'clw_ses_a',
+            text: '新建会话问题',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  expect(await screen.findByText('正在加载会话列表…')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '新建会话问题')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect((await screen.findAllByText('新建会话问题')).length).toBeGreaterThan(0)
+  expect(screen.getByRole('button', { name: /新建会话问题/ })).toBeTruthy()
+  // Old empty snapshot arrives late; the created session must stay listed.
+  listGate.resolve(json(200, { sessions: [] }))
+  await waitFor(() => expect(listCalls).toBe(1))
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: /新建会话问题/ })).toBeTruthy(),
+  )
+  expect(screen.getByRole('button', { name: /新建会话问题/ }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+})
+
+test('已有会话延迟 POST 后甲→乙→甲仍合并成功请求、旧快照不覆盖 accepted 并展示实时回复', async () => {
+  const postGate = deferred<Response>()
+  const staleGate = deferred<Response>()
+  let detailACalls = 0
+  const oldRequest = {
+    request_id: 'req_a_detail_0000001',
+    session_id: 'clw_ses_a',
+    text: '甲的完整问题',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  const newRequestSubmitting = {
+    request_id: 'req_switch_back_0001',
+    session_id: 'clw_ses_a',
+    text: '甲新问题',
+    state: 'submitting',
+    error: null,
+    created_at: 2,
+    updated_at: 2,
+  }
+  const newRequestAccepted = {
+    ...newRequestSubmitting,
+    state: 'accepted',
+    error: null,
+    updated_at: 3,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionA, sessionB] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_a') {
+      detailACalls += 1
+      if (detailACalls === 1) return json(200, detailA)
+      if (detailACalls === 2) return staleGate.promise
+      return json(200, {
+        session: sessionA,
+        requests: [oldRequest, newRequestSubmitting],
+        events: [],
+      })
+    }
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '甲新问题')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  await waitFor(() => expect(detailACalls).toBe(2))
+  // The detail reload for the same session returned a snapshot still saying
+  // submitting for the new request.
+  staleGate.resolve(
+    json(200, {
+      session: sessionA,
+      requests: [oldRequest, newRequestSubmitting],
+      events: [],
+    }),
+  )
+  expect(await screen.findByText('正在提交')).toBeTruthy()
+  // Success response arrives while current selection is back on A even though
+  // selectionEpoch changed through A -> B -> A.
+  postGate.resolve(json(202, { session: sessionA, request: newRequestAccepted }))
+  await waitFor(() => expect(detailACalls).toBeGreaterThanOrEqual(3))
+  await waitFor(() => expect(screen.queryByText('正在提交')).toBeNull())
+  expect(screen.getAllByText('已提交').length).toBeGreaterThan(0)
+  const events: ChatEventMessage[] = [
+    {
+      nonce: 1,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: newRequestAccepted.request_id,
+        seq: 5,
+        event: { kind: 'delta', message_id: 'msg_sb', delta: '甲' },
+      },
+    },
+    {
+      nonce: 2,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: newRequestAccepted.request_id,
+        seq: 6,
+        event: { kind: 'text', message_id: 'msg_sb', text: '甲新回复' },
+      },
+    },
+    {
+      nonce: 3,
+      data: {
+        type: 'chat_event',
+        session_id: 'clw_ses_a',
+        request_id: newRequestAccepted.request_id,
+        seq: 7,
+        event: { kind: 'terminal', status: 'succeeded', error: null },
+      },
+    },
+  ]
+  rerender(<Chat {...props} chatEvents={events} />)
+  expect(await screen.findByText('甲新回复')).toBeTruthy()
+  expect(screen.getAllByText('已完成').length).toBeGreaterThan(0)
+})
+
+test.each([
+  { name: 'uncertain', state: 'uncertain', error: 'request_timeout' },
+  { name: 'submitting', state: 'submitting', error: 'request_in_flight' },
+])(
+  '延迟 POST 期间改草稿后收到 $name：提示区分上一次结果，复用提示只在草稿匹配时出现',
+  async ({ state, error }) => {
+    const gate = deferred<Response>()
+    const posts: Record<string, unknown>[] = []
+    let attempt = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+        return json(200, { sessions: [sessionA] })
+      }
+      if (url === '/api/sessions' && init?.method === 'POST') {
+        attempt += 1
+        posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        if (attempt === 1) return gate.promise
+        return json(202, { session: sessionA, request: {} })
+      }
+      if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.type(textbox, '原始发送文本')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await user.clear(textbox)
+    await user.type(textbox, '修改后的新草稿')
+    gate.resolve(json(409, { error, state }))
+    expect(await screen.findByRole('alert')).toHaveProperty(
+      'textContent',
+      expect.stringContaining('上一次提交'),
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert.id).toBeTruthy()
+    expect(textbox.getAttribute('aria-describedby')?.split(' ')).toContain(alert.id)
+    expect(screen.getByRole('alert').textContent).not.toContain('复用')
+    expect(await screen.findByText(/当前草稿已修改/)).toBeTruthy()
+    expect(screen.getByText(new RegExp(String(posts[0]?.request_id)))).toBeTruthy()
+    expect(screen.queryByText(/复用请求 ID/)).toBeNull()
+    expect(screen.getByRole('button', { name: '发送' })).toBeTruthy()
+    expect(textbox).toHaveProperty('value', '修改后的新草稿')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(posts.length).toBe(2))
+    expect(posts[1]?.request_id).not.toBe(posts[0]?.request_id)
+    expect(posts[1]?.text).toBe('修改后的新草稿')
+  },
+)
+
+test('改草稿后可通过恢复上次提交文本核对并复用原请求 ID', async () => {
+  const gate = deferred<Response>()
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionA] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      if (posts.length === 1) return gate.promise
+      return json(202, { session: sessionA, request: {} })
+    }
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '需要核对的原文')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await user.clear(textbox)
+  await user.type(textbox, '临时新草稿')
+  gate.resolve(json(409, { error: 'request_timeout', state: 'uncertain' }))
+  expect(await screen.findByRole('button', { name: '恢复上次提交文本' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '恢复上次提交文本' }))
+  expect(textbox).toHaveProperty('value', '需要核对的原文')
+  expect(screen.getByText(/复用请求 ID/)).toBeTruthy()
+  expect(screen.getByRole('button', { name: '重试提交' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '重试提交' }))
+  await waitFor(() => expect(posts.length).toBe(2))
+  expect(posts[1]?.request_id).toBe(posts[0]?.request_id)
+  expect(posts[1]?.text).toBe('需要核对的原文')
+})
+
+test('未打开会话只记录刷新标记与最新 seq，打开时从持久化历史恢复且不保留未持久化事件', async () => {
+  let detailBCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') {
+      detailBCalls += 1
+      return json(200, {
+        session: sessionB,
+        requests: [
+          {
+            request_id: 'req_b_detail_0000002',
+            session_id: 'clw_ses_b',
+            text: '乙持久化问题',
+            state: 'accepted',
+            error: null,
+            created_at: 2,
+            updated_at: 2,
+          },
+        ],
+        events: [
+          {
+            request_id: 'req_b_detail_0000002',
+            seq: 5,
+            event: { kind: 'text', message_id: 'msg_b_hist', text: '乙持久化历史' },
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('甲的中文回答')
+  // Many events for unopened B are received while A stays active; they must
+  // not accumulate payload buffers for B.
+  const unopenedEvents: ChatEventMessage[] = Array.from({ length: 500 }, (_, index) => ({
+    nonce: index + 1,
+    data: {
+      type: 'chat_event',
+      session_id: 'clw_ses_b',
+      request_id: 'req_b_detail_0000002',
+      seq: 100 + index,
+      event: { kind: 'delta', message_id: 'msg_unopened', delta: '未持久化' },
+    },
+  }))
+  rerender(<Chat {...props} chatEvents={unopenedEvents} />)
+  expect(screen.queryByText(/未持久化/)).toBeNull()
+  expect(detailBCalls).toBe(0)
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙持久化历史')).toBeTruthy()
+  expect(detailBCalls).toBe(1)
+  expect(screen.queryByText(/未持久化/)).toBeNull()
+})
+
+test.each([
+  { status: 'succeeded', label: '已完成', waiting: false },
+  { status: 'failed', label: '执行失败', waiting: false },
+  { status: 'interrupted', label: '已中断', waiting: false },
+  { status: 'incomplete', label: '流已中断，未确认完成', waiting: true },
+])(
+  'permission 后收到 $status 终态：$waiting 保留等待授权，否则保留授权历史并取消等待提示',
+  async ({ status, label, waiting }) => {
+    const request = {
+      request_id: 'req_perm_term_000001',
+      session_id: 'clw_ses_a',
+      text: '授权与终态',
+      state: 'accepted',
+      error: null,
+      created_at: 1,
+      updated_at: 1,
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+      if (url === '/api/sessions/clw_ses_a') {
+        return json(200, {
+          session: sessionA,
+          requests: [request],
+          events: [
+            {
+              request_id: request.request_id,
+              seq: 1,
+              event: { kind: 'permission', permission_id: 'per_1', action: 'write' },
+            },
+            {
+              request_id: request.request_id,
+              seq: 2,
+              event: {
+                kind: 'terminal',
+                status,
+                error: status === 'succeeded' ? null : 'safe_error',
+              },
+            },
+          ],
+        })
+      }
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    expect(await screen.findByText('授权与终态')).toBeTruthy()
+    expect(await screen.findByText(new RegExp(label))).toBeTruthy()
+    if (waiting) {
+      expect(screen.getByText('等待授权')).toBeTruthy()
+      expect(screen.queryByText('授权历史')).toBeNull()
+    } else {
+      expect(screen.queryByText('等待授权')).toBeNull()
+      expect(screen.getByText('授权历史')).toBeTruthy()
+      expect(screen.getByText('操作：写入文件')).toBeTruthy()
+    }
+  },
+)
+
+test.each([
+  { name: 'failed', status: 422, body: { error: 'invalid_directory', state: 'failed' }, state: 'failed', error: 'invalid_directory', badge: '未提交（失败）', button: '发送', retrySame: false },
+  { name: 'uncertain', status: 409, body: { error: 'request_timeout', state: 'uncertain' }, state: 'uncertain', error: 'request_timeout', badge: '提交结果不确定', button: '重试提交', retrySame: true },
+])(
+  'A→B→A 后收到晚到 $name 响应会同步历史状态并与提示/按钮/ID 一致',
+  async ({ status, body, state, error, badge, button, retrySame }) => {
+    const postGate = deferred<Response>()
+    const staleGate = deferred<Response>()
+    const finalGate = deferred<Response>()
+    let detailCalls = 0
+    let persistedState = 'submitting'
+    let capturedReqId = ''
+    const oldRequest = {
+      request_id: 'req_a_detail_0000001',
+      session_id: 'clw_ses_a',
+      text: '甲的完整问题',
+      state: 'accepted',
+      error: null,
+      created_at: 1,
+      updated_at: 1,
+    }
+    const newRequest = (requestState: string, requestError: string | null) => ({
+      request_id: capturedReqId,
+      session_id: 'clw_ses_a',
+      text: '甲晚到失败问题',
+      state: requestState,
+      error: requestError,
+      created_at: 2,
+      updated_at: 2,
+    })
+    const posts: Record<string, unknown>[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+        return json(200, { sessions: [sessionA, sessionB] })
+      }
+      if (url === '/api/sessions' && init?.method === 'POST') {
+        const postBody = JSON.parse(String(init.body)) as Record<string, unknown>
+        posts.push(postBody)
+        if (!capturedReqId) capturedReqId = String(postBody.request_id)
+        if (posts.length === 1) return postGate.promise
+        return json(202, { session: sessionA, request: newRequest('accepted', null) })
+      }
+      if (url === '/api/sessions/clw_ses_a') {
+        detailCalls += 1
+        if (detailCalls === 1) return json(200, detailA)
+        if (detailCalls === 2) return staleGate.promise
+        if (detailCalls === 3) return finalGate.promise
+        return json(200, {
+          session: sessionA,
+          requests: [oldRequest, newRequest(persistedState, persistedState === 'submitting' ? null : error)],
+          events: [],
+        })
+      }
+      if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    await screen.findByText('甲的完整问题')
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '甲晚到失败问题')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(capturedReqId).not.toBe(''))
+    await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+    await screen.findByText('乙的中文回答')
+    await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+    await waitFor(() => expect(detailCalls).toBe(2))
+    staleGate.resolve(
+      json(200, {
+        session: sessionA,
+        requests: [oldRequest, newRequest('submitting', null)],
+        events: [],
+      }),
+    )
+    expect(await screen.findByText('正在提交')).toBeTruthy()
+    persistedState = state
+    postGate.resolve(json(status, body))
+    await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(3))
+    // The final GET is still pending; the local matching request must update
+    // using the actual POST request id captured above.
+    expect(await screen.findByText(badge)).toBeTruthy()
+    await waitFor(() => expect(screen.queryByText('正在提交')).toBeNull())
+    // Single-request late updates must preserve history order; only a full
+    // detail snapshot decides ordering.
+    const turns = screen.getAllByRole('article', { name: '一轮对话' })
+    expect(turns.length).toBe(2)
+    expect(turns[0]?.textContent).toContain('甲的完整问题')
+    expect(turns[1]?.textContent).toContain('甲晚到失败问题')
+    finalGate.resolve(
+      json(200, {
+        session: sessionA,
+        requests: [
+          oldRequest,
+          newRequest(persistedState, persistedState === 'submitting' ? null : error),
+        ],
+        events: [],
+      }),
+    )
+    expect(await screen.findByText(badge)).toBeTruthy()
+    expect(screen.queryByText('正在提交')).toBeNull()
+    expect(await screen.findByRole('alert')).toHaveProperty(
+      'textContent',
+      expect.stringContaining('上一次提交'),
+    )
+    expect(screen.getByRole('button', { name: button })).toBeTruthy()
+    if (retrySame) {
+      expect(screen.getByText(/复用请求 ID/)).toBeTruthy()
+      await user.click(screen.getByRole('button', { name: '重试提交' }))
+      await waitFor(() => expect(posts.length).toBe(2))
+      expect(posts[1]?.request_id).toBe(posts[0]?.request_id)
+    } else {
+      expect(screen.getByRole('alert').textContent).toContain('消息未提交')
+      expect(screen.queryByText(/复用请求 ID/)).toBeNull()
+    }
+  },
+)
+
+test('request_conflict 不会把历史中已 accepted 的原请求误改为 failed', async () => {
+  const acceptedRequest = {
+    request_id: 'req_conflict_fixed_01',
+    session_id: 'clw_ses_a',
+    text: '已经被接受的原消息',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionA] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    }
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, { session: sessionA, requests: [acceptedRequest], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const originalRandomUuid = globalThis.crypto.randomUUID
+  Object.defineProperty(globalThis.crypto, 'randomUUID', {
+    configurable: true,
+    value: () => 'req_conflict_fixed_01',
+  })
+  try {
+    const user = userEvent.setup()
+    render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    await screen.findByText('已经被接受的原消息')
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '冲突的新内容')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getAllByText('已提交').length).toBeGreaterThan(0)
+    expect(screen.queryByText('未提交（失败）')).toBeNull()
+    expect(screen.getByText('已经被接受的原消息')).toBeTruthy()
+  } finally {
+    Object.defineProperty(globalThis.crypto, 'randomUUID', {
+      configurable: true,
+      value: originalRandomUuid,
+    })
+  }
+})
+
+test('首次 POST 延迟期间切换到已有会话，成功后清除已发送的新会话草稿且不动当前会话草稿', async () => {
+  const postGate = deferred<Response>()
+  const newSession = { ...sessionA, id: 'clw_ses_created', first_message: '新会话首条' }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionB] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions/clw_ses_created') {
+      return json(200, { session: newSession, requests: [], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  await screen.findByRole('button', { name: /会话乙的问题/ })
+  const newTextbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(newTextbox, '新会话首条')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙的草稿')
+  postGate.resolve(json(202, { session: newSession, request: {} }))
+  await new Promise((resolveWait) => setTimeout(resolveWait, 30))
+  // Still viewing B with its draft; new session sent text was cleared.
+  expect(screen.getByText('乙的中文回答')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '乙的草稿')
+  await user.click(screen.getByRole('button', { name: '新会话' }))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+})
+
+test('首次 POST 延迟期间修改新会话草稿，成功后把后续编辑带入新会话并清空新会话入口草稿', async () => {
+  const postGate = deferred<Response>()
+  const newSession = { ...sessionA, id: 'clw_ses_created2', first_message: '已发送原文' }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_created2') {
+      return json(200, { session: newSession, requests: [], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '已发送原文')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await user.clear(textbox)
+  await user.type(textbox, '发送后继续编辑的内容')
+  postGate.resolve(json(202, { session: newSession, request: {} }))
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: /已发送原文/ }).getAttribute('aria-current')).toBe(
+      'page',
+    ),
+  )
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty(
+    'value',
+    '发送后继续编辑的内容',
+  )
+  await user.click(screen.getByRole('button', { name: '新会话' }))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+})
+
+test('首次 POST 延迟期间切换目标，成功后不覆盖新目标草稿也不强行进入旧目标会话', async () => {
+  const postGate = deferred<Response>()
+  const newSession = { ...sessionA, id: 'clw_ses_created3', first_message: '旧目标原文' }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_created3') {
+      return json(200, { session: newSession, requests: [], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '旧目标原文')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  rerender(<Chat {...props} target={targetTwo} />)
+  await user.clear(textbox)
+  await user.type(textbox, '新目标草稿')
+  postGate.resolve(json(202, { session: newSession, request: {} }))
+  await new Promise((resolveWait) => setTimeout(resolveWait, 40))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '新目标草稿')
+  expect(screen.getByRole('button', { name: /旧目标原文/ }).getAttribute('aria-current')).toBeNull()
+})
+
+test('当前会话详情未返回时 pending 事件超过上限仅留刷新标记并从历史补齐', async () => {
+  const firstDetail = deferred<Response>()
+  let detailCalls = 0
+  const request = {
+    request_id: 'req_overflow_0000001',
+    session_id: 'clw_ses_a',
+    text: '缓存上限',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      detailCalls += 1
+      if (detailCalls === 1) return firstDetail.promise
+      return json(200, {
+        session: sessionA,
+        requests: [request],
+        events: [
+          {
+            request_id: request.request_id,
+            seq: 500,
+            event: { kind: 'text', message_id: 'msg_hist', text: '历史补齐内容' },
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  const flood: ChatEventMessage[] = Array.from({ length: 300 }, (_, index) => ({
+    nonce: index + 1,
+    data: {
+      type: 'chat_event',
+      session_id: 'clw_ses_a',
+      request_id: request.request_id,
+      seq: index + 1,
+      event: { kind: 'delta', message_id: 'msg_flood', delta: '超限内容' },
+    },
+  }))
+  rerender(<Chat {...props} chatEvents={flood} />)
+  firstDetail.resolve(
+    json(200, { session: sessionA, requests: [request], events: [] }),
+  )
+  expect(await screen.findByText('历史补齐内容')).toBeTruthy()
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+  expect(screen.queryByText(/超限内容/)).toBeNull()
+})
+
+test('切换目标但不编辑，旧目标首次 POST 成功后已发送草稿不再遗留', async () => {
+  const postGate = deferred<Response>()
+  const newSession = { ...sessionA, id: 'clw_ses_switch_clear', first_message: '目标A已发送' }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_switch_clear') {
+      return json(200, { session: newSession, requests: [], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '目标A已发送')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  rerender(<Chat {...props} target={targetTwo} />)
+  postGate.resolve(json(202, { session: newSession, request: {} }))
+  await new Promise((resolveWait) => setTimeout(resolveWait, 40))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+  rerender(<Chat {...props} target={target} />)
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+})
+
+test('切换目标并重新输入相同文本，旧目标成功响应不清除新目标草稿', async () => {
+  const postGate = deferred<Response>()
+  const newSession = { ...sessionA, id: 'clw_ses_retype_keep', first_message: '相同文本' }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_retype_keep') {
+      return json(200, { session: newSession, requests: [], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '相同文本')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  rerender(<Chat {...props} target={targetTwo} />)
+  await user.clear(textbox)
+  await user.type(textbox, '相同文本')
+  postGate.resolve(json(202, { session: newSession, request: {} }))
+  await new Promise((resolveWait) => setTimeout(resolveWait, 40))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '相同文本')
+})
+
+test('目标切换后编辑草稿再进入已有会话，旧目标成功响应不误清其他目标或会话草稿', async () => {
+  const postGate = deferred<Response>()
+  const newSession = { ...sessionA, id: 'clw_ses_other_target', first_message: '目标A原文' }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [sessionB] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') return postGate.promise
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions/clw_ses_other_target') {
+      return json(200, { session: newSession, requests: [], events: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByRole('button', { name: /会话乙的问题/ })
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '目标A原文')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  rerender(<Chat {...props} target={targetTwo} />)
+  await user.clear(textbox)
+  await user.type(textbox, '目标B新草稿')
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  await screen.findByText('乙的中文回答')
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙独立草稿')
+  postGate.resolve(json(202, { session: newSession, request: {} }))
+  await new Promise((resolveWait) => setTimeout(resolveWait, 40))
+  expect(screen.getByText('乙的中文回答')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '乙独立草稿')
+  await user.click(screen.getByRole('button', { name: '新会话' }))
+  rerender(<Chat {...props} target={targetTwo} />)
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '目标B新草稿')
+})
+
+test('当前会话 pending 缓冲按 UTF-8 字节上限截断：未超数量但中文超过 32KiB 时从历史补齐', async () => {
+  const firstDetail = deferred<Response>()
+  let detailCalls = 0
+  const request = {
+    request_id: 'req_cn_overflow_00001',
+    session_id: 'clw_ses_a',
+    text: '中文字节上限',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      detailCalls += 1
+      if (detailCalls === 1) return firstDetail.promise
+      return json(200, {
+        session: sessionA,
+        requests: [request],
+        events: [
+          {
+            request_id: request.request_id,
+            seq: 81,
+            event: { kind: 'text', message_id: 'msg_cn_hist', text: '中文历史补齐' },
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  const chinese = '中'.repeat(300)
+  const flood: ChatEventMessage[] = Array.from({ length: 80 }, (_, index) => ({
+    nonce: index + 1,
+    data: {
+      type: 'chat_event',
+      session_id: 'clw_ses_a',
+      request_id: request.request_id,
+      seq: index + 1,
+      event: { kind: 'delta', message_id: 'msg_cn_flood', delta: chinese },
+    },
+  }))
+  rerender(<Chat {...props} chatEvents={flood} />)
+  firstDetail.resolve(json(200, { session: sessionA, requests: [request], events: [] }))
+  expect(await screen.findByText('中文历史补齐')).toBeTruthy()
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+  expect(screen.queryByText(chinese)).toBeNull()
+})
+
+test.each([
+  {
+    name: 'status(running)',
+    event: { kind: 'status', status: 'running' },
+  },
+  {
+    name: 'delta 输出',
+    event: { kind: 'delta', message_id: 'msg_running', delta: '开始输出' },
+  },
+])(
+  'accepted 未收到运行事件显示「已提交，等待执行」，收到 $name 后才显示「运行中」',
+  async ({ event }) => {
+    const request = {
+      request_id: 'req_wait_running_001',
+      session_id: 'clw_ses_a',
+      text: '等待执行',
+      state: 'accepted',
+      error: null,
+      created_at: 1,
+      updated_at: 1,
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+      if (url === '/api/sessions/clw_ses_a') {
+        return json(200, { session: sessionA, requests: [request], events: [] })
+      }
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const { rerender } = render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    expect(await screen.findByText('已提交，等待执行')).toBeTruthy()
+    expect(screen.queryByText('运行中')).toBeNull()
+    rerender(
+      <Chat
+        {...props}
+        chatEvents={[
+          {
+            nonce: 1,
+            data: {
+              type: 'chat_event',
+              session_id: 'clw_ses_a',
+              request_id: request.request_id,
+              seq: 1,
+              event,
+            },
+          },
+        ]}
+      />,
+    )
+    expect(await screen.findByText('运行中')).toBeTruthy()
+    expect(screen.queryByText('已提交，等待执行')).toBeNull()
+  },
+)
+
+test.each([
+  {
+    name: 'succeeded 带 stream_closed 错误',
+    events: [
+      {
+        request_id: 'req_bad_terminal_001',
+        seq: 1,
+        event: { kind: 'terminal', status: 'succeeded', error: 'stream_closed' },
+      },
+    ],
+  },
+  {
+    name: 'succeeded 带 timeout 错误',
+    events: [
+      {
+        request_id: 'req_bad_terminal_001',
+        seq: 1,
+        event: { kind: 'terminal', status: 'succeeded', error: 'timeout' },
+      },
+    ],
+  },
+  {
+    name: 'incomplete 后跟随 succeeded',
+    events: [
+      {
+        request_id: 'req_bad_terminal_001',
+        seq: 1,
+        event: { kind: 'terminal', status: 'incomplete', error: 'stream_closed' },
+      },
+      {
+        request_id: 'req_bad_terminal_001',
+        seq: 2,
+        event: { kind: 'terminal', status: 'succeeded', error: null },
+      },
+    ],
+  },
+])('Web 对矛盾终态保守展示：$name 不显示已完成', async ({ events }) => {
+  const request = {
+    request_id: 'req_bad_terminal_001',
+    session_id: 'clw_ses_a',
+    text: '矛盾终态展示',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, { session: sessionA, requests: [request], events })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('流已中断，未确认完成')).toBeTruthy()
+  expect(screen.queryByText('已完成')).toBeNull()
+})
+
+
+test('首条提交期间打开列表中的提交中会话，POST 成功后合并请求并展示实时回复', async () => {
+  const postGate = deferred<Response>()
+  let postedRequestId = ''
+  let accepted = false
+  const ghostSession = {
+    ...sessionA,
+    id: 'clw_ses_submitting',
+    first_message: '提交中首条',
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [ghostSession] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      postedRequestId = String(body.request_id)
+      return postGate.promise
+    }
+    if (url === '/api/sessions/clw_ses_submitting') {
+      return json(200, {
+        session: ghostSession,
+        requests: [
+          {
+            request_id: postedRequestId,
+            session_id: ghostSession.id,
+            text: '提交中首条',
+            state: accepted ? 'accepted' : 'submitting',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByRole('button', { name: /提交中首条/ })
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '提交中首条')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(postedRequestId).not.toBe(''))
+  // The submitting record is already in the list; open it before POST returns.
+  await user.click(screen.getByRole('button', { name: /提交中首条/ }))
+  expect(await screen.findByText('正在提交')).toBeTruthy()
+  accepted = true
+  const acceptedRequest = {
+    request_id: postedRequestId,
+    session_id: ghostSession.id,
+    text: '提交中首条',
+    state: 'accepted',
+    error: null,
+    created_at: 1,
+    updated_at: 1,
+  }
+  postGate.resolve(
+    json(202, { session: ghostSession, request: acceptedRequest }),
+  )
+  expect(await screen.findByText('已提交')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /提交中首条/ }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+  rerender(
+    <Chat
+      {...props}
+      chatEvents={[
+        {
+          nonce: 1,
+          data: {
+            type: 'chat_event',
+            session_id: ghostSession.id,
+            request_id: postedRequestId,
+            seq: 1,
+            event: { kind: 'text', message_id: 'msg_live_ghost', text: '实时回复内容' },
+          },
+        },
+        {
+          nonce: 2,
+          data: {
+            type: 'chat_event',
+            session_id: ghostSession.id,
+            request_id: postedRequestId,
+            seq: 2,
+            event: { kind: 'terminal', status: 'succeeded', error: null },
+          },
+        },
+      ]}
+    />,
+  )
+  expect(await screen.findByText('实时回复内容')).toBeTruthy()
+  expect(await screen.findByText('已完成')).toBeTruthy()
+})
+
+test('首条提交期间打开提交中会话，POST 失败后权威列表移除会话并保留其他会话续聊入口', async () => {
+  const postGate = deferred<Response>()
+  let listCalls = 0
+  let postedRequestId = ''
+  let failed = false
+  const postedBodies: Record<string, unknown>[] = []
+  const corrected = {
+    ...sessionA,
+    directory: targetTwo.directory,
+    canonical_directory: targetTwo.canonicalDirectory,
+    first_message: '将失败首条',
+  }
+  const ghostSession = {
+    ...sessionA,
+    id: 'clw_ses_ghost',
+    first_message: '将失败首条',
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      listCalls += 1
+      return json(200, {
+        sessions: listCalls === 1 ? [ghostSession, sessionB] : [sessionB],
+      })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      postedBodies.push(body)
+      if (postedBodies.length === 1) {
+        postedRequestId = String(body.request_id)
+        return postGate.promise
+      }
+      if (postedBodies.length === 3) return json(202, { session: corrected })
+      return json(202, {
+        session: sessionB,
+        request: {
+          request_id: String(body.request_id),
+          session_id: 'clw_ses_b',
+          text: String(body.text),
+          state: 'accepted',
+          error: null,
+          created_at: 2,
+          updated_at: 2,
+        },
+      })
+    }
+    if (url === '/api/sessions/clw_ses_ghost') {
+      return json(200, {
+        session: ghostSession,
+        requests: [
+          {
+            request_id: postedRequestId,
+            session_id: ghostSession.id,
+            text: '将失败首条',
+            state: failed ? 'failed' : 'submitting',
+            error: failed ? 'invalid_directory' : null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      })
+    }
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(200, {
+        session: corrected,
+        requests: [
+          {
+            ...detailA.requests[0],
+            text: corrected.first_message,
+            request_id: postedBodies[2]?.request_id,
+          },
+        ],
+        events: [],
+      })
+    }
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByRole('button', { name: /将失败首条/ })
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '将失败首条')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(postedRequestId).not.toBe(''))
+  await user.click(screen.getByRole('button', { name: /将失败首条/ }))
+  expect(await screen.findByText('正在提交')).toBeTruthy()
+  failed = true
+  postGate.resolve(json(422, { error: 'invalid_directory', state: 'failed' }))
+  await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(2))
+  await waitFor(() => expect(screen.queryByRole('button', { name: /将失败首条/ })).toBeNull())
+  expect(screen.getByRole('textbox')).toHaveProperty('value', '将失败首条')
+  expect(screen.queryByText(ghostSession.id)).toBeNull()
+  expect(screen.getByRole('alert').textContent).toContain('消息未提交')
+  expect(screen.getByRole('button', { name: /会话乙的问题/ })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '继续乙会话')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(postedBodies.length).toBe(2))
+  expect(postedBodies[1]?.session_id).toBe('clw_ses_b')
+  await user.click(screen.getByRole('button', { name: '新会话' }))
+  rerender(<Chat {...props} target={targetTwo} />)
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await screen.findByText('已提交')
+  expect(postedBodies).toHaveLength(3)
+  expect(postedBodies[2]).not.toHaveProperty('session_id')
+  expect(postedBodies[2]?.request_id).not.toBe(postedRequestId)
+  expect(postedBodies[2]?.canonical_directory).toBe(targetTwo.canonicalDirectory)
+  expect(postedBodies[2]?.text).toBe('将失败首条')
+})
+
+test.each([
+  { name: '未知请求事件', initialRequests: [] as unknown[], initialBadge: null },
+  {
+    name: '仍处于提交中的请求事件',
+    initialRequests: [
+      {
+        request_id: 'req_event_refresh_01',
+        session_id: 'clw_ses_a',
+        text: '重取请求记录',
+        state: 'submitting',
+        error: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ],
+    initialBadge: '正在提交',
+  },
+])(
+  '当前会话收到$name时重新获取对应请求记录',
+  async ({ initialRequests, initialBadge }) => {
+    const requestId = 'req_event_refresh_01'
+    let detailCalls = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+      if (url === '/api/sessions/clw_ses_a') {
+        detailCalls += 1
+        if (detailCalls === 1) {
+          return json(200, {
+            session: sessionA,
+            requests: initialRequests,
+            events: [],
+          })
+        }
+        return json(200, {
+          session: sessionA,
+          requests: [
+            {
+              request_id: requestId,
+              session_id: 'clw_ses_a',
+              text: '重取请求记录',
+              state: 'accepted',
+              error: null,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ],
+          events: [
+            {
+              request_id: requestId,
+              seq: 1,
+              event: { kind: 'text', message_id: 'msg_refetch', text: '重取后的回复' },
+            },
+          ],
+        })
+      }
+      throw new Error('unexpected request ' + url)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const { rerender } = render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    if (initialBadge) expect(await screen.findByText(initialBadge)).toBeTruthy()
+    rerender(
+      <Chat
+        {...props}
+        chatEvents={[
+          {
+            nonce: 1,
+            data: {
+              type: 'chat_event',
+              session_id: 'clw_ses_a',
+              request_id: requestId,
+              seq: 1,
+              event: { kind: 'delta', message_id: 'msg_refetch', delta: '增量' },
+            },
+          },
+        ]}
+      />,
+    )
+    await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+    expect(await screen.findByText('重取后的回复')).toBeTruthy()
+    expect(await screen.findByText('已提交')).toBeTruthy()
+  },
+)
+
+test.each([
+  { name: '目标 A 先返回', first: 'A' as const },
+  { name: '目标 B 先返回', first: 'B' as const },
+])('两个目标共用未修改草稿的并发提交（$name）：草稿归属与当前视图保持一致', async ({ first }) => {
+  const gateA = deferred<Response>()
+  const gateB = deferred<Response>()
+  const posts: Record<string, unknown>[] = []
+  let requestA = ''
+  let requestB = ''
+  const sessionAConcurrent = {
+    ...sessionA,
+    id: 'clw_ses_target_a',
+    first_message: '并发共用草稿',
+  }
+  const sessionBConcurrent = {
+    ...sessionB,
+    id: 'clw_ses_target_b',
+    first_message: '并发共用草稿',
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [] })
+    }
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      posts.push(body)
+      if (body.canonical_directory === target.canonicalDirectory) {
+        requestA = String(body.request_id)
+        return gateA.promise
+      }
+      requestB = String(body.request_id)
+      return gateB.promise
+    }
+    if (url === '/api/sessions/clw_ses_target_a') {
+      return json(200, {
+        session: sessionAConcurrent,
+        requests: [
+          {
+            request_id: requestA,
+            session_id: sessionAConcurrent.id,
+            text: '并发共用草稿',
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [
+          {
+            request_id: requestA,
+            seq: 1,
+            event: { kind: 'text', message_id: 'msg_target_a', text: '目标A回复' },
+          },
+        ],
+      })
+    }
+    if (url === '/api/sessions/clw_ses_target_b') {
+      return json(200, {
+        session: sessionBConcurrent,
+        requests: [
+          {
+            request_id: requestB,
+            session_id: sessionBConcurrent.id,
+            text: '并发共用草稿',
+            state: 'accepted',
+            error: null,
+            created_at: 2,
+            updated_at: 2,
+          },
+        ],
+        events: [
+          {
+            request_id: requestB,
+            seq: 1,
+            event: { kind: 'text', message_id: 'msg_target_b', text: '目标B回复' },
+          },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '并发共用草稿')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts.length).toBe(1))
+  rerender(<Chat {...props} target={targetTwo} />)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  expect(textbox).toHaveProperty('value', '并发共用草稿')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts.length).toBe(2))
+  expect(posts[0]?.canonical_directory).toBe(target.canonicalDirectory)
+  expect(posts[1]?.canonical_directory).toBe(targetTwo.canonicalDirectory)
+  expect(posts[0]?.request_id).not.toBe(posts[1]?.request_id)
+  expect(textbox).toHaveProperty('value', '并发共用草稿')
+
+  const resolveA = () =>
+    gateA.resolve(
+      json(202, {
+        session: sessionAConcurrent,
+        request: {
+          request_id: requestA,
+          session_id: sessionAConcurrent.id,
+          text: '并发共用草稿',
+          state: 'accepted',
+          error: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      }),
+    )
+  const resolveB = () =>
+    gateB.resolve(
+      json(202, {
+        session: sessionBConcurrent,
+        request: {
+          request_id: requestB,
+          session_id: sessionBConcurrent.id,
+          text: '并发共用草稿',
+          state: 'accepted',
+          error: null,
+          created_at: 2,
+          updated_at: 2,
+        },
+      }),
+    )
+
+  if (first === 'A') {
+    resolveA()
+    await waitFor(() => expect(screen.getByText('clw_ses_target_a')).toBeTruthy())
+    expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty(
+      'value',
+      '并发共用草稿',
+    )
+    expect(screen.queryByText('目标A回复')).toBeNull()
+    resolveB()
+  } else {
+    resolveB()
+    expect(await screen.findByText('目标B回复')).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+    resolveA()
+    await waitFor(() => expect(screen.getByText('clw_ses_target_a')).toBeTruthy())
+  }
+  expect(await screen.findByText('目标B回复')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+  expect(screen.getByRole('button', { name: /clw_ses_target_b/ }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+  expect(screen.getByText('clw_ses_target_a')).toBeTruthy()
+  expect(screen.queryByText('目标A回复')).toBeNull()
+  await user.click(screen.getByRole('button', { name: /clw_ses_target_a/ }))
+  expect(await screen.findByText('目标A回复')).toBeTruthy()
+})
+
+test.each([
+  { state: 'uncertain', status: 503, error: 'request_timeout' },
+  { state: 'submitting', status: 409, error: 'request_in_flight' },
+])(
+  '执行和详情先确认后，迟到的 $state 与失败的刷新不撤销确认或清除新草稿',
+  async ({ state, status, error }) => {
+    const post = deferred<Response>()
+    let requestId = ''
+    let detailCalls = 0
+    const request = () => ({ ...detailA.requests[0], request_id: requestId, text: '新问题' })
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        requestId = JSON.parse(String(init.body)).request_id
+        return post.promise
+      }
+      if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
+      detailCalls++
+      if (detailCalls === 1) return json(200, detailA)
+      if (detailCalls === 2)
+        return json(200, { ...detailA, requests: [...detailA.requests, request()] })
+      return json(500, { error: 'internal_error' })
+    })
+    const user = userEvent.setup()
+    const { rerender } = render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    await screen.findByText('甲的完整问题')
+    const box = screen.getByRole('textbox')
+    await user.type(box, '新问题')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    const chatEvents = [
+      {
+        nonce: 1,
+        data: {
+          type: 'chat_event',
+          session_id: sessionA.id,
+          request_id: requestId,
+          seq: 5,
+          event: { kind: 'terminal', status: 'succeeded' },
+        },
+      },
+    ]
+    rerender(<Chat {...props} chatEvents={chatEvents} />)
+    await screen.findByText('新问题')
+    expect(screen.getAllByText('已提交')).toHaveLength(2)
+    await user.clear(box)
+    await user.type(box, '后续草稿')
+    post.resolve(json(status, { error, state }))
+    await screen.findByRole('button', { name: '发送' })
+    expect(screen.getAllByText('已提交')).toHaveLength(2)
+    expect(screen.queryByText(/上一次提交|复用请求 ID|正在提交|提交结果不确定/)).toBeNull()
+    rerender(<Chat {...props} chatEvents={chatEvents} chatResync={1} />)
+    await screen.findByText(/无法加载会话历史/)
+    expect(screen.getAllByText('已提交')).toHaveLength(2)
+    expect(screen.getAllByRole('article')[1]?.textContent).toContain('已完成')
+    expect(screen.queryByText(/上一次提交|复用请求 ID|正在提交|提交结果不确定/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /重试提交|继续提交/ })).toBeNull()
+    expect(box).toHaveProperty('value', '后续草稿')
+  },
+)
+
+test('不确定后详情确认只清理对应请求的错误和重试，保留后续编辑', async () => {
+  let requestId = ''
+  let accepted = false
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      requestId = JSON.parse(String(init.body)).request_id
+      return json(503, { error: 'request_timeout', state: 'uncertain' })
+    }
+    if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (!accepted) return json(200, detailA)
+    return json(200, {
+      ...detailA,
+      requests: [
+        ...detailA.requests,
+        { ...detailA.requests[0], request_id: requestId, text: '待核对' },
+      ],
+    })
+  })
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  const box = screen.getByRole('textbox')
+  await user.type(box, '待核对')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await screen.findByRole('button', { name: '重试提交' })
+  await user.type(box, '后续编辑')
+  accepted = true
+  rerender(<Chat {...props} chatResync={1} />)
+  await screen.findByText('待核对')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.queryByText(/恢复上次提交文本/)).toBeNull()
+  expect(box).toHaveProperty('value', '待核对后续编辑')
+})
+
+test.each(['uncertain', 'network', 'switch'])(
+  '空列表首次发送 %s 后迟到执行事件恢复会话和回复，无需重发且不抢走新选择',
+  async (scenario) => {
+    let listCalls = 0
+    let executed = false
+    const ids: string[] = []
+    const events = () => [
+      {
+        request_id: ids[0],
+        seq: 1,
+        event: { kind: 'text', message_id: 'msg_first', text: '迟到的回复' },
+      },
+      { request_id: ids[0], seq: 2, event: { kind: 'terminal', status: 'succeeded' } },
+    ]
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        ids.push(JSON.parse(String(init.body)).request_id)
+        if (scenario === 'network') throw new TypeError('connection lost')
+        return json(503, { state: 'uncertain', error: 'request_timeout' })
+      }
+      if (input === '/api/sessions') {
+        listCalls++
+        return json(200, {
+          sessions: executed ? [sessionA, sessionB] : listCalls === 1 ? [] : [sessionB],
+        })
+      }
+      if (input.endsWith(sessionB.id)) return json(200, detailB)
+      return json(200, {
+        session: sessionA,
+        requests: [
+          { ...detailA.requests[0], request_id: ids[0], text: sessionA.first_message },
+        ],
+        events: events(),
+      })
+    })
+    const user = userEvent.setup()
+    const { rerender } = render(<Chat {...props} />)
+    await screen.findByText('暂无会话')
+    await user.type(screen.getByRole('textbox'), sessionA.first_message)
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await screen.findByRole('button', { name: '重试提交' })
+    const other = await screen.findByRole('button', { name: /会话乙的问题/ })
+    if (scenario === 'switch') {
+      await user.click(other)
+      await screen.findByText('乙的中文回答')
+      await user.type(screen.getByRole('textbox'), '乙的草稿')
+    }
+    executed = true
+    const messages = events().map((event) => ({
+      nonce: event.seq,
+      data: { type: 'chat_event', session_id: sessionA.id, ...event },
+    }))
+    rerender(<Chat {...props} chatEvents={messages} />)
+    const first = await screen.findByRole('button', { name: /会话甲的问题/ })
+    if (scenario === 'switch') {
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '乙的草稿')
+      expect(screen.getByText('乙的中文回答')).toBeTruthy()
+      await user.click(first)
+    }
+    expect(await screen.findByText('迟到的回复')).toBeTruthy()
+    expect(screen.getByText('已完成')).toBeTruthy()
+    expect(screen.getByText('已提交')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '新会话' }))
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+    expect(ids).toHaveLength(1)
+  },
+)
+
+test.each(['双击', 'Enter 后立即点击', '连续 Enter'])(
+  '首次同目标同草稿快速%s只提交一次并建立一条会话',
+  async (gesture) => {
+    const gate = deferred<Response>()
+    const ids: string[] = []
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        ids.push(JSON.parse(String(init.body)).request_id)
+        return gate.promise
+      }
+      if (input === '/api/sessions') return json(200, { sessions: [] })
+      return json(200, {
+        ...detailA,
+        requests: [
+          { ...detailA.requests[0], request_id: ids[0], text: sessionA.first_message },
+        ],
+        events: [],
+      })
+    })
+    const user = userEvent.setup()
+    render(<Chat {...props} />)
+    await screen.findByText('暂无会话')
+    const box = screen.getByRole('textbox')
+    await user.type(box, sessionA.first_message)
+    const send = screen.getByRole('button', { name: '发送' })
+    if (gesture === '双击') await user.dblClick(send)
+    else {
+      fireEvent.keyDown(box, { key: 'Enter' })
+      if (gesture === '连续 Enter') fireEvent.keyDown(box, { key: 'Enter', repeat: true })
+      else fireEvent.click(send)
+    }
+    expect(send).toHaveProperty('disabled', true)
+    expect(ids).toHaveLength(1)
+    expect(ids[0]).toBeTruthy()
+    gate.resolve(
+      json(202, {
+        session: sessionA,
+        request: { ...detailA.requests[0], request_id: ids[0], text: sessionA.first_message },
+      }),
+    )
+    await screen.findByText('已提交')
+    expect(screen.getAllByRole('listitem')).toHaveLength(1)
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+    expect(ids).toHaveLength(1)
+  },
+)
+
+test('详情包含提前收到的同序号事件但请求仍在提交时补查一次并确认', async () => {
+  const gate = deferred<Response>()
+  const request = detailA.requests[0]!
+  const event = detailA.events[0]!
+  let loads = 0
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
+    loads++
+    if (loads === 1) return gate.promise
+    return json(200, detailA)
+  })
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('正在加载会话历史…')
+  rerender(
+    <Chat
+      {...props}
+      chatEvents={[
+        { nonce: 1, data: { type: 'chat_event', session_id: sessionA.id, ...event } },
+      ]}
+    />,
+  )
+  gate.resolve(
+    json(200, {
+      session: sessionA,
+      requests: [{ ...request, state: 'submitting' }],
+      events: [event],
+    }),
+  )
+  expect(await screen.findByText('甲的中文回答')).toBeTruthy()
+  expect(screen.getByText('已提交')).toBeTruthy()
+  expect(screen.queryByText('正在提交')).toBeNull()
+  expect(loads).toBe(2)
+})
+
+test('执行事件先确认尚未列入历史的本次提交，详情失败仍能看到完成且不误清下一条重试', async () => {
+  const ids: string[] = []
+  const post = deferred<Response>()
+  let loads = 0
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      ids.push(JSON.parse(String(init.body)).request_id)
+      if (ids.length === 1) return post.promise
+      return json(503, { error: 'request_timeout', state: 'uncertain' })
+    }
+    if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
+    return ++loads === 1 ? json(200, detailA) : json(500, { error: 'internal_error' })
+  })
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('甲的完整问题')
+  const box = screen.getByRole('textbox')
+  await user.type(box, '执行已确认')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  const event = {
+    type: 'chat_event',
+    session_id: sessionA.id,
+    request_id: ids[0],
+    seq: 5,
+    event: { kind: 'terminal', status: 'succeeded' },
+  }
+  rerender(<Chat {...props} chatEvents={[{ nonce: 1, data: event }]} />)
+  await screen.findByText(/无法加载会话历史/)
+  post.resolve(json(503, { error: 'request_timeout', state: 'uncertain' }))
+  await screen.findByRole('button', { name: '发送' })
+  expect(screen.getAllByRole('article')[1]?.textContent).toContain('已完成')
+  expect(screen.getByText('执行已确认')).toBeTruthy()
+  expect(screen.getAllByText('已提交')).toHaveLength(2)
+  expect(box).toHaveProperty('value', '')
+  expect(screen.queryByText(/重试提交|提交结果不确定/)).toBeNull()
+  await user.type(box, '下一条')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await screen.findByRole('button', { name: '重试提交' })
+  rerender(<Chat {...props} chatEvents={[{ nonce: 2, data: event }]} />)
+  expect(screen.getByText(/复用请求 ID/).textContent).toContain(ids[1])
+  expect(box).toHaveProperty('value', '下一条')
+})
