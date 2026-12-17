@@ -1,0 +1,45 @@
+{
+  "note": "Sanitized wire-exact projection of the form.created event produced by the #9 isolated probe. Only id, created, type and data.form (including fields[].options[]) were copied from .scratch/m1-batch/9/work/.scratch/oc-probe/native-features/events-raw.json; the host location path and all model text/reasoning were dropped. Cross-checked against the second #9 isolated recording and matching OpenCode v2.5.1 packages/schema/src/form.ts Form.Option; options are real wire objects {value,label,description} and bare-string projections are rejected.",
+  "source": ".scratch/m1-batch/9/work/.scratch/oc-probe/native-features/events-raw.json",
+  "schema": "OpenCode v2.5.1 packages/schema/src/form.ts (Form.Option: value, label, optional description)",
+  "event": {
+    "id": "evt_283c909060011g4kZqAWaMUJeR",
+    "created": 1797507320070,
+    "type": "form.created",
+    "data": {
+      "form": {
+        "id": "frm_283c90905001ig1vpnPvdXW1Te",
+        "sessionID": "ses_d7c370c21ffefjiNpZgB1TsXGM",
+        "title": "Questions",
+        "metadata": {
+          "kind": "question",
+          "tool": {
+            "messageID": "msg_283c8f3f9001FSIhWH3pxWWy5G",
+            "id": "call_8a2484f560f947ac94fd6119"
+          }
+        },
+        "fields": [
+          {
+            "key": "q0",
+            "title": "Color",
+            "description": "Pick a color",
+            "type": "string",
+            "options": [
+              {
+                "value": "red",
+                "label": "red",
+                "description": "The color red"
+              },
+              {
+                "value": "blue",
+                "label": "blue",
+                "description": "The color blue"
+              }
+            ],
+            "custom": true
+          }
+        ]
+      }
+    }
+  }
+}
