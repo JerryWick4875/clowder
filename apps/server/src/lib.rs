@@ -10,5 +10,6 @@ pub mod limiter;
 pub mod pairing;
 pub mod presence;
 pub mod server;
+pub mod targets;
 pub mod tls;
 pub mod web;

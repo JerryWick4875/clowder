@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
+import { TargetSelection } from './TargetSelection'
 import styles from './App.module.css'
 
 interface Account {
@@ -15,6 +16,7 @@ interface Environment {
   system_account: string
   status: EnvironmentStatus
   schedulable: boolean
+  connection_generation: number | null
 }
 
 type InvitationStatus =
@@ -129,6 +131,8 @@ function parseEnvironmentList(value: unknown): Environment[] {
         system_account: systemAccount,
         status,
         schedulable: status === 'online' && entry.schedulable === true,
+        connection_generation:
+          typeof entry.connection_generation === 'number' ? entry.connection_generation : null,
       },
     ]
   })
@@ -789,6 +793,13 @@ function SecureApp({ location }: { location: AppLocation }) {
             </ul>
           )}
         </section>
+
+        <TargetSelection
+          environments={environments}
+          csrfToken={csrfToken}
+          connection={connection}
+          onSessionExpired={expireSession}
+        />
 
         <section className={`${styles.panel} ${styles.pairingPanel}`} aria-label="配对邀请">
           <div className={styles.statusRow}>

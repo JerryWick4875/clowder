@@ -150,6 +150,49 @@ body {
   margin-top: 24px;
 }
 
+.targetPanel {
+  margin-top: 24px;
+}
+
+.targetPanel h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+}
+
+.targetSummary,
+.targetResult {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--canvas);
+}
+
+.targetSummary {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+}
+
+.instanceList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.instanceList li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--canvas);
+}
+
 .environmentMeta {
   display: grid;
   gap: 4px;
@@ -191,4 +234,11 @@ body {
 .inviteCode span {
   color: var(--muted);
   font-size: 13px;
+}
+
+.environmentMeta .directoryPath {
+  white-space: pre-wrap;
+  font-family: var(--font-code);
+  color: var(--text);
+  overflow-wrap: anywhere;
 }

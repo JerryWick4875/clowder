@@ -785,6 +785,15 @@ impl OpenCodeAdapter {
         self.version.clear();
     }
 
+    /// True when this adapter launched a child process that has already exited.
+    /// Used by the daemon target registry to drop stale adapters before reuse.
+    pub fn process_exited(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => false,
+        }
+    }
+
     pub fn report(&self) -> InstanceReport {
         InstanceReport {
             instance_id: self.cfg.instance_id.clone(),

@@ -1052,6 +1052,76 @@ impl Store {
         Ok(record)
     }
 
+    pub fn list_directory_for_account(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<DirectoryRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.name, COALESCE(i.device_name, e.name),
+                    COALESCE(i.system_account, ''), i.status
+             FROM environments e
+             LEFT JOIN environment_identities i ON i.environment_id = e.id
+             WHERE EXISTS (
+                 SELECT 1 FROM pairing_invitations p
+                 WHERE p.environment_id = e.id
+                   AND p.created_by_account_id = ?1
+                   AND p.status = 'consumed'
+             )
+             ORDER BY e.created_at, e.id",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok(DirectoryRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                device_name: row.get(2)?,
+                system_account: row.get(3)?,
+                identity_status: row.get(4)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    /// Look up an environment only when the given login account created the
+    /// consumed pairing invitation that provisioned it.
+    pub fn find_directory_for_account(
+        &self,
+        id: &str,
+        account_id: i64,
+    ) -> Result<Option<DirectoryRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let record = conn
+            .query_row(
+                "SELECT e.id, e.name, COALESCE(i.device_name, e.name),
+                        COALESCE(i.system_account, ''), i.status
+                 FROM environments e
+                 LEFT JOIN environment_identities i ON i.environment_id = e.id
+                 WHERE e.id = ?1
+                   AND EXISTS (
+                       SELECT 1 FROM pairing_invitations p
+                       WHERE p.environment_id = e.id
+                         AND p.created_by_account_id = ?2
+                         AND p.status = 'consumed'
+                   )",
+                params![id, account_id],
+                |row| {
+                    Ok(DirectoryRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        device_name: row.get(2)?,
+                        system_account: row.get(3)?,
+                        identity_status: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(record)
+    }
+
     pub fn create_pairing_invitation(
         &self,
         id: &str,
@@ -1084,6 +1154,40 @@ impl Store {
              ORDER BY created_at, id",
         )?;
         let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let created_at: i64 = row.get(1)?;
+            let expires_at: i64 = row.get(2)?;
+            let stored_status: String = row.get(3)?;
+            Ok(InvitationView {
+                id,
+                created_at,
+                expires_at,
+                status: PairingStatus::effective(&stored_status, expires_at, now),
+                device_name: row.get(4)?,
+                system_account: row.get(5)?,
+                environment_id: row.get(6)?,
+            })
+        })?;
+        let mut invitations = Vec::new();
+        for row in rows {
+            invitations.push(row?);
+        }
+        Ok(invitations)
+    }
+
+    pub fn list_pairing_invitations_for_account(
+        &self,
+        account_id: i64,
+        now: i64,
+    ) -> Result<Vec<InvitationView>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, expires_at, status, device_name, system_account, environment_id
+             FROM pairing_invitations
+             WHERE created_by_account_id = ?1
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
             let id: String = row.get(0)?;
             let created_at: i64 = row.get(1)?;
             let expires_at: i64 = row.get(2)?;
@@ -1363,6 +1467,55 @@ impl Store {
             )
             .optional()?;
         Ok(status)
+    }
+
+    /// Revoke an environment only when the given login account owns its
+    /// consumed pairing invitation. Ownership check and status update share one
+    /// IMMEDIATE transaction; unauthorized callers get the same NotFound error.
+    pub fn revoke_environment_for_account(
+        &self,
+        id: &str,
+        account_id: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owned: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM environments e
+             WHERE e.id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM pairing_invitations p
+                   WHERE p.environment_id = e.id
+                     AND p.created_by_account_id = ?2
+                     AND p.status = 'consumed'
+               )",
+            params![id, account_id],
+            |row| row.get(0),
+        )?;
+        if owned == 0 {
+            return Err(StoreError::EnvironmentNotFound);
+        }
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM environment_identities WHERE environment_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            Some("active") => {
+                tx.execute(
+                    "UPDATE environment_identities
+                     SET status = 'revoked', revoked_at = ?1
+                     WHERE environment_id = ?2 AND status = 'active'",
+                    params![now, id],
+                )?;
+            }
+            Some("revoked") => {}
+            _ => return Err(StoreError::EnvironmentNotFound),
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn revoke_environment(&self, id: &str, now: i64) -> Result<(), StoreError> {

@@ -8,6 +8,6 @@
 - 长期 Daemon 凭据只出现在 Daemon 到 Server 的 WSS `Authorization: Bearer` 请求头和一次性完成配对响应中，不出现在 URL 或浏览器 API。
 - 配对端点路径：`/api/daemon/pairing/claim`、`/api/daemon/pairing/status`、`/api/daemon/pairing/complete`；Daemon WSS：`/api/daemon/ws`。
 - 邀请有效状态值：`pending`、`claimed`、`approved`、`consumed`、`rejected`、`expired`；目录运行环境状态值：`online`、`offline`、`revoked`。
-- `DaemonClaimRequest`、`DaemonClaimResponse`、`DaemonClaimAuthRequest`、`DaemonCompleteResponse` 和 `DaemonReady` 为两端共享的结构；Server 通过 `DaemonReady` 宣告协议版本，Daemon 不一致时停止连接。Daemon WSS 使用文本 `ping` / `{"type":"pong"}` 探活，超时关闭以识别静默断网。
+- 目标选择帧中 `expected_system_account` 是 `TargetRequest` 的请求侧字段，由 Server 配对记录填充，Daemon 在探测前核对预期、本地配对与实际有效系统账号三者一致（缺失按失败关闭拒绝）；该字段不在 `TargetResponse` 中定义或回显，响应只包含线上 JSON 字段 `type`（对应 Rust 字段 `message_type`）、`request_id`、`environment_id`、`action`、`ok`、`instances`、`instance_id`、`directory`、`canonical_directory`、`models`、`error`。新增字段保持 `PROTOCOL_VERSION = 1`，兼容窗口见 ADR-0015。`DaemonClaimRequest`、`DaemonClaimResponse`、`DaemonClaimAuthRequest`、`DaemonCompleteResponse` 和 `DaemonReady` 为两端共享的结构；Server 通过 `DaemonReady` 宣告协议版本，Daemon 不一致时停止连接。Daemon WSS 使用文本 `ping` / `{"type":"pong"}` 探活，超时关闭以识别静默断网。
 
 在仓库根目录运行 `just check packages/protocol` 检查包本身。变更协议后运行 `cargo test --workspace --locked`，由两端的进程测试核对各自报告的版本和实际互通。

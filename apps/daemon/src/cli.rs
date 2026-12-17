@@ -35,6 +35,7 @@ pub struct ConnectArgs {
     pub server: String,
     pub ca_cert: PathBuf,
     pub state_dir: Option<PathBuf>,
+    pub instances: Option<PathBuf>,
 }
 
 impl Command {
@@ -96,6 +97,7 @@ fn connect_help() -> String {
   --ca-cert <路径>   信任的 PEM CA 证书（默认取 CLOWDER_DAEMON_CA_CERT）\n\
   --state-dir <目录> 身份存储目录（默认取 CLOWDER_DAEMON_STATE_DIR，\
 否则 $XDG_STATE_HOME/clowder/daemon 或 ~/.local/state/clowder/daemon）\n\
+  --instances <路径> 可选的 Agent 实例目录配置（JSON，默认取 CLOWDER_DAEMON_INSTANCES）\n\
   --help             显示本帮助\n\
 \n\
 凭据只通过 WSS 的 Authorization 请求头发送，不出现在 URL 或日志中。\n\
@@ -190,6 +192,7 @@ where
     let mut server = None;
     let mut ca_cert = None;
     let mut state_dir = None;
+    let mut instances = None;
     while let Some(arg) = args.next() {
         let arg = to_str(arg)?;
         if arg == "--help" {
@@ -207,6 +210,7 @@ where
             "--server" => server = Some(value),
             "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
             "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            "--instances" => instances = Some(PathBuf::from(value)),
             _ => return Err(ParseError),
         }
     }
@@ -214,10 +218,12 @@ where
         .or_else(|| env_path("CLOWDER_DAEMON_CA_CERT"))
         .ok_or(ParseError)?;
     let state_dir = state_dir.or_else(|| env_path("CLOWDER_DAEMON_STATE_DIR"));
+    let instances = instances.or_else(|| env_path("CLOWDER_DAEMON_INSTANCES"));
     Ok(Command::Connect(ConnectArgs {
         server: server.ok_or(ParseError)?,
         ca_cert,
         state_dir,
+        instances,
     }))
 }
 
