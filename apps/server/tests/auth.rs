@@ -315,6 +315,10 @@ async fn logout_revokes_old_session_and_closes_same_session_websockets() {
         ws_receive_json(&mut ws_a1).await,
         json!({ "type": "ready" })
     );
+    assert_eq!(
+        ws_receive_json(&mut ws_a1).await["type"],
+        json!("directory")
+    );
     let (mut ws_a2, _) = ws_connect(
         &server,
         &fixture.ca.ca_der,
@@ -328,6 +332,10 @@ async fn logout_revokes_old_session_and_closes_same_session_websockets() {
         ws_receive_json(&mut ws_a2).await,
         json!({ "type": "ready" })
     );
+    assert_eq!(
+        ws_receive_json(&mut ws_a2).await["type"],
+        json!("directory")
+    );
     let (mut ws_b, _) = ws_connect(
         &server,
         &fixture.ca.ca_der,
@@ -338,6 +346,7 @@ async fn logout_revokes_old_session_and_closes_same_session_websockets() {
     .await
     .unwrap();
     assert_eq!(ws_receive_json(&mut ws_b).await, json!({ "type": "ready" }));
+    assert_eq!(ws_receive_json(&mut ws_b).await["type"], json!("directory"));
 
     // CSRF token and same-origin are both required for logout.
     let no_csrf = logout(
@@ -534,6 +543,7 @@ async fn login_session_expires_after_its_configured_lifetime() {
     .await
     .unwrap();
     assert_eq!(ws_receive_json(&mut ws).await, json!({ "type": "ready" }));
+    assert_eq!(ws_receive_json(&mut ws).await["type"], json!("directory"));
 
     tokio::time::sleep(Duration::from_millis(2600)).await;
     assert_eq!(
@@ -665,6 +675,7 @@ async fn websocket_origin_checks_allow_same_origin_and_reject_cross_origin() {
     .await
     .unwrap();
     assert_eq!(ws_receive_json(&mut ws).await, json!({ "type": "ready" }));
+    assert_eq!(ws_receive_json(&mut ws).await["type"], json!("directory"));
     ws.send(Message::text("ping")).await.unwrap();
     assert_eq!(ws_receive_json(&mut ws).await, json!({ "type": "pong" }));
 }
@@ -728,6 +739,7 @@ async fn storage_failures_return_5xx_and_websocket_closes_with_1011() {
     .await
     .unwrap();
     assert_eq!(ws_receive_json(&mut ws).await, json!({ "type": "ready" }));
+    assert_eq!(ws_receive_json(&mut ws).await["type"], json!("directory"));
 
     // Simulate a storage failure visible to the running server's connection.
     {
@@ -788,6 +800,7 @@ async fn logout_revocation_failure_is_not_reported_as_success() {
     .await
     .unwrap();
     assert_eq!(ws_receive_json(&mut ws).await, json!({ "type": "ready" }));
+    assert_eq!(ws_receive_json(&mut ws).await["type"], json!("directory"));
 
     {
         let conn = rusqlite::Connection::open(&fixture.db).unwrap();

@@ -19,6 +19,7 @@ pub struct ServeArgs {
     pub key: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
     pub session_ttl_secs: Option<String>,
+    pub pairing_ttl_secs: Option<String>,
 }
 
 /// Validated runtime configuration for the HTTPS server.
@@ -31,6 +32,7 @@ pub struct ServeConfig {
     pub key: PathBuf,
     pub web_dir: PathBuf,
     pub session_ttl: Duration,
+    pub pairing_ttl: Duration,
 }
 
 pub const DEFAULT_DATABASE: &str = "clowder.db";
@@ -38,6 +40,7 @@ pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8443;
 pub const DEFAULT_WEB_DIR: &str = "apps/web/dist";
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
+pub const DEFAULT_PAIRING_TTL_SECS: u64 = 5 * 60;
 
 #[derive(Debug)]
 pub struct ConfigError(pub String);
@@ -110,6 +113,22 @@ impl ServeArgs {
             ));
         }
 
+        let pairing_ttl_text = self
+            .pairing_ttl_secs
+            .or_else(|| env_string("CLOWDER_PAIRING_TTL_SECS"))
+            .unwrap_or_else(|| DEFAULT_PAIRING_TTL_SECS.to_string());
+        let pairing_ttl_secs: u64 = pairing_ttl_text.parse().map_err(|_| {
+            ConfigError(format!(
+                "配对邀请有效期无效：{pairing_ttl_text}。请用 --pairing-ttl-secs 或 CLOWDER_PAIRING_TTL_SECS 指定正整数秒数。"
+            ))
+        })?;
+        if pairing_ttl_secs == 0 {
+            return Err(ConfigError(
+                "配对邀请有效期必须大于 0 秒。请用 --pairing-ttl-secs 或 CLOWDER_PAIRING_TTL_SECS 指定正整数秒数。"
+                    .to_owned(),
+            ));
+        }
+
         Ok(ServeConfig {
             database,
             bind,
@@ -118,6 +137,7 @@ impl ServeArgs {
             key,
             web_dir,
             session_ttl: Duration::from_secs(ttl_secs),
+            pairing_ttl: Duration::from_secs(pairing_ttl_secs),
         })
     }
 }

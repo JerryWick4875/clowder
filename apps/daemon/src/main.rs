@@ -1,27 +1,84 @@
-use clowder_protocol::PROTOCOL_VERSION;
-use std::{env, process::ExitCode};
+use std::env;
+use std::process::ExitCode;
 
-const NAME: &str = env!("CARGO_PKG_NAME");
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+mod cli;
+mod connection;
+mod error;
+mod pairing;
+mod state;
+mod tls;
+
+use cli::{Command, NAME};
+use error::DaemonError;
 
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    match (args.next(), args.next()) {
-        (None, None) => help(),
-        (Some(flag), None) if flag == "--help" => help(),
-        (Some(flag), None) if flag == "--version" => {
-            println!("{NAME} {VERSION} (protocol {PROTOCOL_VERSION})");
-        }
-        _ => {
-            eprintln!("{NAME} 参数无效，请运行 {NAME} --help 查看用法。");
+    let command = match cli::parse(env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(_) => {
+            eprintln!("{} 参数无效，请运行 {} --help 查看用法。", NAME, NAME);
             return ExitCode::from(2);
         }
+    };
+    match command {
+        Command::Help(topic) => {
+            println!("{}", Command::help_text(topic));
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("{}", Command::version_line());
+            ExitCode::SUCCESS
+        }
+        Command::Pair(args) => {
+            let state_dir = match state::resolve_state_dir(args.state_dir.clone()) {
+                Ok(dir) => dir,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(1);
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("无法启动异步运行时：{error}");
+                    return ExitCode::from(1);
+                }
+            };
+            report(runtime.block_on(pairing::run_pair(args, state_dir)))
+        }
+        Command::Connect(args) => {
+            let state_dir = match state::resolve_state_dir(args.state_dir.clone()) {
+                Ok(dir) => dir,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(1);
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("无法启动异步运行时：{error}");
+                    return ExitCode::from(1);
+                }
+            };
+            report(runtime.block_on(connection::run_connect(args, state_dir)))
+        }
     }
-    ExitCode::SUCCESS
 }
 
-fn help() {
-    println!("Clowder 守护进程，负责在当前系统账号下管理 Agent 工具。");
-    println!("用法：{NAME} [--help | --version]");
-    println!("当前仅提供帮助和版本查询。");
+fn report(result: Result<(), DaemonError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if !error.message.is_empty() {
+                eprintln!("{}", error.message);
+            }
+            ExitCode::from(error.code)
+        }
+    }
 }

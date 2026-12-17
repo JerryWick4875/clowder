@@ -1,0 +1,242 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use clowder_protocol::PROTOCOL_VERSION;
+
+pub const NAME: &str = env!("CARGO_PKG_NAME");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help(HelpTopic),
+    Version,
+    Pair(PairArgs),
+    Connect(ConnectArgs),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum HelpTopic {
+    Main,
+    Pair,
+    Connect,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct PairArgs {
+    pub server: String,
+    pub ca_cert: PathBuf,
+    pub device_name: String,
+    pub system_account: String,
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct ConnectArgs {
+    pub server: String,
+    pub ca_cert: PathBuf,
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Command {
+    pub fn version_line() -> String {
+        format!("{NAME} {VERSION} (protocol {PROTOCOL_VERSION})")
+    }
+
+    pub fn help_text(topic: HelpTopic) -> String {
+        match topic {
+            HelpTopic::Main => main_help(),
+            HelpTopic::Pair => pair_help(),
+            HelpTopic::Connect => connect_help(),
+        }
+    }
+}
+
+fn main_help() -> String {
+    format!(
+        "Clowder 守护进程，负责在当前系统账号下管理 Agent 工具。\n\
+用法：{NAME} [--help | --version | pair [选项] | connect [选项]]\n\
+\n\
+子命令：\n\
+  pair     从标准输入读取一次性配对邀请，等待已登录用户核对确认后保存运行环境身份\n\
+  connect  使用已保存的运行环境身份主动通过 WSS 连接中心服务\n\
+\n\
+pair/connect 选项：--server <https://主机:端口>、--ca-cert <PEM 路径>、--state-dir <目录>。\n\
+配对邀请只从标准输入读取，不出现在命令行参数、URL 或日志中。\n\
+运行 {NAME} pair --help 或 {NAME} connect --help 查看子命令选项。"
+    )
+}
+
+fn pair_help() -> String {
+    format!(
+        "为当前系统账号登记新的运行环境身份（需要已登录用户在 Web 核对设备与系统账号后批准）。\n\
+用法：{NAME} pair --server <https://主机:端口> --ca-cert <PEM 路径> \\\n\
+    --device <设备名> --account <系统账号> [--state-dir <目录>]\n\
+\n\
+选项：\n\
+  --server <URL>     中心服务 HTTPS 地址，必须为 https:// 且证书主机名匹配\n\
+  --ca-cert <路径>   信任的 PEM CA 证书（默认取 CLOWDER_DAEMON_CA_CERT）\n\
+  --device <设备名>  展示给用户核对的设备名称\n\
+  --account <账号>   展示给用户核对的系统账号\n\
+  --state-dir <目录> 独立受限的身份存储目录（默认取 CLOWDER_DAEMON_STATE_DIR，\
+否则 $XDG_STATE_HOME/clowder/daemon 或 ~/.local/state/clowder/daemon）\n\
+  --help             显示本帮助\n\
+\n\
+配对邀请从标准输入读取一行；临时邀请与长期凭据不会写入日志、URL 或命令行参数。\n\
+批准后身份凭据保存为状态目录中的 identity.json（目录 0700、文件 0600）。"
+    )
+}
+
+fn connect_help() -> String {
+    format!(
+        "使用已保存的运行环境身份主动连接中心服务，并在断线后重连。\n\
+用法：{NAME} connect --server <https://主机:端口> --ca-cert <PEM 路径> [--state-dir <目录>]\n\
+\n\
+选项：\n\
+  --server <URL>     与身份文件绑定的一致 HTTPS 地址\n\
+  --ca-cert <路径>   信任的 PEM CA 证书（默认取 CLOWDER_DAEMON_CA_CERT）\n\
+  --state-dir <目录> 身份存储目录（默认取 CLOWDER_DAEMON_STATE_DIR，\
+否则 $XDG_STATE_HOME/clowder/daemon 或 ~/.local/state/clowder/daemon）\n\
+  --help             显示本帮助\n\
+\n\
+凭据只通过 WSS 的 Authorization 请求头发送，不出现在 URL 或日志中。\n\
+撤销后服务端会关闭连接，本命令停止并返回非零退出码。"
+    )
+}
+
+pub fn parse<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Ok(Command::Help(HelpTopic::Main));
+    };
+    let first = to_str(first)?;
+    match first.as_str() {
+        "--help" => {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            Ok(Command::Help(HelpTopic::Main))
+        }
+        "--version" => {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            Ok(Command::Version)
+        }
+        "pair" => parse_pair(args),
+        "connect" => parse_connect(args),
+        _ => Err(ParseError),
+    }
+}
+
+fn parse_pair<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_none() {
+        return Err(ParseError);
+    }
+    let mut server = None;
+    let mut ca_cert = None;
+    let mut device = None;
+    let mut account = None;
+    let mut state_dir = None;
+    while let Some(arg) = args.next() {
+        let arg = to_str(arg)?;
+        if arg == "--help" {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            return Ok(Command::Help(HelpTopic::Pair));
+        }
+        let (name, inline) = split_option(&arg);
+        let value = match inline {
+            Some(value) => value.to_owned(),
+            None => to_str(args.next().ok_or(ParseError)?)?.to_owned(),
+        };
+        match name {
+            "--server" => server = Some(value),
+            "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
+            "--device" => device = Some(value),
+            "--account" => account = Some(value),
+            "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            _ => return Err(ParseError),
+        }
+    }
+    let ca_cert = ca_cert
+        .or_else(|| env_path("CLOWDER_DAEMON_CA_CERT"))
+        .ok_or(ParseError)?;
+    let state_dir = state_dir.or_else(|| env_path("CLOWDER_DAEMON_STATE_DIR"));
+    Ok(Command::Pair(PairArgs {
+        server: server.ok_or(ParseError)?,
+        ca_cert,
+        device_name: device.ok_or(ParseError)?,
+        system_account: account.ok_or(ParseError)?,
+        state_dir,
+    }))
+}
+
+fn parse_connect<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_none() {
+        return Err(ParseError);
+    }
+    let mut server = None;
+    let mut ca_cert = None;
+    let mut state_dir = None;
+    while let Some(arg) = args.next() {
+        let arg = to_str(arg)?;
+        if arg == "--help" {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            return Ok(Command::Help(HelpTopic::Connect));
+        }
+        let (name, inline) = split_option(&arg);
+        let value = match inline {
+            Some(value) => value.to_owned(),
+            None => to_str(args.next().ok_or(ParseError)?)?.to_owned(),
+        };
+        match name {
+            "--server" => server = Some(value),
+            "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
+            "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            _ => return Err(ParseError),
+        }
+    }
+    let ca_cert = ca_cert
+        .or_else(|| env_path("CLOWDER_DAEMON_CA_CERT"))
+        .ok_or(ParseError)?;
+    let state_dir = state_dir.or_else(|| env_path("CLOWDER_DAEMON_STATE_DIR"));
+    Ok(Command::Connect(ConnectArgs {
+        server: server.ok_or(ParseError)?,
+        ca_cert,
+        state_dir,
+    }))
+}
+
+fn split_option(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+        _ => (arg, None),
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn to_str(arg: OsString) -> Result<String, ParseError> {
+    arg.into_string().map_err(|_| ParseError)
+}
+
+#[derive(Debug)]
+pub struct ParseError;
