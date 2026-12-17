@@ -1,0 +1,213 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use clowder_protocol::PROTOCOL_VERSION;
+
+use crate::config::{InitArgs, ServeArgs};
+
+pub const NAME: &str = env!("CARGO_PKG_NAME");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Commands accepted by the `clowder-server` executable.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help(HelpTopic),
+    Version,
+    Init(InitArgs),
+    Serve(ServeArgs),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum HelpTopic {
+    Main,
+    Init,
+    Serve,
+}
+
+impl Command {
+    pub fn version_line() -> String {
+        format!("{NAME} {VERSION} (protocol {PROTOCOL_VERSION})")
+    }
+
+    pub fn help_text(topic: HelpTopic) -> String {
+        match topic {
+            HelpTopic::Main => main_help(),
+            HelpTopic::Init => init_help(),
+            HelpTopic::Serve => serve_help(),
+        }
+    }
+}
+
+fn main_help() -> String {
+    format!(
+        "Clowder 中心服务，负责管理运行环境和会话。\n\
+用法：{NAME} [--help | --version | init [选项] | serve [选项]]\n\
+\n\
+子命令：\n\
+  init   在本机初始化登录账号和 SQLite 数据库（只接受本机操作）\n\
+  serve  启动 HTTPS 服务，同源提供 Web 与 API\n\
+\n\
+运行 {NAME} init --help 或 {NAME} serve --help 查看子命令选项。"
+    )
+}
+
+fn init_help() -> String {
+    format!(
+        "在本机首次初始化 Clowder 登录账号。\n\
+用法：{NAME} init [--database <路径>] [--username <账号名>]\n\
+\n\
+选项：\n\
+  --database <路径>   SQLite 数据库文件（默认取 CLOWDER_DATABASE，否则 clowder.db）\n\
+  --username <账号名>  内置账号名（默认 admin）\n\
+  --help              显示本帮助\n\
+\n\
+密码从标准输入读取：在终端中无回显输入两次；管道输入时读取第一行。\n\
+密码不接受命令行参数，也不会写入日志。数据库已有账号时不会覆盖。\n\
+环境变量：CLOWDER_DATABASE"
+    )
+}
+
+fn serve_help() -> String {
+    format!(
+        "启动 Clowder HTTPS 服务（需要已初始化的数据库和显式配置的证书）。\n\
+用法：{NAME} serve [选项]\n\
+\n\
+选项：\n\
+  --database <路径>     SQLite 数据库文件（默认取 CLOWDER_DATABASE，否则 clowder.db）\n\
+  --bind <地址>         监听地址（默认取 CLOWDER_BIND，否则 127.0.0.1）\n\
+  --port <端口>         监听端口（默认取 CLOWDER_PORT，否则 8443）\n\
+  --cert <路径>         PEM 证书链文件（默认取 CLOWDER_TLS_CERT）\n\
+  --key <路径>          PEM 私钥文件（默认取 CLOWDER_TLS_KEY）\n\
+  --web-dir <路径>      Web 构建目录（默认取 CLOWDER_WEB_DIR，否则 apps/web/dist）\n\
+  --session-ttl-secs <秒> 登录会话有效期秒数（默认取 CLOWDER_SESSION_TTL_SECS，否则 43200）\n\
+  --help                显示本帮助\n\
+\n\
+环境变量：CLOWDER_DATABASE、CLOWDER_BIND、CLOWDER_PORT、CLOWDER_TLS_CERT、\n\
+CLOWDER_TLS_KEY、CLOWDER_WEB_DIR、CLOWDER_SESSION_TTL_SECS"
+    )
+}
+
+/// Parse process arguments (without argv[0]) into a command without echoing user input.
+pub fn parse<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Ok(Command::Help(HelpTopic::Main));
+    };
+    let first = to_str(first)?;
+    match first.as_str() {
+        "--help" => {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            Ok(Command::Help(HelpTopic::Main))
+        }
+        "--version" => {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            Ok(Command::Version)
+        }
+        "init" => parse_init(args),
+        "serve" => parse_serve(args),
+        _ => Err(ParseError),
+    }
+}
+
+fn parse_init<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let mut database = None;
+    let mut username = None;
+    while let Some(arg) = args.next() {
+        let arg = to_str(arg)?;
+        if arg == "--help" {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            return Ok(Command::Help(HelpTopic::Init));
+        }
+        let (name, inline) = split_option(&arg);
+        let value = match inline {
+            Some(value) => value.to_owned(),
+            None => to_str(args.next().ok_or(ParseError)?)?.to_owned(),
+        };
+        match name {
+            "--database" => database = Some(PathBuf::from(value)),
+            "--username" => username = Some(value),
+            _ => return Err(ParseError),
+        }
+    }
+    let database = database
+        .or_else(|| std::env::var_os("CLOWDER_DATABASE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("clowder.db"));
+    Ok(Command::Init(InitArgs {
+        database,
+        username: username.unwrap_or_else(|| "admin".to_owned()),
+    }))
+}
+
+fn parse_serve<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let mut database = None;
+    let mut bind = None;
+    let mut port = None;
+    let mut cert = None;
+    let mut key = None;
+    let mut web_dir = None;
+    let mut session_ttl = None;
+    while let Some(arg) = args.next() {
+        let arg = to_str(arg)?;
+        if arg == "--help" {
+            if args.next().is_some() {
+                return Err(ParseError);
+            }
+            return Ok(Command::Help(HelpTopic::Serve));
+        }
+        let (name, inline) = split_option(&arg);
+        let value = match inline {
+            Some(value) => value.to_owned(),
+            None => to_str(args.next().ok_or(ParseError)?)?.to_owned(),
+        };
+        match name {
+            "--database" => database = Some(PathBuf::from(value)),
+            "--bind" => bind = Some(value),
+            "--port" => port = Some(value),
+            "--cert" => cert = Some(PathBuf::from(value)),
+            "--key" => key = Some(PathBuf::from(value)),
+            "--web-dir" => web_dir = Some(PathBuf::from(value)),
+            "--session-ttl-secs" => session_ttl = Some(value),
+            _ => return Err(ParseError),
+        }
+    }
+    Ok(Command::Serve(ServeArgs {
+        database,
+        bind,
+        port,
+        cert,
+        key,
+        web_dir,
+        session_ttl_secs: session_ttl,
+    }))
+}
+
+fn split_option(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+        _ => (arg, None),
+    }
+}
+
+fn to_str(arg: OsString) -> Result<String, ParseError> {
+    arg.into_string().map_err(|_| ParseError)
+}
+
+#[derive(Debug)]
+pub struct ParseError;

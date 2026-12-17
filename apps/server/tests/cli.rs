@@ -64,3 +64,46 @@ fn invalid_utf8_arguments_fail_without_echoing_the_input() {
     let generic = Command::new(BIN).arg("unexpected").output().unwrap();
     assert_eq!(error, String::from_utf8(generic.stderr).unwrap());
 }
+
+#[test]
+fn subcommand_help_documents_options_and_environment_variables() {
+    let init = Command::new(BIN).args(["init", "--help"]).output().unwrap();
+    assert_eq!(init.status.code(), Some(0));
+    assert!(init.stderr.is_empty());
+    let init_help = String::from_utf8(init.stdout).unwrap();
+    for expected in ["--database", "--username", "CLOWDER_DATABASE", "密码"] {
+        assert!(
+            init_help.contains(expected),
+            "init help missing {expected}: {init_help}"
+        );
+    }
+
+    let serve = Command::new(BIN)
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(serve.status.code(), Some(0));
+    assert!(serve.stderr.is_empty());
+    let serve_help = String::from_utf8(serve.stdout).unwrap();
+    for expected in [
+        "--database",
+        "--bind",
+        "--port",
+        "--cert",
+        "--key",
+        "--web-dir",
+        "--session-ttl-secs",
+        "CLOWDER_DATABASE",
+        "CLOWDER_BIND",
+        "CLOWDER_PORT",
+        "CLOWDER_TLS_CERT",
+        "CLOWDER_TLS_KEY",
+        "CLOWDER_WEB_DIR",
+        "CLOWDER_SESSION_TTL_SECS",
+    ] {
+        assert!(
+            serve_help.contains(expected),
+            "serve help missing {expected}: {serve_help}"
+        );
+    }
+}
