@@ -30,6 +30,7 @@ pub enum AdapterError {
     InvalidDirectory(String),
     SessionNotOwned(String),
     SessionBindingChanged(String),
+    InteractionNotPending,
     Protocol(String),
     Unknown(String),
 }
@@ -55,6 +56,7 @@ impl std::fmt::Display for AdapterError {
             Self::SessionBindingChanged(id) => {
                 write!(f, "session {id} binding changed upstream")
             }
+            Self::InteractionNotPending => write!(f, "interaction is no longer pending"),
             Self::Protocol(d) => write!(f, "upstream protocol error: {d}"),
             Self::Unknown(d) => write!(f, "opencode state could not be verified: {d}"),
         }
@@ -915,6 +917,18 @@ impl OpenCodeAdapter {
             .map_err(|_| AdapterError::Protocol("response was not valid JSON".into()))
     }
 
+    async fn get_interaction_json(&self, path: &str) -> Result<Value, AdapterError> {
+        let (status, text) = self.send_raw(reqwest::Method::GET, path, None).await?;
+        if matches!(status, 404 | 409 | 410) {
+            return Err(AdapterError::InteractionNotPending);
+        }
+        if status != 200 {
+            return Err(classify_http_failure(status, "GET", &text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| AdapterError::Protocol("response was not valid JSON".into()))
+    }
+
     async fn post_json(&self, path: &str, body: Value) -> Result<Value, AdapterError> {
         self.post_json_with_timeout(path, body, self.cfg.http_timeout)
             .await
@@ -929,6 +943,23 @@ impl OpenCodeAdapter {
         let (status, text) = self
             .send_raw_with_timeout(reqwest::Method::POST, path, Some(body), timeout)
             .await?;
+        if status == 204 || text.trim().is_empty() && status < 300 {
+            return Ok(Value::Null);
+        }
+        if !(200..300).contains(&status) {
+            return Err(classify_http_failure(status, "POST", &text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| AdapterError::Protocol("response was not valid JSON".into()))
+    }
+
+    async fn post_interaction_json(&self, path: &str, body: Value) -> Result<Value, AdapterError> {
+        let (status, text) = self
+            .send_raw(reqwest::Method::POST, path, Some(body))
+            .await?;
+        if matches!(status, 404 | 409 | 410) {
+            return Err(AdapterError::InteractionNotPending);
+        }
         if status == 204 || text.trim().is_empty() && status < 300 {
             return Ok(Value::Null);
         }
@@ -1511,7 +1542,7 @@ impl OpenCodeAdapter {
     ) -> Result<PermissionRequest, AdapterError> {
         self.ensure_owned(session_id)?;
         let value = self
-            .get_json(&format!(
+            .get_interaction_json(&format!(
                 "/api/session/{}/permission/{}",
                 url_encode_segment(session_id),
                 url_encode_segment(request_id)
@@ -1538,7 +1569,7 @@ impl OpenCodeAdapter {
         if let Some(message) = message {
             body.insert("message".into(), Value::String(message.into()));
         }
-        self.post_json(
+        self.post_interaction_json(
             &format!(
                 "/api/session/{}/permission/{}/reply",
                 url_encode_segment(session_id),
@@ -1572,7 +1603,7 @@ impl OpenCodeAdapter {
     ) -> Result<FormDetail, AdapterError> {
         self.ensure_owned(session_id)?;
         let value = self
-            .get_json(&format!(
+            .get_interaction_json(&format!(
                 "/api/session/{}/form/{}",
                 url_encode_segment(session_id),
                 url_encode_segment(form_id)
@@ -1595,10 +1626,10 @@ impl OpenCodeAdapter {
         self.verify_session_binding(session_id).await?;
         let detail = self.get_form(session_id, form_id).await?;
         if !matches!(detail.state, FormState::Pending) {
-            return Err(AdapterError::Protocol("form is not pending".into()));
+            return Err(AdapterError::InteractionNotPending);
         }
         validate_form_answer(&detail.info, &answer)?;
-        self.post_json(
+        self.post_interaction_json(
             &format!(
                 "/api/session/{}/form/{}/reply",
                 url_encode_segment(session_id),
@@ -1627,6 +1658,9 @@ impl OpenCodeAdapter {
             path.push_str(&url_encode(message));
         }
         let (status, text) = self.send_raw(reqwest::Method::DELETE, &path, None).await?;
+        if matches!(status, 404 | 409 | 410) {
+            return Err(AdapterError::InteractionNotPending);
+        }
         if !(200..300).contains(&status) {
             return Err(classify_http_failure(status, "DELETE", &text));
         }

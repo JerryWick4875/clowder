@@ -499,6 +499,7 @@ async fn pending_permission_is_preserved_without_auto_reply_or_duplicate_executi
         if let ChatEventData::Permission {
             permission_id,
             action,
+            ..
         } = frame.event
         {
             assert_eq!(permission_id, "per_1");

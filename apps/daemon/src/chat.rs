@@ -13,15 +13,20 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame,
-    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, MAX_CHAT_EVENT_TEXT_BYTES,
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_SUBMIT_TYPE, ChatAck,
+    ChatEventData, ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatSubmit,
+    DAEMON_WS_MAX_MESSAGE_BYTES, InteractionAnswerValue, InteractionDecision, InteractionKind,
+    InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, PermissionResource, QuestionField,
+    QuestionOption, validate_interaction_event, validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::opencode::{
-    AdapterError, AdapterEvent, InstanceConfig, ModelSelection, OpenCodeAdapter, TurnStatus,
+    AdapterError, AdapterEvent, FormInfo, FormState, InstanceConfig, ModelSelection,
+    OpenCodeAdapter, PermissionDecision, PermissionRequest, TurnStatus,
+    resolve_resource_in_directory,
 };
 use crate::targets::{InstanceDef, current_system_account};
 
@@ -114,6 +119,78 @@ fn sanitize_reason(raw: &str) -> String {
     match raw {
         "user" | "shutdown" | "superseded" | "inactivity" => raw.to_owned(),
         _ => "unknown".to_owned(),
+    }
+}
+
+fn permission_chat_event(
+    canonical: &Path,
+    request: &PermissionRequest,
+    source_tool: Option<String>,
+) -> ChatEventData {
+    let path_action = matches!(
+        request.action.as_str(),
+        "read" | "write" | "edit" | "patch" | "delete"
+    );
+    let resources = request
+        .resources
+        .iter()
+        .map(|raw| {
+            let resolved = path_action
+                .then(|| resolve_resource_in_directory(canonical, raw))
+                .flatten();
+            PermissionResource {
+                raw: raw.clone(),
+                resolved: resolved
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                outside_workspace: path_action.then_some(resolved.is_none()),
+            }
+        })
+        .collect();
+    ChatEventData::Permission {
+        permission_id: request.id.clone(),
+        action: sanitize_action(&request.action),
+        resources,
+        message: request.message.clone(),
+        source_tool,
+        working_directory: canonical.to_string_lossy().into_owned(),
+        options: vec!["once".to_owned(), "reject".to_owned()],
+    }
+}
+
+fn question_chat_event(form: &FormInfo) -> ChatEventData {
+    let unsupported = form
+        .fields
+        .iter()
+        .any(|field| !matches!(field.kind.as_str(), "string" | "multiselect"));
+    ChatEventData::Question {
+        form_id: form.id.clone(),
+        title: Some(form.title.clone()),
+        description: None,
+        // This adapter has a real form DELETE operation for every projected form.
+        cancellable: true,
+        unsupported,
+        fields: form
+            .fields
+            .iter()
+            .map(|field| QuestionField {
+                key: field.key.clone(),
+                kind: field.kind.clone(),
+                title: field.title.clone(),
+                description: field.description.clone(),
+                required: field.required,
+                custom: field.custom,
+                options: field
+                    .options
+                    .iter()
+                    .map(|option| QuestionOption {
+                        value: option.value.clone(),
+                        label: option.label.clone(),
+                        description: option.description.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
     }
 }
 
@@ -858,6 +935,41 @@ impl ChatStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ActiveRequestKey {
+    session_id: String,
+    request_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRequest {
+    environment_id: String,
+    native_session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PendingInteractionKey {
+    session_id: String,
+    request_id: String,
+    kind: InteractionKind,
+    item_id: String,
+}
+
+#[derive(Clone)]
+enum PendingInteractionData {
+    Permission(PermissionRequest),
+    Form(FormInfo),
+}
+
+#[derive(Clone)]
+struct PendingInteraction {
+    interaction_id: String,
+    native_session_id: String,
+    adapter: std::sync::Arc<OpenCodeAdapter>,
+    data: PendingInteractionData,
+    claimed: bool,
+}
+
 pub struct ChatService {
     environment_id: String,
     paired_system_account: String,
@@ -870,6 +982,9 @@ pub struct ChatService {
         tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     session_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     native_turn_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    active_requests: tokio::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>,
+    pending_interactions: tokio::sync::Mutex<HashMap<PendingInteractionKey, PendingInteraction>>,
+    interaction_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     turn_timeout: Duration,
     pending_wait: Duration,
 }
@@ -898,6 +1013,9 @@ impl ChatService {
             adapter_launch_locks: tokio::sync::Mutex::new(HashMap::new()),
             session_locks: tokio::sync::Mutex::new(HashMap::new()),
             native_turn_locks: tokio::sync::Mutex::new(HashMap::new()),
+            active_requests: tokio::sync::Mutex::new(HashMap::new()),
+            pending_interactions: tokio::sync::Mutex::new(HashMap::new()),
+            interaction_locks: tokio::sync::Mutex::new(HashMap::new()),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             pending_wait: DEFAULT_PENDING_WAIT,
         })
@@ -923,6 +1041,11 @@ impl ChatService {
             session_id: submit.session_id.clone(),
             ok,
             error: error.map(str::to_owned),
+            interactions: if ok {
+                vec!["permission".to_owned(), "question".to_owned()]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -948,6 +1071,9 @@ impl ChatService {
         let oversized = match &frame.event {
             ChatEventData::Delta { delta: text, .. } | ChatEventData::Text { text, .. } => {
                 text.len() > MAX_CHAT_EVENT_TEXT_BYTES
+            }
+            ChatEventData::Permission { .. } | ChatEventData::Question { .. } => {
+                !validate_interaction_event(&frame.event)
             }
             _ => false,
         };
@@ -1159,6 +1285,356 @@ impl ChatService {
             .entry(key)
             .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
         std::sync::Arc::clone(entry)
+    }
+
+    async fn interaction_lock(
+        &self,
+        native_session_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.interaction_locks.lock().await;
+        locks
+            .entry(native_session_id.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn register_pending_interaction(
+        &self,
+        key: PendingInteractionKey,
+        interaction: PendingInteraction,
+    ) {
+        self.pending_interactions
+            .lock()
+            .await
+            .entry(key)
+            .or_insert(interaction);
+    }
+
+    async fn remove_pending_interaction(&self, key: &PendingInteractionKey) {
+        self.pending_interactions.lock().await.remove(key);
+    }
+
+    async fn clear_active_request(&self, key: &ActiveRequestKey) {
+        self.active_requests.lock().await.remove(key);
+        self.pending_interactions
+            .lock()
+            .await
+            .retain(|pending_key, _| {
+                pending_key.session_id != key.session_id || pending_key.request_id != key.request_id
+            });
+    }
+
+    fn interaction_ack(
+        &self,
+        reply: &ChatInteractionReply,
+        outcome: InteractionOutcome,
+    ) -> ChatInteractionAck {
+        ChatInteractionAck {
+            message_type: CHAT_INTERACTION_ACK_TYPE.to_owned(),
+            interaction_id: reply.interaction_id.clone(),
+            request_id: reply.request_id.clone(),
+            session_id: reply.session_id.clone(),
+            environment_id: self.environment_id.clone(),
+            expected_system_account: self.paired_system_account.clone(),
+            kind: reply.kind,
+            decision: reply.decision,
+            ok: outcome == InteractionOutcome::Applied,
+            outcome,
+        }
+    }
+
+    fn send_interaction_ack(
+        &self,
+        replies: &mpsc::UnboundedSender<Message>,
+        reply: &ChatInteractionReply,
+        outcome: InteractionOutcome,
+    ) {
+        let ack = self.interaction_ack(reply, outcome);
+        if let Ok(serialized) = serde_json::to_string(&ack) {
+            let _ = replies.send(Message::Text(serialized.into()));
+        }
+    }
+
+    fn map_interaction_error(error: &AdapterError) -> InteractionOutcome {
+        match error {
+            AdapterError::InteractionNotPending => InteractionOutcome::NotPending,
+            AdapterError::LoginUnavailable(_) | AdapterError::SessionNotOwned(_) => {
+                InteractionOutcome::Unauthorized
+            }
+            AdapterError::SessionBindingChanged(_) | AdapterError::Protocol(_) => {
+                InteractionOutcome::Conflict
+            }
+            _ => InteractionOutcome::Failed,
+        }
+    }
+
+    fn native_answer(
+        answer: &std::collections::BTreeMap<String, InteractionAnswerValue>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        answer
+            .iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    InteractionAnswerValue::Text(text) => serde_json::Value::String(text.clone()),
+                    InteractionAnswerValue::Options(options) => serde_json::Value::Array(
+                        options
+                            .iter()
+                            .map(|option| serde_json::Value::String(option.clone()))
+                            .collect(),
+                    ),
+                };
+                (key.clone(), value)
+            })
+            .collect()
+    }
+
+    fn validate_native_form_answer(
+        form: &FormInfo,
+        answer: &std::collections::BTreeMap<String, InteractionAnswerValue>,
+    ) -> Result<(), InteractionOutcome> {
+        if form
+            .fields
+            .iter()
+            .any(|field| !matches!(field.kind.as_str(), "string" | "multiselect"))
+        {
+            return Err(InteractionOutcome::Unsupported);
+        }
+        for (key, value) in answer {
+            let field = form
+                .fields
+                .iter()
+                .find(|field| &field.key == key)
+                .ok_or(InteractionOutcome::Conflict)?;
+            match (field.kind.as_str(), value) {
+                ("string", InteractionAnswerValue::Text(text)) => {
+                    if !field.custom && !field.options.iter().any(|option| option.value == *text) {
+                        return Err(InteractionOutcome::Conflict);
+                    }
+                }
+                ("multiselect", InteractionAnswerValue::Options(options)) => {
+                    if options.iter().any(|selected| {
+                        !field.options.iter().any(|option| option.value == *selected)
+                    }) {
+                        return Err(InteractionOutcome::Conflict);
+                    }
+                }
+                _ => return Err(InteractionOutcome::Unsupported),
+            }
+        }
+        for field in &form.fields {
+            let present = match answer.get(&field.key) {
+                Some(InteractionAnswerValue::Text(text)) => !text.is_empty(),
+                Some(InteractionAnswerValue::Options(options)) => !options.is_empty(),
+                None => false,
+            };
+            if field.required && !present {
+                return Err(InteractionOutcome::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn handle_interaction(
+        self: &std::sync::Arc<Self>,
+        reply: ChatInteractionReply,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        if !validate_interaction_reply(&reply) {
+            self.send_interaction_ack(&replies, &reply, InteractionOutcome::Conflict);
+            return;
+        }
+        let Some(actual) = self.actual_account.as_deref() else {
+            self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unauthorized);
+            return;
+        };
+        if self.account_error.is_some()
+            || reply.environment_id != self.environment_id
+            || reply.expected_system_account != self.paired_system_account
+            || self.paired_system_account != actual
+        {
+            self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unauthorized);
+            return;
+        }
+        let active_key = ActiveRequestKey {
+            session_id: reply.session_id.clone(),
+            request_id: reply.request_id.clone(),
+        };
+        let active = self.active_requests.lock().await.get(&active_key).cloned();
+        let Some(active) = active else {
+            let outcome =
+                if self.active_requests.lock().await.keys().any(|key| {
+                    key.request_id == reply.request_id && key.session_id != reply.session_id
+                }) {
+                    InteractionOutcome::Unauthorized
+                } else {
+                    InteractionOutcome::NotPending
+                };
+            self.send_interaction_ack(&replies, &reply, outcome);
+            return;
+        };
+        if active.environment_id != reply.environment_id {
+            self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unauthorized);
+            return;
+        }
+        let prefix = format!("{}:", reply.kind.as_str());
+        let Some(item_id) = reply
+            .interaction_id
+            .strip_prefix(&prefix)
+            .map(str::to_owned)
+        else {
+            self.send_interaction_ack(&replies, &reply, InteractionOutcome::Conflict);
+            return;
+        };
+        let key = PendingInteractionKey {
+            session_id: reply.session_id.clone(),
+            request_id: reply.request_id.clone(),
+            kind: reply.kind,
+            item_id,
+        };
+        let interaction_lock = self.interaction_lock(&active.native_session_id).await;
+        let _interaction_guard = interaction_lock.lock().await;
+        let pending = {
+            let mut pending = self.pending_interactions.lock().await;
+            let Some(entry) = pending.get_mut(&key) else {
+                self.send_interaction_ack(&replies, &reply, InteractionOutcome::NotPending);
+                return;
+            };
+            if entry.interaction_id != reply.interaction_id
+                || entry.native_session_id != active.native_session_id
+            {
+                self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unauthorized);
+                return;
+            }
+            if entry.claimed {
+                self.send_interaction_ack(&replies, &reply, InteractionOutcome::Conflict);
+                return;
+            }
+            entry.claimed = true;
+            entry.clone()
+        };
+
+        let outcome = match (&reply.kind, &reply.decision, &pending.data) {
+            (InteractionKind::Permission, decision, PendingInteractionData::Permission(local)) => {
+                match pending
+                    .adapter
+                    .get_permission(&pending.native_session_id, &key.item_id)
+                    .await
+                {
+                    Ok(upstream)
+                        if upstream.id == key.item_id
+                            && upstream.session_id == pending.native_session_id
+                            && upstream.id == local.id =>
+                    {
+                        let decision = match decision {
+                            InteractionDecision::Once => PermissionDecision::Once,
+                            InteractionDecision::Reject => PermissionDecision::Reject,
+                            _ => {
+                                self.send_interaction_ack(
+                                    &replies,
+                                    &reply,
+                                    InteractionOutcome::Unsupported,
+                                );
+                                return;
+                            }
+                        };
+                        match pending
+                            .adapter
+                            .reply_permission(
+                                &pending.native_session_id,
+                                &key.item_id,
+                                decision,
+                                reply.message.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(()) => InteractionOutcome::Applied,
+                            Err(error) => Self::map_interaction_error(&error),
+                        }
+                    }
+                    Ok(_) => InteractionOutcome::Conflict,
+                    Err(error) => Self::map_interaction_error(&error),
+                }
+            }
+            (
+                InteractionKind::Question,
+                InteractionDecision::Reply,
+                PendingInteractionData::Form(local),
+            ) => {
+                let Some(answer) = reply.answer.as_ref() else {
+                    self.send_interaction_ack(&replies, &reply, InteractionOutcome::Conflict);
+                    return;
+                };
+                if let Err(outcome) = Self::validate_native_form_answer(local, answer) {
+                    self.send_interaction_ack(&replies, &reply, outcome);
+                    return;
+                }
+                match pending
+                    .adapter
+                    .get_form(&pending.native_session_id, &key.item_id)
+                    .await
+                {
+                    Ok(detail)
+                        if detail.info.id == key.item_id
+                            && detail.info.session_id == pending.native_session_id
+                            && detail.info.id == local.id
+                            && matches!(detail.state, FormState::Pending) =>
+                    {
+                        match pending
+                            .adapter
+                            .reply_form(
+                                &pending.native_session_id,
+                                &key.item_id,
+                                Self::native_answer(answer),
+                            )
+                            .await
+                        {
+                            Ok(()) => InteractionOutcome::Applied,
+                            Err(error) => Self::map_interaction_error(&error),
+                        }
+                    }
+                    Ok(_) => InteractionOutcome::NotPending,
+                    Err(error) => Self::map_interaction_error(&error),
+                }
+            }
+            (
+                InteractionKind::Question,
+                InteractionDecision::Cancel,
+                PendingInteractionData::Form(local),
+            ) => {
+                match pending
+                    .adapter
+                    .get_form(&pending.native_session_id, &key.item_id)
+                    .await
+                {
+                    Ok(detail)
+                        if detail.info.id == key.item_id
+                            && detail.info.session_id == pending.native_session_id
+                            && detail.info.id == local.id
+                            && matches!(detail.state, FormState::Pending) =>
+                    {
+                        match pending
+                            .adapter
+                            .cancel_form(
+                                &pending.native_session_id,
+                                &key.item_id,
+                                reply.message.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(()) => InteractionOutcome::Applied,
+                            Err(error) => Self::map_interaction_error(&error),
+                        }
+                    }
+                    Ok(_) => InteractionOutcome::NotPending,
+                    Err(error) => Self::map_interaction_error(&error),
+                }
+            }
+            _ => InteractionOutcome::Unsupported,
+        };
+        if outcome == InteractionOutcome::Applied || outcome == InteractionOutcome::NotPending {
+            self.remove_pending_interaction(&key).await;
+        }
+        self.send_interaction_ack(&replies, &reply, outcome);
     }
 
     fn map_error(error: &AdapterError) -> &'static str {
@@ -1469,6 +1945,31 @@ impl ChatService {
             .native_turn_lock(&submit.instance_id, native_session_id)
             .await;
         let _turn_guard = turn_lock.lock().await;
+        let active_key = ActiveRequestKey {
+            session_id: submit.session_id.clone(),
+            request_id: submit.request_id.clone(),
+        };
+        self.active_requests.lock().await.insert(
+            active_key.clone(),
+            ActiveRequest {
+                environment_id: submit.environment_id.clone(),
+                native_session_id: native_session_id.to_owned(),
+            },
+        );
+        self.run_turn_inner(submit, def, canonical, model, native_session_id, replies)
+            .await;
+        self.clear_active_request(&active_key).await;
+    }
+
+    async fn run_turn_inner(
+        self: &std::sync::Arc<Self>,
+        submit: &ChatSubmit,
+        def: &InstanceDef,
+        canonical: &Path,
+        model: &ModelSelection,
+        native_session_id: &str,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
         let adapter = match self.adapter_for(def, &submit.instance_id, model).await {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -1636,10 +2137,75 @@ impl ChatService {
                         state: "failed".to_owned(),
                     })
                 }
-                AdapterEvent::PermissionAsked(request) => Some(ChatEventData::Permission {
-                    permission_id: request.id,
-                    action: sanitize_action(&request.action),
-                }),
+                AdapterEvent::PermissionAsked(request) => {
+                    let source_tool = request
+                        .source
+                        .as_ref()
+                        .and_then(|source| tool_names.get(&source.tool_call_id).cloned().flatten());
+                    let event = permission_chat_event(canonical, &request, source_tool);
+                    if validate_interaction_event(&event) {
+                        self.register_pending_interaction(
+                            PendingInteractionKey {
+                                session_id: submit.session_id.clone(),
+                                request_id: submit.request_id.clone(),
+                                kind: InteractionKind::Permission,
+                                item_id: request.id.clone(),
+                            },
+                            PendingInteraction {
+                                interaction_id: format!("permission:{}", request.id),
+                                native_session_id: native_session_id.to_owned(),
+                                adapter: std::sync::Arc::clone(&adapter),
+                                data: PendingInteractionData::Permission(request),
+                                claimed: false,
+                            },
+                        )
+                        .await;
+                    }
+                    Some(event)
+                }
+                AdapterEvent::FormCreated(form) => {
+                    let event = question_chat_event(&form);
+                    if validate_interaction_event(&event) {
+                        self.register_pending_interaction(
+                            PendingInteractionKey {
+                                session_id: submit.session_id.clone(),
+                                request_id: submit.request_id.clone(),
+                                kind: InteractionKind::Question,
+                                item_id: form.id.clone(),
+                            },
+                            PendingInteraction {
+                                interaction_id: format!("question:{}", form.id),
+                                native_session_id: native_session_id.to_owned(),
+                                adapter: std::sync::Arc::clone(&adapter),
+                                data: PendingInteractionData::Form(form),
+                                claimed: false,
+                            },
+                        )
+                        .await;
+                    }
+                    Some(event)
+                }
+                AdapterEvent::PermissionReplied { request_id, .. } => {
+                    self.remove_pending_interaction(&PendingInteractionKey {
+                        session_id: submit.session_id.clone(),
+                        request_id: submit.request_id.clone(),
+                        kind: InteractionKind::Permission,
+                        item_id: request_id,
+                    })
+                    .await;
+                    None
+                }
+                AdapterEvent::FormReplied { form_id, .. }
+                | AdapterEvent::FormCancelled { form_id, .. } => {
+                    self.remove_pending_interaction(&PendingInteractionKey {
+                        session_id: submit.session_id.clone(),
+                        request_id: submit.request_id.clone(),
+                        kind: InteractionKind::Question,
+                        item_id: form_id,
+                    })
+                    .await;
+                    None
+                }
                 AdapterEvent::ExecutionSucceeded { .. } => {
                     terminal_sent = true;
                     let _ = self.send_event(
