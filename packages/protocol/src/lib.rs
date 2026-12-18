@@ -150,3 +150,91 @@ pub struct TargetResponse {
     #[serde(default)]
     pub error: Option<String>,
 }
+
+/// Chat delivery frames shared by Server and Daemon. The browser never sends
+/// these frames directly; Server binds each submission to the logged-in
+/// account, authorized environment, connection generation and validated target.
+pub const CHAT_SUBMIT_TYPE: &str = "chat_submit";
+pub const CHAT_ACK_TYPE: &str = "chat_ack";
+pub const CHAT_EVENT_TYPE: &str = "chat_event";
+
+pub const MAX_CHAT_EVENT_TEXT_BYTES: usize = 512 * 1024;
+/// JSON can escape one control byte as six ASCII bytes. The remaining
+/// 4 KiB covers the bounded identifiers and JSON envelope.
+pub const DAEMON_WS_MAX_MESSAGE_BYTES: usize = 6 * MAX_CHAT_EVENT_TEXT_BYTES + 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSubmit {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+    #[serde(default)]
+    pub expected_system_account: Option<String>,
+    /// Server decides from persisted session/request history whether this
+    /// submission may create the first native mapping. Continuations must fail
+    /// closed when the Daemon has no local mapping.
+    #[serde(default)]
+    pub allow_create_session: bool,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAck {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub environment_id: String,
+    pub session_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatEventData {
+    Status {
+        status: String,
+    },
+    Delta {
+        message_id: String,
+        delta: String,
+    },
+    Text {
+        message_id: String,
+        text: String,
+    },
+    Tool {
+        message_id: String,
+        tool_call_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        state: String,
+    },
+    Permission {
+        permission_id: String,
+        action: String,
+    },
+    Terminal {
+        status: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEventFrame {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub environment_id: String,
+    pub session_id: String,
+    pub event: ChatEventData,
+}

@@ -22,6 +22,10 @@ pub struct FakeState {
     pub interrupt: Value,
     pub session_override: Option<Value>,
     pub session: Value,
+    pub sessions: HashMap<String, Value>,
+    pub session_create_gate: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+    pub fail_session_create_once: bool,
+    pub session_prompts: Vec<(String, String)>,
     pub prompt_seq: usize,
     pub requests: Vec<(String, String, Option<Value>)>,
     pub authorizations: Vec<Option<String>>,
@@ -64,6 +68,10 @@ impl Default for FakeState {
             interrupt: json!({"interrupted": true}),
             session_override: None,
             session: Value::Null,
+            sessions: HashMap::new(),
+            session_create_gate: None,
+            fail_session_create_once: false,
+            session_prompts: Vec::new(),
             prompt_seq: 0,
             requests: Vec::new(),
             authorizations: Vec::new(),
@@ -241,6 +249,13 @@ async fn handle_connection(
             .push((method.clone(), path.clone(), body.clone()));
         st.authorizations.push(authorization);
     }
+    if method == "POST" && path == "/api/session" {
+        let gate = state.lock().unwrap().session_create_gate.clone();
+        if let Some((entered, mut release)) = gate {
+            let _ = entered.send(true);
+            let _ = release.wait_for(|value| *value).await;
+        }
+    }
     let path_only = path.split('?').next().unwrap_or(&path).to_string();
     let redirect = state.lock().unwrap().redirects.get(&path_only).cloned();
     if let Some(location) = redirect {
@@ -406,6 +421,13 @@ fn route(
     }
     if method == "POST" && path_only == "/api/session" {
         let body = body.unwrap_or(Value::Null);
+        if st.fail_session_create_once {
+            st.fail_session_create_once = false;
+            return (
+                500,
+                Some(json!({"error": {"message": "temporary create failure"}})),
+            );
+        }
         if let Some(over) = st.session_override.clone() {
             return (200, Some(over));
         }
@@ -414,14 +436,16 @@ fn route(
         if model.is_object() && model.get("variant").is_none() {
             model["variant"] = json!("default");
         }
+        let id = format!("ses_fake{}", st.sessions.len() + 1);
         let session = json!({
-            "id": "ses_fake1",
+            "id": id,
             "model": model,
             "location": location,
             "agent": "build",
             "time": {"created": 1, "updated": 1}
         });
         st.session = session.clone();
+        st.sessions.insert(id, session.clone());
         return (200, Some(json!({"data": session})));
     }
     if method == "GET" && segments.len() == 3 && segments[0] == "api" && segments[1] == "session" {
@@ -431,7 +455,16 @@ fn route(
                 Some(json!({"error": "status", "body": "UPSTREAM_SESSION_GET_SECRET"})),
             );
         }
-        return (200, Some(json!({"data": st.session.clone()})));
+        let id = segments[2].to_string();
+        let response_session = if id == "ses_fake1" && st.sessions.len() <= 1 {
+            st.session.clone()
+        } else {
+            st.sessions
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| st.session.clone())
+        };
+        return (200, Some(json!({"data": response_session})));
     }
     if method == "POST"
         && segments.len() == 4
@@ -448,6 +481,7 @@ fn route(
         }
         st.prompt_seq += 1;
         let id = format!("msg_user_{}", st.prompt_seq);
+        st.session_prompts.push((sid.clone(), id.clone()));
         return (
             200,
             Some(json!({"data": {"id": id, "sessionID": sid, "delivery": "queue"}})),

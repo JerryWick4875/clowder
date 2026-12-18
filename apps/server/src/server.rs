@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::Handle;
 use clowder_protocol::{
-    PROTOCOL_VERSION, TARGET_RESPONSE_TYPE, TargetResponse, is_valid_instance_id,
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame,
+    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, MAX_CHAT_EVENT_TEXT_BYTES, PROTOCOL_VERSION,
+    TARGET_RESPONSE_TYPE, TargetResponse, is_valid_instance_id,
 };
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -27,7 +31,9 @@ use crate::error::CliError;
 use crate::limiter::{LoginRateLimiter, RateLimitDecision};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
-use crate::targets::{TargetBroker, TargetError, TargetOutbound, classify_target_error};
+use crate::targets::{
+    ChatOutbound, TargetBroker, TargetError, TargetOutbound, classify_target_error,
+};
 use crate::tls;
 use crate::web::{self, WebState};
 
@@ -39,6 +45,9 @@ const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const WS_SESSION_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
 const WS_LIVENESS_TIMEOUT: Duration = Duration::from_millis(3000);
+const WS_OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CHAT_TEXT_BYTES: usize = 6000;
+const MAX_CHAT_ID_CHARS: usize = 200;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -52,6 +61,46 @@ pub struct AppState {
     pub revocations: broadcast::Sender<i64>,
     pub presence: Arc<Presence>,
     pub targets: Arc<TargetBroker>,
+    pub chat_events: broadcast::Sender<ChatBroadcast>,
+    pub chat_attempts: Arc<ChatAttemptTracker>,
+}
+
+#[derive(Default)]
+pub struct ChatAttemptTracker {
+    active: std::sync::Mutex<HashSet<String>>,
+}
+
+impl ChatAttemptTracker {
+    pub fn register(&self, attempt_id: &str) {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(attempt_id.to_owned());
+    }
+
+    pub fn finish(&self, attempt_id: &str) {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(attempt_id);
+    }
+
+    pub fn is_active(&self, attempt_id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(attempt_id)
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatBroadcast {
+    pub account_id: i64,
+    pub session_id: String,
+    pub request_id: String,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: String,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +143,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/environments/{id}/target/check",
             post(check_target_directory),
         )
+        .route("/api/sessions", get(list_chat_sessions).post(send_chat))
+        .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/daemon/pairing/claim", post(daemon_claim))
         .route("/api/daemon/pairing/status", post(daemon_status))
         .route("/api/daemon/pairing/complete", post(daemon_complete))
@@ -895,6 +946,989 @@ async fn check_target_directory(
     .into_response()
 }
 
+fn chat_session_json(session: &crate::db::ChatSessionRecord) -> serde_json::Value {
+    json!({
+        "id": session.id,
+        "environment_id": session.environment_id,
+        "device_name": session.device_name,
+        "system_account": session.system_account,
+        "instance_id": session.instance_id,
+        "directory": session.directory,
+        "canonical_directory": session.canonical_directory,
+        "provider_id": session.provider_id,
+        "model_id": session.model_id,
+        "variant": session.variant,
+        "created_at": session.created_at,
+        "updated_at": session.updated_at,
+        "first_message": session.first_message,
+    })
+}
+
+fn chat_request_json(request: &crate::db::ChatRequestRecord) -> serde_json::Value {
+    json!({
+        "request_id": request.request_id,
+        "session_id": request.session_id,
+        "text": request.text,
+        "state": request.state,
+        "error": request.error,
+        "created_at": request.created_at,
+        "updated_at": request.updated_at,
+    })
+}
+
+async fn list_chat_sessions(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Response {
+    match state
+        .store
+        .list_chat_sessions_for_account(context.account_id)
+    {
+        Ok(sessions) => Json(json!({
+            "sessions": sessions.iter().map(chat_session_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(_) => {
+            tracing::error!("chat session listing failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn get_chat_session(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let detail = match state.store.chat_session_detail(&id, context.account_id) {
+        Ok(Some(detail)) => detail,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!("chat session lookup failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    let events = detail
+        .events
+        .into_iter()
+        .map(|event| {
+            json!({
+                "request_id": event.request_id,
+                "seq": event.seq,
+                "kind": event.kind,
+                "event": serde_json::from_str::<serde_json::Value>(&event.payload)
+                    .unwrap_or(serde_json::Value::Null),
+                "created_at": event.created_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "session": chat_session_json(&detail.session),
+        "requests": detail.requests.iter().map(chat_request_json).collect::<Vec<_>>(),
+        "events": events,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendChatModel {
+    provider_id: String,
+    id: String,
+    variant: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendChatPayload {
+    request_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    environment_id: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    canonical_directory: Option<String>,
+    #[serde(default)]
+    connection_generation: Option<u64>,
+    #[serde(default)]
+    model: Option<SendChatModel>,
+    text: String,
+}
+
+fn new_chat_attempt_id() -> String {
+    format!("att_{}", &auth::generate_token()[..24])
+}
+
+fn valid_chat_request_id(value: &str) -> bool {
+    (16..=128).contains(&value.len())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
+fn chat_error_with_state(status: StatusCode, code: &'static str, state: &str) -> Response {
+    (status, Json(json!({ "error": code, "state": state }))).into_response()
+}
+
+fn chat_daemon_error_response(code: &'static str, state: &'static str) -> Response {
+    let status = match code {
+        "invalid_directory" => StatusCode::UNPROCESSABLE_ENTITY,
+        "instance_not_found" | "account_mismatch" => StatusCode::NOT_FOUND,
+        "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+        "invalid_request" => StatusCode::BAD_REQUEST,
+        "environment_mismatch"
+        | "execution_account_mismatch"
+        | "execution_account_unavailable"
+        | "login_unavailable"
+        | "tool_unavailable"
+        | "request_conflict"
+        | "request_in_progress"
+        | "session_mapping_missing"
+        | "session_mismatch"
+        | "session_binding_changed"
+        | "session_not_owned" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    chat_error_with_state(status, code, state)
+}
+
+struct ChatTargetBinding<'a> {
+    session_id: &'a str,
+    environment_id: &'a str,
+    instance_id: &'a str,
+    directory: &'a str,
+    canonical_directory: &'a str,
+    provider_id: &'a str,
+    model_id: &'a str,
+    variant: &'a str,
+}
+
+fn payload_matches_binding(payload: &SendChatPayload, binding: &ChatTargetBinding<'_>) -> bool {
+    if payload
+        .session_id
+        .as_deref()
+        .is_some_and(|id| id != binding.session_id)
+    {
+        return false;
+    }
+    if payload
+        .environment_id
+        .as_deref()
+        .is_some_and(|value| value != binding.environment_id)
+    {
+        return false;
+    }
+    if payload
+        .instance_id
+        .as_deref()
+        .is_some_and(|value| value != binding.instance_id)
+    {
+        return false;
+    }
+    if payload
+        .directory
+        .as_deref()
+        .is_some_and(|value| value != binding.directory)
+    {
+        return false;
+    }
+    if payload
+        .canonical_directory
+        .as_deref()
+        .is_some_and(|value| value != binding.canonical_directory)
+    {
+        return false;
+    }
+    if let Some(model) = payload.model.as_ref()
+        && (model.provider_id != binding.provider_id
+            || model.id != binding.model_id
+            || model.variant != binding.variant)
+    {
+        return false;
+    }
+    true
+}
+
+fn chat_payload_matches_request(
+    payload: &SendChatPayload,
+    existing: &crate::db::ChatRequestRecord,
+) -> bool {
+    payload.text == existing.text
+        && payload_matches_binding(
+            payload,
+            &ChatTargetBinding {
+                session_id: &existing.session_id,
+                environment_id: &existing.environment_id,
+                instance_id: &existing.instance_id,
+                directory: &existing.directory,
+                canonical_directory: &existing.canonical_directory,
+                provider_id: &existing.provider_id,
+                model_id: &existing.model_id,
+                variant: &existing.variant,
+            },
+        )
+}
+
+fn chat_environment_error(
+    state: &AppState,
+    context: &AuthContext,
+    id: &str,
+) -> Result<crate::db::DirectoryRecord, (StatusCode, &'static str)> {
+    let record = match state
+        .store
+        .find_directory_for_account(id, context.account_id)
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, "not_found")),
+        Err(_) => {
+            tracing::error!("chat environment lookup failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+        }
+    };
+    match record.identity_status.as_deref() {
+        Some("active") => {}
+        Some("revoked") => return Err((StatusCode::CONFLICT, "environment_revoked")),
+        _ => return Err((StatusCode::CONFLICT, "environment_unavailable")),
+    }
+    if !state.presence.is_online(&record.id) {
+        return Err((StatusCode::CONFLICT, "environment_offline"));
+    }
+    Ok(record)
+}
+
+async fn respond_existing_chat(
+    state: &AppState,
+    context: &AuthContext,
+    existing: crate::db::ChatRequestRecord,
+) -> Response {
+    match existing.state.as_str() {
+        "accepted" => {
+            let session = match state
+                .store
+                .find_chat_session_for_account(&existing.session_id, context.account_id)
+            {
+                Ok(Some(session)) => session,
+                Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "session": chat_session_json(&session),
+                    "request": chat_request_json(&existing),
+                })),
+            )
+                .into_response()
+        }
+        "failed" => {
+            let code = classify_chat_error(existing.error.as_deref());
+            chat_daemon_error_response(code, "failed")
+        }
+        "submitting" => {
+            chat_error_with_state(StatusCode::CONFLICT, "request_in_flight", "submitting")
+        }
+        _ => chat_error_with_state(StatusCode::CONFLICT, "request_uncertain", "uncertain"),
+    }
+}
+
+async fn respond_submitting_chat(
+    state: &AppState,
+    context: &AuthContext,
+    existing: crate::db::ChatRequestRecord,
+    connection_generation: Option<u64>,
+) -> Response {
+    if state.chat_attempts.is_active(&existing.attempt_id) {
+        return respond_existing_chat(state, context, existing).await;
+    }
+    let now = auth::now_unix_secs();
+    match state.store.recover_stale_chat_request(
+        &existing.request_id,
+        context.account_id,
+        &existing.attempt_id,
+        now,
+    ) {
+        Ok(_) => {
+            let current =
+                match read_chat_request_or_error(state, context, &existing.request_id).await {
+                    Ok(current) => current,
+                    Err(response) => return response,
+                };
+            if current.state == "uncertain" {
+                return resubmit_uncertain_chat(state, context, current, connection_generation)
+                    .await;
+            }
+            respond_existing_chat(state, context, current).await
+        }
+        Err(_) => {
+            tracing::error!(
+                request_id = %existing.request_id,
+                error = "request_settlement_failed",
+                "stale submitting recovery failed"
+            );
+            chat_error_with_state(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request_settlement_failed",
+                "uncertain",
+            )
+        }
+    }
+}
+
+async fn send_chat(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<SendChatPayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+    };
+    let request_id = payload.request_id.clone();
+    if !valid_chat_request_id(&request_id) {
+        return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+    }
+    if !valid_chat_text(&payload.text) {
+        return chat_error_with_state(StatusCode::UNPROCESSABLE_ENTITY, "invalid_text", "failed");
+    }
+    let now = auth::now_unix_secs();
+    if let Some(existing) = match state
+        .store
+        .find_chat_request_for_account(&request_id, context.account_id)
+    {
+        Ok(existing) => existing,
+        Err(_) => {
+            tracing::error!("chat request lookup failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    } {
+        if !chat_payload_matches_request(&payload, &existing) {
+            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
+        if existing.state == "uncertain" {
+            return resubmit_uncertain_chat(
+                &state,
+                &context,
+                existing,
+                payload.connection_generation,
+            )
+            .await;
+        }
+        if existing.state == "submitting" {
+            return respond_submitting_chat(
+                &state,
+                &context,
+                existing,
+                payload.connection_generation,
+            )
+            .await;
+        }
+        return respond_existing_chat(&state, &context, existing).await;
+    }
+
+    let (session, create_session) = if let Some(session_id) = payload.session_id.as_deref() {
+        let session = match state
+            .store
+            .find_chat_session_for_account(session_id, context.account_id)
+        {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "failed");
+            }
+            Err(_) => {
+                tracing::error!("chat session lookup failed");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            }
+        };
+        if !payload_matches_binding(
+            &payload,
+            &ChatTargetBinding {
+                session_id: &session.id,
+                environment_id: &session.environment_id,
+                instance_id: &session.instance_id,
+                directory: &session.directory,
+                canonical_directory: &session.canonical_directory,
+                provider_id: &session.provider_id,
+                model_id: &session.model_id,
+                variant: &session.variant,
+            },
+        ) {
+            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
+        (session, false)
+    } else {
+        let (
+            Some(environment_id),
+            Some(instance_id),
+            Some(directory),
+            Some(canonical),
+            Some(model),
+        ) = (
+            payload.environment_id.clone(),
+            payload.instance_id.clone(),
+            payload.directory.clone(),
+            payload.canonical_directory.clone(),
+            payload.model.as_ref(),
+        )
+        else {
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed");
+        };
+        if !is_valid_instance_id(&instance_id)
+            || !valid_chat_directory(&directory)
+            || !valid_canonical_directory(&canonical)
+            || !valid_model_label(&model.provider_id, 256)
+            || !valid_model_label(&model.id, 256)
+            || !valid_model_label(&model.variant, 128)
+        {
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed");
+        }
+        let record = match chat_environment_error(&state, &context, &environment_id) {
+            Ok(record) => record,
+            Err((status, code)) => return chat_error_with_state(status, code, "failed"),
+        };
+        let session_id = format!("ses_{}", &auth::generate_token()[..24]);
+        (
+            crate::db::ChatSessionRecord {
+                id: session_id,
+                account_id: context.account_id,
+                environment_id: record.id,
+                instance_id,
+                directory,
+                canonical_directory: canonical,
+                provider_id: model.provider_id.clone(),
+                model_id: model.id.clone(),
+                variant: model.variant.clone(),
+                created_at: now,
+                updated_at: now,
+                device_name: record.device_name,
+                system_account: record.system_account,
+                first_message: None,
+            },
+            true,
+        )
+    };
+
+    let generation = match payload.connection_generation {
+        Some(generation) if generation > 0 => generation,
+        _ => return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed"),
+    };
+    if let Err((status, code)) = chat_environment_error(&state, &context, &session.environment_id) {
+        return chat_error_with_state(status, code, "failed");
+    }
+    if state.presence.current_generation(&session.environment_id) != Some(generation) {
+        return chat_error_with_state(StatusCode::CONFLICT, "target_generation_mismatch", "failed");
+    }
+    let attempt_id = new_chat_attempt_id();
+    // Register before the row becomes visible so a concurrent retry can never
+    // mistake a freshly inserted submitting request for a dead attempt.
+    state.chat_attempts.register(&attempt_id);
+    let request = crate::db::ChatRequestRecord {
+        request_id: request_id.clone(),
+        session_id: session.id.clone(),
+        account_id: context.account_id,
+        environment_id: session.environment_id.clone(),
+        instance_id: session.instance_id.clone(),
+        directory: session.directory.clone(),
+        canonical_directory: session.canonical_directory.clone(),
+        provider_id: session.provider_id.clone(),
+        model_id: session.model_id.clone(),
+        variant: session.variant.clone(),
+        text: payload.text.clone(),
+        state: "submitting".to_owned(),
+        error: None,
+        attempt_id: attempt_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    let create = create_session;
+    let (created, request) = match state.store.start_chat_request(&session, &request, create) {
+        Ok(result) => result,
+        Err(_) => {
+            state.chat_attempts.finish(&attempt_id);
+            tracing::error!("chat request creation failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    if !created {
+        state.chat_attempts.finish(&attempt_id);
+        if !chat_payload_matches_request(&payload, &request) {
+            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
+        if request.state == "uncertain" {
+            return resubmit_uncertain_chat(&state, &context, request, Some(generation)).await;
+        }
+        if request.state == "submitting" {
+            return respond_submitting_chat(&state, &context, request, Some(generation)).await;
+        }
+        return respond_existing_chat(&state, &context, request).await;
+    }
+    dispatch_chat_request(&state, &context, &request, generation).await
+}
+
+async fn resubmit_uncertain_chat(
+    state: &AppState,
+    context: &AuthContext,
+    existing: crate::db::ChatRequestRecord,
+    connection_generation: Option<u64>,
+) -> Response {
+    let session = match state
+        .store
+        .find_chat_session_for_account(&existing.session_id, context.account_id)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "uncertain");
+        }
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    let generation = match connection_generation {
+        Some(generation) if generation > 0 => generation,
+        _ => return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "uncertain"),
+    };
+    if let Err((status, code)) = chat_environment_error(state, context, &session.environment_id) {
+        return chat_error_with_state(status, code, "uncertain");
+    }
+    if state.presence.current_generation(&session.environment_id) != Some(generation) {
+        return chat_error_with_state(
+            StatusCode::CONFLICT,
+            "target_generation_mismatch",
+            "uncertain",
+        );
+    }
+    let now = auth::now_unix_secs();
+    let attempt_id = new_chat_attempt_id();
+    // Register before claiming so a concurrent retry observing the new
+    // submitting row always sees this attempt as active.
+    state.chat_attempts.register(&attempt_id);
+    let claimed = match state.store.claim_chat_retry(
+        &existing.request_id,
+        context.account_id,
+        &attempt_id,
+        now,
+    ) {
+        Ok(Some((claimed, row))) => (claimed, row),
+        Ok(None) => {
+            state.chat_attempts.finish(&attempt_id);
+            return error_response(StatusCode::NOT_FOUND, "not_found");
+        }
+        Err(_) => {
+            state.chat_attempts.finish(&attempt_id);
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    let (claimed, row) = claimed;
+    if !claimed {
+        state.chat_attempts.finish(&attempt_id);
+        return respond_existing_chat(state, context, row).await;
+    }
+    dispatch_chat_request(state, context, &row, generation).await
+}
+
+async fn read_chat_request_or_error(
+    state: &AppState,
+    context: &AuthContext,
+    request_id: &str,
+) -> Result<crate::db::ChatRequestRecord, Response> {
+    match state
+        .store
+        .find_chat_request_for_account(request_id, context.account_id)
+    {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(error_response(StatusCode::NOT_FOUND, "not_found")),
+        Err(_) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+        )),
+    }
+}
+
+struct ChatDispatchGuard {
+    store: Arc<Store>,
+    attempts: Arc<ChatAttemptTracker>,
+    request_id: String,
+    account_id: i64,
+    attempt_id: String,
+    armed: bool,
+}
+
+impl ChatDispatchGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChatDispatchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            self.attempts.finish(&self.attempt_id);
+            return;
+        }
+        let now = auth::now_unix_secs();
+        match self.store.mark_chat_request_uncertain(
+            &self.request_id,
+            self.account_id,
+            &self.attempt_id,
+            "request_cancelled",
+            now,
+        ) {
+            Ok(true) => tracing::info!(
+                request_id = %self.request_id,
+                "chat request waiter cancelled; request marked uncertain"
+            ),
+            Ok(false) => {}
+            Err(_) => tracing::error!(
+                request_id = %self.request_id,
+                error = "request_settlement_failed",
+                "chat request cancellation settlement failed"
+            ),
+        }
+        self.attempts.finish(&self.attempt_id);
+    }
+}
+
+async fn dispatch_chat_request(
+    state: &AppState,
+    context: &AuthContext,
+    request: &crate::db::ChatRequestRecord,
+    generation: u64,
+) -> Response {
+    state.chat_attempts.register(&request.attempt_id);
+    let mut guard = ChatDispatchGuard {
+        store: Arc::clone(&state.store),
+        attempts: Arc::clone(&state.chat_attempts),
+        request_id: request.request_id.clone(),
+        account_id: context.account_id,
+        attempt_id: request.attempt_id.clone(),
+        armed: true,
+    };
+    let response = dispatch_chat_request_inner(state, context, request, generation).await;
+    let left_current_submitting = match state
+        .store
+        .find_chat_request_for_account(&request.request_id, context.account_id)
+    {
+        Ok(Some(row)) => row.state != "submitting" || row.attempt_id != request.attempt_id,
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    if left_current_submitting {
+        guard.disarm();
+        drop(guard);
+        return response;
+    }
+    // Every abnormal early return from the inner dispatch must still leave the
+    // request in a verifiable state bound to this dispatch attempt.
+    let now = auth::now_unix_secs();
+    match state.store.mark_chat_request_uncertain(
+        &request.request_id,
+        context.account_id,
+        &request.attempt_id,
+        "request_settlement_failed",
+        now,
+    ) {
+        Ok(true) => {
+            guard.disarm();
+            drop(guard);
+            tracing::error!(
+                request_id = %request.request_id,
+                error = "request_settlement_failed",
+                "chat request returned before state settlement; marked uncertain"
+            );
+            chat_error_with_state(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request_settlement_failed",
+                "uncertain",
+            )
+        }
+        Ok(false) => match state
+            .store
+            .find_chat_request_for_account(&request.request_id, context.account_id)
+        {
+            Ok(Some(row)) if row.state != "submitting" || row.attempt_id != request.attempt_id => {
+                guard.disarm();
+                drop(guard);
+                respond_existing_chat(state, context, row).await
+            }
+            _ => {
+                tracing::error!(
+                    request_id = %request.request_id,
+                    error = "request_settlement_failed",
+                    "chat request settlement condition did not match"
+                );
+                drop(guard);
+                chat_error_with_state(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "request_settlement_failed",
+                    "uncertain",
+                )
+            }
+        },
+        Err(_) => {
+            tracing::error!(
+                request_id = %request.request_id,
+                error = "request_settlement_failed",
+                "chat request uncertain settlement failed"
+            );
+            drop(guard);
+            chat_error_with_state(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request_settlement_failed",
+                "uncertain",
+            )
+        }
+    }
+}
+
+async fn dispatch_chat_request_inner(
+    state: &AppState,
+    context: &AuthContext,
+    request: &crate::db::ChatRequestRecord,
+    generation: u64,
+) -> Response {
+    let record = match state
+        .store
+        .find_directory_for_account(&request.environment_id, context.account_id)
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    let allow_create_session = match state
+        .store
+        .is_first_chat_request(&request.session_id, &request.request_id)
+    {
+        Ok(value) => value,
+        Err(_) => {
+            let now = auth::now_unix_secs();
+            let _ = state.store.mark_chat_request_uncertain(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                "request_unverified",
+                now,
+            );
+            return chat_error_with_state(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request_unverified",
+                "uncertain",
+            );
+        }
+    };
+    let submit = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.to_owned(),
+        request_id: request.request_id.clone(),
+        session_id: request.session_id.clone(),
+        environment_id: request.environment_id.clone(),
+        instance_id: request.instance_id.clone(),
+        directory: request.canonical_directory.clone(),
+        expected_system_account: None,
+        allow_create_session,
+        provider_id: request.provider_id.clone(),
+        model_id: request.model_id.clone(),
+        variant: request.variant.clone(),
+        text: request.text.clone(),
+    };
+    let result = state
+        .targets
+        .submit_chat(
+            &request.environment_id,
+            generation,
+            &record.system_account,
+            submit,
+        )
+        .await;
+    let now = auth::now_unix_secs();
+    match result {
+        Ok((_generation, ack)) if ack.ok => {
+            if ack.session_id != request.session_id {
+                tracing::warn!(
+                    request_id = %request.request_id,
+                    environment_id = %request.environment_id,
+                    "chat ack binding rejected"
+                );
+                let _ = state.store.mark_chat_request_uncertain(
+                    &request.request_id,
+                    context.account_id,
+                    &request.attempt_id,
+                    "target_mismatch",
+                    now,
+                );
+                return chat_error_with_state(
+                    StatusCode::BAD_GATEWAY,
+                    "target_mismatch",
+                    "uncertain",
+                );
+            }
+            match state.store.accept_chat_request(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                now,
+            ) {
+                Ok(true) => {
+                    tracing::info!(
+                        request_id = %request.request_id,
+                        session_id = %request.session_id,
+                        environment_id = %request.environment_id,
+                        instance_id = %request.instance_id,
+                        "chat request accepted"
+                    );
+                    match state
+                        .store
+                        .find_chat_session_for_account(&request.session_id, context.account_id)
+                    {
+                        Ok(Some(updated)) => (
+                            StatusCode::ACCEPTED,
+                            Json(json!({
+                                "session": chat_session_json(&updated),
+                                "request": chat_request_json(&crate::db::ChatRequestRecord {
+                                    state: "accepted".to_owned(),
+                                    error: None,
+                                    updated_at: now,
+                                    ..request.clone()
+                                }),
+                            })),
+                        )
+                            .into_response(),
+                        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+                    }
+                }
+                Ok(false) => {
+                    match read_chat_request_or_error(state, context, &request.request_id).await {
+                        Ok(current) => respond_existing_chat(state, context, current).await,
+                        Err(response) => response,
+                    }
+                }
+                Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            }
+        }
+        Ok((_generation, ack)) => {
+            let code = classify_chat_error(ack.error.as_deref());
+            if matches!(code, "request_in_progress" | "request_unverified") {
+                let _ = state.store.mark_chat_request_uncertain(
+                    &request.request_id,
+                    context.account_id,
+                    &request.attempt_id,
+                    code,
+                    now,
+                );
+                return match read_chat_request_or_error(state, context, &request.request_id).await {
+                    Ok(current) if current.state != "uncertain" => {
+                        respond_existing_chat(state, context, current).await
+                    }
+                    _ => chat_error_with_state(StatusCode::SERVICE_UNAVAILABLE, code, "uncertain"),
+                };
+            }
+            match state.store.fail_chat_request(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                code,
+                now,
+            ) {
+                Ok(true) => {
+                    tracing::info!(
+                        request_id = %request.request_id,
+                        session_id = %request.session_id,
+                        environment_id = %request.environment_id,
+                        instance_id = %request.instance_id,
+                        error = code,
+                        "chat request rejected"
+                    );
+                    chat_daemon_error_response(code, "failed")
+                }
+                Ok(false) => {
+                    match read_chat_request_or_error(state, context, &request.request_id).await {
+                        Ok(current) => respond_existing_chat(state, context, current).await,
+                        Err(response) => response,
+                    }
+                }
+                Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            }
+        }
+        Err(TargetError::GenerationMismatch) => {
+            let _ = state.store.mark_chat_request_uncertain(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                "target_generation_mismatch",
+                now,
+            );
+            match read_chat_request_or_error(state, context, &request.request_id).await {
+                Ok(current) if current.state != "uncertain" => {
+                    respond_existing_chat(state, context, current).await
+                }
+                _ => chat_error_with_state(
+                    StatusCode::CONFLICT,
+                    "target_generation_mismatch",
+                    "uncertain",
+                ),
+            }
+        }
+        Err(TargetError::Timeout) => {
+            let _ = state.store.mark_chat_request_uncertain(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                "request_timeout",
+                now,
+            );
+            match read_chat_request_or_error(state, context, &request.request_id).await {
+                Ok(current) if current.state != "uncertain" => {
+                    respond_existing_chat(state, context, current).await
+                }
+                _ => chat_error_with_state(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "request_timeout",
+                    "uncertain",
+                ),
+            }
+        }
+        Err(TargetError::Mismatch | TargetError::InvalidResponse) => {
+            let _ = state.store.mark_chat_request_uncertain(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                "target_mismatch",
+                now,
+            );
+            match read_chat_request_or_error(state, context, &request.request_id).await {
+                Ok(current) if current.state != "uncertain" => {
+                    respond_existing_chat(state, context, current).await
+                }
+                _ => chat_error_with_state(StatusCode::BAD_GATEWAY, "target_mismatch", "uncertain"),
+            }
+        }
+        Err(TargetError::Unavailable) => {
+            let _ = state.store.mark_chat_request_uncertain(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                "target_unavailable",
+                now,
+            );
+            match read_chat_request_or_error(state, context, &request.request_id).await {
+                Ok(current) if current.state != "uncertain" => {
+                    respond_existing_chat(state, context, current).await
+                }
+                _ => chat_error_with_state(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "target_unavailable",
+                    "uncertain",
+                ),
+            }
+        }
+    }
+}
+
 async fn daemon_claim(
     State(state): State<AppState>,
     payload: Result<Json<clowder_protocol::DaemonClaimRequest>, JsonRejection>,
@@ -1053,8 +2087,8 @@ async fn daemon_websocket(
     };
     let environment_id = identity.environment_id;
     upgrade
-        .max_message_size(WS_MAX_MESSAGE_BYTES)
-        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .max_message_size(DAEMON_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(DAEMON_WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_daemon_socket(socket, state, environment_id))
 }
 
@@ -1063,16 +2097,70 @@ enum OutboundDelivery {
     Invalidated,
     StaleRequest,
     SendFailed,
+    /// A started WSS write did not complete within its bounded deadline and
+    /// is treated as a real transport failure that terminates the connection.
+    WriteTimedOut,
     /// The send future was already polled at least once (a frame may be in the
     /// WebSocket encoder buffer). The connection must be terminated and never
     /// reused for further socket operations.
     Aborted,
 }
 
-/// Re-check Presence, Broker, invalidation and request validity inside the
-/// shared synchronous generation gate on every poll, and poll the send future
-/// once in that same critical section. Returning Pending releases the gate; a
-/// later generation change prevents any further send progression.
+/// Shared delivery path for both target queries and chat submits on the same
+/// Daemon WebSocket. Before a write starts, waiter cancellation or request
+/// removal may discard the queued frame. Once the send future has been polled,
+/// the connection owns it until completion; only generation invalidation or a
+/// real transport failure can abort it. Browser/HTTP waiter cancellation never
+/// terminates the shared connection.
+async fn deliver_shared_outbound<F, E, A>(
+    broker: &TargetBroker,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    is_active: A,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+    A: Fn(&TargetBroker) -> bool,
+{
+    tokio::pin!(send);
+    let mut invalidated_signal = invalidated.clone();
+    let invalidated_changed = invalidated_signal.changed();
+    tokio::pin!(invalidated_changed);
+    let mut send_started = false;
+    std::future::poll_fn(|cx| {
+        broker.with_generation_gate(|| {
+            if *invalidated.borrow() {
+                return Poll::Ready(if send_started {
+                    OutboundDelivery::Aborted
+                } else {
+                    OutboundDelivery::Invalidated
+                });
+            }
+            if !send_started {
+                if *cancelled.borrow() {
+                    return Poll::Ready(OutboundDelivery::StaleRequest);
+                }
+                if !is_active(broker) {
+                    return Poll::Ready(OutboundDelivery::StaleRequest);
+                }
+            }
+            send_started = true;
+            match send.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(OutboundDelivery::Sent),
+                Poll::Ready(Err(_)) => Poll::Ready(OutboundDelivery::SendFailed),
+                Poll::Pending => {
+                    if invalidated_changed.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(OutboundDelivery::Aborted);
+                    }
+                    Poll::Pending
+                }
+            }
+        })
+    })
+    .await
+}
+
 async fn deliver_target_outbound<F, E>(
     broker: &TargetBroker,
     environment_id: &str,
@@ -1084,60 +2172,630 @@ async fn deliver_target_outbound<F, E>(
 where
     F: Future<Output = Result<(), E>>,
 {
-    tokio::pin!(send);
-    let mut invalidated_signal = invalidated.clone();
-    let invalidated_changed = invalidated_signal.changed();
-    tokio::pin!(invalidated_changed);
-    let mut cancelled_signal = item.cancelled.clone();
-    let cancelled_changed = cancelled_signal.changed();
-    tokio::pin!(cancelled_changed);
-    let mut send_started = false;
-    std::future::poll_fn(|cx| {
-        broker.with_generation_gate(|| {
-            if *invalidated.borrow() {
-                return Poll::Ready(if send_started {
-                    OutboundDelivery::Aborted
-                } else {
-                    OutboundDelivery::Invalidated
-                });
-            }
-            if *item.cancelled.borrow() {
-                return Poll::Ready(if send_started {
-                    OutboundDelivery::Aborted
-                } else {
-                    OutboundDelivery::StaleRequest
-                });
-            }
-            if !broker.is_active_locked(environment_id, generation, &item.request_id) {
-                return Poll::Ready(if send_started {
-                    OutboundDelivery::Aborted
-                } else {
-                    OutboundDelivery::StaleRequest
-                });
-            }
-            send_started = true;
-            match send.as_mut().poll(cx) {
-                Poll::Ready(Ok(())) => Poll::Ready(OutboundDelivery::Sent),
-                Poll::Ready(Err(_)) => Poll::Ready(OutboundDelivery::SendFailed),
-                Poll::Pending => {
-                    if invalidated_changed.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(OutboundDelivery::Aborted);
-                    }
-                    if cancelled_changed.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(OutboundDelivery::Aborted);
-                    }
-                    Poll::Pending
-                }
-            }
-        })
-    })
+    let request_id = item.request_id.clone();
+    let cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        cancelled,
+        invalidated,
+        move |broker| broker.is_active_locked(environment_id, generation, &request_id),
+        send,
+    )
     .await
 }
 
-async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environment_id: String) {
-    let mut events = state.presence.subscribe();
+async fn deliver_chat_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &mut ChatOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let request_id = item.request_id.clone();
+    let cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        cancelled,
+        invalidated,
+        move |broker| broker.is_chat_active_locked(environment_id, generation, &request_id),
+        send,
+    )
+    .await
+}
 
-    // Re-check after subscribing so a revocation between auth and upgrade cannot slip through.
+async fn deliver_outbound_with_timeout<F>(deadline: Duration, future: F) -> OutboundDelivery
+where
+    F: Future<Output = OutboundDelivery>,
+{
+    match tokio::time::timeout(deadline, future).await {
+        Ok(delivery) => delivery,
+        Err(_) => OutboundDelivery::WriteTimedOut,
+    }
+}
+
+fn valid_chat_opaque(value: &str, max_chars: usize) -> bool {
+    !value.is_empty() && value.chars().count() <= max_chars && !value.chars().any(char::is_control)
+}
+
+fn valid_chat_text(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= MAX_CHAT_TEXT_BYTES && !value.contains('\0')
+}
+
+fn valid_chat_directory(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= 4096
+        && !value.chars().any(char::is_control)
+}
+
+fn classify_chat_error(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("invalid_directory") => "invalid_directory",
+        Some("instance_not_found") => "instance_not_found",
+        Some("account_mismatch") => "account_mismatch",
+        Some("environment_mismatch") => "environment_mismatch",
+        Some("execution_account_mismatch") => "execution_account_mismatch",
+        Some("execution_account_unavailable") => "execution_account_unavailable",
+        Some("login_unavailable") => "login_unavailable",
+        Some("rate_limited") => "rate_limited",
+        Some("tool_unavailable") => "tool_unavailable",
+        Some("request_conflict") => "request_conflict",
+        Some("request_in_progress") => "request_in_progress",
+        Some("request_unverified") => "request_unverified",
+        Some("session_mapping_missing") => "session_mapping_missing",
+        Some("session_mismatch") => "session_mismatch",
+        Some("session_binding_changed") => "session_binding_changed",
+        Some("session_not_owned") => "session_not_owned",
+        Some("invalid_request") => "invalid_request",
+        Some("query_failed") => "query_failed",
+        _ => "query_failed",
+    }
+}
+
+fn classify_terminal_error(raw: Option<&str>) -> Option<&'static str> {
+    let value = raw?;
+    Some(match value {
+        "auth" => "auth",
+        "rate_limited" => "rate_limited",
+        "provider" => "provider",
+        "invalid_request" => "invalid_request",
+        "aborted" => "aborted",
+        "permission_rejected" => "permission_rejected",
+        "tool" => "tool",
+        "http" => "http",
+        "stream_closed" => "stream_closed",
+        "stream_error" => "stream_error",
+        "timeout" => "timeout",
+        "submit_failed" => "submit_failed",
+        "session_binding_changed" => "session_binding_changed",
+        "session_not_owned" => "session_not_owned",
+        "session_mapping_missing" => "session_mapping_missing",
+        "session_mismatch" => "session_mismatch",
+        "invalid_directory" => "invalid_directory",
+        "instance_not_found" => "instance_not_found",
+        "account_mismatch" => "account_mismatch",
+        "environment_mismatch" => "environment_mismatch",
+        "execution_account_mismatch" => "execution_account_mismatch",
+        "execution_account_unavailable" => "execution_account_unavailable",
+        "login_unavailable" => "login_unavailable",
+        "tool_unavailable" => "tool_unavailable",
+        "request_conflict" => "request_conflict",
+        "request_in_progress" => "request_in_progress",
+        "request_unverified" => "request_unverified",
+        "request_settlement_failed" => "request_settlement_failed",
+        "query_failed" => "query_failed",
+        "user" => "user",
+        "shutdown" => "shutdown",
+        "superseded" => "superseded",
+        "inactivity" => "inactivity",
+        "unknown" => "unknown",
+        _ => "unknown",
+    })
+}
+
+fn sanitize_permission_action(raw: &str) -> String {
+    match raw {
+        "read" | "write" | "edit" | "patch" | "delete" | "command" | "webfetch" => raw.to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn valid_chat_event(data: &ChatEventData) -> bool {
+    match data {
+        ChatEventData::Status { status } => status == "running",
+        ChatEventData::Delta { message_id, delta }
+        | ChatEventData::Text {
+            message_id,
+            text: delta,
+        } => {
+            valid_chat_opaque(message_id, MAX_CHAT_ID_CHARS)
+                && delta.len() <= MAX_CHAT_EVENT_TEXT_BYTES
+        }
+        ChatEventData::Tool {
+            message_id,
+            tool_call_id,
+            name,
+            state,
+        } => {
+            valid_chat_opaque(message_id, MAX_CHAT_ID_CHARS)
+                && valid_chat_opaque(tool_call_id, MAX_CHAT_ID_CHARS)
+                && name
+                    .as_deref()
+                    .is_none_or(|v| valid_chat_opaque(v, MAX_CHAT_ID_CHARS))
+                && matches!(
+                    state.as_str(),
+                    "pending" | "called" | "succeeded" | "failed"
+                )
+        }
+        ChatEventData::Permission {
+            permission_id,
+            action,
+        } => {
+            valid_chat_opaque(permission_id, MAX_CHAT_ID_CHARS)
+                && action == &sanitize_permission_action(action)
+        }
+        ChatEventData::Terminal { status, error } => {
+            let error_valid = error
+                .as_deref()
+                .is_none_or(|value| classify_terminal_error(Some(value)) == Some(value));
+            if !error_valid {
+                return false;
+            }
+            match status.as_str() {
+                "succeeded" => error.is_none(),
+                "failed" | "interrupted" | "incomplete" => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+fn normalized_chat_event(data: ChatEventData) -> ChatEventData {
+    match data {
+        ChatEventData::Permission {
+            permission_id,
+            action,
+        } => ChatEventData::Permission {
+            permission_id,
+            action: sanitize_permission_action(&action),
+        },
+        ChatEventData::Terminal { status, error } => ChatEventData::Terminal {
+            status,
+            error: error.and_then(|value| classify_terminal_error(Some(&value)).map(str::to_owned)),
+        },
+        other => other,
+    }
+}
+
+fn handle_chat_event(
+    state: &AppState,
+    connection_environment_id: &str,
+    generation: u64,
+    mut frame: ChatEventFrame,
+) {
+    if !valid_chat_request_id(&frame.request_id)
+        || !valid_chat_opaque(&frame.session_id, MAX_CHAT_ID_CHARS)
+    {
+        tracing::warn!("chat event rejected: invalid binding identifiers");
+        return;
+    }
+    if !valid_chat_event(&frame.event) {
+        tracing::warn!(
+            request_id = %frame.request_id,
+            "chat event rejected by whitelist"
+        );
+        return;
+    }
+    frame.event = normalized_chat_event(frame.event);
+    if frame.environment_id != connection_environment_id {
+        tracing::warn!(
+            request_id = %frame.request_id,
+            "chat event rejected: connection environment mismatch"
+        );
+        return;
+    }
+    // Final Presence/Broker generation check, persisted request/session
+    // validation, event append and broadcast all happen inside one shared
+    // generation-gate critical section. Lock order is generation gate -> store.
+    let accepted =
+        state
+            .targets
+            .with_generation_current(connection_environment_id, generation, || {
+                let target = match state
+                    .store
+                    .chat_event_target(&frame.session_id, &frame.request_id)
+                {
+                    Ok(Some(target)) => target,
+                    Ok(None) => {
+                        tracing::warn!(
+                            request_id = %frame.request_id,
+                            "chat event rejected: request binding mismatch"
+                        );
+                        return false;
+                    }
+                    Err(_) => {
+                        tracing::error!("chat event ownership lookup failed");
+                        return false;
+                    }
+                };
+                let (account_id, environment_id, request_state) = target;
+                if environment_id != connection_environment_id {
+                    tracing::warn!(
+                        request_id = %frame.request_id,
+                        "chat event rejected: persisted environment mismatch"
+                    );
+                    return false;
+                }
+                if request_state == "failed" {
+                    tracing::warn!(
+                        request_id = %frame.request_id,
+                        "chat event rejected: request already failed"
+                    );
+                    return false;
+                }
+                let kind = match &frame.event {
+                    ChatEventData::Status { .. } => "status",
+                    ChatEventData::Delta { .. } => "delta",
+                    ChatEventData::Text { .. } => "text",
+                    ChatEventData::Tool { .. } => "tool",
+                    ChatEventData::Permission { .. } => "permission",
+                    ChatEventData::Terminal { .. } => "terminal",
+                };
+                let payload = match serde_json::to_string(&frame.event) {
+                    Ok(payload) => payload,
+                    Err(_) => return false,
+                };
+                let seq = match state.store.append_chat_event(
+                    &frame.session_id,
+                    &frame.request_id,
+                    kind,
+                    &payload,
+                    auth::now_unix_secs(),
+                ) {
+                    Ok(seq) => seq,
+                    Err(StoreError::EnvironmentNotFound) => {
+                        tracing::warn!(
+                            request_id = %frame.request_id,
+                            "chat event rejected: request state no longer accepts events"
+                        );
+                        return false;
+                    }
+                    Err(_) => {
+                        tracing::error!("chat event persistence failed");
+                        return false;
+                    }
+                };
+                let _ = state.chat_events.send(ChatBroadcast {
+                    account_id,
+                    session_id: frame.session_id.clone(),
+                    request_id: frame.request_id.clone(),
+                    seq,
+                    kind: kind.to_owned(),
+                    payload,
+                });
+                true
+            });
+    if accepted.is_none() {
+        tracing::warn!(
+            request_id = %frame.request_id,
+            "chat event rejected: connection generation inactive"
+        );
+    }
+}
+
+enum DaemonSocketControl {
+    Send(Message),
+    Close { code: u16, reason: &'static str },
+    Disconnected,
+}
+
+async fn send_daemon_message<S>(sink: &mut S, message: Message, write_timeout: Duration) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(write_timeout, sink.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn close_daemon_socket<S>(
+    sink: &mut S,
+    code: u16,
+    reason: &'static str,
+    write_timeout: Duration,
+) where
+    S: Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(
+        write_timeout,
+        sink.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
+}
+
+/// Reads and processes Daemon frames independently from the write loop. This
+/// keeps ACKs, responses and execution events flowing even while an outbound
+/// WSS write is blocked on transport backpressure.
+async fn run_daemon_reader<St>(
+    mut stream: St,
+    state: AppState,
+    environment_id: String,
+    generation: u64,
+    target_pending: crate::targets::PendingResponses,
+    chat_pending: crate::targets::ChatPendingResponses,
+    control: tokio::sync::mpsc::UnboundedSender<DaemonSocketControl>,
+) where
+    St: Stream<Item = Result<Message, axum::Error>> + Unpin + Send + 'static,
+{
+    loop {
+        let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
+        tokio::pin!(idle);
+        tokio::select! {
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.trim() == "ping" {
+                            let pong = Message::Text(json!({"type":"pong"}).to_string().into());
+                            if control.send(DaemonSocketControl::Send(pong)).is_err() {
+                                break;
+                            }
+                        } else if let Ok(response) = serde_json::from_str::<TargetResponse>(text.as_str())
+                            && response.message_type == TARGET_RESPONSE_TYPE
+                        {
+                            state.targets.complete(&target_pending, response);
+                        } else if let Ok(ack) = serde_json::from_str::<ChatAck>(text.as_str())
+                            && ack.message_type == CHAT_ACK_TYPE
+                        {
+                            state.targets.complete_chat(&chat_pending, ack);
+                        } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
+                            && frame.message_type == CHAT_EVENT_TYPE
+                        {
+                            handle_chat_event(&state, &environment_id, generation, frame);
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if control
+                            .send(DaemonSocketControl::Send(Message::Pong(payload)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        let _ = control.send(DaemonSocketControl::Disconnected);
+                        break;
+                    }
+                }
+            }
+            _ = &mut idle => {
+                let _ = control.send(DaemonSocketControl::Close {
+                    code: 4408,
+                    reason: "liveness_timeout",
+                });
+                break;
+            }
+        }
+    }
+}
+
+struct DaemonConnectionWiring {
+    state: AppState,
+    environment_id: String,
+    generation: u64,
+    target_outbound: tokio::sync::mpsc::UnboundedReceiver<TargetOutbound>,
+    target_pending: crate::targets::PendingResponses,
+    chat_outbound: tokio::sync::mpsc::UnboundedReceiver<ChatOutbound>,
+    chat_pending: crate::targets::ChatPendingResponses,
+    target_invalidated: tokio::sync::watch::Receiver<bool>,
+    write_timeout: Duration,
+}
+
+async fn run_daemon_connection<S, St>(mut sink: S, stream: St, wiring: DaemonConnectionWiring)
+where
+    S: Sink<Message> + Unpin,
+    St: Stream<Item = Result<Message, axum::Error>> + Unpin + Send + 'static,
+{
+    let DaemonConnectionWiring {
+        state,
+        environment_id,
+        generation,
+        mut target_outbound,
+        target_pending,
+        mut chat_outbound,
+        chat_pending,
+        mut target_invalidated,
+        write_timeout,
+    } = wiring;
+    let mut events = state.presence.subscribe();
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reader_handle = tokio::spawn(run_daemon_reader(
+        stream,
+        state.clone(),
+        environment_id.clone(),
+        generation,
+        target_pending,
+        chat_pending,
+        control_tx,
+    ));
+
+    let mut poll = tokio::time::interval(WS_SESSION_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_HEARTBEAT_INTERVAL,
+        WS_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut target_outbound_closed = false;
+    let mut chat_outbound_closed = false;
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                match event {
+                    Ok(EnvironmentEvent::Revoked(id)) if id == environment_id => {
+                        close_daemon_socket(&mut sink, 4403, "environment_revoked", write_timeout).await;
+                        break;
+                    }
+                    Ok(EnvironmentEvent::Replaced { environment_id: id, generation: replaced })
+                        if id == environment_id && replaced == generation =>
+                    {
+                        close_daemon_socket(&mut sink, 4409, "connection_replaced", write_timeout).await;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        match state.store.environment_identity_status(&environment_id) {
+                            Ok(Some(status)) if status == "active" => {
+                                if state.presence.current_generation(&environment_id) != Some(generation) {
+                                    close_daemon_socket(&mut sink, 4409, "connection_replaced", write_timeout).await;
+                                    break;
+                                }
+                            }
+                            Ok(_) => {
+                                close_daemon_socket(&mut sink, 4403, "environment_revoked", write_timeout).await;
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::error!("daemon identity check failed");
+                                close_daemon_socket(&mut sink, 1011, "internal_error", write_timeout).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = poll.tick() => {
+                match state.store.environment_identity_status(&environment_id) {
+                    Ok(Some(status)) if status == "active" => {
+                        if state.presence.current_generation(&environment_id) != Some(generation) {
+                            close_daemon_socket(&mut sink, 4409, "connection_replaced", write_timeout).await;
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        close_daemon_socket(&mut sink, 4403, "environment_revoked", write_timeout).await;
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::error!("daemon identity check failed");
+                        close_daemon_socket(&mut sink, 1011, "internal_error", write_timeout).await;
+                        break;
+                    }
+                }
+            }
+            _ = heartbeat.tick() => {
+                if !send_daemon_message(
+                    &mut sink,
+                    Message::Text("ping".to_owned().into()),
+                    write_timeout,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            control = control_rx.recv() => {
+                match control {
+                    Some(DaemonSocketControl::Send(message)) => {
+                        if !send_daemon_message(&mut sink, message, write_timeout).await {
+                            break;
+                        }
+                    }
+                    Some(DaemonSocketControl::Close { code, reason }) => {
+                        close_daemon_socket(&mut sink, code, reason, write_timeout).await;
+                        break;
+                    }
+                    Some(DaemonSocketControl::Disconnected) | None => break,
+                }
+            }
+            outgoing = target_outbound.recv(), if !target_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_target_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => target_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::WriteTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    "target outbound write timed out; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => target_outbound_closed = true,
+                }
+            }
+            outgoing = chat_outbound.recv(), if !chat_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_chat_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => chat_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::WriteTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    "chat outbound write timed out; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => chat_outbound_closed = true,
+                }
+            }
+        }
+    }
+    reader_handle.abort();
+    let _ = reader_handle.await;
+    state
+        .targets
+        .release_connection(&environment_id, generation);
+}
+
+async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environment_id: String) {
+    // Check before and after registration. Until the connection loop subscribes
+    // to presence events, broker invalidation also covers racing revocations.
     match state.store.environment_identity_status(&environment_id) {
         Ok(Some(status)) if status == "active" => {}
         Ok(_) => {
@@ -1155,9 +2813,11 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
         return;
     };
     let generation = connection.generation;
-    let mut target_outbound = connection.outbound;
+    let target_outbound = connection.outbound;
     let target_pending = connection.pending;
-    let mut target_invalidated = connection.invalidated;
+    let chat_outbound = connection.chat_outbound;
+    let chat_pending = connection.chat_pending;
+    let target_invalidated = connection.invalidated;
     // A revocation racing with registration must not leave a live broker entry.
     match state.store.environment_identity_status(&environment_id) {
         Ok(Some(status)) if status == "active" => {}
@@ -1194,138 +2854,23 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
         return;
     }
 
-    let mut poll = tokio::time::interval(WS_SESSION_POLL_INTERVAL);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut heartbeat = tokio::time::interval_at(
-        tokio::time::Instant::now() + WS_HEARTBEAT_INTERVAL,
-        WS_HEARTBEAT_INTERVAL,
-    );
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_rx = tokio::time::Instant::now();
-    let mut target_outbound_closed = false;
-    loop {
-        tokio::select! {
-            event = events.recv() => {
-                match event {
-                    Ok(EnvironmentEvent::Revoked(id)) if id == environment_id => {
-                        close_environment_revoked(&mut socket).await;
-                        break;
-                    }
-                    Ok(EnvironmentEvent::Replaced { environment_id: id, generation: replaced })
-                        if id == environment_id && replaced == generation =>
-                    {
-                        close_connection_replaced(&mut socket).await;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        match state.store.environment_identity_status(&environment_id) {
-                            Ok(Some(status)) if status == "active" => {
-                                if state.presence.current_generation(&environment_id) != Some(generation) {
-                                    close_connection_replaced(&mut socket).await;
-                                    break;
-                                }
-                            }
-                            Ok(_) => {
-                                close_environment_revoked(&mut socket).await;
-                                break;
-                            }
-                            Err(_) => {
-                                tracing::error!("daemon identity check failed");
-                                close_internal(&mut socket).await;
-                                break;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            _ = poll.tick() => {
-                match state.store.environment_identity_status(&environment_id) {
-                    Ok(Some(status)) if status == "active" => {
-                        if state.presence.current_generation(&environment_id) != Some(generation) {
-                            close_connection_replaced(&mut socket).await;
-                            break;
-                        }
-                    }
-                    Ok(_) => {
-                        close_environment_revoked(&mut socket).await;
-                        break;
-                    }
-                    Err(_) => {
-                        tracing::error!("daemon identity check failed");
-                        close_internal(&mut socket).await;
-                        break;
-                    }
-                }
-            }
-            _ = heartbeat.tick() => {
-                if last_rx.elapsed() >= WS_LIVENESS_TIMEOUT {
-                    close_liveness_timeout(&mut socket).await;
-                    break;
-                }
-                if socket
-                    .send(Message::Text("ping".to_owned().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            outgoing = target_outbound.recv(), if !target_outbound_closed => {
-                match outgoing {
-                    Some(mut item) => {
-                        let payload = Message::Text(item.payload.clone().into());
-                        let delivery = deliver_target_outbound(
-                            &state.targets,
-                            &environment_id,
-                            generation,
-                            &mut item,
-                            &mut target_invalidated,
-                            socket.send(payload),
-                        )
-                        .await;
-                        match delivery {
-                            OutboundDelivery::Sent => {}
-                            OutboundDelivery::Invalidated => target_outbound_closed = true,
-                            OutboundDelivery::StaleRequest => {}
-                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
-                        }
-                    }
-                    None => target_outbound_closed = true,
-                }
-            }
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        last_rx = tokio::time::Instant::now();
-                        if text.trim() == "ping" {
-                            if send_json(&mut socket, json!({ "type": "pong" })).await.is_err() {
-                                break;
-                            }
-                        } else if let Ok(response) = serde_json::from_str::<TargetResponse>(text.as_str())
-                            && response.message_type == TARGET_RESPONSE_TYPE
-                        {
-                            state.targets.complete(&target_pending, response);
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        last_rx = tokio::time::Instant::now();
-                        if socket.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
-                        last_rx = tokio::time::Instant::now();
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                }
-            }
-        }
-    }
-    state
-        .targets
-        .release_connection(&environment_id, generation);
+    let (sink, stream) = socket.split();
+    run_daemon_connection(
+        sink,
+        stream,
+        DaemonConnectionWiring {
+            state,
+            environment_id,
+            generation,
+            target_outbound,
+            target_pending,
+            chat_outbound,
+            chat_pending,
+            target_invalidated,
+            write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
+        },
+    )
+    .await;
 }
 
 async fn websocket(
@@ -1357,6 +2902,7 @@ async fn websocket(
 async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthContext) {
     let mut revocations = state.revocations.subscribe();
     let mut environment_events = state.presence.subscribe();
+    let mut chat_events = state.chat_events.subscribe();
 
     // Re-check after subscribing so a logout between middleware and upgrade cannot slip through.
     if !handle_session_check(&mut socket, check_session(&state, context.session_id)).await {
@@ -1430,6 +2976,38 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
                         }
                     }
                     Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+            event = chat_events.recv() => {
+                match event {
+                    Ok(message) if message.account_id == context.account_id => {
+                        if send_json(
+                            &mut socket,
+                            json!({
+                                "type": "chat_event",
+                                "session_id": message.session_id,
+                                "request_id": message.request_id,
+                                "seq": message.seq,
+                                "event": serde_json::from_str::<serde_json::Value>(&message.payload)
+                                    .unwrap_or(serde_json::Value::Null),
+                            }),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if send_json(&mut socket, json!({ "type": "chat_resync" }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
@@ -1526,15 +3104,6 @@ async fn close_internal(socket: &mut WebSocket) {
         .send(Message::Close(Some(CloseFrame {
             code: 1011,
             reason: "internal_error".into(),
-        })))
-        .await;
-}
-
-async fn close_liveness_timeout(socket: &mut WebSocket) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: 4408,
-            reason: "liveness_timeout".into(),
         })))
         .await;
 }
@@ -1799,6 +3368,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         .map_err(|err| CliError::runtime(format!("无法读取监听地址：{err}")))?;
 
     let (revocations, _) = broadcast::channel(64);
+    let (chat_events, _) = broadcast::channel(256);
     let presence = Arc::new(Presence::new());
     let state = AppState {
         web: WebState {
@@ -1817,6 +3387,8 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         revocations,
         presence: Arc::clone(&presence),
         targets: Arc::new(TargetBroker::new(presence)),
+        chat_events,
+        chat_attempts: Arc::new(ChatAttemptTracker::default()),
     };
     let app = build_router(state);
     let handle = Handle::new();
@@ -2091,7 +3663,7 @@ mod target_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn cancelling_waiter_interrupts_already_started_send() {
+    async fn cancelling_waiter_after_started_send_keeps_write_until_completion() {
         let (_presence, broker) = setup();
         let mut connection = broker.connect("env_cancel_send").expect("connection");
         let generation = connection.generation;
@@ -2103,6 +3675,7 @@ mod target_dispatch_tests {
         });
         let mut queued = connection.outbound.recv().await.expect("queued request");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let send_broker = Arc::clone(&broker);
         let mut invalidated = connection.invalidated.clone();
         let send_task = tokio::spawn(async move {
@@ -2114,7 +3687,8 @@ mod target_dispatch_tests {
                 &mut invalidated,
                 async move {
                     let _ = started_tx.send(());
-                    std::future::pending::<Result<(), axum::Error>>().await
+                    let _ = release_rx.await;
+                    Ok::<(), axum::Error>(())
                 },
             )
             .await
@@ -2122,11 +3696,19 @@ mod target_dispatch_tests {
         started_rx.await.expect("send future started");
         waiter.abort();
         let _ = waiter.await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !send_task.is_finished(),
+            "started target send must stay owned by the connection after HTTP waiter cancellation"
+        );
+        assert!(broker.is_generation_current("env_cancel_send", generation));
+        release_tx.send(()).unwrap();
         let delivery = tokio::time::timeout(Duration::from_secs(1), send_task)
             .await
-            .expect("request cancellation must interrupt started send")
+            .expect("started send must complete after transport resumes")
             .unwrap();
-        assert!(matches!(delivery, OutboundDelivery::Aborted));
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert!(broker.is_generation_current("env_cancel_send", generation));
     }
 
     #[tokio::test]
@@ -2211,6 +3793,34 @@ mod target_dispatch_tests {
         );
         waiter.abort();
         let _ = waiter.await;
+    }
+
+    struct ReleasableSend {
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+        first_poll: Option<tokio::sync::oneshot::Sender<()>>,
+        ready: Arc<std::sync::atomic::AtomicBool>,
+        waker: Arc<Mutex<Option<std::task::Waker>>>,
+    }
+
+    impl Future for ReleasableSend {
+        type Output = Result<(), axum::Error>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<Self::Output> {
+            let count = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(tx) = self.first_poll.take()
+            {
+                let _ = tx.send(());
+            }
+            if self.ready.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Ready(Ok(()));
+            }
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            Poll::Pending
+        }
     }
 
     struct ControlledSend {
@@ -2372,7 +3982,7 @@ mod target_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn cancellation_after_first_pending_poll_prevents_further_send_polls() {
+    async fn cancellation_after_first_pending_poll_does_not_abort_started_send() {
         let (_presence, broker) = setup();
         let mut connection = broker
             .connect("env_cancel_after_pending")
@@ -2387,8 +3997,10 @@ mod target_dispatch_tests {
         let mut queued = connection.outbound.recv().await.expect("queued request");
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waker = Arc::new(Mutex::new(None));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let polls_for_send = Arc::clone(&polls);
         let waker_for_send = Arc::clone(&waker);
+        let ready_for_send = Arc::clone(&ready);
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let send_broker = Arc::clone(&broker);
         let mut invalidated = connection.invalidated.clone();
@@ -2399,9 +4011,10 @@ mod target_dispatch_tests {
                 generation,
                 &mut queued,
                 &mut invalidated,
-                ControlledSend {
+                ReleasableSend {
                     polls: polls_for_send,
                     first_poll: Some(first_tx),
+                    ready: ready_for_send,
                     waker: waker_for_send,
                 },
             )
@@ -2411,19 +4024,21 @@ mod target_dispatch_tests {
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
         waiter.abort();
         let _ = waiter.await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !deliver_task.is_finished(),
+            "waiter cancellation must not abort an already-started send"
+        );
+        ready.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(waker) = waker.lock().unwrap().take() {
             waker.wake();
         }
         let delivery = tokio::time::timeout(Duration::from_secs(1), deliver_task)
             .await
-            .expect("cancellation must resolve send")
+            .expect("released started send must complete")
             .unwrap();
-        assert!(matches!(delivery, OutboundDelivery::Aborted));
-        assert_eq!(
-            polls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "cancelled request must not be polled again"
-        );
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert!(polls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 
     #[tokio::test]
@@ -2453,6 +4068,7 @@ mod target_dispatch_tests {
         polls: Arc<std::sync::atomic::AtomicUsize>,
         entered: Option<tokio::sync::oneshot::Sender<()>>,
         release: Arc<std::sync::atomic::AtomicBool>,
+        complete: Arc<std::sync::atomic::AtomicBool>,
         waker: Arc<Mutex<Option<std::task::Waker>>>,
     }
 
@@ -2473,6 +4089,9 @@ mod target_dispatch_tests {
             while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
                 std::hint::spin_loop();
             }
+            if self.complete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Ready(Ok(()));
+            }
             *self.waker.lock().unwrap() = Some(cx.waker().clone());
             Poll::Pending
         }
@@ -2487,7 +4106,7 @@ mod target_dispatch_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn cancellation_cleanup_cannot_cross_paused_send_poll_critical_section() {
+    async fn cancellation_cleanup_waits_for_gate_and_does_not_abort_started_send() {
         let (_presence, broker) = setup();
         let mut connection = broker.connect("env_paused_send").expect("connection");
         let generation = connection.generation;
@@ -2500,6 +4119,7 @@ mod target_dispatch_tests {
         let mut queued = connection.outbound.recv().await.expect("queued request");
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _release_guard = ReleaseGuard(Arc::clone(&release));
         let waker = Arc::new(Mutex::new(None));
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -2507,6 +4127,7 @@ mod target_dispatch_tests {
         let mut invalidated = connection.invalidated.clone();
         let polls_for_send = Arc::clone(&polls);
         let release_for_send = Arc::clone(&release);
+        let complete_for_send = Arc::clone(&complete);
         let waker_for_send = Arc::clone(&waker);
         let deliver_task = tokio::spawn(async move {
             deliver_target_outbound(
@@ -2519,6 +4140,7 @@ mod target_dispatch_tests {
                     polls: polls_for_send,
                     entered: Some(entered_tx),
                     release: release_for_send,
+                    complete: complete_for_send,
                     waker: waker_for_send,
                 },
             )
@@ -2535,19 +4157,25 @@ mod target_dispatch_tests {
         .is_ok();
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = waiter.await;
+        assert!(
+            !finished_during_pause,
+            "cancellation cleanup must wait for the generation gate held by send poll"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !deliver_task.is_finished(),
+            "cancellation cleanup must not abort a started send"
+        );
+        complete.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(waker) = waker.lock().unwrap().take() {
             waker.wake();
         }
         let delivery = tokio::time::timeout(Duration::from_secs(2), deliver_task)
             .await
-            .expect("paused send must resolve after cancellation")
+            .expect("paused send must complete after transport resumes")
             .unwrap();
-        assert!(
-            !finished_during_pause,
-            "cancellation cleanup must wait for the generation gate held by send poll"
-        );
-        assert!(matches!(delivery, OutboundDelivery::Aborted));
-        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     struct GatedIo {
@@ -2642,10 +4270,14 @@ mod target_dispatch_tests {
 
     #[derive(Clone, Copy)]
     enum SendAbortScenario {
-        RequestCancel,
-        Timeout,
         Replace,
         Revoke,
+    }
+
+    #[derive(Clone, Copy)]
+    enum WaiterGiveupScenario {
+        RequestCancel,
+        Timeout,
     }
 
     async fn assert_no_old_frame(
@@ -2726,17 +4358,8 @@ mod target_dispatch_tests {
     async fn run_abort_scenario(scenario: SendAbortScenario) {
         use tokio_tungstenite::tungstenite::Message as WsMessage;
         let presence = Arc::new(Presence::new());
-        let broker = if matches!(scenario, SendAbortScenario::Timeout) {
-            Arc::new(TargetBroker::with_timeout(
-                Duration::from_millis(50),
-                Arc::clone(&presence),
-            ))
-        } else {
-            Arc::new(TargetBroker::new(Arc::clone(&presence)))
-        };
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
         let environment_id = match scenario {
-            SendAbortScenario::RequestCancel => "env_abort_cancel",
-            SendAbortScenario::Timeout => "env_abort_timeout",
             SendAbortScenario::Replace => "env_abort_replace",
             SendAbortScenario::Revoke => "env_abort_revoke",
         };
@@ -2803,13 +4426,6 @@ mod target_dispatch_tests {
         assert!(early.is_err(), "gated transport must not deliver bytes yet");
 
         match scenario {
-            SendAbortScenario::RequestCancel => {
-                waiter.abort();
-                let _ = waiter.await;
-            }
-            SendAbortScenario::Timeout => {
-                assert_eq!(waiter.await.unwrap().unwrap_err(), TargetError::Timeout);
-            }
             SendAbortScenario::Replace => {
                 let _new = broker
                     .connect(environment_id)
@@ -2819,13 +4435,18 @@ mod target_dispatch_tests {
                 broker.revoke_environment(environment_id);
             }
         }
+        let waiter_result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("invalidation must cancel waiter")
+            .unwrap();
+        assert_eq!(waiter_result.unwrap_err(), TargetError::Unavailable);
         let delivery = tokio::time::timeout(Duration::from_secs(2), deliver_task)
             .await
             .expect("buffered send must abort")
             .unwrap();
         assert!(
             matches!(delivery, OutboundDelivery::Aborted),
-            "scenario must abort connection"
+            "invalidation scenario must abort connection"
         );
         // Resume transport writes; because the socket was dropped, the old buffered frame
         // must never appear at the peer and no further socket operation was issued.
@@ -2842,15 +4463,131 @@ mod target_dispatch_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn buffered_utf8_frame_is_not_flushed_after_abort_scenarios() {
-        for scenario in [
-            SendAbortScenario::RequestCancel,
-            SendAbortScenario::Timeout,
-            SendAbortScenario::Replace,
-            SendAbortScenario::Revoke,
-        ] {
+    async fn buffered_utf8_frame_is_not_flushed_after_invalidation_scenarios() {
+        for scenario in [SendAbortScenario::Replace, SendAbortScenario::Revoke] {
             run_abort_scenario(scenario).await;
         }
+    }
+
+    async fn run_waiter_giveup_scenario(scenario: WaiterGiveupScenario) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let presence = Arc::new(Presence::new());
+        let broker = if matches!(scenario, WaiterGiveupScenario::Timeout) {
+            Arc::new(TargetBroker::with_timeout(
+                Duration::from_millis(50),
+                Arc::clone(&presence),
+            ))
+        } else {
+            Arc::new(TargetBroker::new(Arc::clone(&presence)))
+        };
+        let environment_id = match scenario {
+            WaiterGiveupScenario::RequestCancel => "env_giveup_cancel",
+            WaiterGiveupScenario::Timeout => "env_giveup_timeout",
+        };
+        let mut connection = broker.connect(environment_id).expect("connection");
+        let generation = connection.generation;
+        let request_broker = Arc::clone(&broker);
+        let waiter = tokio::spawn(async move {
+            request_broker
+                .request_instances(environment_id, "expected")
+                .await
+        });
+        let mut queued = connection.outbound.recv().await.expect("queued request");
+        let payload = queued.payload.clone();
+        let allow_write = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_waker = Arc::new(Mutex::new(None));
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_io = GatedIo::new(server_io, Arc::clone(&allow_write), Arc::clone(&gate_waker));
+        let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client_io,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let mut server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            server_io,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let send_broker = Arc::clone(&broker);
+        let mut invalidated = connection.invalidated.clone();
+        let deliver_task = tokio::spawn(async move {
+            let send = async move {
+                server_ws
+                    .send(WsMessage::Text(payload.into()))
+                    .await
+                    .map_err(|_| ())
+            };
+            deliver_target_outbound(
+                &send_broker,
+                environment_id,
+                generation,
+                &mut queued,
+                &mut invalidated,
+                async move {
+                    let _ = first_tx.send(());
+                    send.await
+                },
+            )
+            .await
+        });
+        first_rx.await.expect("send poll entered");
+        match scenario {
+            WaiterGiveupScenario::RequestCancel => {
+                waiter.abort();
+                let _ = waiter.await;
+            }
+            WaiterGiveupScenario::Timeout => {
+                assert_eq!(waiter.await.unwrap().unwrap_err(), TargetError::Timeout);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !deliver_task.is_finished(),
+            "HTTP waiter giving up must not abort an already-started target send"
+        );
+        assert!(broker.is_generation_current(environment_id, generation));
+        allow_write.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(waker) = gate_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        let delivery = tokio::time::timeout(Duration::from_secs(2), deliver_task)
+            .await
+            .expect("started send must complete when transport resumes")
+            .unwrap();
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        let frame = tokio::time::timeout(Duration::from_secs(1), client_ws.next())
+            .await
+            .expect("delivered frame timeout")
+            .expect("delivered frame")
+            .expect("ws frame");
+        let WsMessage::Text(text) = frame else {
+            panic!("expected text frame, got {frame:?}");
+        };
+        assert!(text.contains(TARGET_REQUEST_TYPE));
+        assert!(broker.is_generation_current(environment_id, generation));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn buffered_frame_survives_waiter_cancel_and_timeout_until_transport_resumes() {
+        for scenario in [
+            WaiterGiveupScenario::RequestCancel,
+            WaiterGiveupScenario::Timeout,
+        ] {
+            run_waiter_giveup_scenario(scenario).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_write_deadline_reports_transport_failure() {
+        let delivery = deliver_outbound_with_timeout(Duration::from_millis(30), async {
+            std::future::pending::<OutboundDelivery>().await
+        })
+        .await;
+        assert!(matches!(delivery, OutboundDelivery::WriteTimedOut));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn database_revoke_success_and_broker_cleanup_share_generation_gate() {
@@ -2954,5 +4691,749 @@ mod target_dispatch_tests {
         waiter.abort();
         let _ = waiter.await;
         broker.release_connection("env_db_fail", generation);
+    }
+}
+
+#[cfg(test)]
+mod chat_dispatch_guard_tests {
+    use super::*;
+    use crate::db::{ChatRequestRecord, ChatSessionRecord};
+
+    fn setup() -> (tempfile::TempDir, Arc<Store>, String, ChatSessionRecord) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guard.db");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        let store = Arc::new(store);
+        let session = ChatSessionRecord {
+            id: "clw_guard".into(),
+            account_id: 1,
+            environment_id: "env_guard".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            canonical_directory: "/tmp/work".into(),
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            created_at: 1,
+            updated_at: 1,
+            device_name: "laptop".into(),
+            system_account: "alice".into(),
+            first_message: None,
+        };
+        let request_id = "req_guard_0000000001".to_owned();
+        let request = ChatRequestRecord {
+            request_id: request_id.clone(),
+            session_id: session.id.clone(),
+            account_id: 1,
+            environment_id: session.environment_id.clone(),
+            instance_id: session.instance_id.clone(),
+            directory: session.directory.clone(),
+            canonical_directory: session.canonical_directory.clone(),
+            provider_id: session.provider_id.clone(),
+            model_id: session.model_id.clone(),
+            variant: session.variant.clone(),
+            text: "guard test".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_old".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let (created, _) = store.start_chat_request(&session, &request, true).unwrap();
+        assert!(created);
+        (dir, store, request_id, session)
+    }
+
+    #[test]
+    fn stale_guard_cannot_overwrite_new_retry_attempt_and_disarmed_guard_is_inert() {
+        let (_dir, store, request_id, session) = setup();
+        assert!(
+            store
+                .mark_chat_request_uncertain(&request_id, 1, "att_old", "request_timeout", 10)
+                .unwrap()
+        );
+        let (claimed, row) = store
+            .claim_chat_retry(&request_id, 1, "att_new", 11)
+            .unwrap()
+            .unwrap();
+        assert!(claimed);
+        assert_eq!(row.attempt_id, "att_new");
+        // Force the old dispatch guard to drop after the retry claimed execution.
+        {
+            let _old_guard = ChatDispatchGuard {
+                store: Arc::clone(&store),
+                attempts: Arc::new(ChatAttemptTracker::default()),
+                request_id: request_id.clone(),
+                account_id: 1,
+                attempt_id: "att_old".into(),
+                armed: true,
+            };
+        }
+        let current = store
+            .find_chat_request_for_account(&request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "submitting");
+        assert_eq!(current.attempt_id, "att_new");
+        assert_eq!(current.error, None);
+        // The new attempt's definite failure still commits.
+        assert!(
+            store
+                .fail_chat_request(&request_id, 1, "att_new", "invalid_directory", 12)
+                .unwrap()
+        );
+        let current = store
+            .find_chat_request_for_account(&request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "failed");
+        assert_eq!(current.error.as_deref(), Some("invalid_directory"));
+
+        // A normally completed guard is disarmed and leaves submitting intact
+        // for the next attempt's accepted transition.
+        let next_request_id = "req_guard_0000000002";
+        let next = ChatRequestRecord {
+            request_id: next_request_id.into(),
+            session_id: session.id.clone(),
+            account_id: 1,
+            environment_id: session.environment_id.clone(),
+            instance_id: session.instance_id.clone(),
+            directory: session.directory.clone(),
+            canonical_directory: session.canonical_directory.clone(),
+            provider_id: session.provider_id.clone(),
+            model_id: session.model_id.clone(),
+            variant: session.variant.clone(),
+            text: "disarm test".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_disarm".into(),
+            created_at: 13,
+            updated_at: 13,
+        };
+        let (created, _) = store.start_chat_request(&session, &next, false).unwrap();
+        assert!(created);
+        {
+            let mut guard = ChatDispatchGuard {
+                store: Arc::clone(&store),
+                attempts: Arc::new(ChatAttemptTracker::default()),
+                request_id: next_request_id.into(),
+                account_id: 1,
+                attempt_id: "att_disarm".into(),
+                armed: true,
+            };
+            guard.disarm();
+        }
+        let current = store
+            .find_chat_request_for_account(next_request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "submitting");
+        assert!(
+            store
+                .accept_chat_request(next_request_id, 1, "att_disarm", 14)
+                .unwrap()
+        );
+        let current = store
+            .find_chat_request_for_account(next_request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "accepted");
+    }
+}
+
+#[cfg(test)]
+mod chat_outbound_cancel_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use crate::targets::TargetConnection;
+    use clowder_protocol::CHAT_SUBMIT_TYPE;
+
+    fn chat_submit(request_id: &str, session_id: &str) -> ChatSubmit {
+        ChatSubmit {
+            message_type: CHAT_SUBMIT_TYPE.into(),
+            request_id: request_id.into(),
+            session_id: session_id.into(),
+            environment_id: "env_cancel".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            expected_system_account: None,
+            allow_create_session: false,
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            text: "hello".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_after_send_started_keeps_connection_and_other_requests_alive() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let connection = broker.connect("env_cancel").expect("connection");
+        let generation = connection.generation;
+        let TargetConnection {
+            mut chat_outbound,
+            chat_pending,
+            mut invalidated,
+            ..
+        } = connection;
+
+        // Request B reaches the WSS write future and stays Pending.
+        let b_broker = Arc::clone(&broker);
+        let b_waiter = tokio::spawn(async move {
+            b_broker
+                .submit_chat(
+                    "env_cancel",
+                    generation,
+                    "alice",
+                    chat_submit("req_cancel_b_000001", "clw_b"),
+                )
+                .await
+        });
+        let mut queued_b = chat_outbound.recv().await.expect("queued B");
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let deliver_broker = Arc::clone(&broker);
+        let send_task = tokio::spawn(async move {
+            deliver_chat_outbound(
+                &deliver_broker,
+                "env_cancel",
+                generation,
+                &mut queued_b,
+                &mut invalidated,
+                async move {
+                    let _ = polled_tx.send(());
+                    let _ = release_rx.await;
+                    Ok::<(), axum::Error>(())
+                },
+            )
+            .await
+        });
+        polled_rx.await.expect("send started");
+        // Cancel B's HTTP waiter while the send future is Pending.
+        b_waiter.abort();
+        let _ = b_waiter.await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !send_task.is_finished(),
+            "started chat send must stay owned by connection loop, not abort on waiter cancel"
+        );
+        assert!(broker.is_generation_current("env_cancel", generation));
+
+        // Other session A can still enqueue and complete its ACK on this connection.
+        let a_broker = Arc::clone(&broker);
+        let a_waiter = tokio::spawn(async move {
+            a_broker
+                .submit_chat(
+                    "env_cancel",
+                    generation,
+                    "alice",
+                    chat_submit("req_active_a_000001", "clw_a"),
+                )
+                .await
+        });
+        let _queued_a = chat_outbound.recv().await.expect("queued A");
+        assert!(broker.complete_chat(
+            &chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: "req_active_a_000001".into(),
+                environment_id: "env_cancel".into(),
+                session_id: "clw_a".into(),
+                ok: true,
+                error: None,
+            }
+        ));
+        let a_result = a_waiter.await.unwrap().expect("A ack on same connection");
+        assert!(a_result.1.ok);
+
+        release_tx.send(()).unwrap();
+        let delivery = send_task.await.unwrap();
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert!(broker.is_generation_current("env_cancel", generation));
+    }
+
+    #[tokio::test]
+    async fn generation_invalidation_still_aborts_started_chat_send() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let connection = broker.connect("env_revoke_send").expect("connection");
+        let generation = connection.generation;
+        let TargetConnection {
+            mut chat_outbound,
+            mut invalidated,
+            ..
+        } = connection;
+        let w_broker = Arc::clone(&broker);
+        let waiter = tokio::spawn(async move {
+            w_broker
+                .submit_chat(
+                    "env_revoke_send",
+                    generation,
+                    "alice",
+                    chat_submit("req_revoke_send_01", "clw_r"),
+                )
+                .await
+        });
+        let mut queued = chat_outbound.recv().await.expect("queued");
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let deliver_broker = Arc::clone(&broker);
+        let send_task = tokio::spawn(async move {
+            deliver_chat_outbound(
+                &deliver_broker,
+                "env_revoke_send",
+                generation,
+                &mut queued,
+                &mut invalidated,
+                async move {
+                    let _ = polled_tx.send(());
+                    let _ = release_rx.await;
+                    Ok::<(), axum::Error>(())
+                },
+            )
+            .await
+        });
+        polled_rx.await.expect("send started");
+        broker.revoke_environment("env_revoke_send");
+        let delivery = tokio::time::timeout(Duration::from_secs(2), send_task)
+            .await
+            .expect("abort timeout")
+            .unwrap();
+        assert!(matches!(delivery, OutboundDelivery::Aborted));
+        let _ = release_tx.send(());
+        let _ = waiter.await;
+    }
+}
+
+#[cfg(test)]
+mod daemon_connection_tests {
+    use super::*;
+    use crate::db::{ChatRequestRecord, ChatSessionRecord};
+    use crate::limiter::LoginRateLimiter;
+    use clowder_protocol::{CHAT_EVENT_TYPE, TARGET_REQUEST_TYPE};
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+    use tokio::sync::mpsc;
+
+    fn describe_message(message: &Message) -> String {
+        match message {
+            Message::Text(text) => text.to_string(),
+            Message::Close(_) => "close".to_owned(),
+            Message::Ping(_) => "ping".to_owned(),
+            Message::Pong(_) => "pong".to_owned(),
+            Message::Binary(_) => "binary".to_owned(),
+        }
+    }
+
+    struct SinkState {
+        block_flush: bool,
+        pending: Option<String>,
+        sent: Vec<String>,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        waker: Option<Waker>,
+    }
+
+    struct ControlledSink {
+        state: Arc<Mutex<SinkState>>,
+    }
+
+    impl Sink<Message> for ControlledSink {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.state.lock().unwrap().pending = Some(describe_message(&item));
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            let mut state = self.state.lock().unwrap();
+            if state.block_flush {
+                if let Some(started) = state.started.take() {
+                    let _ = started.send(());
+                }
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if let Some(pending) = state.pending.take() {
+                state.sent.push(pending);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    struct TestStream {
+        rx: mpsc::UnboundedReceiver<Result<Message, axum::Error>>,
+    }
+
+    impl Stream for TestStream {
+        type Item = Result<Message, axum::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    struct ConnectionFixture {
+        _dir: tempfile::TempDir,
+        state: AppState,
+        presence: Arc<Presence>,
+        targets: Arc<TargetBroker>,
+        connection: crate::targets::TargetConnection,
+        environment_id: String,
+        generation: u64,
+        session_id: String,
+        request_id: String,
+    }
+
+    fn connection_fixture() -> ConnectionFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connection.db");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        let store = Arc::new(store);
+        let environment_id = "env_bp".to_owned();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO environments (id, name, created_at) VALUES (?1, ?2, 1)",
+                rusqlite::params![&environment_id, "laptop"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO environment_identities
+                    (environment_id, device_name, system_account, status, created_at)
+                 VALUES (?1, 'laptop', 'alice', 'active', 1)",
+                rusqlite::params![&environment_id],
+            )
+            .unwrap();
+        }
+        let session_id = "clw_ses_bp".to_owned();
+        let request_id = "req_bp_seed_000001".to_owned();
+        let session = ChatSessionRecord {
+            id: session_id.clone(),
+            account_id: 1,
+            environment_id: environment_id.clone(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            canonical_directory: "/tmp/work".into(),
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            created_at: 1,
+            updated_at: 1,
+            device_name: "laptop".into(),
+            system_account: "alice".into(),
+            first_message: None,
+        };
+        let request = ChatRequestRecord {
+            request_id: request_id.clone(),
+            session_id: session_id.clone(),
+            account_id: 1,
+            environment_id: environment_id.clone(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            canonical_directory: "/tmp/work".into(),
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            text: "运行中的聊天".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bp_seed".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let (created, _) = store.start_chat_request(&session, &request, true).unwrap();
+        assert!(created);
+        assert!(
+            store
+                .accept_chat_request(&request_id, 1, "att_bp_seed", 2)
+                .unwrap()
+        );
+        let presence = Arc::new(Presence::new());
+        let targets = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let connection = targets.connect(&environment_id).expect("connection");
+        let generation = connection.generation;
+        let (revocations, _) = broadcast::channel(8);
+        let (chat_events, _) = broadcast::channel(8);
+        let state = AppState {
+            web: crate::web::WebState {
+                web_dir: Arc::new(dir.path().to_path_buf()),
+            },
+            store,
+            session_ttl_secs: 60,
+            pairing_ttl_secs: 60,
+            limiter: Arc::new(LoginRateLimiter::new(5, Duration::from_secs(60), 16)),
+            dummy_hash: Arc::new("dummy".into()),
+            hash_semaphore: Arc::new(Semaphore::new(1)),
+            revocations,
+            presence: Arc::clone(&presence),
+            targets: Arc::clone(&targets),
+            chat_events,
+            chat_attempts: Arc::new(ChatAttemptTracker::default()),
+        };
+        ConnectionFixture {
+            _dir: dir,
+            state,
+            presence,
+            targets,
+            connection,
+            environment_id,
+            generation,
+            session_id,
+            request_id,
+        }
+    }
+
+    fn controlled_sink(
+        block_flush: bool,
+    ) -> (
+        ControlledSink,
+        Arc<Mutex<SinkState>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let state = Arc::new(Mutex::new(SinkState {
+            block_flush,
+            pending: None,
+            sent: Vec::new(),
+            started: Some(started_tx),
+            waker: None,
+        }));
+        (
+            ControlledSink {
+                state: Arc::clone(&state),
+            },
+            state,
+            started_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn target_waiter_cancel_under_pending_write_keeps_chat_terminal_and_generation() {
+        let fixture = connection_fixture();
+        let environment_id = fixture.environment_id.clone();
+        let generation = fixture.generation;
+        let session_id = fixture.session_id.clone();
+        let request_id = fixture.request_id.clone();
+        let (sink, sink_state, started_rx) = controlled_sink(true);
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let stream = TestStream { rx: incoming_rx };
+        let connection = fixture.connection;
+        let connection_task = tokio::spawn(run_daemon_connection(
+            sink,
+            stream,
+            DaemonConnectionWiring {
+                state: fixture.state.clone(),
+                environment_id: environment_id.clone(),
+                generation,
+                target_outbound: connection.outbound,
+                target_pending: connection.pending,
+                chat_outbound: connection.chat_outbound,
+                chat_pending: connection.chat_pending,
+                target_invalidated: connection.invalidated,
+                write_timeout: Duration::from_secs(2),
+            },
+        ));
+
+        let request_targets = Arc::clone(&fixture.targets);
+        let env_for_request = environment_id.clone();
+        let target_waiter = tokio::spawn(async move {
+            request_targets
+                .request_instances(&env_for_request, "alice")
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("target write must start")
+            .expect("started signal");
+        // The target_request frame is now buffered in a Pending WSS write.
+        assert!(sink_state.lock().unwrap().pending.is_some());
+        target_waiter.abort();
+        let _ = target_waiter.await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !connection_task.is_finished(),
+            "browser cancel must not abort a started target_request write"
+        );
+        assert!(
+            fixture
+                .targets
+                .is_generation_current(&environment_id, generation)
+        );
+
+        // Chat terminal for the independent active request must still be read
+        // and persisted while the outbound write remains Pending.
+        let event = ChatEventFrame {
+            message_type: CHAT_EVENT_TYPE.to_owned(),
+            request_id: request_id.clone(),
+            environment_id: environment_id.clone(),
+            session_id: session_id.clone(),
+            event: ChatEventData::Terminal {
+                status: "succeeded".to_owned(),
+                error: None,
+            },
+        };
+        incoming_tx
+            .send(Ok(Message::Text(
+                serde_json::to_string(&event).unwrap().into(),
+            )))
+            .unwrap();
+        let mut persisted = false;
+        for _ in 0..100 {
+            let events = fixture
+                .state
+                .store
+                .chat_session_detail(&session_id, 1)
+                .unwrap()
+                .unwrap()
+                .events;
+            if events.iter().any(|item| {
+                item.request_id == request_id
+                    && item.kind == "terminal"
+                    && item.payload.contains("\"succeeded\"")
+            }) {
+                persisted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            persisted,
+            "active chat terminal must persist during pending target write"
+        );
+        assert!(
+            fixture
+                .targets
+                .is_generation_current(&environment_id, generation)
+        );
+        let current = fixture
+            .state
+            .store
+            .find_chat_request_for_account(&request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "accepted");
+
+        // Resume transport: the started target frame is delivered once and the
+        // connection remains reusable without a new generation.
+        {
+            let mut state = sink_state.lock().unwrap();
+            state.block_flush = false;
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+        let mut sent_target = false;
+        for _ in 0..100 {
+            let target_frame_count = {
+                let state = sink_state.lock().unwrap();
+                state
+                    .sent
+                    .iter()
+                    .filter(|frame| frame.contains(TARGET_REQUEST_TYPE))
+                    .count()
+            };
+            if target_frame_count == 1 {
+                sent_target = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            sent_target,
+            "started target_request must be sent once after resume"
+        );
+        assert!(
+            sink_state
+                .lock()
+                .unwrap()
+                .sent
+                .iter()
+                .all(|frame| !frame.contains(CHAT_SUBMIT_TYPE)),
+            "cross-type cancellation must not dispatch duplicate chat work"
+        );
+        assert!(
+            fixture
+                .targets
+                .is_generation_current(&environment_id, generation)
+        );
+
+        let _ = incoming_tx.send(Ok(Message::Close(None)));
+        tokio::time::timeout(Duration::from_secs(1), connection_task)
+            .await
+            .expect("connection loop must stop after close")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_write_timeout_closes_connection_and_cancels_waiters() {
+        let fixture = connection_fixture();
+        let environment_id = fixture.environment_id.clone();
+        let generation = fixture.generation;
+        let (sink, sink_state, started_rx) = controlled_sink(true);
+        let (_incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let stream = TestStream { rx: incoming_rx };
+        let connection = fixture.connection;
+        let connection_task = tokio::spawn(run_daemon_connection(
+            sink,
+            stream,
+            DaemonConnectionWiring {
+                state: fixture.state.clone(),
+                environment_id: environment_id.clone(),
+                generation,
+                target_outbound: connection.outbound,
+                target_pending: connection.pending,
+                chat_outbound: connection.chat_outbound,
+                chat_pending: connection.chat_pending,
+                target_invalidated: connection.invalidated,
+                write_timeout: Duration::from_millis(80),
+            },
+        ));
+        let request_targets = Arc::clone(&fixture.targets);
+        let env_for_request = environment_id.clone();
+        let target_waiter = tokio::spawn(async move {
+            request_targets
+                .request_instances(&env_for_request, "alice")
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .expect("target write must start")
+            .expect("started signal");
+        tokio::time::timeout(Duration::from_secs(1), connection_task)
+            .await
+            .expect("backpressured write must hit bounded deadline")
+            .unwrap();
+        assert!(
+            !fixture
+                .targets
+                .is_generation_current(&environment_id, generation)
+        );
+        assert!(
+            fixture
+                .presence
+                .current_generation(&environment_id)
+                .is_none()
+        );
+        assert_eq!(
+            target_waiter.await.unwrap().unwrap_err(),
+            TargetError::Unavailable
+        );
+        assert!(sink_state.lock().unwrap().sent.is_empty());
     }
 }

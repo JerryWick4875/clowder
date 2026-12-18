@@ -409,7 +409,7 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn current_v2_schema_is_created_by_init_with_auth_pairing_tables_indexes_and_no_sidecar() {
+async fn current_v3_schema_is_created_by_init_with_auth_chat_tables_indexes_and_no_sidecar() {
     let fixture = Fixture::new();
     let db = &fixture.db;
     #[cfg(unix)]
@@ -453,11 +453,14 @@ async fn current_v2_schema_is_created_by_init_with_auth_pairing_tables_indexes_a
         assert_eq!(has_claim_token, 2);
         (version, tables, indexes)
     };
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     assert_eq!(
         tables,
         vec![
             "accounts",
+            "chat_events",
+            "chat_requests",
+            "chat_sessions",
             "environment_identities",
             "environments",
             "login_sessions",
@@ -467,6 +470,8 @@ async fn current_v2_schema_is_created_by_init_with_auth_pairing_tables_indexes_a
     assert_eq!(
         indexes,
         vec![
+            "idx_chat_requests_session",
+            "idx_chat_sessions_account",
             "idx_environment_identities_credential",
             "idx_login_sessions_account",
             "idx_pairing_invitations_claim_token",
@@ -526,7 +531,7 @@ async fn current_v2_schema_is_created_by_init_with_auth_pairing_tables_indexes_a
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     drop(conn);
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
 }
@@ -662,7 +667,7 @@ async fn foreign_malformed_and_unsafe_database_paths_are_rejected_without_writin
         conn.execute_batch(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT);
              INSERT INTO accounts (id, username) VALUES (1, 'keep');
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )
         .unwrap();
     }
@@ -1843,5 +1848,125 @@ async fn secrets_never_appear_in_logs_listings_or_urls() {
         ("credential", credential.as_str()),
     ] {
         assert!(!logs.contains(secret), "server logs leaked {category}");
+    }
+}
+
+#[test]
+fn server_v3_rejects_replaced_or_missing_chat_check_and_wrong_chat_index_preserving_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ca, server_cert) = generate_ca_and_server();
+    let cert = dir.path().join("server.pem");
+    let key = dir.path().join("server.key");
+    write_file(&cert, &server_cert.cert_pem);
+    write_file(&key, &server_cert.key_pem);
+    let web = dir.path().join("web");
+    write_web_fixture(&web);
+
+    type SchemaMutation = Box<dyn Fn(&Connection)>;
+    let cases: Vec<(&str, SchemaMutation)> = vec![
+        (
+            "check-replaced.db",
+            Box::new(|conn| {
+                let changed = conn
+                    .execute(
+                        "UPDATE sqlite_schema
+                         SET sql = replace(sql, '''uncertain''', '''unknown''')
+                         WHERE type = 'table' AND name = 'chat_requests'",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            }),
+        ),
+        (
+            "check-missing.db",
+            Box::new(|conn| {
+                let changed = conn
+                    .execute(
+                        "UPDATE sqlite_schema
+                         SET sql = replace(sql,
+                             ' CHECK (state IN (''submitting'', ''accepted'', ''failed'', ''uncertain''))',
+                             '')
+                         WHERE type = 'table' AND name = 'chat_requests'",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+                let sql: String = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'chat_requests'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(!sql.contains("CHECK"), "fixture must remove CHECK: {sql}");
+            }),
+        ),
+        (
+            "unique-chat-index.db",
+            Box::new(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX idx_chat_sessions_account;
+                     CREATE UNIQUE INDEX idx_chat_sessions_account
+                         ON chat_sessions(account_id, created_at);",
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "partial-chat-index.db",
+            Box::new(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX idx_chat_requests_session;
+                     CREATE INDEX idx_chat_requests_session
+                         ON chat_requests(session_id, created_at)
+                         WHERE session_id IS NOT NULL;",
+                )
+                .unwrap();
+            }),
+        ),
+    ];
+
+    for (name, mutate) in cases {
+        let db = dir.path().join(name);
+        init_account(&db, "admin", "a valid password");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA writable_schema = ON;").unwrap();
+            mutate(&conn);
+            conn.execute_batch("PRAGMA writable_schema = OFF;").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let before = std::fs::read(&db).unwrap();
+        #[cfg(unix)]
+        let mode_before = file_mode(&db);
+
+        let serve = run_serve_process(&db, &cert, &key, &web);
+        assert_eq!(serve.status.code(), Some(2), "{name} serve must reject");
+        let stderr = String::from_utf8_lossy(&serve.stderr);
+        assert!(stderr.contains("拒绝"), "{name} stderr: {stderr}");
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "{name} serve modified bytes"
+        );
+        #[cfg(unix)]
+        assert_eq!(file_mode(&db), mode_before, "{name} serve modified mode");
+
+        let init = run_init_process(&db, "bob", "another valid password\n");
+        assert_ne!(init.status.code(), Some(0), "{name} init must reject");
+        let stderr = String::from_utf8_lossy(&init.stderr);
+        assert!(stderr.contains("拒绝"), "{name} init stderr: {stderr}");
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "{name} init modified bytes"
+        );
+        #[cfg(unix)]
+        assert_eq!(file_mode(&db), mode_before, "{name} init modified mode");
     }
 }

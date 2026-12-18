@@ -5,11 +5,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 2 is the single current schema: it contains the accounts, login
-/// sessions, environments, environment identities, pairing invitations and
-/// their indexes. Databases with any other version are rejected as-is; there
-/// is no migration or rollback path between schema versions.
-pub const SCHEMA_VERSION: i64 = 2;
+/// Version 3 is the single current schema: it contains the accounts, login
+/// sessions, environments, environment identities, pairing invitations,
+/// persisted chat sessions/requests/events and their indexes. Databases with
+/// any other version are rejected as-is; there is no migration or rollback
+/// path between schema versions.
+pub const SCHEMA_VERSION: i64 = 3;
 
 const V1_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS accounts (
@@ -77,6 +78,94 @@ const V2_SCHEMA_SQL: &str = "
         ON pairing_invitations(created_at);
 ";
 
+const V3_SCHEMA_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+        id TEXT PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        canonical_directory TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_sessions_account
+        ON chat_sessions(account_id, created_at);
+    CREATE TABLE IF NOT EXISTS chat_requests (
+        request_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        canonical_directory TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        text TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('submitting', 'accepted', 'failed', 'uncertain')),
+        error TEXT,
+        attempt_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_requests_session
+        ON chat_requests(session_id, created_at);
+    CREATE TABLE IF NOT EXISTS chat_events (
+        session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, seq)
+    );
+";
+
+const CHAT_SESSIONS_TABLE_DEF: &str = "CREATE TABLE chat_sessions (
+    id TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    environment_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    canonical_directory TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)";
+const CHAT_REQUESTS_TABLE_DEF: &str = "CREATE TABLE chat_requests (
+    request_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    environment_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    canonical_directory TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('submitting', 'accepted', 'failed', 'uncertain')),
+    error TEXT,
+    attempt_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)";
+const CHAT_EVENTS_TABLE_DEF: &str = "CREATE TABLE chat_events (
+    session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, seq)
+)";
+
 #[derive(Debug)]
 pub enum StoreError {
     AlreadyInitialized,
@@ -142,7 +231,7 @@ pub fn existing_empty_message(path: &Path) -> String {
 /// Operator-facing message for SQLite databases in WAL mode, which Clowder does not support.
 pub fn wal_unsupported_message(path: &Path) -> String {
     format!(
-        "拒绝打开数据库 {}：检测到 SQLite WAL 模式（主文件 header 的读写版本为 WAL，或存在相邻 -wal/-shm 文件）。当前 Clowder Server 只支持默认回滚日志模式的 SQLite 数据库，不支持 WAL 模式；现有数据库文件、WAL 侧车与权限保持不变，请使用尚不存在的新路径重新运行 clowder-server init 创建新数据库。",
+        "拒绝打开数据库 {}：检测到 SQLite WAL 模式（主文件 header 的读写版本为 WAL，或存在相邻 -wal/-shm 文件）。当前 Clowder Server 只支持默认回滚日志模式的 SQLite 数据库，不支持 WAL 模式；现有数据库文件、`-wal`/`-shm` 文件与权限保持不变，请使用尚不存在的新路径重新运行 clowder-server init 创建新数据库。",
         path.display()
     )
 }
@@ -297,6 +386,60 @@ pub struct CompletedInvitation {
     pub environment_id: String,
     pub device_name: String,
     pub system_account: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatSessionRecord {
+    pub id: String,
+    pub account_id: i64,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+    pub canonical_directory: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub device_name: String,
+    pub system_account: String,
+    pub first_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatRequestRecord {
+    pub request_id: String,
+    pub session_id: String,
+    pub account_id: i64,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+    pub canonical_directory: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub text: String,
+    pub state: String,
+    pub error: Option<String>,
+    pub attempt_id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatEventRecord {
+    pub session_id: String,
+    pub request_id: String,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: String,
+    pub created_at: i64,
+}
+
+pub struct ChatSessionDetail {
+    pub session: ChatSessionRecord,
+    pub requests: Vec<ChatRequestRecord>,
+    pub events: Vec<ChatEventRecord>,
 }
 
 pub struct Store {
@@ -462,7 +605,7 @@ impl Store {
         Ok(())
     }
 
-    fn validate_v2_schema(conn: &Connection) -> Result<(), StoreError> {
+    fn validate_current_schema(conn: &Connection) -> Result<(), StoreError> {
         Self::check_objects(
             conn,
             &[
@@ -476,6 +619,11 @@ impl Store {
                 "idx_pairing_invitations_token",
                 "idx_pairing_invitations_claim_token",
                 "idx_pairing_invitations_created",
+                "chat_sessions",
+                "idx_chat_sessions_account",
+                "chat_requests",
+                "idx_chat_requests_session",
+                "chat_events",
             ],
         )?;
         Self::validate_core_schema(conn)?;
@@ -556,6 +704,217 @@ impl Store {
             "idx_pairing_invitations_created",
             &["created_at"],
         )? {
+            return Err(StoreError::InvalidSchema);
+        }
+        let chat_sessions = [
+            ("id", "TEXT", false, false, 1),
+            ("account_id", "INTEGER", true, false, 0),
+            ("environment_id", "TEXT", true, false, 0),
+            ("instance_id", "TEXT", true, false, 0),
+            ("directory", "TEXT", true, false, 0),
+            ("canonical_directory", "TEXT", true, false, 0),
+            ("provider_id", "TEXT", true, false, 0),
+            ("model_id", "TEXT", true, false, 0),
+            ("variant", "TEXT", true, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+            ("updated_at", "INTEGER", true, false, 0),
+        ];
+        let chat_requests = [
+            ("request_id", "TEXT", false, false, 1),
+            ("session_id", "TEXT", true, false, 0),
+            ("account_id", "INTEGER", true, false, 0),
+            ("environment_id", "TEXT", true, false, 0),
+            ("instance_id", "TEXT", true, false, 0),
+            ("directory", "TEXT", true, false, 0),
+            ("canonical_directory", "TEXT", true, false, 0),
+            ("provider_id", "TEXT", true, false, 0),
+            ("model_id", "TEXT", true, false, 0),
+            ("variant", "TEXT", true, false, 0),
+            ("text", "TEXT", true, false, 0),
+            ("state", "TEXT", true, false, 0),
+            ("error", "TEXT", false, false, 0),
+            ("attempt_id", "TEXT", true, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+            ("updated_at", "INTEGER", true, false, 0),
+        ];
+        let chat_events = [
+            ("session_id", "TEXT", true, false, 1),
+            ("request_id", "TEXT", true, false, 0),
+            ("seq", "INTEGER", true, false, 2),
+            ("kind", "TEXT", true, false, 0),
+            ("payload", "TEXT", true, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+        ];
+        Self::check_table(conn, "chat_sessions", &chat_sessions)?;
+        Self::check_table(conn, "chat_requests", &chat_requests)?;
+        Self::check_table(conn, "chat_events", &chat_events)?;
+        Self::check_foreign_keys(
+            conn,
+            "chat_sessions",
+            &[("accounts", "account_id", "id", "CASCADE")],
+        )?;
+        Self::check_foreign_keys(
+            conn,
+            "chat_requests",
+            &[
+                ("chat_sessions", "session_id", "id", "CASCADE"),
+                ("accounts", "account_id", "id", "CASCADE"),
+            ],
+        )?;
+        Self::check_foreign_keys(
+            conn,
+            "chat_events",
+            &[("chat_sessions", "session_id", "id", "CASCADE")],
+        )?;
+        Self::validate_chat_definitions(conn)?;
+        Ok(())
+    }
+
+    fn normalize_chat_sql(sql: &str) -> String {
+        let mut out = String::new();
+        let mut chars = sql.chars().peekable();
+        let mut in_string = false;
+        while let Some(ch) = chars.next() {
+            if in_string {
+                out.push(ch);
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        out.push(chars.next().unwrap_or('\''));
+                    } else {
+                        in_string = false;
+                    }
+                }
+            } else if ch == '\'' {
+                out.push(ch);
+                in_string = true;
+            } else if !ch.is_whitespace() {
+                out.push(ch.to_ascii_lowercase());
+            }
+        }
+        out.trim_end_matches(';').to_string()
+    }
+
+    fn validate_chat_definitions(conn: &Connection) -> Result<(), StoreError> {
+        for (table, expected) in [
+            ("chat_sessions", CHAT_SESSIONS_TABLE_DEF),
+            ("chat_requests", CHAT_REQUESTS_TABLE_DEF),
+            ("chat_events", CHAT_EVENTS_TABLE_DEF),
+        ] {
+            let actual: String = conn.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )?;
+            if Self::normalize_chat_sql(&actual) != Self::normalize_chat_sql(expected) {
+                return Err(StoreError::InvalidSchema);
+            }
+        }
+        Self::validate_chat_indexes(
+            conn,
+            "chat_sessions",
+            &["id"],
+            &[("idx_chat_sessions_account", &["account_id", "created_at"])],
+        )?;
+        Self::validate_chat_indexes(
+            conn,
+            "chat_requests",
+            &["request_id"],
+            &[("idx_chat_requests_session", &["session_id", "created_at"])],
+        )?;
+        Self::validate_chat_indexes(conn, "chat_events", &["session_id", "seq"], &[])?;
+        Ok(())
+    }
+
+    fn chat_index_key_columns(
+        conn: &Connection,
+        index_name: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let quoted = index_name.replace('"', "\"\"");
+        let mut stmt = conn.prepare(&format!("PRAGMA index_xinfo(\"{quoted}\")"))?;
+        let mut entries = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.0);
+        let mut columns = Vec::new();
+        for (_, cid, name, is_key) in entries {
+            if is_key == 0 {
+                continue;
+            }
+            if cid < 0 {
+                return Err(StoreError::InvalidSchema);
+            }
+            let Some(name) = name else {
+                return Err(StoreError::InvalidSchema);
+            };
+            columns.push(name);
+        }
+        Ok(columns)
+    }
+
+    fn validate_chat_indexes(
+        conn: &Connection,
+        table: &str,
+        pk_columns: &[&str],
+        extras: &[(&str, &[&str])],
+    ) -> Result<(), StoreError> {
+        let mut stmt = conn.prepare(&format!("PRAGMA index_list(\"{table}\")"))?;
+        let indexes = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pk_count = 0;
+        let mut seen_extras = std::collections::HashSet::new();
+        for (name, unique, origin, partial) in indexes {
+            if origin == "pk" {
+                pk_count += 1;
+                if !unique || partial {
+                    return Err(StoreError::InvalidSchema);
+                }
+                let columns = Self::chat_index_key_columns(conn, &name)?;
+                if columns
+                    != pk_columns
+                        .iter()
+                        .map(|c| (*c).to_owned())
+                        .collect::<Vec<_>>()
+                {
+                    return Err(StoreError::InvalidSchema);
+                }
+            } else if let Some((_, expected_columns)) =
+                extras.iter().find(|(expected, _)| *expected == name)
+            {
+                if !seen_extras.insert(name.clone()) {
+                    return Err(StoreError::InvalidSchema);
+                }
+                if unique || origin != "c" || partial {
+                    return Err(StoreError::InvalidSchema);
+                }
+                let columns = Self::chat_index_key_columns(conn, &name)?;
+                if columns
+                    != expected_columns
+                        .iter()
+                        .map(|c| (*c).to_owned())
+                        .collect::<Vec<_>>()
+                {
+                    return Err(StoreError::InvalidSchema);
+                }
+            } else {
+                return Err(StoreError::InvalidSchema);
+            }
+        }
+        if pk_count != 1 || seen_extras.len() != extras.len() {
             return Err(StoreError::InvalidSchema);
         }
         Ok(())
@@ -747,8 +1106,9 @@ impl Store {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute_batch(V1_SCHEMA_SQL)?;
                 tx.execute_batch(V2_SCHEMA_SQL)?;
+                tx.execute_batch(V3_SCHEMA_SQL)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-                Self::validate_v2_schema(&tx)?;
+                Self::validate_current_schema(&tx)?;
                 tx.commit()?;
             }
             match std::fs::hard_link(&tmp, path) {
@@ -783,7 +1143,7 @@ impl Store {
                 }
             }
             SCHEMA_VERSION => {
-                Self::validate_v2_schema(conn)?;
+                Self::validate_current_schema(conn)?;
                 let count: i64 =
                     conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))?;
                 if count > 0 {
@@ -830,7 +1190,7 @@ impl Store {
                 }
                 return Err(StoreError::Uninitialized);
             }
-            SCHEMA_VERSION => Self::validate_v2_schema(conn)?,
+            SCHEMA_VERSION => Self::validate_current_schema(conn)?,
             other => return Err(StoreError::UnsupportedSchema(other)),
         }
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))?;
@@ -1550,5 +1910,714 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn read_chat_request(
+        conn: &Connection,
+        request_id: &str,
+        account_id: Option<i64>,
+    ) -> Result<Option<ChatRequestRecord>, StoreError> {
+        let sql = if account_id.is_some() {
+            "SELECT request_id, session_id, account_id, environment_id, instance_id,
+                    directory, canonical_directory, provider_id, model_id, variant,
+                    text, state, error, attempt_id, created_at, updated_at
+             FROM chat_requests WHERE request_id = ?1 AND account_id = ?2"
+        } else {
+            "SELECT request_id, session_id, account_id, environment_id, instance_id,
+                    directory, canonical_directory, provider_id, model_id, variant,
+                    text, state, error, attempt_id, created_at, updated_at
+             FROM chat_requests WHERE request_id = ?1"
+        };
+        let row = |row: &rusqlite::Row<'_>| {
+            Ok(ChatRequestRecord {
+                request_id: row.get(0)?,
+                session_id: row.get(1)?,
+                account_id: row.get(2)?,
+                environment_id: row.get(3)?,
+                instance_id: row.get(4)?,
+                directory: row.get(5)?,
+                canonical_directory: row.get(6)?,
+                provider_id: row.get(7)?,
+                model_id: row.get(8)?,
+                variant: row.get(9)?,
+                text: row.get(10)?,
+                state: row.get(11)?,
+                error: row.get(12)?,
+                attempt_id: row.get(13)?,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        };
+        let record = if let Some(account_id) = account_id {
+            conn.query_row(sql, params![request_id, account_id], row)
+                .optional()?
+        } else {
+            conn.query_row(sql, params![request_id], row).optional()?
+        };
+        Ok(record)
+    }
+
+    pub fn find_chat_request_for_account(
+        &self,
+        request_id: &str,
+        account_id: i64,
+    ) -> Result<Option<ChatRequestRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Self::read_chat_request(&conn, request_id, Some(account_id))
+    }
+
+    /// Persist the request (and, for a first message, its single session row)
+    /// atomically. A retransmit of an existing request id returns the stored
+    /// row without creating a second session or request; `created` is false.
+    pub fn start_chat_request(
+        &self,
+        session: &ChatSessionRecord,
+        request: &ChatRequestRecord,
+        create_session: bool,
+    ) -> Result<(bool, ChatRequestRecord), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(existing) = Self::read_chat_request(&tx, &request.request_id, None)? {
+            if existing.account_id != request.account_id {
+                return Err(StoreError::InvalidSchema);
+            }
+            tx.commit()?;
+            return Ok((false, existing));
+        }
+        if create_session {
+            tx.execute(
+                "INSERT INTO chat_sessions
+                    (id, account_id, environment_id, instance_id, directory,
+                     canonical_directory, provider_id, model_id, variant,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    session.id,
+                    session.account_id,
+                    session.environment_id,
+                    session.instance_id,
+                    session.directory,
+                    session.canonical_directory,
+                    session.provider_id,
+                    session.model_id,
+                    session.variant,
+                    session.created_at,
+                    session.updated_at
+                ],
+            )?;
+        } else {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM chat_sessions
+                 WHERE id = ?1 AND account_id = ?2 AND environment_id = ?3
+                   AND instance_id = ?4 AND canonical_directory = ?5
+                   AND provider_id = ?6 AND model_id = ?7 AND variant = ?8",
+                params![
+                    session.id,
+                    session.account_id,
+                    session.environment_id,
+                    session.instance_id,
+                    session.canonical_directory,
+                    session.provider_id,
+                    session.model_id,
+                    session.variant
+                ],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                return Err(StoreError::EnvironmentNotFound);
+            }
+        }
+        tx.execute(
+            "INSERT INTO chat_requests
+                (request_id, session_id, account_id, environment_id, instance_id,
+                 directory, canonical_directory, provider_id, model_id, variant,
+                 text, state, error, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'submitting', NULL, ?12, ?13, ?14)",
+            params![
+                request.request_id,
+                request.session_id,
+                request.account_id,
+                request.environment_id,
+                request.instance_id,
+                request.directory,
+                request.canonical_directory,
+                request.provider_id,
+                request.model_id,
+                request.variant,
+                request.text,
+                request.attempt_id,
+                request.created_at,
+                request.updated_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok((true, request.clone()))
+    }
+
+    /// Conditional state transition bound to the current dispatch attempt;
+    /// only that attempt's sending state may move to accepted.
+    pub fn accept_chat_request(
+        &self,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE chat_requests SET state = 'accepted', error = NULL, updated_at = ?1
+             WHERE request_id = ?2 AND account_id = ?3 AND attempt_id = ?4
+               AND state IN ('submitting', 'uncertain')",
+            params![now, request_id, account_id, attempt_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    pub fn fail_chat_request(
+        &self,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        error: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE chat_requests SET state = 'failed', error = ?1, updated_at = ?2
+             WHERE request_id = ?3 AND account_id = ?4 AND attempt_id = ?5
+               AND state = 'submitting'",
+            params![error, now, request_id, account_id, attempt_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    pub fn mark_chat_request_uncertain(
+        &self,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        error: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE chat_requests SET state = 'uncertain', error = ?1, updated_at = ?2
+             WHERE request_id = ?3 AND account_id = ?4 AND attempt_id = ?5
+               AND state = 'submitting'",
+            params![error, now, request_id, account_id, attempt_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Converge a submitting row whose dispatch attempt is proven inactive.
+    /// Conditional on request id, account, attempt id and submitting state so
+    /// an active attempt can never be stolen merely by waiting.
+    pub fn recover_stale_chat_request(
+        &self,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE chat_requests
+             SET state = 'uncertain', error = 'request_settlement_failed', updated_at = ?1
+             WHERE request_id = ?2 AND account_id = ?3 AND attempt_id = ?4
+               AND state = 'submitting'",
+            params![now, request_id, account_id, attempt_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically claim the single retry right for an uncertain request with a
+    /// fresh dispatch attempt id. Other concurrent retries observe the current
+    /// stored state and do not dispatch a second Daemon request.
+    pub fn claim_chat_retry(
+        &self,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        now: i64,
+    ) -> Result<Option<(bool, ChatRequestRecord)>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut existing) = Self::read_chat_request(&tx, request_id, Some(account_id))? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if existing.state != "uncertain" {
+            tx.commit()?;
+            return Ok(Some((false, existing)));
+        }
+        let changed = tx.execute(
+            "UPDATE chat_requests
+             SET state = 'submitting', error = NULL, attempt_id = ?1, updated_at = ?2
+             WHERE request_id = ?3 AND account_id = ?4 AND state = 'uncertain'",
+            params![attempt_id, now, request_id, account_id],
+        )?;
+        if changed == 1 {
+            existing.state = "submitting".to_owned();
+            existing.error = None;
+            existing.attempt_id = attempt_id.to_owned();
+            existing.updated_at = now;
+            tx.commit()?;
+            Ok(Some((true, existing)))
+        } else {
+            let current = Self::read_chat_request(&tx, request_id, Some(account_id))?;
+            tx.commit()?;
+            Ok(current.map(|row| (false, row)))
+        }
+    }
+
+    fn read_chat_session_row(
+        row: &rusqlite::Row<'_>,
+    ) -> Result<ChatSessionRecord, rusqlite::Error> {
+        Ok(ChatSessionRecord {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            environment_id: row.get(2)?,
+            instance_id: row.get(3)?,
+            directory: row.get(4)?,
+            canonical_directory: row.get(5)?,
+            provider_id: row.get(6)?,
+            model_id: row.get(7)?,
+            variant: row.get(8)?,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+            device_name: row.get(11)?,
+            system_account: row.get(12)?,
+            first_message: row.get(13)?,
+        })
+    }
+
+    const CHAT_SESSION_SELECT: &'static str =
+        "SELECT s.id, s.account_id, s.environment_id, s.instance_id,
+                s.directory, s.canonical_directory, s.provider_id, s.model_id,
+                s.variant, s.created_at, s.updated_at,
+                COALESCE(i.device_name, e.name), COALESCE(i.system_account, ''),
+                (SELECT r.text FROM chat_requests r WHERE r.session_id = s.id
+                 ORDER BY r.rowid LIMIT 1)
+         FROM chat_sessions s
+         JOIN environments e ON e.id = s.environment_id
+         LEFT JOIN environment_identities i ON i.environment_id = s.environment_id";
+
+    pub fn list_chat_sessions_for_account(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<ChatSessionRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let sql = format!(
+            "{} WHERE s.account_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM chat_requests r
+                   WHERE r.session_id = s.id AND r.state != 'failed'
+               )
+               ORDER BY s.updated_at DESC, s.rowid DESC",
+            Self::CHAT_SESSION_SELECT
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![account_id], Self::read_chat_session_row)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
+    pub fn find_chat_session_for_account(
+        &self,
+        session_id: &str,
+        account_id: i64,
+    ) -> Result<Option<ChatSessionRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Self::read_chat_session(&conn, session_id, account_id)
+    }
+
+    /// Read ownership, request states and events from the same SQLite snapshot.
+    pub fn chat_session_detail(
+        &self,
+        session_id: &str,
+        account_id: i64,
+    ) -> Result<Option<ChatSessionDetail>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(session) = Self::read_chat_session(&tx, session_id, account_id)? else {
+            return Ok(None);
+        };
+        let requests = Self::read_session_requests(&tx, session_id)?;
+        let events = Self::read_session_events(&tx, session_id)?;
+        tx.commit()?;
+        Ok(Some(ChatSessionDetail {
+            session,
+            requests,
+            events,
+        }))
+    }
+
+    fn read_chat_session(
+        conn: &Connection,
+        session_id: &str,
+        account_id: i64,
+    ) -> Result<Option<ChatSessionRecord>, StoreError> {
+        let sql = format!(
+            "{} WHERE s.id = ?1 AND s.account_id = ?2",
+            Self::CHAT_SESSION_SELECT
+        );
+        let session = conn
+            .query_row(
+                &sql,
+                params![session_id, account_id],
+                Self::read_chat_session_row,
+            )
+            .optional()?;
+        Ok(session)
+    }
+
+    /// True only for the first request persisted for a session; Server uses
+    /// this to decide whether the Daemon may create the initial native mapping.
+    pub fn is_first_chat_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let first: Option<String> = conn
+            .query_row(
+                "SELECT request_id FROM chat_requests
+                 WHERE session_id = ?1 ORDER BY rowid LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match first {
+            Some(first) => Ok(first == request_id),
+            None => Err(StoreError::EnvironmentNotFound),
+        }
+    }
+
+    fn read_session_requests(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<ChatRequestRecord>, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT request_id, session_id, account_id, environment_id, instance_id,
+                    directory, canonical_directory, provider_id, model_id, variant,
+                    text, state, error, attempt_id, created_at, updated_at
+             FROM chat_requests WHERE session_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(ChatRequestRecord {
+                request_id: row.get(0)?,
+                session_id: row.get(1)?,
+                account_id: row.get(2)?,
+                environment_id: row.get(3)?,
+                instance_id: row.get(4)?,
+                directory: row.get(5)?,
+                canonical_directory: row.get(6)?,
+                provider_id: row.get(7)?,
+                model_id: row.get(8)?,
+                variant: row.get(9)?,
+                text: row.get(10)?,
+                state: row.get(11)?,
+                error: row.get(12)?,
+                attempt_id: row.get(13)?,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        })?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row?);
+        }
+        Ok(requests)
+    }
+
+    fn read_session_events(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<ChatEventRecord>, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT session_id, request_id, seq, kind, payload, created_at
+             FROM chat_events WHERE session_id = ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(ChatEventRecord {
+                session_id: row.get(0)?,
+                request_id: row.get(1)?,
+                seq: row.get(2)?,
+                kind: row.get(3)?,
+                payload: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    /// Verify that an incoming Daemon event belongs to the persisted request
+    /// and session, and return the owning account, environment and request state.
+    pub fn chat_event_target(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<(i64, String, String)>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let found = conn
+            .query_row(
+                "SELECT s.account_id, s.environment_id, r.state
+                 FROM chat_sessions s
+                 JOIN chat_requests r ON r.session_id = s.id
+                 WHERE s.id = ?1 AND r.request_id = ?2
+                   AND r.account_id = s.account_id
+                   AND r.environment_id = s.environment_id",
+                params![session_id, request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn append_chat_event(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        kind: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM chat_requests WHERE request_id = ?1 AND session_id = ?2",
+                params![request_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match state.as_deref() {
+            Some("failed") | None => return Err(StoreError::EnvironmentNotFound),
+            Some(_) => {}
+        }
+        if kind == "terminal" {
+            let terminal_exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM chat_events
+                 WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'",
+                params![session_id, request_id],
+                |row| row.get(0),
+            )?;
+            if terminal_exists > 0 {
+                return Err(StoreError::EnvironmentNotFound);
+            }
+        }
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_events WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO chat_events (session_id, request_id, seq, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, request_id, seq, kind, payload, now],
+        )?;
+        // A persisted Daemon execution event proves the request was accepted.
+        // Converge submitting/uncertain in the same transaction, never
+        // overwriting a determined failure or downgrading an accepted row.
+        tx.execute(
+            "UPDATE chat_requests SET state = 'accepted', error = NULL, updated_at = ?1
+             WHERE request_id = ?2 AND session_id = ?3
+               AND state IN ('submitting', 'uncertain')",
+            params![now, request_id, session_id],
+        )?;
+        tx.execute(
+            "UPDATE chat_sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    }
+}
+
+#[cfg(test)]
+mod chat_state_tests {
+    use super::*;
+
+    fn store_with_outdated_session() -> (tempfile::TempDir, Store, crate::db::ChatRequestRecord) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        let now = 10;
+        let session = ChatSessionRecord {
+            id: "clw_ses_test".into(),
+            account_id: 1,
+            environment_id: "env_test".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            canonical_directory: "/tmp/work".into(),
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            created_at: now,
+            updated_at: now,
+            device_name: "laptop".into(),
+            system_account: "alice".into(),
+            first_message: None,
+        };
+        let request = ChatRequestRecord {
+            request_id: "req_transition_0000001".into(),
+            session_id: session.id.clone(),
+            account_id: 1,
+            environment_id: session.environment_id.clone(),
+            instance_id: session.instance_id.clone(),
+            directory: session.directory.clone(),
+            canonical_directory: session.canonical_directory.clone(),
+            provider_id: session.provider_id.clone(),
+            model_id: session.model_id.clone(),
+            variant: session.variant.clone(),
+            text: "hello".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_initial".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        let (created, row) = store.start_chat_request(&session, &request, true).unwrap();
+        assert!(created);
+        assert_eq!(row.state, "submitting");
+        (dir, store, row)
+    }
+
+    #[test]
+    fn accepted_state_cannot_be_downgraded_by_late_failure_or_timeout() {
+        let (_dir, store, row) = store_with_outdated_session();
+        assert!(
+            store
+                .accept_chat_request(&row.request_id, 1, "att_initial", 20)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .fail_chat_request(&row.request_id, 1, "att_initial", "invalid_directory", 21)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_chat_request_uncertain(
+                    &row.request_id,
+                    1,
+                    "att_initial",
+                    "request_timeout",
+                    22
+                )
+                .unwrap()
+        );
+        let current = store
+            .find_chat_request_for_account(&row.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "accepted");
+        assert_eq!(current.error, None);
+        let (claimed, existing) = store
+            .claim_chat_retry(&row.request_id, 1, "att_retry", 23)
+            .unwrap()
+            .unwrap();
+        assert!(!claimed);
+        assert_eq!(existing.state, "accepted");
+    }
+
+    #[test]
+    fn uncertain_retry_claim_has_a_single_winner_and_old_attempt_cannot_update() {
+        let (_dir, store, row) = store_with_outdated_session();
+        assert!(
+            store
+                .mark_chat_request_uncertain(
+                    &row.request_id,
+                    1,
+                    "att_initial",
+                    "request_timeout",
+                    20
+                )
+                .unwrap()
+        );
+        let first = store
+            .claim_chat_retry(&row.request_id, 1, "att_retry_one", 21)
+            .unwrap()
+            .unwrap();
+        assert!(first.0);
+        assert_eq!(first.1.state, "submitting");
+        assert_eq!(first.1.attempt_id, "att_retry_one");
+        let second = store
+            .claim_chat_retry(&row.request_id, 1, "att_retry_two", 22)
+            .unwrap()
+            .unwrap();
+        assert!(!second.0);
+        assert_eq!(second.1.state, "submitting");
+        assert_eq!(second.1.attempt_id, "att_retry_one");
+        // Old attempt and losing retry attempt cannot cancel or settle the new one.
+        assert!(
+            !store
+                .mark_chat_request_uncertain(
+                    &row.request_id,
+                    1,
+                    "att_initial",
+                    "request_cancelled",
+                    23
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_chat_request_uncertain(
+                    &row.request_id,
+                    1,
+                    "att_retry_two",
+                    "request_cancelled",
+                    24
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .accept_chat_request(&row.request_id, 1, "att_initial", 25)
+                .unwrap()
+        );
+        assert!(
+            store
+                .accept_chat_request(&row.request_id, 1, "att_retry_one", 26)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .fail_chat_request(&row.request_id, 1, "att_retry_one", "query_failed", 27)
+                .unwrap()
+        );
+        let current = store
+            .find_chat_request_for_account(&row.request_id, 13)
+            .unwrap();
+        assert!(current.is_none());
+        let current = store
+            .find_chat_request_for_account(&row.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "accepted");
+        assert_eq!(current.attempt_id, "att_retry_one");
     }
 }

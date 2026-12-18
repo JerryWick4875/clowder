@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clowder_protocol::{
-    DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION, TARGET_REQUEST_TYPE, TargetRequest,
+    CHAT_SUBMIT_TYPE, ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady,
+    PROTOCOL_VERSION, TARGET_REQUEST_TYPE, TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -10,12 +11,14 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::cli::ConnectArgs;
 use crate::error::DaemonError;
 use crate::state;
 use crate::tls;
+use clowder_daemon::chat::ChatService;
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
@@ -62,6 +65,7 @@ enum ConnectFailure {
     Unauthorized,
     Protocol,
     Certificate(String),
+    LocalState(&'static str),
     Transient(String),
 }
 
@@ -100,9 +104,20 @@ async fn connect_once(
     identity_environment_id: &str,
     identity_system_account: &str,
     definitions: Vec<InstanceDef>,
+    state_dir: &std::path::Path,
 ) -> Result<(), ConnectFailure> {
-    // The probe registry is scoped to this single connection; dropping it after
-    // all connection tasks exit stops every isolated tool instance it launched.
+    // The probe registry and chat service are scoped to this single connection;
+    // dropping them after all connection tasks exit stops every isolated tool
+    // instance they launched. Native session mappings stay in local SQLite.
+    let chat = Arc::new(
+        ChatService::new(
+            identity_environment_id,
+            identity_system_account,
+            definitions.clone(),
+            state_dir,
+        )
+        .map_err(|error| ConnectFailure::LocalState(error.category()))?,
+    );
     let registry = Arc::new(Mutex::new(TargetRegistry::new(
         identity_environment_id,
         identity_system_account,
@@ -118,10 +133,17 @@ async fn connect_once(
         authorization,
     );
     let connector = Connector::Rustls(tls_config);
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
-            .await
-            .map_err(classify_connect_error)?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
+    let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(config),
+        false,
+        Some(connector),
+    )
+    .await
+    .map_err(classify_connect_error)?;
 
     let ready_frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.next()).await;
     let Some(Ok(Message::Text(text))) = ready_frame.ok().flatten() else {
@@ -150,6 +172,7 @@ async fn connect_once(
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
+    let mut chat_tasks: JoinSet<()> = JoinSet::new();
 
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -259,6 +282,18 @@ async fn connect_once(
                                     let _ = replies.send(Message::Text(serialized.into()));
                                 }
                             });
+                        } else if let Ok(submit) = serde_json::from_str::<ChatSubmit>(text.as_str())
+                            && submit.message_type == CHAT_SUBMIT_TYPE
+                        {
+                            let chat = Arc::clone(&chat);
+                            let replies = out_tx.clone();
+                            let cancel_watch = cancel_rx.clone();
+                            chat_tasks.spawn(async move {
+                                if *cancel_watch.borrow() {
+                                    return;
+                                }
+                                chat.handle_submit(submit, replies).await;
+                            });
                         }
                     }
                     Some(Ok(Message::Binary(_)))
@@ -272,12 +307,15 @@ async fn connect_once(
                 }
             }
             Some(_) = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
+            Some(_) = chat_tasks.join_next(), if !chat_tasks.is_empty() => {}
         }
     }
     }.await;
     let _ = cancel_tx.send(true);
     probe_tasks.abort_all();
     while probe_tasks.join_next().await.is_some() {}
+    chat_tasks.abort_all();
+    while chat_tasks.join_next().await.is_some() {}
     outcome
 }
 
@@ -337,6 +375,7 @@ pub async fn run_connect(
                 &identity.environment_id,
                 &identity.system_account,
                 definitions.clone(),
+                &state_dir,
             ) => result,
         };
         match result {
@@ -361,6 +400,11 @@ pub async fn run_connect(
             }
             Err(ConnectFailure::Certificate(message)) => {
                 return Err(DaemonError::runtime(message));
+            }
+            Err(ConnectFailure::LocalState(category)) => {
+                return Err(DaemonError::runtime(format!(
+                    "本地会话状态初始化失败（{category}），已停止连接。"
+                )));
             }
             Err(ConnectFailure::Transient(message)) => {
                 eprintln!("{message}");

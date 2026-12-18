@@ -562,7 +562,7 @@ pub struct OpenCodeAdapter {
     endpoint: Option<EndpointState>,
     child: Option<Child>,
     client: reqwest::Client,
-    owned_sessions: BTreeMap<String, SessionBinding>,
+    owned_sessions: Mutex<BTreeMap<String, SessionBinding>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
     version: String,
 }
@@ -581,7 +581,7 @@ impl OpenCodeAdapter {
             endpoint: None,
             child: None,
             client,
-            owned_sessions: BTreeMap::new(),
+            owned_sessions: Mutex::new(BTreeMap::new()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             version: String::new(),
         }
@@ -781,7 +781,10 @@ impl OpenCodeAdapter {
             let _ = tokio::task::spawn_blocking(move || stop_child(&mut child)).await;
         }
         self.endpoint = None;
-        self.owned_sessions.clear();
+        self.owned_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.version.clear();
     }
 
@@ -1140,7 +1143,7 @@ impl OpenCodeAdapter {
     }
 
     /// Create a session bound to the validated directory and explicitly verified model.
-    pub async fn create_session(&mut self, directory: &Path) -> Result<SessionInfo, AdapterError> {
+    pub async fn create_session(&self, directory: &Path) -> Result<SessionInfo, AdapterError> {
         let dir = self.validate_directory(directory)?;
         let model = self.discover_model(&dir).await?;
         if !model.supports_variant(&self.cfg.model.variant) {
@@ -1195,22 +1198,82 @@ impl OpenCodeAdapter {
             .variant
             .clone()
             .unwrap_or_else(|| "default".to_string());
-        self.owned_sessions.insert(
-            info.id.clone(),
-            SessionBinding {
-                directory: bound_canonical,
-                model: ModelRef {
-                    provider_id: selected.provider_id.clone(),
-                    id: selected.id.clone(),
-                    variant: Some(actual_variant),
+        self.owned_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                info.id.clone(),
+                SessionBinding {
+                    directory: bound_canonical,
+                    model: ModelRef {
+                        provider_id: selected.provider_id.clone(),
+                        id: selected.id.clone(),
+                        variant: Some(actual_variant),
+                    },
                 },
-            },
-        );
+            );
         Ok(info)
     }
 
+    /// Re-attach a previously created native session after a Daemon restart.
+    /// The upstream session must still report the exact canonical directory
+    /// and model/variant binding before any later turn is allowed.
+    pub(crate) async fn adopt_session(
+        &self,
+        session_id: &str,
+        directory: &Path,
+        model: &ModelSelection,
+    ) -> Result<(), AdapterError> {
+        let dir = self.validate_directory(directory)?;
+        if dir.as_os_str() != directory.as_os_str() {
+            return Err(AdapterError::SessionBindingChanged(session_id.to_string()));
+        }
+        let info = self.fetch_session_info(session_id).await?;
+        let location = info
+            .location_directory
+            .as_deref()
+            .ok_or_else(|| AdapterError::SessionBindingChanged(session_id.to_string()))?;
+        let canonical = std::fs::canonicalize(location)
+            .map_err(|_| AdapterError::SessionBindingChanged(session_id.to_string()))?;
+        if canonical != dir {
+            return Err(AdapterError::SessionBindingChanged(session_id.to_string()));
+        }
+        let selected = info
+            .model
+            .ok_or_else(|| AdapterError::SessionBindingChanged(session_id.to_string()))?;
+        let actual_variant = selected
+            .variant
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        if selected.provider_id != model.provider_id
+            || selected.id != model.id
+            || actual_variant != model.variant
+        {
+            return Err(AdapterError::SessionBindingChanged(session_id.to_string()));
+        }
+        self.owned_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                session_id.to_string(),
+                SessionBinding {
+                    directory: canonical,
+                    model: ModelRef {
+                        provider_id: selected.provider_id,
+                        id: selected.id,
+                        variant: Some(actual_variant),
+                    },
+                },
+            );
+        Ok(())
+    }
+
     fn ensure_owned(&self, session_id: &str) -> Result<(), AdapterError> {
-        if self.owned_sessions.contains_key(session_id) {
+        let owned = self
+            .owned_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if owned.contains_key(session_id) {
             Ok(())
         } else {
             Err(AdapterError::SessionNotOwned(session_id.to_string()))
@@ -1235,6 +1298,8 @@ impl OpenCodeAdapter {
         self.ensure_owned(session_id)?;
         let binding = self
             .owned_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(session_id)
             .cloned()
             .ok_or_else(|| AdapterError::SessionNotOwned(session_id.to_string()))?;
@@ -1607,7 +1672,14 @@ impl std::fmt::Debug for OpenCodeAdapter {
             .field("instance_id", &self.cfg.instance_id)
             .field("version", &self.version)
             .field("running", &self.endpoint.is_some())
-            .field("owned_sessions", &self.owned_sessions.len())
+            .field(
+                "owned_sessions",
+                &self
+                    .owned_sessions
+                    .lock()
+                    .map(|sessions| sessions.len())
+                    .unwrap_or(0),
+            )
             .finish()
     }
 }
