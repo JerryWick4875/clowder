@@ -19,7 +19,9 @@ pub struct FakeState {
     pub permission_detail: Value,
     pub forms: Value,
     pub form_detail: Value,
+    pub form_detail_status: u16,
     pub interrupt: Value,
+    pub interaction_write_status: u16,
     pub session_override: Option<Value>,
     pub session: Value,
     pub sessions: HashMap<String, Value>,
@@ -65,7 +67,9 @@ impl Default for FakeState {
             permission_detail: json!({"error": "unset"}),
             forms: json!({"data": []}),
             form_detail: json!({"error": "unset"}),
+            form_detail_status: 200,
             interrupt: json!({"interrupted": true}),
+            interaction_write_status: 204,
             session_override: None,
             session: Value::Null,
             sessions: HashMap::new(),
@@ -518,7 +522,11 @@ fn route(
         && segments[3] == "permission"
         && segments[5] == "reply"
     {
-        return (204, None);
+        let status = st.interaction_write_status;
+        return (
+            status,
+            (status != 204).then(|| json!({"error":"UPSTREAM_INTERACTION_SECRET"})),
+        );
     }
     if method == "GET"
         && segments.len() == 4
@@ -534,6 +542,9 @@ fn route(
         && segments[1] == "session"
         && segments[3] == "form"
     {
+        if st.form_detail_status != 200 {
+            return (st.form_detail_status, Some(json!({"error":"form status"})));
+        }
         return (200, Some(st.form_detail.clone()));
     }
     if method == "POST"
@@ -543,7 +554,11 @@ fn route(
         && segments[3] == "form"
         && segments[5] == "reply"
     {
-        return (204, None);
+        let status = st.interaction_write_status;
+        return (
+            status,
+            (status != 204).then(|| json!({"error":"UPSTREAM_INTERACTION_SECRET"})),
+        );
     }
     if method == "DELETE"
         && segments.len() == 5
@@ -552,7 +567,11 @@ fn route(
         && segments[3] == "form"
     {
         let _ = query;
-        return (204, None);
+        let status = st.interaction_write_status;
+        return (
+            status,
+            (status != 204).then(|| json!({"error":"UPSTREAM_INTERACTION_SECRET"})),
+        );
     }
     if method == "GET"
         && segments.len() == 4

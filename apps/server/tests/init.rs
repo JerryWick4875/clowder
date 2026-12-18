@@ -393,7 +393,7 @@ fn concurrent_init_allows_only_one_success_without_unknown_version_error() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let accounts: i64 = conn
         .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
         .unwrap();
@@ -492,7 +492,7 @@ fn init_rejects_wal_current_v2_database_with_future_wal_version_without_touching
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
-         PRAGMA user_version = 3;",
+         PRAGMA user_version = 4;",
     )
     .unwrap();
     assert!(

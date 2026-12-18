@@ -263,6 +263,7 @@ async fn directory_check_returns_live_capabilities_and_real_variants_only() {
         response.canonical_directory.as_deref(),
         Some(expected_canonical.to_string_lossy().as_ref())
     );
+    assert_eq!(response.interactions, vec!["permission", "question"]);
     assert_eq!(response.models.len(), 2);
     assert_eq!(response.models[0].id, "glm--glm-5.4");
     assert_eq!(response.models[0].variants, vec!["low", "high"]);

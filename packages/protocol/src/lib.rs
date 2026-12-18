@@ -127,7 +127,7 @@ pub struct TargetModelView {
 }
 
 /// Daemon response echoes JSON `type` (Rust `message_type`), request_id, environment_id, action, ok, instances,
-/// instance_id, directory, canonical_directory, models and error. The request's
+/// instance_id, directory, canonical_directory, models, interactions and error. The request's
 /// `expected_system_account` is intentionally not part of this response shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetResponse {
@@ -147,6 +147,10 @@ pub struct TargetResponse {
     pub canonical_directory: Option<String>,
     #[serde(default)]
     pub models: Vec<TargetModelView>,
+    /// Interaction kinds supported by the checked instance. Missing or empty
+    /// means no interaction controls may be dispatched to this Daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -195,6 +199,143 @@ pub struct ChatAck {
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// Capabilities advertised by a current Daemon connection. Older
+    /// Daemons omit this field and therefore remain fail-closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<String>,
+}
+
+pub const MAX_INTERACTION_STRING_BYTES: usize = 8 * 1024;
+pub const MAX_INTERACTION_EVENT_TEXT_BYTES: usize = 32 * 1024;
+pub const MAX_INTERACTION_ANSWER_BYTES: usize = 32 * 1024;
+pub const MAX_INTERACTION_ANSWER_SUMMARY_BYTES: usize = 256;
+pub const MAX_PERMISSION_RESOURCES: usize = 64;
+pub const MAX_QUESTION_FIELDS: usize = 32;
+pub const MAX_QUESTION_OPTIONS: usize = 64;
+pub const MAX_INTERACTION_ID_CHARS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionResource {
+    pub raw: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_workspace: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionField {
+    pub key: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionKind {
+    Permission,
+    Question,
+}
+
+impl InteractionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionDecision {
+    Once,
+    Reject,
+    Reply,
+    Cancel,
+}
+
+impl InteractionDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Reject => "reject",
+            Self::Reply => "reply",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionOutcome {
+    Applied,
+    NotPending,
+    Expired,
+    Unsupported,
+    Unauthorized,
+    Conflict,
+    Failed,
+}
+
+impl InteractionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::NotPending => "not_pending",
+            Self::Expired => "expired",
+            Self::Unsupported => "unsupported",
+            Self::Unauthorized => "unauthorized",
+            Self::Conflict => "conflict",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionResolutionState {
+    Applied,
+    Expired,
+    NotPending,
+    Failed,
+    Uncertain,
+}
+
+impl InteractionResolutionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Expired => "expired",
+            Self::NotPending => "not_pending",
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InteractionAnswerValue {
+    Text(String),
+    Options(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,12 +362,356 @@ pub enum ChatEventData {
     Permission {
         permission_id: String,
         action: String,
+        #[serde(default)]
+        resources: Vec<PermissionResource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_tool: Option<String>,
+        #[serde(default)]
+        working_directory: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+    Question {
+        form_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        cancellable: bool,
+        #[serde(default)]
+        unsupported: bool,
+        fields: Vec<QuestionField>,
+    },
+    InteractionClaimed {
+        interaction_kind: InteractionKind,
+        item_id: String,
+        by: String,
+    },
+    InteractionResolved {
+        interaction_kind: InteractionKind,
+        item_id: String,
+        state: InteractionResolutionState,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<InteractionDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_summary: Option<String>,
     },
     Terminal {
         status: String,
         #[serde(default)]
         error: Option<String>,
     },
+}
+
+pub const CHAT_INTERACTION_REPLY_TYPE: &str = "chat_interaction_reply";
+pub const CHAT_INTERACTION_ACK_TYPE: &str = "chat_interaction_ack";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInteractionReply {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub interaction_id: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub expected_system_account: String,
+    pub kind: InteractionKind,
+    pub decision: InteractionDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<std::collections::BTreeMap<String, InteractionAnswerValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInteractionAck {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub interaction_id: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub expected_system_account: String,
+    pub kind: InteractionKind,
+    pub decision: InteractionDecision,
+    pub ok: bool,
+    pub outcome: InteractionOutcome,
+}
+
+fn valid_interaction_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= MAX_INTERACTION_ID_CHARS
+        && !value.chars().any(char::is_control)
+}
+
+fn bounded_interaction_text(value: &str, max_bytes: usize) -> bool {
+    value.len() <= max_bytes
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn account_event_text(total: &mut usize, value: &str) -> bool {
+    if !bounded_interaction_text(value, MAX_INTERACTION_STRING_BYTES) {
+        return false;
+    }
+    *total = total.saturating_add(value.len());
+    *total <= MAX_INTERACTION_EVENT_TEXT_BYTES
+}
+
+fn valid_answer(answer: &std::collections::BTreeMap<String, InteractionAnswerValue>) -> bool {
+    let mut total = 0usize;
+    for (key, value) in answer {
+        if !valid_interaction_id(key)
+            || !bounded_interaction_text(key, MAX_INTERACTION_STRING_BYTES)
+        {
+            return false;
+        }
+        total = total.saturating_add(key.len());
+        match value {
+            InteractionAnswerValue::Text(text) => {
+                if !bounded_interaction_text(text, MAX_INTERACTION_STRING_BYTES) {
+                    return false;
+                }
+                total = total.saturating_add(text.len());
+            }
+            InteractionAnswerValue::Options(options) => {
+                if options.len() > MAX_QUESTION_OPTIONS {
+                    return false;
+                }
+                for option in options {
+                    if !bounded_interaction_text(option, MAX_INTERACTION_STRING_BYTES) {
+                        return false;
+                    }
+                    total = total.saturating_add(option.len());
+                }
+            }
+        }
+        if total > MAX_INTERACTION_ANSWER_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_interaction_binding(
+    interaction_id: &str,
+    request_id: &str,
+    session_id: &str,
+    environment_id: &str,
+    expected_system_account: &str,
+) -> bool {
+    valid_interaction_id(interaction_id)
+        && valid_interaction_id(request_id)
+        && valid_interaction_id(session_id)
+        && valid_interaction_id(environment_id)
+        && valid_interaction_id(expected_system_account)
+}
+
+fn valid_kind_decision(kind: InteractionKind, decision: InteractionDecision) -> bool {
+    matches!(
+        (kind, decision),
+        (
+            InteractionKind::Permission,
+            InteractionDecision::Once | InteractionDecision::Reject
+        ) | (
+            InteractionKind::Question,
+            InteractionDecision::Reply | InteractionDecision::Cancel
+        )
+    )
+}
+
+pub fn validate_interaction_reply(reply: &ChatInteractionReply) -> bool {
+    if reply.message_type != CHAT_INTERACTION_REPLY_TYPE
+        || !valid_interaction_binding(
+            &reply.interaction_id,
+            &reply.request_id,
+            &reply.session_id,
+            &reply.environment_id,
+            &reply.expected_system_account,
+        )
+        || !valid_kind_decision(reply.kind, reply.decision)
+    {
+        return false;
+    }
+    let message_valid = reply
+        .message
+        .as_deref()
+        .is_none_or(|message| bounded_interaction_text(message, MAX_INTERACTION_STRING_BYTES));
+    if !message_valid {
+        return false;
+    }
+    match (reply.kind, reply.decision) {
+        (InteractionKind::Permission, InteractionDecision::Once) => {
+            reply.answer.is_none() && reply.message.is_none()
+        }
+        (InteractionKind::Permission, InteractionDecision::Reject)
+        | (InteractionKind::Question, InteractionDecision::Cancel) => reply.answer.is_none(),
+        (InteractionKind::Question, InteractionDecision::Reply) => {
+            reply.message.is_none() && reply.answer.as_ref().is_some_and(valid_answer)
+        }
+        _ => false,
+    }
+}
+
+pub fn validate_interaction_ack(ack: &ChatInteractionAck) -> bool {
+    ack.message_type == CHAT_INTERACTION_ACK_TYPE
+        && valid_interaction_binding(
+            &ack.interaction_id,
+            &ack.request_id,
+            &ack.session_id,
+            &ack.environment_id,
+            &ack.expected_system_account,
+        )
+        && valid_kind_decision(ack.kind, ack.decision)
+        && ack.ok == matches!(ack.outcome, InteractionOutcome::Applied)
+}
+
+/// Validate the bounded, sanitized interaction event payloads shared with Server.
+/// Server-generated claimed/resolved events are included so their wire shape has
+/// the same limits; Daemon inbound handling separately excludes those kinds.
+pub fn validate_interaction_event(data: &ChatEventData) -> bool {
+    let mut total = 0usize;
+    match data {
+        ChatEventData::Permission {
+            permission_id,
+            action,
+            resources,
+            message,
+            source_tool,
+            working_directory,
+            options,
+        } => {
+            if !valid_interaction_id(permission_id)
+                || !matches!(
+                    action.as_str(),
+                    "read"
+                        | "write"
+                        | "edit"
+                        | "patch"
+                        | "delete"
+                        | "command"
+                        | "webfetch"
+                        | "unknown"
+                )
+                || resources.len() > MAX_PERMISSION_RESOURCES
+                || options != &["once".to_owned(), "reject".to_owned()]
+                || !account_event_text(&mut total, permission_id)
+                || !account_event_text(&mut total, action)
+                || !account_event_text(&mut total, working_directory)
+                || working_directory.is_empty()
+            {
+                return false;
+            }
+            for resource in resources {
+                if resource.raw.is_empty()
+                    || !account_event_text(&mut total, &resource.raw)
+                    || resource.outside_workspace == Some(false) && resource.resolved.is_none()
+                {
+                    return false;
+                }
+                if let Some(resolved) = &resource.resolved
+                    && (resolved.is_empty() || !account_event_text(&mut total, resolved))
+                {
+                    return false;
+                }
+            }
+            for text in [message, source_tool].into_iter().flatten() {
+                if !account_event_text(&mut total, text) {
+                    return false;
+                }
+            }
+            true
+        }
+        ChatEventData::Question {
+            form_id,
+            title,
+            description,
+            unsupported,
+            fields,
+            ..
+        } => {
+            if !valid_interaction_id(form_id)
+                || fields.len() > MAX_QUESTION_FIELDS
+                || !account_event_text(&mut total, form_id)
+            {
+                return false;
+            }
+            for text in [title, description].into_iter().flatten() {
+                if !account_event_text(&mut total, text) {
+                    return false;
+                }
+            }
+            let mut keys = std::collections::HashSet::new();
+            for field in fields {
+                if !valid_interaction_id(&field.key)
+                    || !keys.insert(&field.key)
+                    || field.options.len() > MAX_QUESTION_OPTIONS
+                    || !matches!(field.kind.as_str(), "string" | "multiselect") && !unsupported
+                    || !account_event_text(&mut total, &field.key)
+                    || !account_event_text(&mut total, &field.kind)
+                {
+                    return false;
+                }
+                for text in [&field.title, &field.description].into_iter().flatten() {
+                    if !account_event_text(&mut total, text) {
+                        return false;
+                    }
+                }
+                let mut values = std::collections::HashSet::new();
+                for option in &field.options {
+                    if !values.insert(&option.value)
+                        || !account_event_text(&mut total, &option.value)
+                        || !account_event_text(&mut total, &option.label)
+                    {
+                        return false;
+                    }
+                    if let Some(description) = &option.description
+                        && !account_event_text(&mut total, description)
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        ChatEventData::InteractionClaimed { item_id, by, .. } => {
+            valid_interaction_id(item_id)
+                && valid_interaction_id(by)
+                && account_event_text(&mut total, item_id)
+                && account_event_text(&mut total, by)
+        }
+        ChatEventData::InteractionResolved {
+            interaction_kind,
+            item_id,
+            outcome,
+            decision,
+            answer_summary,
+            ..
+        } => {
+            valid_interaction_id(item_id)
+                && matches!(
+                    outcome.as_str(),
+                    "applied"
+                        | "not_pending"
+                        | "expired"
+                        | "unsupported"
+                        | "unauthorized"
+                        | "conflict"
+                        | "failed"
+                        | "timeout"
+                )
+                && decision.is_none_or(|value| valid_kind_decision(*interaction_kind, value))
+                && answer_summary.as_deref().is_none_or(|summary| {
+                    bounded_interaction_text(summary, MAX_INTERACTION_ANSWER_SUMMARY_BYTES)
+                })
+                && account_event_text(&mut total, item_id)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,4 +722,214 @@ pub struct ChatEventFrame {
     pub environment_id: String,
     pub session_id: String,
     pub event: ChatEventData,
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn permission_event() -> ChatEventData {
+        ChatEventData::Permission {
+            permission_id: "per_1".into(),
+            action: "write".into(),
+            resources: vec![PermissionResource {
+                raw: "src/main.rs".into(),
+                resolved: Some("/work/src/main.rs".into()),
+                outside_workspace: Some(false),
+            }],
+            message: Some("Write the requested file".into()),
+            source_tool: Some("call_1".into()),
+            working_directory: "/work".into(),
+            options: vec!["once".into(), "reject".into()],
+        }
+    }
+
+    fn reply(decision: InteractionDecision) -> ChatInteractionReply {
+        ChatInteractionReply {
+            message_type: CHAT_INTERACTION_REPLY_TYPE.into(),
+            interaction_id: "permission:per_1".into(),
+            request_id: "req_interaction_0001".into(),
+            session_id: "clw_ses_interaction".into(),
+            environment_id: "env_interaction".into(),
+            expected_system_account: "alice".into(),
+            kind: InteractionKind::Permission,
+            decision,
+            answer: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn protocol_interaction_frames_enforce_whitelist_and_size_bounds() {
+        let event = permission_event();
+        assert!(validate_interaction_event(&event));
+        let mut unknown_action = event.clone();
+        if let ChatEventData::Permission {
+            action, resources, ..
+        } = &mut unknown_action
+        {
+            *action = "unknown".into();
+            resources[0].resolved = None;
+            resources[0].outside_workspace = None;
+        }
+        assert!(validate_interaction_event(&unknown_action));
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ChatEventData>(&encoded).unwrap(),
+            event
+        );
+        let mut outside = permission_event();
+        {
+            let ChatEventData::Permission { resources, .. } = &mut outside else {
+                unreachable!()
+            };
+            resources[0].resolved = None;
+            resources[0].outside_workspace = Some(true);
+        }
+        assert!(validate_interaction_event(&outside));
+        {
+            let ChatEventData::Permission { resources, .. } = &mut outside else {
+                unreachable!()
+            };
+            resources[0].outside_workspace = Some(false);
+        }
+        assert!(!validate_interaction_event(&outside));
+
+        let mut too_many = permission_event();
+        let ChatEventData::Permission { resources, .. } = &mut too_many else {
+            unreachable!()
+        };
+        *resources = (0..=MAX_PERMISSION_RESOURCES)
+            .map(|index| PermissionResource {
+                raw: format!("file-{index}"),
+                resolved: None,
+                outside_workspace: None,
+            })
+            .collect();
+        assert!(!validate_interaction_event(&too_many));
+
+        let mut long_text = permission_event();
+        let ChatEventData::Permission { resources, .. } = &mut long_text else {
+            unreachable!()
+        };
+        resources[0].raw = "x".repeat(MAX_INTERACTION_STRING_BYTES + 1);
+        assert!(!validate_interaction_event(&long_text));
+
+        let question = ChatEventData::Question {
+            form_id: "frm_1".into(),
+            title: Some("Choose".into()),
+            description: None,
+            cancellable: true,
+            unsupported: false,
+            fields: vec![QuestionField {
+                key: "color".into(),
+                kind: "string".into(),
+                title: Some("Color".into()),
+                description: None,
+                required: true,
+                custom: false,
+                options: vec![QuestionOption {
+                    value: "blue".into(),
+                    label: "Blue".into(),
+                    description: None,
+                }],
+            }],
+        };
+        assert!(validate_interaction_event(&question));
+        let mut unknown_field = question.clone();
+        {
+            let ChatEventData::Question { fields, .. } = &mut unknown_field else {
+                unreachable!()
+            };
+            fields[0].kind = "external".into();
+        }
+        assert!(!validate_interaction_event(&unknown_field));
+        let ChatEventData::Question { unsupported, .. } = &mut unknown_field else {
+            unreachable!()
+        };
+        *unsupported = true;
+        assert!(validate_interaction_event(&unknown_field));
+
+        let mut too_many_fields = question.clone();
+        let ChatEventData::Question { fields, .. } = &mut too_many_fields else {
+            unreachable!()
+        };
+        *fields = (0..=MAX_QUESTION_FIELDS)
+            .map(|index| QuestionField {
+                key: format!("field_{index}"),
+                kind: "string".into(),
+                title: None,
+                description: None,
+                required: false,
+                custom: true,
+                options: Vec::new(),
+            })
+            .collect();
+        assert!(!validate_interaction_event(&too_many_fields));
+        let mut too_many_options = question.clone();
+        let ChatEventData::Question { fields, .. } = &mut too_many_options else {
+            unreachable!()
+        };
+        fields[0].options = (0..=MAX_QUESTION_OPTIONS)
+            .map(|index| QuestionOption {
+                value: format!("option_{index}"),
+                label: format!("Option {index}"),
+                description: None,
+            })
+            .collect();
+        assert!(!validate_interaction_event(&too_many_options));
+        let resolved = ChatEventData::InteractionResolved {
+            interaction_kind: InteractionKind::Question,
+            item_id: "frm_1".into(),
+            state: InteractionResolutionState::Applied,
+            outcome: "applied".into(),
+            decision: Some(InteractionDecision::Reply),
+            answer_summary: Some("x".repeat(MAX_INTERACTION_ANSWER_SUMMARY_BYTES + 1)),
+        };
+        assert!(!validate_interaction_event(&resolved));
+
+        let once = reply(InteractionDecision::Once);
+        assert!(validate_interaction_reply(&once));
+        let always = serde_json::to_string(&once)
+            .unwrap()
+            .replace("\"decision\":\"once\"", "\"decision\":\"always\"");
+        assert!(serde_json::from_str::<ChatInteractionReply>(&always).is_err());
+        let mut mismatched = once.clone();
+        mismatched.kind = InteractionKind::Question;
+        assert!(!validate_interaction_reply(&mismatched));
+
+        let mut answer = BTreeMap::new();
+        answer.insert("color".into(), InteractionAnswerValue::Text("blue".into()));
+        let mut answered = reply(InteractionDecision::Reply);
+        answered.kind = InteractionKind::Question;
+        answered.answer = Some(answer);
+        assert!(validate_interaction_reply(&answered));
+        let mut answer_overflow = answered.clone();
+        answer_overflow.answer.as_mut().unwrap().insert(
+            "color".into(),
+            InteractionAnswerValue::Text("x".repeat(MAX_INTERACTION_STRING_BYTES + 1)),
+        );
+        assert!(!validate_interaction_reply(&answer_overflow));
+
+        let ack = ChatInteractionAck {
+            message_type: CHAT_INTERACTION_ACK_TYPE.into(),
+            interaction_id: once.interaction_id.clone(),
+            request_id: once.request_id.clone(),
+            session_id: once.session_id.clone(),
+            environment_id: once.environment_id.clone(),
+            expected_system_account: once.expected_system_account.clone(),
+            kind: once.kind,
+            decision: once.decision,
+            ok: true,
+            outcome: InteractionOutcome::Applied,
+        };
+        assert!(validate_interaction_ack(&ack));
+        let mut bad_ack = ack.clone();
+        bad_ack.ok = false;
+        assert!(!validate_interaction_ack(&bad_ack));
+        let mut oversized_ack = ack.clone();
+        oversized_ack.expected_system_account = "x".repeat(MAX_INTERACTION_ID_CHARS + 1);
+        assert!(!validate_interaction_ack(&oversized_ack));
+    }
 }
