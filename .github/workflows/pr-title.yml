@@ -1,0 +1,30 @@
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          COMMIT_MSG_STRICT: "1"
+        run: |
+          printf '%s\n' "$PR_TITLE" > /tmp/pr-title.txt
+          ./scripts/commit-msg.sh /tmp/pr-title.txt
