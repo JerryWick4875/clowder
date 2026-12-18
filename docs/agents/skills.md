@@ -9,8 +9,9 @@
 - `triage`（初步分类）：会读 `issue-tracker.md` 的 `PRs as a request surface`（当前 no）；category（如 `enhancement`）映射到本仓库 `type:spec` / `type:ticket`；状态与标签映射以 `triage-labels.md` 为准（`type:spec` 初步分类后不挂执行状态、等待拆分；子 ticket 无未解 blocker 且 AC 完整 → `ready-for-agent`，AC 不完整 → `needs-info`，有未解 blocker → `blocked`）；默认不启用 `.out-of-scope/`（拒绝理由保存见 `issue-tracker.md`），范围对照 `docs/brief.md`，超出范围时交维护者决定拒绝、延后或更新 brief，不自行改 `docs/brief.md`
 - `to-spec` 可能直接给 spec 加 `ready-for-agent`：本仓库 spec 新建时标 `type:spec` + `needs-triage`，初步分类后不挂执行状态标签，拆分前不加 `ready-for-agent`（见 `triage-labels.md`）；生成前读 `docs/brief.md` 核对方向，在「问题描述」中说明服务的产品目标，不自行修改 `docs/brief.md`
 - `grill-with-docs` / `wayfinder`：涉及产品范围时以 `docs/brief.md` 为准；方向未明确时可先访谈 / 探索并整理 brief 草案（保留未决问题），首次确定或方向变化交维护者确认，不自行扩大范围
-- `to-tickets`：ticket 按依赖建 blocker 关系；仅无未解 blocker 且 AC 完整才加 `ready-for-agent`，AC 不完整标 `needs-info`，有未解 blocker 标 `blocked`；拆分后在父 spec 正文「执行信息」补「初步分类与任务拆分」；不关闭或修改父 spec 范围
-- `implement-spec`：不使用上游的整套 spec 单集成分支 / 单 PR 模式；按 `git-workflow.md` 一 ticket 一分支一 PR；用 `implement` 时补全领取、worktree、`just check`、适用时 `run-and-prove`、独立评审子 Agent 评审与 PR
+- `to-tickets`：按 `task-splitting.md` 的粒度、执行难度分级、实现指引与确认完成条件拆票，保持 `Spec → Ticket` 两级结构
+- `implement`：单 ticket 执行入口，按 `issue-tracker.md` 领取，在独立 worktree 中完成实现、`just check`、适用时 `run-and-prove`、独立双维度评审与 PR
+- `implement-spec`：不使用上游的整套 spec 单集成分支 / 单 PR 模式；按 `git-workflow.md` 一 ticket 一分支一 PR，逐票按 `implement` 流程执行
 - `code-review`：两轴对应 `review.md` 的两个维度；作为检查方法，不重复派发多批 subagent；输出按 `BLOCKER / SUGGESTION / NITPICK` 记入 PR 评审表逐条处置；同时核对验证报告与 `security.md`
 - `handoff`：交接按 `issue-tracker.md` 的 issue 固定字段评论与合规 WIP commit，不把 `/tmp` 交接文档当作唯一记录
 - 上游 `misc/`、`in-progress/` 未搬（Claude Code 专用 / 实验性）；`pr` 的示例仅作写作参考，PR 正文一律使用 `.github/pull_request_template.md`

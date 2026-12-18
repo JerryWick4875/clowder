@@ -65,7 +65,7 @@ just graph-explore "<问题或符号>"  # 优先用它查代码结构/调用链/
 
 ## 按需阅读
 
-- 创建 / 领取 / 交接 issue、查当前 ticket、wayfinder → `docs/agents/issue-tracker.md`
+- 创建 / 领取 / 交接 issue、查当前 ticket、wayfinder → `docs/agents/issue-tracker.md`；任务拆分与难度分级 → `docs/agents/task-splitting.md`
 - 标签与状态变化 → `docs/agents/triage-labels.md`
 - 实现与验收、偶发失败 / 跳过测试 → `docs/agents/verification.md`
 - 双维度评审、独立验证 → `docs/agents/review.md` + `CODING_STANDARDS.md`
