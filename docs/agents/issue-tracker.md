@@ -10,7 +10,9 @@ Issues、spec、tickets 都在 GitHub Issues 里，用 `gh` CLI 操作。仓库�
 - **关闭与 AC 勾选**：关闭前把正文里已验收的 AC 从 `- [ ]` 改为 `- [x]` 并评论验收证据；Ticket 在合并前完成勾选、评论并摘除 `in-progress`（`Closes #n` 合并时自动关闭）；Spec 待全部子 ticket 关闭并验收后再勾选、评论并关闭；未通过的 AC 保持 `- [ ]` 并说明原因（GitHub 关闭 issue 不会自动勾选）
 - **评审记录不复制到 issue**：代码评审意见与讨论留在 PR；issue 只在 AC 验收、范围/AC 变更、阻塞/交接时评论，最终验收评论附 PR 与验证报告链接
 - Issue 和 PR 按[执行信息](#执行信息)约定记录各步骤使用的工具和模型
-- **可执行队列**：`gh issue list --label ready-for-agent --state open`
+- **可执行队列**：`gh issue list --label ready-for-agent --state open`（轻量模型过滤 `--search "-label:difficulty:high"`）
+- **需维护者确认时的暂停切换**：实现中发现稳定决策冲突（契约、状态机、不变量与 AC/ADR/代码现状矛盾）、前序交付使本票实现指引失效、父 spec 未决问题影响本票，或需大票再拆分时，先在 issue 评论说明原因与建议（按「交接与恢复」附当前进度），摘 `in-progress` 改 `ready-for-human`（保留负责人与分支线索），暂停扩展范围等待确认。纯定位线索或路径命名差异用 `just graph-explore` 按 `main` 现状调整并在 PR 概述说明即可，不必暂停
+- **契约变更向下游同步**：若本票经确认修改了「实现指引」中的共享契约，实现者按依赖与契约引用检查所有未关闭下游 ticket 的「实现指引」，对受影响的票留评论提醒；未领取票在指引更新前转为 `ready-for-human`（不进入或恢复 `ready-for-agent`），正在执行的票由执行者按暂停切换规则暂停或记录继续依据
 - 类型与状态见 `triage-labels.md`；不建 issue 的小改动见 `git-workflow.md`
 - **对照产品方向**：新需求先读 `docs/brief.md`；方向明确且符合时按工作流建 spec / ticket 或走小改动；方向尚未明确或占位未填时先探索（如 `grill-with-docs` / `wayfinder`）/ 向维护者澄清，不编造目标；超出当前方向或与「非目标」冲突时先建 issue（`needs-triage`）交维护者决定拒绝、延后或更新 `docs/brief.md`，维护者决定前保留 `needs-triage`、不进入拆分或执行队列，Agent 不自行改方向
 - **被拒与延后**：具体拒绝理由留在原 issue（`wontfix` 并评论原因），重复请求引用历史 issue；延后需求不作为拒绝记录，留在 issue / milestone；默认不启用 `.out-of-scope/`，高频重复请求的项目可按需启用
@@ -37,11 +39,11 @@ Issue 正文记录创建、初步分类与任务拆分。PR 正文只记录实�
 
 都没有：符合"不建 issue 的小改动"就直接走 `<type>/<slug>` 分支 + PR；否则先建 issue 或问用户。
 
-找 spec（`code-review` 用）：`Closes #<n>` / 分支名编号 → 用户传入的 issue 编号 → `gh issue list --label type:spec`。
+找规格依据（`code-review` 用）：按上方「确定当前 ticket」顺序定位当前 ticket；关联父 spec 时按 `review.md` 仅取相关父 AC 与约束；无 ticket 时再查关联 spec 或 PR 验收标准。
 
 ## 领取（多 agent 共用同一 gh 账号）
 
-1. `gh issue view <n>` 重读 issue：仍为 `ready-for-agent`、无近期有效领取评论
+1. `gh issue view <n>` 重读 issue：仍为 `ready-for-agent`、无近期有效领取评论；核对前序 blocker 已合入 `main`（若 blocker 为「已拆分」关闭，核对对应替代票已合入 `main`），前序验收记录中的实际交付未使本票实现指引失效，且父 spec 无影响本票的未决问题。核对不通过则评论说明并按原因切换状态，不硬做：前序依赖未合入 → `blocked`；信息或 AC 不足 → `needs-info`；实现指引失效或父 spec 未决问题需裁决 → `ready-for-human`。已有旧 ticket 缺少「实现指引」或「执行难度」字段本身不阻塞领取，但仍须完成上述领取前核对并按 AC 与改动性质评估难度；命中 `task-splitting.md` 的 `高难` 条件时，先补齐正文与 `difficulty:high` 标签，再按高难调度权限处理。若 ticket 正文标为 `高难` 或带有 `difficulty:high` 标签，按 `task-splitting.md` 调度权限执行（轻量模型不自行领取）
 2. 摘 `ready-for-agent`、加 `in-progress` 和 assignee；评论记录：`agent: <标识/角色> | branch: <分支> | started: <时间>`
 3. 写代码前复核领取结果；发现冲突则暂停重叠部分，由先完成有效领取的一方继续，无法判断交维护者
 
@@ -67,6 +69,7 @@ blockers: <阻塞与踩坑>
 check: <最近一次 just check 结果>
 ```
 
+- 超标报送：动工前发现新增独立写操作或控制链路超过 1 条，或首次全绿后 `git diff --shortstat "$(git merge-base main HEAD)"` 超过约 400 行且出现结构性拆分信号时，在跑 `run-and-prove` 之前按「需维护者确认时的暂停切换」报送「超标原因 + 建议切分点」（再拆分决策与操作见 `task-splitting.md`）
 - 超时收回：`in-progress` 长期无提交无更新，维护者可直接收回并重新分配
 - 新会话 / 上下文压缩后接手：按顺序读 issue 正文与最新交接评论 → `git status` + `git log main..HEAD` + `git diff` → 相关 ADR；禁止只凭对话摘要假设现状
 

@@ -22,6 +22,7 @@ labels=(
   "in-progress|C5DEF5|Claimed and in progress"
   "ready-for-human|1D76DB|Ready for a human"
   "blocked|B60205|Blocked by another issue"
+  "difficulty:high|D93F0B|High-difficulty task for strong models or human dispatch"
   "wayfinder:map|5319E7|Wayfinder map"
   "wayfinder:research|7057FF|Wayfinder research ticket"
   "wayfinder:prototype|7057FF|Wayfinder prototype ticket"
