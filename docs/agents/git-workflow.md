@@ -6,7 +6,7 @@
 
 - **一个 ticket = 一个分支 = 一个 PR**；一个 PR 只做一件事
 - ticket 指带 `type:ticket` 标签的 GitHub issue（见 `issue-tracker.md`）
-- refactor 与 feat 不混；前置重构单独一个 PR；软限制：diff 超过 ~400 行考虑拆分成多个 ticket
+- `refactor` 与 `feat` 分开；前置重构单独一个 PR；约 400 行 diff 作为拆分预警信号（拆分标准见 `task-splitting.md`），仍遵循一 ticket 一分支一 PR
 
 ### 不建 issue 的小改动
 
