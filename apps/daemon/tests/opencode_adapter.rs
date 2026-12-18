@@ -465,7 +465,7 @@ async fn directory_must_be_absolute_existing_and_inside_allowed_root() {
     let work = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
 
     let err = adapter
         .create_session(Path::new("relative/dir"))
@@ -525,7 +525,7 @@ async fn model_catalog_must_offer_selected_model_and_variant_without_fallback() 
 
     // Model missing but provider connected -> ModelUnavailable, not login.
     handle.state.lock().unwrap().models = json!({"data": []});
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let err = adapter.create_session(work.path()).await.unwrap_err();
     assert!(
         matches!(err, AdapterError::ModelUnavailable { .. }),
@@ -560,7 +560,7 @@ async fn model_catalog_must_offer_selected_model_and_variant_without_fallback() 
         work.path(),
         ModelSelection::new("litellm", "glm--glm-5.4", "high"),
     );
-    let mut adapter = OpenCodeAdapter::connect_trusted(
+    let adapter = OpenCodeAdapter::connect_trusted(
         cfg,
         TrustedEndpoint {
             base_url: handle.base_url(),
@@ -588,7 +588,7 @@ async fn model_catalog_must_offer_selected_model_and_variant_without_fallback() 
         "location": {"directory": work.path().to_string_lossy()}
     }}));
     handle.clear_requests();
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let err = adapter.create_session(work.path()).await.unwrap_err();
     assert!(
         matches!(err, AdapterError::InvalidModelSelection { .. }),
@@ -641,7 +641,7 @@ async fn session_operations_refuse_unowned_sessions() {
 async fn run_turn_associates_events_and_requires_own_complete_terminal() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let adapter = Arc::new(adapter);
     handle.clear_requests();
@@ -707,7 +707,7 @@ async fn run_turn_associates_events_and_requires_own_complete_terminal() {
 async fn abrupt_disconnect_is_incomplete_without_auto_reply_and_history_checks_same_round() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     // Divergent old round in history must never satisfy the new round.
     handle.state.lock().unwrap().history = json!({"data": [
@@ -869,7 +869,7 @@ async fn failed_interrupted_and_unknown_terminals_are_reported_distinctly() {
     ] {
         let work = TempDir::new().unwrap();
         let handle = start_fake().await;
-        let mut adapter = trusted_adapter(&work, &handle).await;
+        let adapter = trusted_adapter(&work, &handle).await;
         let session = adapter.create_session(work.path()).await.unwrap();
         let adapter = Arc::new(adapter);
         let a = Arc::clone(&adapter);
@@ -936,7 +936,7 @@ async fn permission_and_form_routes_map_wire_shapes_and_never_auto_reply() {
             "state": {"status": "pending"}
         }});
     }
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let sid = &session.id;
     handle.clear_requests();
@@ -1053,7 +1053,7 @@ async fn permission_and_form_routes_map_wire_shapes_and_never_auto_reply() {
 async fn run_turn_exposes_pending_approval_without_answering() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     handle.clear_requests();
     let mut turn = adapter.open_turn(&session.id, "read file").await.unwrap();
@@ -1161,7 +1161,7 @@ async fn reconnect_fixture_history_recovery_requires_own_idle_marker() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
     handle.state.lock().unwrap().history = history_wire.clone();
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let result = adapter.recover_turn(&session.id, user_id).await.unwrap();
     assert!(result.is_success());
@@ -1217,7 +1217,7 @@ async fn next_turn_event(turn: &mut ActiveTurn) -> AdapterEvent {
 async fn sse_preserves_utf8_split_inside_character_across_http_chunks() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let mut turn = adapter.open_turn(&session.id, "中文").await.unwrap();
     assert!(handle.wait_for_sse_writes(1).await);
@@ -1264,7 +1264,7 @@ async fn sse_preserves_utf8_split_inside_character_across_http_chunks() {
 async fn sse_supports_crlf_and_eof_trailing_frame() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let mut turn = adapter.open_turn(&session.id, "tail").await.unwrap();
     assert!(handle.wait_for_sse_writes(1).await);
@@ -1315,7 +1315,7 @@ async fn sse_rejects_invalid_utf8_and_oversized_frames() {
     // Invalid UTF-8.
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let mut turn = adapter.open_turn(&session.id, "bad").await.unwrap();
     assert!(handle.wait_for_sse_writes(1).await);
@@ -1352,7 +1352,7 @@ async fn sse_rejects_invalid_utf8_and_oversized_frames() {
     // Oversized frame/field.
     let work2 = TempDir::new().unwrap();
     let handle2 = start_fake().await;
-    let mut adapter2 = trusted_adapter(&work2, &handle2).await;
+    let adapter2 = trusted_adapter(&work2, &handle2).await;
     let session2 = adapter2.create_session(work2.path()).await.unwrap();
     let mut turn2 = adapter2.open_turn(&session2.id, "large").await.unwrap();
     assert!(handle2.wait_for_sse_writes(1).await);
@@ -1404,7 +1404,7 @@ async fn loopback_redirects_are_not_followed_by_control_plane_or_sse() {
     );
 
     allowed.state.lock().unwrap().redirects.clear();
-    let mut adapter = trusted_adapter(&work, &allowed).await;
+    let adapter = trusted_adapter(&work, &allowed).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     allowed.state.lock().unwrap().redirects.insert(
         "/api/event".into(),
@@ -1564,7 +1564,7 @@ fn launch_passes_credentials_to_child_but_failure_output_is_safe() {
 async fn active_turn_never_exposes_other_sessions_live_events() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let mut turn = adapter.open_turn(&session.id, "mine").await.unwrap();
     assert!(handle.wait_for_sse_writes(1).await);
@@ -1647,7 +1647,7 @@ async fn active_turn_never_exposes_other_sessions_live_events() {
 async fn turn_tracking_ignores_same_session_events_before_inbox_delivery() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let mut turn = adapter.open_turn(&session.id, "second").await.unwrap();
     assert!(handle.wait_for_sse_writes(1).await);
@@ -1717,7 +1717,7 @@ async fn turn_tracking_ignores_same_session_events_before_inbox_delivery() {
 async fn prompt_rejects_active_open_turn_and_allows_after_release() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let turn = adapter.open_turn(&session.id, "active").await.unwrap();
     assert!(handle.wait_for_sse_writes(1).await);
@@ -1754,7 +1754,7 @@ async fn prompt_rejects_active_open_turn_and_allows_after_release() {
 async fn concurrent_same_session_turns_are_rejected_and_foreign_round_closes_round() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let sid = session.id.clone();
     let mut turn1 = adapter.open_turn(&sid, "one").await.unwrap();
@@ -2107,7 +2107,7 @@ fn upstream_error_body_headers_and_provider_message_are_suppressed() {
 async fn history_and_live_errors_never_forward_provider_payloads() {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    let mut adapter = trusted_adapter(&work, &handle).await;
+    let adapter = trusted_adapter(&work, &handle).await;
     let session = adapter.create_session(work.path()).await.unwrap();
     let inbox = adapter.prompt(&session.id, "hi").await.unwrap();
 
@@ -2263,7 +2263,7 @@ async fn http_429_is_safe_failure_without_account_switch_retries() {
 
     let mut cfg = make_cfg(&work.path().join("root-model"), work.path(), glm_model());
     cfg.model_discovery_timeout = Duration::from_millis(150);
-    let mut adapter = OpenCodeAdapter::connect_trusted(
+    let adapter = OpenCodeAdapter::connect_trusted(
         cfg,
         TrustedEndpoint {
             base_url: handle.base_url(),
@@ -2714,7 +2714,7 @@ async fn stuck_stub_http_discovery_prompt_and_sse_ready_have_deadlines() {
     cfg.model_discovery_timeout = Duration::from_millis(150);
     cfg.http_timeout = Duration::from_millis(500);
     cfg.prompt_timeout = Duration::from_millis(120);
-    let mut adapter = OpenCodeAdapter::connect_trusted(
+    let adapter = OpenCodeAdapter::connect_trusted(
         cfg,
         TrustedEndpoint {
             base_url: handle.base_url(),
@@ -2803,7 +2803,7 @@ async fn stuck_stub_http_discovery_prompt_and_sse_ready_have_deadlines() {
     handle2.state.lock().unwrap().sse_omit_connected = true;
     let mut cfg = make_cfg(&work.path().join("root-sse"), work.path(), glm_model());
     cfg.sse_ready_timeout = Duration::from_millis(120);
-    let mut adapter2 = OpenCodeAdapter::connect_trusted(
+    let adapter2 = OpenCodeAdapter::connect_trusted(
         cfg,
         TrustedEndpoint {
             base_url: handle2.base_url(),
@@ -2867,7 +2867,7 @@ async fn short_http_deadlines_do_not_interrupt_long_lived_sse_turn() {
     cfg.prompt_timeout = Duration::from_millis(100);
     cfg.sse_ready_timeout = Duration::from_millis(100);
     cfg.turn_timeout = Duration::from_secs(2);
-    let mut adapter = OpenCodeAdapter::connect_trusted(
+    let adapter = OpenCodeAdapter::connect_trusted(
         cfg,
         TrustedEndpoint {
             base_url: handle.base_url(),

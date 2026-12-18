@@ -5,12 +5,14 @@
 //! never accepted.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clowder_protocol::{
-    TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
-    TARGET_RESPONSE_TYPE, TargetRequest, TargetResponse,
+    CHAT_ACK_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatSubmit, TARGET_ACTION_CHECK_DIRECTORY,
+    TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE, TargetRequest,
+    TargetResponse,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -18,6 +20,11 @@ use crate::auth;
 use crate::presence::Presence;
 
 const TARGET_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+static REGISTRATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_registration_id() -> String {
+    format!("reg_{}", REGISTRATION_SEQ.fetch_add(1, Ordering::Relaxed))
+}
 
 /// Fixed whitelist for externally supplied error categories. Unknown or
 /// malformed values collapse to `query_failed` before logging or responding.
@@ -49,6 +56,7 @@ pub enum TargetError {
 }
 
 pub struct PendingRequest {
+    registration_id: String,
     sender: oneshot::Sender<TargetResponse>,
     cancel: watch::Sender<bool>,
 }
@@ -56,10 +64,20 @@ pub struct PendingRequest {
 pub type PendingResponses = Arc<Mutex<HashMap<String, PendingRequest>>>;
 type PendingMap = PendingResponses;
 
+pub struct ChatPendingRequest {
+    registration_id: String,
+    sender: oneshot::Sender<ChatAck>,
+    cancel: watch::Sender<bool>,
+}
+
+pub type ChatPendingResponses = Arc<Mutex<HashMap<String, ChatPendingRequest>>>;
+type ChatPendingMap = ChatPendingResponses;
+
 struct PendingRequestGuard {
     gate: Arc<Mutex<()>>,
     pending: PendingMap,
     request_id: String,
+    registration_id: String,
 }
 
 impl Drop for PendingRequestGuard {
@@ -70,11 +88,20 @@ impl Drop for PendingRequestGuard {
             .gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let removed = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.request_id);
+        let removed = {
+            let mut waiters = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waiters
+                .get(&self.request_id)
+                .is_some_and(|entry| entry.registration_id == self.registration_id)
+            {
+                waiters.remove(&self.request_id)
+            } else {
+                None
+            }
+        };
         if let Some(entry) = removed {
             let _ = entry.cancel.send(true);
         }
@@ -83,9 +110,8 @@ impl Drop for PendingRequestGuard {
 
 /// One queued Server -> Daemon request. Both the connection generation and
 /// request id travel with the payload and are re-checked immediately before
-/// writing to the socket; `cancelled` interrupts an in-progress send when the
-/// waiting HTTP request future is dropped or times out.
-#[derive(Debug)]
+/// writing to the socket. Waiter cancellation only skips a send that has not
+/// started. The connection owns an in-progress write until it finishes or expires.
 pub struct TargetOutbound {
     pub request_id: String,
     pub generation: u64,
@@ -94,9 +120,18 @@ pub struct TargetOutbound {
 }
 
 /// Per-connection handles owned by the Daemon WebSocket handler.
+pub struct ChatOutbound {
+    pub request_id: String,
+    pub generation: u64,
+    pub payload: String,
+    pub cancelled: watch::Receiver<bool>,
+}
+
 pub struct TargetConnection {
     pub outbound: mpsc::UnboundedReceiver<TargetOutbound>,
     pub pending: PendingResponses,
+    pub chat_outbound: mpsc::UnboundedReceiver<ChatOutbound>,
+    pub chat_pending: ChatPendingResponses,
     pub invalidated: watch::Receiver<bool>,
     pub generation: u64,
 }
@@ -105,6 +140,8 @@ struct ConnectionEntry {
     generation: u64,
     outbound: mpsc::UnboundedSender<TargetOutbound>,
     pending: PendingMap,
+    chat_outbound: mpsc::UnboundedSender<ChatOutbound>,
+    chat_pending: ChatPendingMap,
     invalidated: watch::Sender<bool>,
 }
 
@@ -150,6 +187,18 @@ impl TargetBroker {
         }
     }
 
+    fn clear_chat_pending(pending: &ChatPendingMap) {
+        let entries: Vec<ChatPendingRequest> = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
     fn register_locked(&self, environment_id: &str, generation: u64) -> Option<TargetConnection> {
         let mut guard = self
             .connections
@@ -163,9 +212,12 @@ impl TargetBroker {
         if let Some(previous) = guard.remove(environment_id) {
             let _ = previous.invalidated.send(true);
             Self::clear_pending(&previous.pending);
+            Self::clear_chat_pending(&previous.chat_pending);
         }
         let (outbound, receiver) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (chat_outbound, chat_receiver) = mpsc::unbounded_channel();
+        let chat_pending: ChatPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (invalidated, invalidated_rx) = watch::channel(false);
         guard.insert(
             environment_id.to_owned(),
@@ -173,12 +225,16 @@ impl TargetBroker {
                 generation,
                 outbound,
                 pending: Arc::clone(&pending),
+                chat_outbound,
+                chat_pending: Arc::clone(&chat_pending),
                 invalidated,
             },
         );
         Some(TargetConnection {
             outbound: receiver,
             pending,
+            chat_outbound: chat_receiver,
+            chat_pending,
             invalidated: invalidated_rx,
             generation,
         })
@@ -217,6 +273,7 @@ impl TargetBroker {
         {
             let _ = entry.invalidated.send(true);
             Self::clear_pending(&entry.pending);
+            Self::clear_chat_pending(&entry.chat_pending);
         }
     }
 
@@ -231,6 +288,7 @@ impl TargetBroker {
         if let Some(entry) = removed {
             let _ = entry.invalidated.send(true);
             Self::clear_pending(&entry.pending);
+            Self::clear_chat_pending(&entry.chat_pending);
         }
         self.presence.revoke(environment_id);
     }
@@ -400,7 +458,7 @@ impl TargetBroker {
             serde_json::to_string(&request).map_err(|_| TargetError::InvalidResponse)?;
         let (sender, mut receiver) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (pending, generation) = {
+        let (pending, generation, registration_id) = {
             // Registration of the waiter and enqueue happen under the shared
             // generation gate and connection-table lock. Presence and Broker
             // cannot disagree here, and replacement/unregister cannot interleave.
@@ -430,14 +488,19 @@ impl TargetBroker {
             {
                 return Err(TargetError::GenerationMismatch);
             }
+            let registration_id = next_registration_id();
             {
                 let mut waiters = entry
                     .pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if waiters.contains_key(&request_id) {
+                    return Err(TargetError::Unavailable);
+                }
                 waiters.insert(
                     request_id.clone(),
                     PendingRequest {
+                        registration_id: registration_id.clone(),
                         sender,
                         cancel: cancel_tx,
                     },
@@ -459,12 +522,17 @@ impl TargetBroker {
                 }
                 return Err(TargetError::Unavailable);
             }
-            (Arc::clone(&entry.pending), entry.generation)
+            (
+                Arc::clone(&entry.pending),
+                entry.generation,
+                registration_id,
+            )
         };
         let _pending_guard = PendingRequestGuard {
             gate: Arc::clone(&self.generation_gate),
             pending: Arc::clone(&pending),
             request_id: request_id.clone(),
+            registration_id,
         };
         tracing::info!(
             request_id = %request_id,
@@ -541,5 +609,432 @@ impl TargetBroker {
             "target response received"
         );
         Ok((generation, response))
+    }
+
+    fn is_generation_current_locked(&self, environment_id: &str, generation: u64) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(environment_id)
+            .is_some_and(|entry| entry.generation == generation)
+    }
+
+    /// True only while Presence and Broker both still point at the given
+    /// connection generation. Used to authenticate chat event senders.
+    pub fn is_generation_current(&self, environment_id: &str, generation: u64) -> bool {
+        self.with_generation_gate(|| self.is_generation_current_locked(environment_id, generation))
+    }
+
+    /// Execute a synchronous critical section only if Presence and Broker still
+    /// agree on the given connection generation, while holding the shared
+    /// generation gate across the whole closure. Lock order is always
+    /// generation gate -> pending table / connection table / store operation.
+    pub fn with_generation_current<R>(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _gate = self.lock_gate();
+        if !self.is_generation_current_locked(environment_id, generation) {
+            return None;
+        }
+        Some(f())
+    }
+
+    pub fn complete_chat(&self, pending: &ChatPendingMap, ack: ChatAck) -> bool {
+        let _gate = self.lock_gate();
+        let waiter = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&ack.request_id)
+        };
+        match waiter {
+            Some(entry) => entry.sender.send(ack).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_chat_active_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        entry
+            .chat_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(request_id)
+            .is_some_and(|pending| !pending.sender.is_closed())
+    }
+
+    pub fn is_chat_active(&self, environment_id: &str, generation: u64, request_id: &str) -> bool {
+        self.with_generation_gate(|| {
+            self.is_chat_active_locked(environment_id, generation, request_id)
+        })
+    }
+
+    fn valid_chat_ack_semantics(ack: &ChatAck) -> bool {
+        match (ack.ok, ack.error.as_deref()) {
+            (true, None) => true,
+            (false, Some(error)) => matches!(
+                error,
+                "invalid_directory"
+                    | "instance_not_found"
+                    | "account_mismatch"
+                    | "environment_mismatch"
+                    | "execution_account_mismatch"
+                    | "execution_account_unavailable"
+                    | "login_unavailable"
+                    | "rate_limited"
+                    | "tool_unavailable"
+                    | "request_conflict"
+                    | "request_in_progress"
+                    | "request_unverified"
+                    | "session_mismatch"
+                    | "session_binding_changed"
+                    | "session_not_owned"
+                    | "session_mapping_missing"
+                    | "invalid_request"
+                    | "query_failed"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Submit one chat turn to the current authorized Daemon connection and
+    /// wait for its acceptance acknowledgement. The caller-supplied request id
+    /// travels unchanged so a retransmit can be de-duplicated on the Daemon.
+    pub async fn submit_chat(
+        &self,
+        environment_id: &str,
+        expected_generation: u64,
+        expected_system_account: &str,
+        mut submit: ChatSubmit,
+    ) -> Result<(u64, ChatAck), TargetError> {
+        submit.message_type = CHAT_SUBMIT_TYPE.to_owned();
+        submit.environment_id = environment_id.to_owned();
+        submit.expected_system_account = Some(expected_system_account.to_owned());
+        let request_id = submit.request_id.clone();
+        let expected_session_id = submit.session_id.clone();
+        let serialized =
+            serde_json::to_string(&submit).map_err(|_| TargetError::InvalidResponse)?;
+        let (sender, mut receiver) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pending, generation, registration_id) = {
+            let _gate = self.lock_gate();
+            let presence_generation = self.presence.current_generation(environment_id);
+            if presence_generation != Some(expected_generation) {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != expected_generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let registration_id = next_registration_id();
+            {
+                let mut waiters = entry
+                    .chat_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if waiters.contains_key(&request_id) {
+                    return Err(TargetError::Unavailable);
+                }
+                waiters.insert(
+                    request_id.clone(),
+                    ChatPendingRequest {
+                        registration_id: registration_id.clone(),
+                        sender,
+                        cancel: cancel_tx,
+                    },
+                );
+            }
+            let queued = ChatOutbound {
+                request_id: request_id.clone(),
+                generation: entry.generation,
+                payload: serialized,
+                cancelled: cancel_rx,
+            };
+            if entry.chat_outbound.send(queued).is_err() {
+                let mut waiters = entry
+                    .chat_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = waiters.remove(&request_id) {
+                    let _ = entry.cancel.send(true);
+                }
+                return Err(TargetError::Unavailable);
+            }
+            (
+                Arc::clone(&entry.chat_pending),
+                entry.generation,
+                registration_id,
+            )
+        };
+        struct ChatPendingGuard {
+            gate: Arc<Mutex<()>>,
+            pending: ChatPendingMap,
+            request_id: String,
+            registration_id: String,
+        }
+        impl Drop for ChatPendingGuard {
+            fn drop(&mut self) {
+                let _gate = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let removed = {
+                    let mut waiters = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if waiters
+                        .get(&self.request_id)
+                        .is_some_and(|entry| entry.registration_id == self.registration_id)
+                    {
+                        waiters.remove(&self.request_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.cancel.send(true);
+                }
+            }
+        }
+        let _guard = ChatPendingGuard {
+            gate: Arc::clone(&self.generation_gate),
+            pending: Arc::clone(&pending),
+            request_id: request_id.clone(),
+            registration_id,
+        };
+        tracing::info!(
+            request_id = %request_id,
+            environment_id,
+            "chat request dispatched"
+        );
+        let ack = match tokio::time::timeout(self.timeout, &mut receiver).await {
+            Ok(Ok(ack)) => ack,
+            Ok(Err(_)) => return Err(TargetError::Unavailable),
+            Err(_) => return Err(TargetError::Timeout),
+        };
+        if ack.message_type != CHAT_ACK_TYPE
+            || ack.request_id != request_id
+            || ack.environment_id != environment_id
+            || ack.session_id != expected_session_id
+        {
+            tracing::warn!(
+                request_id = %request_id,
+                environment_id,
+                "chat ack binding mismatch"
+            );
+            return Err(TargetError::Mismatch);
+        }
+        if !Self::valid_chat_ack_semantics(&ack) {
+            tracing::warn!(
+                request_id = %request_id,
+                environment_id,
+                "chat ack semantic invalid"
+            );
+            return Err(TargetError::InvalidResponse);
+        }
+        let still_current = {
+            let _gate = self.lock_gate();
+            let presence_current = self.presence.current_generation(environment_id);
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            presence_current == Some(generation)
+                && guard
+                    .get(environment_id)
+                    .is_some_and(|entry| entry.generation == generation)
+        };
+        if !still_current {
+            return Err(TargetError::Unavailable);
+        }
+        Ok((generation, ack))
+    }
+}
+
+#[cfg(test)]
+mod chat_waiter_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn duplicate_chat_waiter_does_not_replace_or_remove_first_registration() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let connection = broker.connect("env_waiter").expect("connection");
+        let generation = connection.generation;
+        let TargetConnection {
+            mut chat_outbound,
+            chat_pending,
+            ..
+        } = connection;
+        let submit = ChatSubmit {
+            message_type: CHAT_SUBMIT_TYPE.into(),
+            request_id: "req_duplicate_waiter_01".into(),
+            session_id: "clw_ses_waiter".into(),
+            environment_id: "env_waiter".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            expected_system_account: None,
+            allow_create_session: true,
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            text: "hello".into(),
+        };
+        let first_broker = Arc::clone(&broker);
+        let first_submit = submit.clone();
+        let first = tokio::spawn(async move {
+            first_broker
+                .submit_chat("env_waiter", generation, "alice", first_submit)
+                .await
+        });
+        let _queued = chat_outbound.recv().await.expect("queued chat submit");
+        let second = broker
+            .submit_chat("env_waiter", generation, "alice", submit.clone())
+            .await;
+        assert_eq!(second.unwrap_err(), TargetError::Unavailable);
+        assert!(broker.complete_chat(
+            &chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: submit.request_id,
+                environment_id: "env_waiter".into(),
+                session_id: "clw_ses_waiter".into(),
+                ok: true,
+                error: None,
+            }
+        ));
+        let first_result = first.await.unwrap().expect("first waiter completes");
+        assert!(first_result.1.ok);
+        assert_eq!(first_result.0, generation);
+    }
+}
+
+#[cfg(test)]
+mod generation_gate_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn event_critical_section_blocks_replacement_and_revocation() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_gate").expect("connection");
+        let gen1 = conn.generation;
+        drop(conn);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker_broker = Arc::clone(&broker);
+        let worker_entered = Arc::clone(&entered);
+        let worker_release = Arc::clone(&release);
+        let worker = std::thread::spawn(move || {
+            worker_broker.with_generation_current("env_gate", gen1, || {
+                worker_entered.wait();
+                worker_release.wait();
+                7
+            })
+        });
+        entered.wait();
+        // Replacement cannot register while the event critical section owns the gate.
+        let (tx, rx) = mpsc::channel();
+        let replace_broker = Arc::clone(&broker);
+        let replacer = std::thread::spawn(move || {
+            let replacement = replace_broker.connect("env_gate").expect("replacement");
+            let _ = tx.send(replacement.generation);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "replacement must wait for the event generation gate"
+        );
+        release.wait();
+        assert_eq!(worker.join().unwrap(), Some(7));
+        let gen2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(gen2 > gen1);
+        replacer.join().unwrap();
+        assert!(
+            broker
+                .with_generation_current("env_gate", gen1, || ())
+                .is_none(),
+            "old generation cannot commit after replacement completed"
+        );
+        assert!(
+            broker
+                .with_generation_current("env_gate", gen2, || ())
+                .is_some()
+        );
+
+        // Revocation also waits for the critical section and then blocks old commits.
+        let conn = broker.connect("env_revoke").expect("connection");
+        let revoke_gen = conn.generation;
+        drop(conn);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker_broker = Arc::clone(&broker);
+        let worker_entered = Arc::clone(&entered);
+        let worker_release = Arc::clone(&release);
+        let worker = std::thread::spawn(move || {
+            worker_broker.with_generation_current("env_revoke", revoke_gen, || {
+                worker_entered.wait();
+                worker_release.wait();
+                9
+            })
+        });
+        entered.wait();
+        let (tx, rx) = mpsc::channel();
+        let revoke_broker = Arc::clone(&broker);
+        let revoker = std::thread::spawn(move || {
+            revoke_broker.revoke_environment("env_revoke");
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "revocation must wait for the event generation gate"
+        );
+        release.wait();
+        assert_eq!(worker.join().unwrap(), Some(9));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        revoker.join().unwrap();
+        assert!(
+            broker
+                .with_generation_current("env_revoke", revoke_gen, || ())
+                .is_none(),
+            "revoked generation cannot commit after revocation completed"
+        );
     }
 }

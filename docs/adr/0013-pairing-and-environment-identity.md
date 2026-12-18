@@ -32,9 +32,9 @@
 
 - **单一数据库文件。** `--database` 指向的 SQLite 文件保存全部状态：`accounts`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations` 及当前索引（含 `idx_environment_identities_credential`、`idx_pairing_invitations_token`、`idx_pairing_invitations_claim_token`、`idx_pairing_invitations_created`），`PRAGMA user_version = 2`。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希，不保存明文。
 - **由 `init` 直接创建当前结构。** 新数据库由 `init` 在单个 `IMMEDIATE` 事务中创建完整 v2 结构并设为 Unix `0600`；已有有效 v2 数据库重复 `init` 只报告已初始化，不改写文件或权限。`serve` 启动时校验当前 v2 结构与至少一个账号，不创建表、不改 header、不修改已有账号或数据；正常登录和配对按设计写入同一数据库。
-- **严格校验与保守拒绝。** `init` 和 `serve` 拒绝旧版本（例如 #10 的 v1）、未知或更高版本、空文件、无关 SQLite 文件、结构不匹配或含非 Clowder 对象的数据库，以及符号链接、目录等非常规路径；被拒绝时保持文件内容、header、表与权限原样，不写入任何 schema 变化，不删除或改写其他对象。已有文件的权限不擅自修改。`serve` 在打开数据库前先校验 Web 构建、私有路径与 TLS 配置；数据库及其 `-wal`/`-shm`/`-journal` 边车文件不能位于公共 Web 静态根内（含符号链接与路径别名）。
-- **Server 当前阶段使用默认日志模式。** 本阶段 Server 的 SQLite 数据库使用默认回滚日志模式，不启用 WAL（不预先限制未来 Daemon 的本地存储）。Server 当前不支持外部 WAL 模式或从 WAL 转换：`init` 与 `serve` 在只读预检和可写打开之前，结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL；检测到后以可操作错误拒绝，并保持主文件、侧车与权限原样，不触发 checkpoint 或删除侧车。保持现有文件原样，并使用尚不存在的新路径运行 `init` 创建新数据库。
-- **没有侧车、账号绑定摘要或迁移。** 不创建 `<database>.pairing` 等第二个数据库，也不在数据库中保存跨库账号绑定摘要。当前发布前阶段不提供旧库迁移或回滚流程：新的部署直接以 `init` 创建当前版本数据库，旧库保持原样并被拒绝。所有验证只在隔离临时目录中使用临时证书、账号和数据库完成，不触碰真实数据。
+- **严格校验与保守拒绝。** `init` 和 `serve` 拒绝旧版本（例如 #10 的 v1）、未知或更高版本、空文件、无关 SQLite 文件、结构不匹配或含非 Clowder 对象的数据库，以及符号链接、目录等非常规路径；被拒绝时保持文件内容、header、表与权限原样，不写入任何 schema 变化，不删除或改写其他对象。已有文件的权限不擅自修改。`serve` 在打开数据库前先校验 Web 构建、私有路径与 TLS 配置；数据库及其同名的 `-wal`/`-shm`/`-journal` 文件不能位于公共 Web 静态根内（含符号链接与路径别名）。
+- **Server 当前阶段使用默认日志模式。** 本阶段 Server 的 SQLite 数据库使用默认回滚日志模式，不启用 WAL（不预先限制未来 Daemon 的本地存储）。Server 当前不支持外部 WAL 模式或从 WAL 转换：`init` 与 `serve` 在只读预检和可写打开之前，结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL；检测到后以可操作错误拒绝，并保持主文件、`-wal`/`-shm` 文件和权限原样，不触发 checkpoint，也不删除这些文件。保持现有文件原样，并使用尚不存在的新路径运行 `init` 创建新数据库。
+- **没有额外的数据库文件、账号绑定摘要或迁移。** 不创建 `<database>.pairing` 等第二个数据库，也不在数据库中保存跨库账号绑定摘要。当前发布前阶段不提供旧库迁移或回滚流程：新的部署直接以 `init` 创建当前版本数据库，旧库保持原样并被拒绝。所有验证只在隔离临时目录中使用临时证书、账号和数据库完成，不触碰真实数据。
 
 ## 备选方案
 

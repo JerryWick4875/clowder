@@ -2051,3 +2051,38 @@ async fn extreme_probe_timeout_configuration_does_not_panic() {
         .send(WsControl::Close(4403, "environment_revoked"));
     let _output = wait_child(child, Duration::from_secs(5));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_reports_independent_safe_local_state_error_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("state-bad-chat-db");
+    write_identity(&state_dir, &stub.url(), &stub.state.credential);
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("chat.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE keep_me (id INTEGER PRIMARY KEY);
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(state_dir.join("chat.sqlite")).unwrap();
+    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    let output = wait_child(child, Duration::from_secs(10));
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("chat_state_unsupported_version"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("协议不兼容"),
+        "local state error misclassified: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(state_dir.join("chat.sqlite")).unwrap(),
+        before
+    );
+    assert_eq!(stub.state.request_paths.lock().unwrap().len(), 0);
+}
