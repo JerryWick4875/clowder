@@ -18,6 +18,31 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
+const CURRENT_AUXILIARY_SCHEMA: &str = "
+    CREATE TABLE chat_event_sequence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_daemon_seq INTEGER NOT NULL CHECK (next_daemon_seq > 0)
+    );
+    INSERT INTO chat_event_sequence (id, next_daemon_seq) VALUES (1, 1);
+    CREATE TABLE chat_outbound_events (
+        event_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        daemon_seq INTEGER NOT NULL UNIQUE CHECK (daemon_seq > 0),
+        event_json TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)),
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_chat_outbound_events_session
+        ON chat_outbound_events(session_id, daemon_seq);
+    CREATE TABLE chat_session_buffers (
+        session_id TEXT PRIMARY KEY,
+        truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+        needs_review INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+        updated_at INTEGER NOT NULL
+    );
+";
+
 fn effective_account() -> String {
     current_system_account().expect("effective OS account")
 }
@@ -1011,7 +1036,8 @@ fn local_chat_state_rejects_wrong_index_uniqueness_partial_and_check_definition(
                     updated_at INTEGER NOT NULL
                  );
                  CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
-                 PRAGMA user_version = 1;"
+                 {CURRENT_AUXILIARY_SCHEMA}
+                 PRAGMA user_version = 2;"
             );
             conn.execute_batch(&ddl).unwrap();
         }
@@ -1053,9 +1079,8 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
     let before = std::fs::read(&unrelated_db).unwrap();
     let err = ChatService::new("env_pair", effective_account(), Vec::new(), &unrelated)
         .err()
-        .expect("v0 database must be rejected");
-    assert_eq!(err, ChatStoreError::UnsupportedSchema);
-    assert_eq!(err.category(), "chat_state_unsupported_version");
+        .expect("overly permissive database must be rejected");
+    assert_eq!(err, ChatStoreError::Permission);
     assert_eq!(std::fs::read(&unrelated_db).unwrap(), before);
     assert_eq!(
         std::fs::metadata(&unrelated_db)
@@ -1065,6 +1090,13 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
             & 0o777,
         0o640
     );
+    std::fs::set_permissions(&unrelated_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = ChatService::new("env_pair", effective_account(), Vec::new(), &unrelated)
+        .err()
+        .expect("v0 database must be rejected");
+    assert_eq!(err, ChatStoreError::UnsupportedSchema);
+    assert_eq!(err.category(), "chat_state_unsupported_version");
+    assert_eq!(std::fs::read(&unrelated_db).unwrap(), before);
 
     let future = make_state_dir(&work, "future");
     let future_db = future.join("chat.sqlite");
@@ -1072,10 +1104,11 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
         let conn = rusqlite::Connection::open(&future_db).unwrap();
         conn.execute_batch(
             "CREATE TABLE keep_me (id INTEGER PRIMARY KEY);
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )
         .unwrap();
     }
+    std::fs::set_permissions(&future_db, std::fs::Permissions::from_mode(0o600)).unwrap();
     let before = std::fs::read(&future_db).unwrap();
     let err = ChatService::new("env_pair", effective_account(), Vec::new(), &future)
         .err()
@@ -1087,18 +1120,20 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
     let malformed_db = malformed.join("chat.sqlite");
     {
         let conn = rusqlite::Connection::open(&malformed_db).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "CREATE TABLE chat_sessions (id TEXT PRIMARY KEY);
              CREATE TABLE chat_requests (id TEXT PRIMARY KEY);
              CREATE INDEX idx_chat_requests_session ON chat_requests(id);
-             PRAGMA user_version = 1;",
-        )
+             {CURRENT_AUXILIARY_SCHEMA}
+             PRAGMA user_version = 2;",
+        ))
         .unwrap();
     }
+    std::fs::set_permissions(&malformed_db, std::fs::Permissions::from_mode(0o600)).unwrap();
     let before = std::fs::read(&malformed_db).unwrap();
     let err = ChatService::new("env_pair", effective_account(), Vec::new(), &malformed)
         .err()
-        .expect("malformed v1 schema must be rejected");
+        .expect("malformed v2 schema must be rejected");
     assert_eq!(err, ChatStoreError::InvalidSchema);
     assert_eq!(err.category(), "chat_state_invalid_schema");
     assert_eq!(std::fs::read(&malformed_db).unwrap(), before);
@@ -1107,7 +1142,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
     let unchecked_db = unchecked.join("chat.sqlite");
     {
         let conn = rusqlite::Connection::open(&unchecked_db).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "CREATE TABLE chat_sessions (
                 clowder_session_id TEXT PRIMARY KEY,
                 environment_id TEXT NOT NULL,
@@ -1137,10 +1172,12 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
                 updated_at INTEGER NOT NULL
              );
              CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
-             PRAGMA user_version = 1;",
-        )
+             {CURRENT_AUXILIARY_SCHEMA}
+             PRAGMA user_version = 2;",
+        ))
         .unwrap();
     }
+    std::fs::set_permissions(&unchecked_db, std::fs::Permissions::from_mode(0o600)).unwrap();
     let before = std::fs::read(&unchecked_db).unwrap();
     let err = ChatService::new("env_pair", effective_account(), Vec::new(), &unchecked)
         .err()
