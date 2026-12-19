@@ -5,12 +5,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 4 is the single current schema: it contains the accounts, login
+/// Version 5 is the single current schema: it contains the accounts, login
 /// sessions, environments, environment identities, pairing invitations,
-/// persisted chat sessions/requests/events/interactions and their indexes.
-/// Databases with any other version are rejected as-is; there is no migration
-/// or rollback path between schema versions.
-pub const SCHEMA_VERSION: i64 = 4;
+/// persisted chat sessions/requests/events/interactions/recovery state and
+/// their deduplication indexes. Databases with any other version are rejected
+/// as-is; there is no migration or rollback path between schema versions.
+pub const SCHEMA_VERSION: i64 = 5;
 
 const V1_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS accounts (
@@ -118,11 +118,17 @@ const V3_SCHEMA_SQL: &str = "
         session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
         request_id TEXT NOT NULL,
         seq INTEGER NOT NULL,
+        daemon_seq INTEGER CHECK (daemon_seq IS NULL OR daemon_seq > 0),
+        event_id TEXT,
         kind TEXT NOT NULL,
         payload TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (session_id, seq)
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_events_session_daemon_seq
+        ON chat_events(session_id, daemon_seq) WHERE daemon_seq IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_events_session_event_id
+        ON chat_events(session_id, event_id) WHERE event_id IS NOT NULL;
 ";
 
 const V4_SCHEMA_SQL: &str = "
@@ -145,6 +151,16 @@ const V4_SCHEMA_SQL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_chat_interactions_session_state
         ON chat_interactions(session_id, state);
+";
+
+const V5_SCHEMA_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS chat_session_recovery (
+        session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        needs_verification INTEGER NOT NULL DEFAULT 0 CHECK (needs_verification IN (0, 1)),
+        verification_reason TEXT,
+        continuation_unavailable_reason TEXT,
+        updated_at INTEGER NOT NULL
+    );
 ";
 
 const CHAT_SESSIONS_TABLE_DEF: &str = "CREATE TABLE chat_sessions (
@@ -182,11 +198,18 @@ const CHAT_EVENTS_TABLE_DEF: &str = "CREATE TABLE chat_events (
     session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
     request_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
+    daemon_seq INTEGER CHECK (daemon_seq IS NULL OR daemon_seq > 0),
+    event_id TEXT,
     kind TEXT NOT NULL,
     payload TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, seq)
 )";
+const CHAT_EVENTS_DAEMON_SEQ_INDEX_DEF: &str =
+    "CREATE UNIQUE INDEX idx_chat_events_session_daemon_seq
+    ON chat_events(session_id, daemon_seq) WHERE daemon_seq IS NOT NULL";
+const CHAT_EVENTS_EVENT_ID_INDEX_DEF: &str = "CREATE UNIQUE INDEX idx_chat_events_session_event_id
+    ON chat_events(session_id, event_id) WHERE event_id IS NOT NULL";
 const CHAT_INTERACTIONS_TABLE_DEF: &str = "CREATE TABLE chat_interactions (
     session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
     interaction_id TEXT NOT NULL,
@@ -203,6 +226,13 @@ const CHAT_INTERACTIONS_TABLE_DEF: &str = "CREATE TABLE chat_interactions (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, interaction_id)
+)";
+const CHAT_SESSION_RECOVERY_TABLE_DEF: &str = "CREATE TABLE chat_session_recovery (
+    session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    needs_verification INTEGER NOT NULL DEFAULT 0 CHECK (needs_verification IN (0, 1)),
+    verification_reason TEXT,
+    continuation_unavailable_reason TEXT,
+    updated_at INTEGER NOT NULL
 )";
 
 #[derive(Debug)]
@@ -443,6 +473,9 @@ pub struct ChatSessionRecord {
     pub device_name: String,
     pub system_account: String,
     pub first_message: Option<String>,
+    pub needs_verification: bool,
+    pub verification_reason: Option<String>,
+    pub continuation_unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -508,11 +541,44 @@ pub struct NewChatInteraction {
 pub struct NewChatEvent {
     pub session_id: String,
     pub request_id: String,
+    pub daemon_seq: Option<i64>,
+    pub event_id: Option<String>,
     pub kind: String,
     pub payload: String,
     pub interaction: Option<NewChatInteraction>,
     pub expire_interactions: bool,
     pub now: i64,
+}
+
+pub enum AppendChatEventResult {
+    Inserted {
+        records: Vec<ChatEventRecord>,
+        max_daemon_seq: i64,
+    },
+    Duplicate {
+        max_daemon_seq: i64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupRecoveryReport {
+    pub converged_requests: usize,
+    pub converged_interactions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncSessionCursorRecord {
+    pub session_id: String,
+    pub last_daemon_seq: u64,
+    pub active_request_id: Option<String>,
+    pub unverified_request_id: Option<String>,
+    pub has_accepted_request: bool,
+}
+
+pub struct AppliedSyncStatus {
+    pub account_id: i64,
+    pub instance_id: String,
+    pub events: Vec<ChatEventRecord>,
 }
 
 pub enum ClaimInteractionResult {
@@ -560,6 +626,10 @@ pub struct ChatSessionDetail {
     pub pending_interaction_count: usize,
     pub active_request_id: Option<String>,
     pub stop_pending: bool,
+    pub needs_verification: bool,
+    pub verification_reason: Option<String>,
+    pub continuation_available: bool,
+    pub continuation_unavailable_reason: Option<String>,
 }
 
 pub struct Store {
@@ -744,8 +814,11 @@ impl Store {
                 "chat_requests",
                 "idx_chat_requests_session",
                 "chat_events",
+                "idx_chat_events_session_daemon_seq",
+                "idx_chat_events_session_event_id",
                 "chat_interactions",
                 "idx_chat_interactions_session_state",
+                "chat_session_recovery",
             ],
         )?;
         Self::validate_core_schema(conn)?;
@@ -863,6 +936,8 @@ impl Store {
             ("session_id", "TEXT", true, false, 1),
             ("request_id", "TEXT", true, false, 0),
             ("seq", "INTEGER", true, false, 2),
+            ("daemon_seq", "INTEGER", false, false, 0),
+            ("event_id", "TEXT", false, false, 0),
             ("kind", "TEXT", true, false, 0),
             ("payload", "TEXT", true, false, 0),
             ("created_at", "INTEGER", true, false, 0),
@@ -883,10 +958,18 @@ impl Store {
             ("created_at", "INTEGER", true, false, 0),
             ("updated_at", "INTEGER", true, false, 0),
         ];
+        let chat_session_recovery = [
+            ("session_id", "TEXT", false, false, 1),
+            ("needs_verification", "INTEGER", true, true, 0),
+            ("verification_reason", "TEXT", false, false, 0),
+            ("continuation_unavailable_reason", "TEXT", false, false, 0),
+            ("updated_at", "INTEGER", true, false, 0),
+        ];
         Self::check_table(conn, "chat_sessions", &chat_sessions)?;
         Self::check_table(conn, "chat_requests", &chat_requests)?;
         Self::check_table(conn, "chat_events", &chat_events)?;
         Self::check_table(conn, "chat_interactions", &chat_interactions)?;
+        Self::check_table(conn, "chat_session_recovery", &chat_session_recovery)?;
         Self::check_foreign_keys(
             conn,
             "chat_sessions",
@@ -912,6 +995,11 @@ impl Store {
                 ("chat_sessions", "session_id", "id", "CASCADE"),
                 ("chat_requests", "request_id", "request_id", "CASCADE"),
             ],
+        )?;
+        Self::check_foreign_keys(
+            conn,
+            "chat_session_recovery",
+            &[("chat_sessions", "session_id", "id", "CASCADE")],
         )?;
         Self::validate_chat_definitions(conn)?;
         Ok(())
@@ -947,6 +1035,7 @@ impl Store {
             ("chat_requests", CHAT_REQUESTS_TABLE_DEF),
             ("chat_events", CHAT_EVENTS_TABLE_DEF),
             ("chat_interactions", CHAT_INTERACTIONS_TABLE_DEF),
+            ("chat_session_recovery", CHAT_SESSION_RECOVERY_TABLE_DEF),
         ] {
             let actual: String = conn.query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
@@ -957,19 +1046,66 @@ impl Store {
                 return Err(StoreError::InvalidSchema);
             }
         }
+        for (index, expected) in [
+            (
+                "idx_chat_events_session_daemon_seq",
+                CHAT_EVENTS_DAEMON_SEQ_INDEX_DEF,
+            ),
+            (
+                "idx_chat_events_session_event_id",
+                CHAT_EVENTS_EVENT_ID_INDEX_DEF,
+            ),
+        ] {
+            let actual: String = conn.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                params![index],
+                |row| row.get(0),
+            )?;
+            if Self::normalize_chat_sql(&actual) != Self::normalize_chat_sql(expected) {
+                return Err(StoreError::InvalidSchema);
+            }
+        }
         Self::validate_chat_indexes(
             conn,
             "chat_sessions",
             &["id"],
-            &[("idx_chat_sessions_account", &["account_id", "created_at"])],
+            &[(
+                "idx_chat_sessions_account",
+                &["account_id", "created_at"],
+                false,
+                false,
+            )],
         )?;
         Self::validate_chat_indexes(
             conn,
             "chat_requests",
             &["request_id"],
-            &[("idx_chat_requests_session", &["session_id", "created_at"])],
+            &[(
+                "idx_chat_requests_session",
+                &["session_id", "created_at"],
+                false,
+                false,
+            )],
         )?;
-        Self::validate_chat_indexes(conn, "chat_events", &["session_id", "seq"], &[])?;
+        Self::validate_chat_indexes(
+            conn,
+            "chat_events",
+            &["session_id", "seq"],
+            &[
+                (
+                    "idx_chat_events_session_daemon_seq",
+                    &["session_id", "daemon_seq"],
+                    true,
+                    true,
+                ),
+                (
+                    "idx_chat_events_session_event_id",
+                    &["session_id", "event_id"],
+                    true,
+                    true,
+                ),
+            ],
+        )?;
         Self::validate_chat_indexes(
             conn,
             "chat_interactions",
@@ -977,8 +1113,11 @@ impl Store {
             &[(
                 "idx_chat_interactions_session_state",
                 &["session_id", "state"],
+                false,
+                false,
             )],
         )?;
+        Self::validate_chat_indexes(conn, "chat_session_recovery", &["session_id"], &[])?;
         Ok(())
     }
 
@@ -1019,7 +1158,7 @@ impl Store {
         conn: &Connection,
         table: &str,
         pk_columns: &[&str],
-        extras: &[(&str, &[&str])],
+        extras: &[(&str, &[&str], bool, bool)],
     ) -> Result<(), StoreError> {
         let mut stmt = conn.prepare(&format!("PRAGMA index_list(\"{table}\")"))?;
         let indexes = stmt
@@ -1049,13 +1188,13 @@ impl Store {
                 {
                     return Err(StoreError::InvalidSchema);
                 }
-            } else if let Some((_, expected_columns)) =
-                extras.iter().find(|(expected, _)| *expected == name)
+            } else if let Some((_, expected_columns, expected_unique, expected_partial)) =
+                extras.iter().find(|(expected, _, _, _)| *expected == name)
             {
                 if !seen_extras.insert(name.clone()) {
                     return Err(StoreError::InvalidSchema);
                 }
-                if unique || origin != "c" || partial {
+                if unique != *expected_unique || origin != "c" || partial != *expected_partial {
                     return Err(StoreError::InvalidSchema);
                 }
                 let columns = Self::chat_index_key_columns(conn, &name)?;
@@ -1265,6 +1404,7 @@ impl Store {
                 tx.execute_batch(V2_SCHEMA_SQL)?;
                 tx.execute_batch(V3_SCHEMA_SQL)?;
                 tx.execute_batch(V4_SCHEMA_SQL)?;
+                tx.execute_batch(V5_SCHEMA_SQL)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 Self::validate_current_schema(&tx)?;
                 tx.commit()?;
@@ -2375,6 +2515,9 @@ impl Store {
 
     /// Conditional state transition bound to the current dispatch attempt;
     /// only that attempt's sending state may move to accepted.
+    /// When a request transitions into `accepted`, only a continuation failure
+    /// that this adoption actually resolves is cleared. Historical verification
+    /// findings remain until their own request is verified by a snapshot.
     pub fn accept_chat_request(
         &self,
         request_id: &str,
@@ -2390,6 +2533,25 @@ impl Store {
                AND state IN ('submitting', 'uncertain')",
             params![now, request_id, account_id, attempt_id],
         )?;
+        if changed == 1
+            && let Some(session_id) = tx
+                .query_row(
+                    "SELECT session_id FROM chat_requests
+                     WHERE request_id = ?1 AND account_id = ?2",
+                    params![request_id, account_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            tx.execute(
+                "UPDATE chat_session_recovery
+                 SET continuation_unavailable_reason = NULL,
+                     updated_at = ?2
+                 WHERE session_id = ?1
+                   AND continuation_unavailable_reason IN ('session_mapping_missing', 'session_binding_changed')",
+                params![session_id, now],
+            )?;
+        }
         tx.commit()?;
         Ok(changed == 1)
     }
@@ -2515,6 +2677,9 @@ impl Store {
             device_name: row.get(11)?,
             system_account: row.get(12)?,
             first_message: row.get(13)?,
+            needs_verification: row.get::<_, i64>(14)? != 0,
+            verification_reason: row.get(15)?,
+            continuation_unavailable_reason: row.get(16)?,
         })
     }
 
@@ -2524,10 +2689,14 @@ impl Store {
                 s.variant, s.created_at, s.updated_at,
                 COALESCE(i.device_name, e.name), COALESCE(i.system_account, ''),
                 (SELECT r.text FROM chat_requests r WHERE r.session_id = s.id
-                 ORDER BY r.rowid LIMIT 1)
+                 ORDER BY r.rowid LIMIT 1),
+                COALESCE(rec.needs_verification, 0),
+                rec.verification_reason,
+                rec.continuation_unavailable_reason
          FROM chat_sessions s
          JOIN environments e ON e.id = s.environment_id
-         LEFT JOIN environment_identities i ON i.environment_id = s.environment_id";
+         LEFT JOIN environment_identities i ON i.environment_id = s.environment_id
+         LEFT JOIN chat_session_recovery rec ON rec.session_id = s.id";
 
     pub fn list_chat_sessions_for_account(
         &self,
@@ -2623,6 +2792,10 @@ impl Store {
             None => false,
         };
         tx.commit()?;
+        let needs_verification = session.needs_verification;
+        let verification_reason = session.verification_reason.clone();
+        let continuation_unavailable_reason = session.continuation_unavailable_reason.clone();
+        let continuation_available = continuation_unavailable_reason.is_none();
         Ok(Some(ChatSessionDetail {
             session,
             requests,
@@ -2635,6 +2808,10 @@ impl Store {
             pending_interaction_count,
             active_request_id,
             stop_pending,
+            needs_verification,
+            verification_reason,
+            continuation_available,
+            continuation_unavailable_reason,
         }))
     }
 
@@ -3105,15 +3282,34 @@ impl Store {
         payload: &str,
         now: i64,
     ) -> Result<ChatEventRecord, StoreError> {
+        Self::append_event_with_identity_tx(
+            tx, session_id, request_id, None, None, kind, payload, now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event_with_identity_tx(
+        tx: &Connection,
+        session_id: &str,
+        request_id: &str,
+        daemon_seq: Option<i64>,
+        event_id: Option<&str>,
+        kind: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<ChatEventRecord, StoreError> {
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_events WHERE session_id = ?1",
             params![session_id],
             |row| row.get(0),
         )?;
         tx.execute(
-            "INSERT INTO chat_events (session_id, request_id, seq, kind, payload, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![session_id, request_id, seq, kind, payload, now],
+            "INSERT INTO chat_events
+                (session_id, request_id, seq, daemon_seq, event_id, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session_id, request_id, seq, daemon_seq, event_id, kind, payload, now
+            ],
         )?;
         tx.execute(
             "UPDATE chat_sessions SET updated_at = ?1 WHERE id = ?2",
@@ -3129,13 +3325,426 @@ impl Store {
         })
     }
 
+    fn max_daemon_seq_tx(tx: &Connection, session_id: &str) -> Result<i64, StoreError> {
+        Ok(tx.query_row(
+            "SELECT COALESCE(MAX(daemon_seq), 0) FROM chat_events WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Converge stale in-flight `submitting` requests and `claimed` (submitting)
+    /// interactions left over from a previous Server process to `uncertain` with
+    /// reason `server_restarted`, atomically in a single IMMEDIATE transaction
+    /// before the Server accepts any external traffic.
+    pub fn recover_on_startup(&self, now: i64) -> Result<StartupRecoveryReport, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let converged_requests = tx.execute(
+            "UPDATE chat_requests
+             SET state = 'uncertain', error = 'server_restarted', updated_at = ?1
+             WHERE state = 'submitting'",
+            params![now],
+        )?;
+        let claimed_interactions = {
+            let sql = format!(
+                "{} WHERE i.state = 'claimed' ORDER BY i.rowid",
+                Self::CHAT_INTERACTION_SELECT
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map([], Self::read_chat_interaction_row)?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            items
+        };
+        let mut converged_interactions = 0usize;
+        for interaction in claimed_interactions {
+            let changed = tx.execute(
+                "UPDATE chat_interactions
+                 SET state = 'uncertain', outcome = 'server_restarted', updated_at = ?1
+                 WHERE session_id = ?2 AND interaction_id = ?3 AND state = 'claimed'",
+                params![now, interaction.session_id, interaction.interaction_id],
+            )?;
+            if changed != 1 {
+                continue;
+            }
+            let mut payload = serde_json::json!({
+                "kind": "interaction_resolved",
+                "interaction_kind": interaction.kind,
+                "item_id": interaction.item_id,
+                "state": "uncertain",
+                "outcome": "server_restarted",
+            });
+            if let Some(decision) = interaction.decision.as_deref() {
+                payload["decision"] = serde_json::Value::String(decision.to_owned());
+            }
+            if let Some(summary) = interaction.answer_summary.as_deref() {
+                payload["answer_summary"] = serde_json::Value::String(summary.to_owned());
+            }
+            Self::append_event_tx(
+                &tx,
+                &interaction.session_id,
+                &interaction.request_id,
+                "interaction_resolved",
+                &payload.to_string(),
+                now,
+            )?;
+            converged_interactions += 1;
+        }
+        tx.commit()?;
+        Ok(StartupRecoveryReport {
+            converged_requests,
+            converged_interactions,
+        })
+    }
+
+    /// Read persisted session cursors for one environment in a single read
+    /// transaction so the Server can initiate reconnect synchronization.
+    pub fn sync_cursors_for_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<Vec<SyncSessionCursorRecord>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT s.id,
+                    COALESCE((SELECT MAX(e.daemon_seq) FROM chat_events e WHERE e.session_id = s.id), 0),
+                    (SELECT r.request_id FROM chat_requests r
+                     WHERE r.session_id = s.id AND r.state = 'accepted'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM chat_events e
+                           WHERE e.session_id = r.session_id
+                             AND e.request_id = r.request_id
+                             AND e.kind = 'terminal'
+                       )
+                     ORDER BY r.rowid LIMIT 1),
+                    (SELECT r.request_id FROM chat_requests r
+                     JOIN chat_session_recovery rec ON rec.session_id = r.session_id
+                     WHERE r.session_id = s.id AND rec.needs_verification = 1
+                       AND EXISTS (
+                           SELECT 1 FROM chat_events e
+                           WHERE e.session_id = r.session_id
+                             AND e.request_id = r.request_id
+                             AND e.kind = 'terminal'
+                             AND e.payload LIKE '%\"error\":\"needs_verification\"%'
+                       )
+                     ORDER BY r.rowid DESC LIMIT 1),
+                    EXISTS (
+                        SELECT 1 FROM chat_requests r
+                        WHERE r.session_id = s.id AND r.state = 'accepted'
+                    )
+             FROM chat_sessions s
+             WHERE s.environment_id = ?1
+             ORDER BY
+                 CASE WHEN EXISTS (
+                     SELECT 1 FROM chat_requests r
+                     WHERE r.session_id = s.id AND r.state = 'accepted'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM chat_events e
+                           WHERE e.session_id = r.session_id
+                             AND e.request_id = r.request_id
+                             AND e.kind = 'terminal'
+                       )
+                 ) THEN 0 ELSE 1 END,
+                 s.updated_at DESC,
+                 s.rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![environment_id], |row| {
+            let last_seq = row.get::<_, i64>(1)?;
+            Ok(SyncSessionCursorRecord {
+                session_id: row.get(0)?,
+                last_daemon_seq: u64::try_from(last_seq).unwrap_or(0),
+                active_request_id: row.get(2)?,
+                unverified_request_id: row.get(3)?,
+                has_accepted_request: row.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        let mut cursors = Vec::new();
+        for row in rows {
+            cursors.push(row?);
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(cursors)
+    }
+
+    fn expire_open_interactions_tx(
+        tx: &Connection,
+        session_id: &str,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Vec<ChatEventRecord>, StoreError> {
+        let interactions = Self::read_session_interactions(tx, session_id)?
+            .into_iter()
+            .filter(|item| {
+                item.request_id == request_id
+                    && matches!(item.state.as_str(), "pending" | "claimed" | "uncertain")
+            })
+            .collect::<Vec<_>>();
+        let mut records = Vec::new();
+        for mut interaction in interactions {
+            let changed = tx.execute(
+                "UPDATE chat_interactions SET state = 'expired', outcome = 'expired', updated_at = ?1
+                 WHERE session_id = ?2 AND interaction_id = ?3
+                   AND state IN ('pending', 'claimed', 'uncertain')",
+                params![now, session_id, interaction.interaction_id],
+            )?;
+            if changed != 1 {
+                continue;
+            }
+            interaction.state = "expired".to_owned();
+            interaction.outcome = Some("expired".to_owned());
+            let mut payload = serde_json::json!({
+                "kind": "interaction_resolved",
+                "interaction_kind": interaction.kind,
+                "item_id": interaction.item_id,
+                "state": "expired",
+                "outcome": "expired",
+            });
+            if let Some(decision) = interaction.decision.as_deref() {
+                payload["decision"] = serde_json::Value::String(decision.to_owned());
+            }
+            if let Some(summary) = interaction.answer_summary.as_deref() {
+                payload["answer_summary"] = serde_json::Value::String(summary.to_owned());
+            }
+            let event = Self::append_event_tx(
+                tx,
+                session_id,
+                request_id,
+                "interaction_resolved",
+                &payload.to_string(),
+                now,
+            )?;
+            records.push(event);
+        }
+        Ok(records)
+    }
+
+    fn clear_session_recovery_tx(
+        tx: &Connection,
+        session_id: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "UPDATE chat_session_recovery
+             SET needs_verification = 0,
+                 verification_reason = NULL,
+                 updated_at = ?2
+             WHERE session_id = ?1",
+            params![session_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Apply Daemon-reported per-session reconnect sync status within one
+    /// IMMEDIATE transaction: re-bind confirmed live `pending` interactions to
+    /// the current connection generation, conservatively record
+    /// `needs_verification` / `terminal(incomplete, needs_verification)` when
+    /// Daemon could not confirm an open turn, or clear `chat_session_recovery`
+    /// when Daemon reports `synced`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_sync_session_status(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        session_id: &str,
+        needs_verification: bool,
+        verification_reason: Option<&str>,
+        unverified_request_id: Option<&str>,
+        active_interactions: &[String],
+        now: i64,
+    ) -> Result<Option<AppliedSyncStatus>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT account_id, instance_id FROM chat_sessions
+                 WHERE id = ?1 AND environment_id = ?2",
+                params![session_id, environment_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((account_id, instance_id)) = owner else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        for interaction_id in active_interactions {
+            tx.execute(
+                "UPDATE chat_interactions
+                 SET connection_generation = ?1, updated_at = ?2
+                 WHERE session_id = ?3 AND environment_id = ?4
+                   AND interaction_id = ?5 AND state = 'pending'",
+                params![
+                    generation as i64,
+                    now,
+                    session_id,
+                    environment_id,
+                    interaction_id
+                ],
+            )?;
+        }
+        let mut events = Vec::new();
+        let continuation_failure = matches!(
+            verification_reason,
+            Some("session_mapping_missing" | "session_binding_changed")
+        );
+        if needs_verification {
+            tx.execute(
+                "INSERT INTO chat_session_recovery
+                    (session_id, needs_verification, verification_reason, continuation_unavailable_reason, updated_at)
+                 VALUES (?1, 1, ?2, NULL, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     needs_verification = 1,
+                     verification_reason = excluded.verification_reason,
+                     updated_at = excluded.updated_at
+                 WHERE chat_session_recovery.needs_verification = 0",
+                params![session_id, verification_reason, now],
+            )?;
+        }
+        if continuation_failure {
+            tx.execute(
+                "INSERT INTO chat_session_recovery
+                    (session_id, needs_verification, verification_reason, continuation_unavailable_reason, updated_at)
+                 VALUES (?1, 0, NULL, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     continuation_unavailable_reason = excluded.continuation_unavailable_reason,
+                     updated_at = excluded.updated_at",
+                params![session_id, verification_reason, now],
+            )?;
+        }
+        if needs_verification || continuation_failure {
+            if let Some(request_id) = unverified_request_id {
+                let state: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM chat_requests
+                         WHERE request_id = ?1 AND session_id = ?2 AND environment_id = ?3",
+                        params![request_id, session_id, environment_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if state.as_deref() == Some("accepted") {
+                    let terminal_exists: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM chat_events
+                         WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'",
+                        params![session_id, request_id],
+                        |row| row.get(0),
+                    )?;
+                    if terminal_exists == 0 {
+                        let payload = serde_json::json!({
+                            "kind": "terminal",
+                            "status": "incomplete",
+                            "error": "needs_verification",
+                        })
+                        .to_string();
+                        let terminal = Self::append_event_tx(
+                            &tx, session_id, request_id, "terminal", &payload, now,
+                        )?;
+                        events.push(terminal);
+                        events.extend(Self::expire_open_interactions_tx(
+                            &tx, session_id, request_id, now,
+                        )?);
+                    }
+                }
+            }
+        } else {
+            // A plain `synced` report carries no proof for an older recovery
+            // finding. Only a snapshot result echoing that exact request may
+            // clear the row. Mapping/binding reasons are cleared by adoption.
+            let verified_request: Option<String> = tx
+                .query_row(
+                    "SELECT r.request_id FROM chat_requests r
+                     JOIN chat_session_recovery rec ON rec.session_id = r.session_id
+                     WHERE r.session_id = ?1 AND rec.needs_verification = 1
+                       AND EXISTS (
+                           SELECT 1 FROM chat_events e
+                           WHERE e.session_id = r.session_id
+                             AND e.request_id = r.request_id
+                             AND e.kind = 'terminal'
+                             AND e.daemon_seq IS NOT NULL
+                             AND e.event_id IS NOT NULL
+                             AND e.payload NOT LIKE '%\"error\":\"needs_verification\"%'
+                       )
+                     ORDER BY r.rowid DESC LIMIT 1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if verification_reason.is_none()
+                && verified_request
+                    .as_deref()
+                    .is_some_and(|request_id| Some(request_id) == unverified_request_id)
+            {
+                Self::clear_session_recovery_tx(&tx, session_id, now)?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(AppliedSyncStatus {
+            account_id,
+            instance_id,
+            events,
+        }))
+    }
+
+    /// Record a machine-readable reason when continuation on a session is
+    /// rejected due to missing native mapping or drifted session binding.
+    pub fn mark_session_continuation_unavailable(
+        &self,
+        session_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if exists == 1 {
+            tx.execute(
+                "INSERT INTO chat_session_recovery
+                    (session_id, needs_verification, verification_reason, continuation_unavailable_reason, updated_at)
+                 VALUES (?1, 0, NULL, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     continuation_unavailable_reason = excluded.continuation_unavailable_reason,
+                     updated_at = excluded.updated_at",
+                params![session_id, reason, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn append_chat_event(
         &self,
         event: NewChatEvent,
-    ) -> Result<Vec<ChatEventRecord>, StoreError> {
+    ) -> Result<AppendChatEventResult, StoreError> {
+        self.append_chat_event_with_recovery(event, None)
+    }
+
+    /// Append a Daemon sync event with the narrowly-scoped proof that it came
+    /// from snapshot verification of `verified_request_id`. This is the only
+    /// path allowed to replace a conservative recovery terminal.
+    pub fn append_verified_chat_event(
+        &self,
+        event: NewChatEvent,
+        verified_request_id: &str,
+    ) -> Result<AppendChatEventResult, StoreError> {
+        self.append_chat_event_with_recovery(event, Some(verified_request_id))
+    }
+
+    fn append_chat_event_with_recovery(
+        &self,
+        event: NewChatEvent,
+        verified_request_id: Option<&str>,
+    ) -> Result<AppendChatEventResult, StoreError> {
         let NewChatEvent {
             session_id,
             request_id,
+            daemon_seq,
+            event_id,
             kind,
             payload,
             interaction,
@@ -3146,6 +3755,14 @@ impl Store {
         let request_id = request_id.as_str();
         let kind = kind.as_str();
         let payload = payload.as_str();
+        if daemon_seq.is_some() != event_id.is_some() {
+            return Err(StoreError::EnvironmentNotFound);
+        }
+        if let Some(seq) = daemon_seq
+            && seq <= 0
+        {
+            return Err(StoreError::EnvironmentNotFound);
+        }
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state: Option<String> = tx
@@ -3159,6 +3776,57 @@ impl Store {
             Some("failed") | None => return Err(StoreError::EnvironmentNotFound),
             Some(_) => {}
         }
+        // Check idempotent deduplication BEFORE terminal monotonicity checks so
+        // replaying an already-persisted event (including a terminal or earlier
+        // permission) settles as Duplicate and can be ACKed without writing or
+        // broadcasting again.
+        if let (Some(dseq), Some(eid)) = (daemon_seq, event_id.as_deref()) {
+            let existing_by_seq: Option<(String, Option<String>, String, String)> = tx
+                .query_row(
+                    "SELECT request_id, event_id, kind, payload FROM chat_events
+                     WHERE session_id = ?1 AND daemon_seq = ?2",
+                    params![session_id, dseq],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((existing_req, existing_eid, existing_kind, existing_payload)) =
+                existing_by_seq
+            {
+                if existing_req != request_id
+                    || existing_eid.as_deref() != Some(eid)
+                    || existing_kind != kind
+                    || existing_payload != payload
+                {
+                    return Err(StoreError::EnvironmentNotFound);
+                }
+                let max_daemon_seq = Self::max_daemon_seq_tx(&tx, session_id)?;
+                tx.commit()?;
+                return Ok(AppendChatEventResult::Duplicate { max_daemon_seq });
+            }
+            let existing_by_id: Option<(String, Option<i64>, String, String)> = tx
+                .query_row(
+                    "SELECT request_id, daemon_seq, kind, payload FROM chat_events
+                     WHERE session_id = ?1 AND event_id = ?2",
+                    params![session_id, eid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((existing_req, existing_seq, existing_kind, existing_payload)) =
+                existing_by_id
+            {
+                if existing_req != request_id
+                    || existing_seq != Some(dseq)
+                    || existing_kind != kind
+                    || existing_payload != payload
+                {
+                    return Err(StoreError::EnvironmentNotFound);
+                }
+                let max_daemon_seq = Self::max_daemon_seq_tx(&tx, session_id)?;
+                tx.commit()?;
+                return Ok(AppendChatEventResult::Duplicate { max_daemon_seq });
+            }
+        }
+        let mut replaced_conservative_terminal = false;
         if kind == "terminal" {
             let terminal_exists: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM chat_events
@@ -3167,7 +3835,26 @@ impl Store {
                 |row| row.get(0),
             )?;
             if terminal_exists > 0 {
-                return Err(StoreError::EnvironmentNotFound);
+                let can_replace = verified_request_id == Some(request_id)
+                    && tx.query_row(
+                        "SELECT COUNT(*) FROM chat_session_recovery rec
+                         JOIN chat_events e ON e.session_id = rec.session_id
+                         WHERE rec.session_id = ?1 AND rec.needs_verification = 1
+                           AND e.request_id = ?2 AND e.kind = 'terminal'
+                           AND e.payload LIKE '%\"error\":\"needs_verification\"%'",
+                        params![session_id, request_id],
+                        |row| row.get::<_, i64>(0),
+                    )? > 0;
+                if !can_replace {
+                    return Err(StoreError::EnvironmentNotFound);
+                }
+                tx.execute(
+                    "DELETE FROM chat_events
+                     WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'
+                       AND payload LIKE '%\"error\":\"needs_verification\"%'",
+                    params![session_id, request_id],
+                )?;
+                replaced_conservative_terminal = true;
             }
         }
         if let Some(interaction) = interaction {
@@ -3225,7 +3912,19 @@ impl Store {
                 }
             }
         }
-        let primary = Self::append_event_tx(&tx, session_id, request_id, kind, payload, now)?;
+        let primary = Self::append_event_with_identity_tx(
+            &tx,
+            session_id,
+            request_id,
+            daemon_seq,
+            event_id.as_deref(),
+            kind,
+            payload,
+            now,
+        )?;
+        if replaced_conservative_terminal {
+            Self::clear_session_recovery_tx(&tx, session_id, now)?;
+        }
         // A persisted Daemon execution event proves the request was accepted.
         tx.execute(
             "UPDATE chat_requests SET state = 'accepted', error = NULL, updated_at = ?1
@@ -3235,51 +3934,16 @@ impl Store {
         )?;
         let mut records = vec![primary];
         if expire_interactions {
-            let interactions = Self::read_session_interactions(&tx, session_id)?
-                .into_iter()
-                .filter(|item| {
-                    item.request_id == request_id
-                        && matches!(item.state.as_str(), "pending" | "claimed" | "uncertain")
-                })
-                .collect::<Vec<_>>();
-            for mut interaction in interactions {
-                let changed = tx.execute(
-                    "UPDATE chat_interactions SET state = 'expired', outcome = 'expired', updated_at = ?1
-                     WHERE session_id = ?2 AND interaction_id = ?3
-                       AND state IN ('pending', 'claimed', 'uncertain')",
-                    params![now, session_id, interaction.interaction_id],
-                )?;
-                if changed != 1 {
-                    continue;
-                }
-                interaction.state = "expired".to_owned();
-                interaction.outcome = Some("expired".to_owned());
-                let mut payload = serde_json::json!({
-                    "kind": "interaction_resolved",
-                    "interaction_kind": interaction.kind,
-                    "item_id": interaction.item_id,
-                    "state": "expired",
-                    "outcome": "expired",
-                });
-                if let Some(decision) = interaction.decision.as_deref() {
-                    payload["decision"] = serde_json::Value::String(decision.to_owned());
-                }
-                if let Some(summary) = interaction.answer_summary.as_deref() {
-                    payload["answer_summary"] = serde_json::Value::String(summary.to_owned());
-                }
-                let event = Self::append_event_tx(
-                    &tx,
-                    session_id,
-                    request_id,
-                    "interaction_resolved",
-                    &payload.to_string(),
-                    now,
-                )?;
-                records.push(event);
-            }
+            records.extend(Self::expire_open_interactions_tx(
+                &tx, session_id, request_id, now,
+            )?);
         }
+        let max_daemon_seq = Self::max_daemon_seq_tx(&tx, session_id)?;
         tx.commit()?;
-        Ok(records)
+        Ok(AppendChatEventResult::Inserted {
+            records,
+            max_daemon_seq,
+        })
     }
 }
 
@@ -3308,6 +3972,9 @@ mod chat_state_tests {
             device_name: "laptop".into(),
             system_account: "alice".into(),
             first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
         };
         let request = ChatRequestRecord {
             request_id: "req_transition_0000001".into(),
@@ -3476,6 +4143,8 @@ mod chat_state_tests {
             .append_chat_event(NewChatEvent {
                 session_id: request.session_id.clone(),
                 request_id: request.request_id.clone(),
+                daemon_seq: None,
+                event_id: None,
                 kind: "permission".into(),
                 payload: spec_json,
                 interaction: Some(interaction),
@@ -3523,5 +4192,444 @@ mod chat_state_tests {
         assert_eq!(detail.latest_seq, 3);
         assert_eq!(detail.pending_interaction_count, 1);
         assert_eq!(detail.interactions[0].state, "uncertain");
+    }
+
+    #[test]
+    fn startup_recovery_rolls_back_atomically_on_storage_failure() {
+        let (dir, store, first_request) = store_with_outdated_session();
+        let db_path = dir.path().join("db.sqlite");
+        assert!(
+            store
+                .accept_chat_request(&first_request.request_id, 1, "att_initial", 15)
+                .unwrap()
+        );
+        let interaction = NewChatInteraction {
+            session_id: first_request.session_id.clone(),
+            interaction_id: "permission:per_rollback".into(),
+            request_id: first_request.request_id.clone(),
+            environment_id: first_request.environment_id.clone(),
+            connection_generation: 3,
+            kind: "permission".into(),
+            item_id: "per_rollback".into(),
+            spec_json: "{\"kind\":\"permission\"}".into(),
+        };
+        store
+            .append_chat_event(NewChatEvent {
+                session_id: first_request.session_id.clone(),
+                request_id: first_request.request_id.clone(),
+                daemon_seq: Some(1),
+                event_id: Some(format!("{}:1", first_request.request_id)),
+                kind: "permission".into(),
+                payload: interaction.spec_json.clone(),
+                interaction: Some(interaction),
+                expire_interactions: false,
+                now: 16,
+            })
+            .unwrap();
+        let pending = store
+            .find_chat_interaction_for_account(
+                &first_request.session_id,
+                "permission:per_rollback",
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store
+                .claim_chat_interaction(&pending, 1, "once", None, 17)
+                .unwrap(),
+            ClaimInteractionResult::Claimed(_, _)
+        ));
+        let second_request = ChatRequestRecord {
+            request_id: "req_rollback_sub_0001".into(),
+            attempt_id: "att_second".into(),
+            state: "submitting".into(),
+            ..first_request.clone()
+        };
+        let session = ChatSessionRecord {
+            id: first_request.session_id.clone(),
+            account_id: 1,
+            environment_id: first_request.environment_id.clone(),
+            instance_id: first_request.instance_id.clone(),
+            directory: first_request.directory.clone(),
+            canonical_directory: first_request.canonical_directory.clone(),
+            provider_id: first_request.provider_id.clone(),
+            model_id: first_request.model_id.clone(),
+            variant: first_request.variant.clone(),
+            created_at: 10,
+            updated_at: 10,
+            device_name: "laptop".into(),
+            system_account: "alice".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+        };
+        assert!(
+            store
+                .start_chat_request(&session, &second_request, false)
+                .unwrap()
+                .0
+        );
+
+        // Fail the second half of startup recovery (updating chat_interactions)
+        // via a real SQLite trigger and prove chat_requests rolled back too.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TRIGGER fail_interaction_recovery
+                 BEFORE UPDATE OF state ON chat_interactions
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_recovery_failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        assert!(store.recover_on_startup(50).is_err());
+        let req_after_fail = store
+            .find_chat_request_for_account(&second_request.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_after_fail.state, "submitting");
+        assert_eq!(req_after_fail.error, None);
+        let inter_after_fail = store
+            .find_chat_interaction_for_account(
+                &first_request.session_id,
+                "permission:per_rollback",
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(inter_after_fail.state, "claimed");
+
+        // Dropping the trigger allows atomic convergence of both in one transaction.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch("DROP TRIGGER fail_interaction_recovery;")
+                .unwrap();
+        }
+        let report = store.recover_on_startup(51).unwrap();
+        assert_eq!(
+            report,
+            StartupRecoveryReport {
+                converged_requests: 1,
+                converged_interactions: 1,
+            }
+        );
+        let req_recovered = store
+            .find_chat_request_for_account(&second_request.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_recovered.state, "uncertain");
+        assert_eq!(req_recovered.error.as_deref(), Some("server_restarted"));
+        let inter_recovered = store
+            .find_chat_interaction_for_account(
+                &first_request.session_id,
+                "permission:per_rollback",
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(inter_recovered.state, "uncertain");
+        assert_eq!(inter_recovered.outcome.as_deref(), Some("server_restarted"));
+    }
+
+    #[test]
+    fn append_chat_event_deduplicates_by_daemon_seq_and_event_id_and_rejects_conflicts() {
+        let (_dir, store, request) = store_with_outdated_session();
+        assert!(
+            store
+                .accept_chat_request(&request.request_id, 1, "att_initial", 15)
+                .unwrap()
+        );
+        let first = store
+            .append_chat_event(NewChatEvent {
+                session_id: request.session_id.clone(),
+                request_id: request.request_id.clone(),
+                daemon_seq: Some(10),
+                event_id: Some(format!("{}:10", request.request_id)),
+                kind: "terminal".into(),
+                payload: "{\"kind\":\"terminal\",\"status\":\"succeeded\"}".into(),
+                interaction: None,
+                expire_interactions: true,
+                now: 20,
+            })
+            .unwrap();
+        assert!(matches!(
+            first,
+            AppendChatEventResult::Inserted {
+                ref records,
+                max_daemon_seq: 10
+            } if records.len() == 1
+        ));
+        // Exact replay of an already-persisted terminal is idempotent Duplicate.
+        let replay = store
+            .append_chat_event(NewChatEvent {
+                session_id: request.session_id.clone(),
+                request_id: request.request_id.clone(),
+                daemon_seq: Some(10),
+                event_id: Some(format!("{}:10", request.request_id)),
+                kind: "terminal".into(),
+                payload: "{\"kind\":\"terminal\",\"status\":\"succeeded\"}".into(),
+                interaction: None,
+                expire_interactions: true,
+                now: 21,
+            })
+            .unwrap();
+        assert!(matches!(
+            replay,
+            AppendChatEventResult::Duplicate { max_daemon_seq: 10 }
+        ));
+        // Conflicting event_id for same daemon_seq is rejected.
+        assert!(
+            store
+                .append_chat_event(NewChatEvent {
+                    session_id: request.session_id.clone(),
+                    request_id: request.request_id.clone(),
+                    daemon_seq: Some(10),
+                    event_id: Some(format!("{}:99", request.request_id)),
+                    kind: "delta".into(),
+                    payload: "{\"kind\":\"delta\",\"message_id\":\"m\",\"delta\":\"x\"}".into(),
+                    interaction: None,
+                    expire_interactions: false,
+                    now: 22,
+                })
+                .is_err()
+        );
+        // A matching deduplication key with different content is a conflict,
+        // never a Duplicate ACK that could advance the cleanup watermark.
+        assert!(
+            store
+                .append_chat_event(NewChatEvent {
+                    session_id: request.session_id.clone(),
+                    request_id: request.request_id.clone(),
+                    daemon_seq: Some(10),
+                    event_id: Some(format!("{}:10", request.request_id)),
+                    kind: "terminal".into(),
+                    payload: "{\"kind\":\"terminal\",\"status\":\"failed\"}".into(),
+                    interaction: None,
+                    expire_interactions: true,
+                    now: 22,
+                })
+                .is_err()
+        );
+        // A second distinct terminal is still rejected by terminal monotonicity.
+        assert!(
+            store
+                .append_chat_event(NewChatEvent {
+                    session_id: request.session_id.clone(),
+                    request_id: request.request_id.clone(),
+                    daemon_seq: Some(11),
+                    event_id: Some(format!("{}:11", request.request_id)),
+                    kind: "terminal".into(),
+                    payload: "{\"kind\":\"terminal\",\"status\":\"failed\"}".into(),
+                    interaction: None,
+                    expire_interactions: true,
+                    now: 23,
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn snapshot_verified_terminal_replaces_conservative_terminal_and_only_then_clears_recovery() {
+        let (_dir, store, request) = store_with_outdated_session();
+        assert!(
+            store
+                .accept_chat_request(&request.request_id, 1, "att_initial", 15)
+                .unwrap()
+        );
+        store
+            .apply_sync_session_status(
+                "env_test",
+                7,
+                &request.session_id,
+                true,
+                Some("history_incomplete"),
+                Some(&request.request_id),
+                &[],
+                20,
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE chat_session_recovery SET continuation_unavailable_reason = 'native_missing' WHERE session_id = ?1",
+                params![request.session_id],
+            )
+            .unwrap();
+        let conservative: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM chat_events WHERE request_id = ?1 AND kind = 'terminal'",
+                params![request.request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(conservative.contains("needs_verification"));
+
+        store
+            .append_verified_chat_event(
+                NewChatEvent {
+                    session_id: request.session_id.clone(),
+                    request_id: request.request_id.clone(),
+                    daemon_seq: Some(10),
+                    event_id: Some(format!("{}:10", request.request_id)),
+                    kind: "terminal".into(),
+                    payload: "{\"kind\":\"terminal\",\"status\":\"succeeded\"}".into(),
+                    interaction: None,
+                    expire_interactions: true,
+                    now: 21,
+                },
+                &request.request_id,
+            )
+            .unwrap();
+        let (terminals, needs, reason): (i64, i64, Option<String>) = store.conn.lock().unwrap().query_row(
+            "SELECT (SELECT COUNT(*) FROM chat_events WHERE request_id = ?1 AND kind = 'terminal'),
+                    (SELECT needs_verification FROM chat_session_recovery WHERE session_id = ?2),
+                    (SELECT verification_reason FROM chat_session_recovery WHERE session_id = ?2)",
+            params![request.request_id, request.session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!((terminals, needs, reason), (1, 0, None));
+
+        let retry = store
+            .append_verified_chat_event(
+                NewChatEvent {
+                    session_id: request.session_id.clone(),
+                    request_id: request.request_id.clone(),
+                    daemon_seq: Some(10),
+                    event_id: Some(format!("{}:10", request.request_id)),
+                    kind: "terminal".into(),
+                    payload: "{\"kind\":\"terminal\",\"status\":\"succeeded\"}".into(),
+                    interaction: None,
+                    expire_interactions: true,
+                    now: 22,
+                },
+                &request.request_id,
+            )
+            .unwrap();
+        assert!(matches!(retry, AppendChatEventResult::Duplicate { .. }));
+
+        // A Server restart after the replacement commit must observe the
+        // already-consistent state without a follow-up sync-done callback.
+        drop(store);
+        let reopened = Store::open_initialized(&_dir.path().join("db.sqlite")).unwrap();
+        reopened
+            .apply_sync_session_status(
+                "env_test",
+                8,
+                &request.session_id,
+                false,
+                None,
+                None,
+                &[],
+                22,
+            )
+            .unwrap();
+        let (terminals, needs, reason, continuation): (i64, i64, Option<String>, Option<String>) = reopened.conn.lock().unwrap().query_row(
+            "SELECT (SELECT COUNT(*) FROM chat_events WHERE request_id = ?1 AND kind = 'terminal'),
+                    (SELECT needs_verification FROM chat_session_recovery WHERE session_id = ?2),
+                    (SELECT verification_reason FROM chat_session_recovery WHERE session_id = ?2),
+                    (SELECT continuation_unavailable_reason FROM chat_session_recovery WHERE session_id = ?2)",
+            params![request.request_id, request.session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            (terminals, needs, reason, continuation),
+            (1, 0, None, Some("native_missing".to_owned()))
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_terminal_persistence_keeps_conservative_recovery() {
+        let (_dir, store, request) = store_with_outdated_session();
+        assert!(
+            store
+                .accept_chat_request(&request.request_id, 1, "att_initial", 15)
+                .unwrap()
+        );
+        store
+            .apply_sync_session_status(
+                "env_test",
+                7,
+                &request.session_id,
+                true,
+                Some("history_incomplete"),
+                Some(&request.request_id),
+                &[],
+                20,
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE chat_session_recovery SET continuation_unavailable_reason = 'native_missing' WHERE session_id = ?1",
+                params![request.session_id],
+            )
+            .unwrap();
+        store
+            .append_chat_event(NewChatEvent {
+                session_id: request.session_id.clone(),
+                request_id: request.request_id.clone(),
+                daemon_seq: Some(10),
+                event_id: Some(format!("{}:10", request.request_id)),
+                kind: "text".into(),
+                payload: "{\"kind\":\"text\",\"message_id\":\"m\",\"text\":\"x\"}".into(),
+                interaction: None,
+                expire_interactions: false,
+                now: 21,
+            })
+            .unwrap();
+        assert!(
+            store
+                .append_verified_chat_event(
+                    NewChatEvent {
+                        session_id: request.session_id.clone(),
+                        request_id: request.request_id.clone(),
+                        daemon_seq: Some(11),
+                        event_id: Some(format!("{}:11", request.request_id)),
+                        kind: "terminal".into(),
+                        payload: "{\"kind\":\"terminal\",\"status\":\"succeeded\"}".into(),
+                        interaction: Some(crate::db::NewChatInteraction {
+                            session_id: "wrong_session".into(),
+                            request_id: request.request_id.clone(),
+                            environment_id: "env_test".into(),
+                            connection_generation: 7,
+                            interaction_id: "interaction_failure_0001".into(),
+                            kind: "permission".into(),
+                            item_id: "item".into(),
+                            spec_json: "{}".into(),
+                        }),
+                        expire_interactions: true,
+                        now: 22,
+                    },
+                    &request.request_id
+                )
+                .is_err()
+        );
+        let (payload, needs, reason, real_terminal_count): (String, i64, Option<String>, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT e.payload, r.needs_verification, r.continuation_unavailable_reason,
+                        (SELECT COUNT(*) FROM chat_events WHERE request_id = ?1 AND kind = 'terminal'
+                         AND payload NOT LIKE '%needs_verification%')
+                 FROM chat_events e
+             JOIN chat_session_recovery r ON r.session_id = e.session_id
+             WHERE e.request_id = ?1 AND e.kind = 'terminal'",
+                params![request.request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert!(payload.contains("needs_verification"));
+        assert_eq!(needs, 1);
+        assert_eq!(reason.as_deref(), Some("native_missing"));
+        assert_eq!(real_terminal_count, 0);
     }
 }

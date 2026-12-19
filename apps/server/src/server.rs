@@ -16,12 +16,16 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::Handle;
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_STOP_ACK_TYPE, CHAT_STOP_TYPE,
-    CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame, ChatInteractionAck,
-    ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES,
-    InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
-    MAX_CHAT_EVENT_TEXT_BYTES, PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse,
-    is_valid_instance_id, validate_interaction_event, validate_interaction_reply,
+    CHAT_ACK_TYPE, CHAT_EVENT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE,
+    CHAT_STOP_ACK_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, CHAT_SYNC_BATCH_TYPE,
+    CHAT_SYNC_DONE_TYPE, CHAT_SYNC_REQUEST_TYPE, ChatAck, ChatEventAck, ChatEventData,
+    ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
+    ChatSyncBatch, ChatSyncDone, ChatSyncRequest, ChatSyncSessionCursor, ChatSyncSessionState,
+    DAEMON_WS_MAX_MESSAGE_BYTES, InteractionAnswerValue, InteractionDecision, InteractionKind,
+    InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION,
+    StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse, is_valid_daemon_event_identity,
+    is_valid_instance_id, validate_chat_sync_batch, validate_chat_sync_done,
+    validate_interaction_event, validate_interaction_reply,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
@@ -30,8 +34,8 @@ use tokio::sync::{Semaphore, broadcast};
 use crate::auth::{self, MAX_PASSWORD_BYTES, constant_time_eq, is_valid_username};
 use crate::config::{ConfigError, ServeConfig};
 use crate::db::{
-    CHAT_EVENTS_DEFAULT_LIMIT, CHAT_EVENTS_MAX_LIMIT, ChatEventCursor, ChatEventPage, LoginSession,
-    Store, StoreError,
+    AppendChatEventResult, CHAT_EVENTS_DEFAULT_LIMIT, CHAT_EVENTS_MAX_LIMIT, ChatEventCursor,
+    ChatEventPage, LoginSession, Store, StoreError,
 };
 use crate::error::CliError;
 use crate::limiter::{LoginRateLimiter, RateLimitDecision};
@@ -986,6 +990,8 @@ fn chat_session_json(session: &crate::db::ChatSessionRecord) -> serde_json::Valu
         "created_at": session.created_at,
         "updated_at": session.updated_at,
         "first_message": session.first_message,
+        "needs_verification": session.needs_verification,
+        "verification_reason": session.verification_reason,
     })
 }
 
@@ -1211,6 +1217,10 @@ async fn get_chat_session(
         "pending_interaction_count": detail.pending_interaction_count,
         "active_request_id": detail.active_request_id,
         "stop_pending": detail.stop_pending,
+        "needs_verification": detail.needs_verification,
+        "verification_reason": detail.verification_reason,
+        "continuation_available": detail.continuation_available,
+        "continuation_unavailable_reason": detail.continuation_unavailable_reason,
         "target_capabilities": {
             "interactions": capabilities,
             "supports_interrupt": supports_interrupt,
@@ -2208,6 +2218,9 @@ async fn send_chat(
                 device_name: record.device_name,
                 system_account: record.system_account,
                 first_message: None,
+                needs_verification: false,
+                verification_reason: None,
+                continuation_unavailable_reason: None,
             },
             true,
         )
@@ -2631,6 +2644,15 @@ async fn dispatch_chat_request_inner(
                 now,
             ) {
                 Ok(true) => {
+                    if !allow_create_session
+                        && matches!(code, "session_mapping_missing" | "session_binding_changed")
+                    {
+                        let _ = state.store.mark_session_continuation_unavailable(
+                            &request.session_id,
+                            code,
+                            now,
+                        );
+                    }
                     tracing::info!(
                         request_id = %request.request_id,
                         session_id = %request.session_id,
@@ -2882,10 +2904,13 @@ async fn daemon_websocket(
         }
     };
     let environment_id = identity.environment_id;
+    let system_account = identity.system_account;
     upgrade
         .max_message_size(DAEMON_WS_MAX_MESSAGE_BYTES)
         .max_frame_size(DAEMON_WS_MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_daemon_socket(socket, state, environment_id))
+        .on_upgrade(move |socket| {
+            handle_daemon_socket(socket, state, environment_id, system_account)
+        })
 }
 
 enum OutboundDelivery {
@@ -3135,6 +3160,7 @@ fn classify_terminal_error(raw: Option<&str>) -> Option<&'static str> {
         "request_in_progress" => "request_in_progress",
         "request_unverified" => "request_unverified",
         "request_settlement_failed" => "request_settlement_failed",
+        "needs_verification" => "needs_verification",
         "query_failed" => "query_failed",
         "user" => "user",
         "shutdown" => "shutdown",
@@ -3259,24 +3285,178 @@ fn new_chat_interaction(
     })
 }
 
+fn chat_event_kind(event: &ChatEventData) -> &'static str {
+    match event {
+        ChatEventData::Status { .. } => "status",
+        ChatEventData::Delta { .. } => "delta",
+        ChatEventData::Text { .. } => "text",
+        ChatEventData::Tool { .. } => "tool",
+        ChatEventData::Permission { .. } => "permission",
+        ChatEventData::Question { .. } => "question",
+        ChatEventData::InteractionClaimed { .. } => "interaction_claimed",
+        ChatEventData::InteractionResolved { .. } => "interaction_resolved",
+        ChatEventData::StopRequested => "stop_requested",
+        ChatEventData::StopFailed { .. } => "stop_failed",
+        ChatEventData::Terminal { .. } => "terminal",
+    }
+}
+
+fn persist_daemon_chat_event_locked(
+    state: &AppState,
+    connection_environment_id: &str,
+    generation: u64,
+    frame: &ChatEventFrame,
+    verified_request_id: Option<&str>,
+) -> Option<Option<(u64, Option<String>)>> {
+    let target = match state
+        .store
+        .chat_event_target(&frame.session_id, &frame.request_id)
+    {
+        Ok(Some(target)) => target,
+        Ok(None) => {
+            tracing::warn!(
+                request_id = %frame.request_id,
+                "chat event rejected: request binding mismatch"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::error!("chat event ownership lookup failed");
+            return None;
+        }
+    };
+    let (account_id, environment_id, request_state) = target;
+    if environment_id != connection_environment_id {
+        tracing::warn!(
+            request_id = %frame.request_id,
+            "chat event rejected: persisted environment mismatch"
+        );
+        return None;
+    }
+    if request_state == "failed" {
+        tracing::warn!(
+            request_id = %frame.request_id,
+            "chat event rejected: request already failed"
+        );
+        return None;
+    }
+    let interaction = new_chat_interaction(frame, generation);
+    let expire_interactions = matches!(frame.event, ChatEventData::Terminal { .. });
+    let payload = match serde_json::to_string(&frame.event) {
+        Ok(payload) => payload,
+        Err(_) => return None,
+    };
+    let daemon_seq = match frame.daemon_seq {
+        Some(seq) => match i64::try_from(seq) {
+            Ok(value) if value > 0 => Some(value),
+            _ => return None,
+        },
+        None => None,
+    };
+    let new_event = crate::db::NewChatEvent {
+        session_id: frame.session_id.clone(),
+        request_id: frame.request_id.clone(),
+        daemon_seq,
+        event_id: frame.event_id.clone(),
+        kind: chat_event_kind(&frame.event).to_owned(),
+        payload,
+        interaction,
+        expire_interactions,
+        now: auth::now_unix_secs(),
+    };
+    let outcome = match verified_request_id {
+        Some(request_id) => state
+            .store
+            .append_verified_chat_event(new_event, request_id),
+        None => state.store.append_chat_event(new_event),
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(StoreError::EnvironmentNotFound) => {
+            tracing::warn!(
+                request_id = %frame.request_id,
+                "chat event rejected: request state no longer accepts events"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::error!("chat event persistence failed");
+            return None;
+        }
+    };
+    match outcome {
+        AppendChatEventResult::Inserted {
+            records,
+            max_daemon_seq: _,
+        } => {
+            for event in records {
+                broadcast_chat_record(state, account_id, event);
+            }
+            // Confirm only this event. A persisted maximum is a replay cursor,
+            // never a destructive ACK watermark.
+            Some(frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())))
+        }
+        AppendChatEventResult::Duplicate { max_daemon_seq: _ } => {
+            // Idempotent replay confirms only the replayed event itself.
+            Some(frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())))
+        }
+    }
+}
+
+fn send_chat_event_ack(
+    control: &tokio::sync::mpsc::UnboundedSender<DaemonSocketControl>,
+    environment_id: &str,
+    generation: u64,
+    session_id: &str,
+    through_daemon_seq: u64,
+    event_id: Option<String>,
+) {
+    if through_daemon_seq == 0 {
+        return;
+    }
+    let ack = ChatEventAck {
+        message_type: CHAT_EVENT_ACK_TYPE.to_owned(),
+        environment_id: environment_id.to_owned(),
+        connection_generation: generation,
+        session_id: session_id.to_owned(),
+        event_id,
+        through_daemon_seq,
+    };
+    if let Ok(serialized) = serde_json::to_string(&ack) {
+        let _ = control.send(DaemonSocketControl::Send(Message::Text(serialized.into())));
+    }
+}
+
 fn handle_chat_event(
     state: &AppState,
     connection_environment_id: &str,
     generation: u64,
     mut frame: ChatEventFrame,
-) {
+) -> Option<(u64, Option<String>)> {
     if !valid_chat_request_id(&frame.request_id)
         || !valid_chat_opaque(&frame.session_id, MAX_CHAT_ID_CHARS)
     {
         tracing::warn!("chat event rejected: invalid binding identifiers");
-        return;
+        return None;
+    }
+    match (&frame.event_id, frame.daemon_seq) {
+        (None, None) => {}
+        (Some(event_id), Some(daemon_seq))
+            if is_valid_daemon_event_identity(&frame.request_id, event_id, daemon_seq) => {}
+        _ => {
+            tracing::warn!(
+                request_id = %frame.request_id,
+                "chat event rejected: invalid daemon event identity"
+            );
+            return None;
+        }
     }
     if !valid_chat_event(&frame.event) {
         tracing::warn!(
             request_id = %frame.request_id,
             "chat event rejected by whitelist"
         );
-        return;
+        return None;
     }
     frame.event = normalized_chat_event(frame.event);
     if frame.environment_id != connection_environment_id {
@@ -3284,10 +3464,8 @@ fn handle_chat_event(
             request_id = %frame.request_id,
             "chat event rejected: connection environment mismatch"
         );
-        return;
+        return None;
     }
-    let interaction = new_chat_interaction(&frame, generation);
-    let expire_interactions = matches!(frame.event, ChatEventData::Terminal { .. });
     // Final Presence/Broker generation check, persisted request/session
     // validation, event append and broadcast all happen inside one shared
     // generation-gate critical section. Lock order is generation gate -> store.
@@ -3295,86 +3473,181 @@ fn handle_chat_event(
         state
             .targets
             .with_generation_current(connection_environment_id, generation, || {
-                let target = match state
-                    .store
-                    .chat_event_target(&frame.session_id, &frame.request_id)
-                {
-                    Ok(Some(target)) => target,
-                    Ok(None) => {
-                        tracing::warn!(
-                            request_id = %frame.request_id,
-                            "chat event rejected: request binding mismatch"
-                        );
-                        return false;
-                    }
-                    Err(_) => {
-                        tracing::error!("chat event ownership lookup failed");
-                        return false;
-                    }
-                };
-                let (account_id, environment_id, request_state) = target;
-                if environment_id != connection_environment_id {
-                    tracing::warn!(
-                        request_id = %frame.request_id,
-                        "chat event rejected: persisted environment mismatch"
-                    );
-                    return false;
-                }
-                if request_state == "failed" {
-                    tracing::warn!(
-                        request_id = %frame.request_id,
-                        "chat event rejected: request already failed"
-                    );
-                    return false;
-                }
-                let kind = match &frame.event {
-                    ChatEventData::Status { .. } => "status",
-                    ChatEventData::Delta { .. } => "delta",
-                    ChatEventData::Text { .. } => "text",
-                    ChatEventData::Tool { .. } => "tool",
-                    ChatEventData::Permission { .. } => "permission",
-                    ChatEventData::Question { .. } => "question",
-                    ChatEventData::InteractionClaimed { .. } => "interaction_claimed",
-                    ChatEventData::InteractionResolved { .. } => "interaction_resolved",
-                    ChatEventData::StopRequested => "stop_requested",
-                    ChatEventData::StopFailed { .. } => "stop_failed",
-                    ChatEventData::Terminal { .. } => "terminal",
-                };
-                let payload = match serde_json::to_string(&frame.event) {
-                    Ok(payload) => payload,
-                    Err(_) => return false,
-                };
-                let records = match state.store.append_chat_event(crate::db::NewChatEvent {
-                    session_id: frame.session_id.clone(),
-                    request_id: frame.request_id.clone(),
-                    kind: kind.to_owned(),
-                    payload,
-                    interaction: interaction.clone(),
-                    expire_interactions,
-                    now: auth::now_unix_secs(),
-                }) {
-                    Ok(records) => records,
-                    Err(StoreError::EnvironmentNotFound) => {
-                        tracing::warn!(
-                            request_id = %frame.request_id,
-                            "chat event rejected: request state no longer accepts events"
-                        );
-                        return false;
-                    }
-                    Err(_) => {
-                        tracing::error!("chat event persistence failed");
-                        return false;
-                    }
-                };
-                for event in records {
-                    broadcast_chat_record(state, account_id, event);
-                }
-                true
+                persist_daemon_chat_event_locked(
+                    state,
+                    connection_environment_id,
+                    generation,
+                    &frame,
+                    None,
+                )
             });
-    if accepted.is_none() {
+    match accepted {
+        Some(Some(ack)) => ack,
+        Some(None) => None,
+        None => {
+            tracing::warn!(
+                request_id = %frame.request_id,
+                "chat event rejected: connection generation inactive"
+            );
+            None
+        }
+    }
+}
+
+fn handle_chat_sync_batch(
+    state: &AppState,
+    connection_environment_id: &str,
+    connection_system_account: &str,
+    generation: u64,
+    batch: ChatSyncBatch,
+) -> Vec<(String, u64, Option<String>)> {
+    if !validate_chat_sync_batch(&batch)
+        || batch.environment_id != connection_environment_id
+        || batch.connection_generation != generation
+        || batch.expected_system_account != connection_system_account
+    {
         tracing::warn!(
-            request_id = %frame.request_id,
-            "chat event rejected: connection generation inactive"
+            environment_id = %connection_environment_id,
+            "chat sync batch rejected: invalid binding or payload"
+        );
+        return Vec::new();
+    }
+    let verified_request_id = batch.verified_request_id.clone();
+    let Some(acks) =
+        state
+            .targets
+            .with_generation_current(connection_environment_id, generation, || {
+                let mut ack_by_session: Vec<(String, u64, Option<String>)> = Vec::new();
+                let mut failed_sessions: HashSet<String> = HashSet::new();
+                for item in batch.events {
+                    if failed_sessions.contains(&item.session_id) {
+                        continue;
+                    }
+                    if !valid_chat_event(&item.event) {
+                        failed_sessions.insert(item.session_id);
+                        continue;
+                    }
+                    let frame = ChatEventFrame {
+                        message_type: CHAT_EVENT_TYPE.to_owned(),
+                        request_id: item.request_id,
+                        environment_id: connection_environment_id.to_owned(),
+                        session_id: item.session_id.clone(),
+                        event_id: Some(item.event_id),
+                        daemon_seq: Some(item.daemon_seq),
+                        event: normalized_chat_event(item.event),
+                    };
+                    match persist_daemon_chat_event_locked(
+                        state,
+                        connection_environment_id,
+                        generation,
+                        &frame,
+                        verified_request_id.as_deref(),
+                    ) {
+                        Some(Some((seq, event_id))) => {
+                            ack_by_session.push((item.session_id, seq, event_id));
+                        }
+                        _ => {
+                            failed_sessions.insert(item.session_id);
+                        }
+                    }
+                }
+                ack_by_session
+            })
+    else {
+        tracing::warn!(
+            environment_id = %connection_environment_id,
+            "chat sync batch rejected: connection generation inactive"
+        );
+        return Vec::new();
+    };
+    acks
+}
+
+fn handle_chat_sync_done(
+    state: &AppState,
+    connection_environment_id: &str,
+    connection_system_account: &str,
+    generation: u64,
+    done: ChatSyncDone,
+) {
+    if !validate_chat_sync_done(&done)
+        || done.environment_id != connection_environment_id
+        || done.connection_generation != generation
+        || done.expected_system_account != connection_system_account
+    {
+        tracing::warn!(
+            environment_id = %connection_environment_id,
+            "chat sync done rejected: invalid binding or payload"
+        );
+        return;
+    }
+    let now = auth::now_unix_secs();
+    let Some(capabilities_updates) =
+        state
+            .targets
+            .with_generation_current(connection_environment_id, generation, || {
+                let mut updates: Vec<(String, Vec<String>, bool)> = Vec::new();
+                for status in done.sessions {
+                    let needs_verification =
+                        matches!(status.state, ChatSyncSessionState::NeedsVerification)
+                            && !matches!(
+                                status.reason.as_deref(),
+                                Some("session_mapping_missing" | "session_binding_changed")
+                            );
+                    match state.store.apply_sync_session_status(
+                        connection_environment_id,
+                        generation,
+                        &status.session_id,
+                        needs_verification,
+                        status.reason.as_deref(),
+                        status.unverified_request_id.as_deref(),
+                        &status.active_interactions,
+                        now,
+                    ) {
+                        Ok(Some(applied)) => {
+                            // Always refresh cached capabilities for every applied session,
+                            // including empty capabilities and `supports_interrupt: false`,
+                            // so stale capabilities from earlier probes never linger
+                            // (fail-closed per ADR-0020).
+                            updates.push((
+                                applied.instance_id,
+                                status.interactions,
+                                status.supports_interrupt,
+                            ));
+                            for event in applied.events {
+                                broadcast_chat_record(state, applied.account_id, event);
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::warn!(
+                                environment_id = %connection_environment_id,
+                                "chat sync done ignored unknown or cross-environment session"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::error!(
+                                environment_id = %connection_environment_id,
+                                "chat sync done persistence failed"
+                            );
+                        }
+                    }
+                }
+                updates
+            })
+    else {
+        tracing::warn!(
+            environment_id = %connection_environment_id,
+            "chat sync done rejected: connection generation inactive"
+        );
+        return;
+    };
+    for (instance_id, interactions, supports_interrupt) in capabilities_updates {
+        state.targets.set_capabilities(
+            connection_environment_id,
+            generation,
+            &instance_id,
+            interactions,
+            supports_interrupt,
         );
     }
 }
@@ -3427,6 +3700,7 @@ async fn run_daemon_reader<St>(
     mut stream: St,
     state: AppState,
     environment_id: String,
+    system_account: String,
     generation: u64,
     pending: DaemonReaderPending,
     control: tokio::sync::mpsc::UnboundedSender<DaemonSocketControl>,
@@ -3470,7 +3744,48 @@ async fn run_daemon_reader<St>(
                         } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
                             && frame.message_type == CHAT_EVENT_TYPE
                         {
-                            handle_chat_event(&state, &environment_id, generation, frame);
+                            let session_id = frame.session_id.clone();
+                            if let Some((through_seq, event_id)) =
+                                handle_chat_event(&state, &environment_id, generation, frame)
+                            {
+                                send_chat_event_ack(
+                                    &control,
+                                    &environment_id,
+                                    generation,
+                                    &session_id,
+                                    through_seq,
+                                    event_id,
+                                );
+                            }
+                        } else if let Ok(batch) = serde_json::from_str::<ChatSyncBatch>(text.as_str())
+                            && batch.message_type == CHAT_SYNC_BATCH_TYPE
+                        {
+                            for (session_id, through_seq, event_id) in handle_chat_sync_batch(
+                                &state,
+                                &environment_id,
+                                &system_account,
+                                generation,
+                                batch,
+                            ) {
+                                send_chat_event_ack(
+                                    &control,
+                                    &environment_id,
+                                    generation,
+                                    &session_id,
+                                    through_seq,
+                                    event_id,
+                                );
+                            }
+                        } else if let Ok(done) = serde_json::from_str::<ChatSyncDone>(text.as_str())
+                            && done.message_type == CHAT_SYNC_DONE_TYPE
+                        {
+                            handle_chat_sync_done(
+                                &state,
+                                &environment_id,
+                                &system_account,
+                                generation,
+                                done,
+                            );
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -3502,6 +3817,7 @@ async fn run_daemon_reader<St>(
 struct DaemonConnectionWiring {
     state: AppState,
     environment_id: String,
+    system_account: String,
     generation: u64,
     target_outbound: tokio::sync::mpsc::UnboundedReceiver<TargetOutbound>,
     target_pending: crate::targets::PendingResponses,
@@ -3523,6 +3839,7 @@ where
     let DaemonConnectionWiring {
         state,
         environment_id,
+        system_account,
         generation,
         mut target_outbound,
         target_pending,
@@ -3541,6 +3858,7 @@ where
         stream,
         state.clone(),
         environment_id.clone(),
+        system_account,
         generation,
         DaemonReaderPending {
             target: target_pending,
@@ -3787,7 +4105,12 @@ where
         .release_connection(&environment_id, generation);
 }
 
-async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environment_id: String) {
+async fn handle_daemon_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    environment_id: String,
+    system_account: String,
+) {
     // Check before and after registration. Until the connection loop subscribes
     // to presence events, broker invalidation also covers racing revocations.
     match state.store.environment_identity_status(&environment_id) {
@@ -3835,21 +4158,74 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
             return;
         }
     }
-    if send_json(
-        &mut socket,
+    let sync_cursors = match state.store.sync_cursors_for_environment(&environment_id) {
+        Ok(cursors) => cursors,
+        Err(_) => {
+            state
+                .targets
+                .release_connection(&environment_id, generation);
+            tracing::error!("daemon sync cursor lookup failed");
+            close_internal(&mut socket).await;
+            return;
+        }
+    };
+    let ready_payload = if sync_cursors.is_empty() {
         json!({
             "type": "daemon_ready",
             "protocol": PROTOCOL_VERSION,
             "environment_id": environment_id,
-        }),
-    )
-    .await
-    .is_err()
-    {
+            "connection_generation": generation,
+        })
+    } else {
+        json!({
+            "type": "daemon_ready",
+            "protocol": PROTOCOL_VERSION,
+            "environment_id": environment_id,
+            "connection_generation": generation,
+            "sync_required": true,
+        })
+    };
+    if send_json(&mut socket, ready_payload).await.is_err() {
         state
             .targets
             .release_connection(&environment_id, generation);
         return;
+    }
+    let chunk_count = sync_cursors.len().div_ceil(MAX_CHAT_SYNC_SESSIONS) as u32;
+    let sync_round_id = format!("sync-{}", generation);
+    for (chunk_index, chunk) in sync_cursors.chunks(MAX_CHAT_SYNC_SESSIONS).enumerate() {
+        let sync_request = ChatSyncRequest {
+            message_type: CHAT_SYNC_REQUEST_TYPE.to_owned(),
+            environment_id: environment_id.clone(),
+            connection_generation: generation,
+            expected_system_account: system_account.clone(),
+            sync_round_id: Some(sync_round_id.clone()),
+            chunk_index: Some(chunk_index as u32),
+            chunk_count: Some(chunk_count),
+            final_chunk: Some(chunk_index as u32 + 1 == chunk_count),
+            sessions: chunk
+                .iter()
+                .map(|cursor| ChatSyncSessionCursor {
+                    session_id: cursor.session_id.clone(),
+                    last_daemon_seq: cursor.last_daemon_seq,
+                    active_request_id: cursor.active_request_id.clone(),
+                    unverified_request_id: cursor.unverified_request_id.clone(),
+                    has_accepted_request: cursor.has_accepted_request,
+                })
+                .collect(),
+        };
+        let Ok(payload) = serde_json::to_value(&sync_request) else {
+            state
+                .targets
+                .release_connection(&environment_id, generation);
+            return;
+        };
+        if send_json(&mut socket, payload).await.is_err() {
+            state
+                .targets
+                .release_connection(&environment_id, generation);
+            return;
+        }
     }
 
     let (sink, stream) = socket.split();
@@ -3859,6 +4235,7 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
         DaemonConnectionWiring {
             state,
             environment_id,
+            system_account,
             generation,
             target_outbound,
             target_pending,
@@ -4353,6 +4730,16 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
             config.database.display()
         )),
     })?;
+    let recovery = store
+        .recover_on_startup(auth::now_unix_secs())
+        .map_err(|err| CliError::runtime(format!("启动恢复数据库状态失败：{err}")))?;
+    if recovery.converged_requests > 0 || recovery.converged_interactions > 0 {
+        tracing::info!(
+            converged_requests = recovery.converged_requests,
+            converged_interactions = recovery.converged_interactions,
+            "converged stale submitting requests and interactions on server startup"
+        );
+    }
     let dummy_hash = tokio::task::spawn_blocking(|| {
         auth::hash_password(&auth::generate_token()).expect("Argon2id dummy hash")
     })
@@ -5724,6 +6111,9 @@ mod chat_dispatch_guard_tests {
             device_name: "laptop".into(),
             system_account: "alice".into(),
             first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
         };
         let request_id = "req_guard_0000000001".to_owned();
         let request = ChatRequestRecord {
@@ -6155,6 +6545,9 @@ mod daemon_connection_tests {
             device_name: "laptop".into(),
             system_account: "alice".into(),
             first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
         };
         let request = ChatRequestRecord {
             request_id: request_id.clone(),
@@ -6241,6 +6634,8 @@ mod daemon_connection_tests {
             request_id: fixture.request_id.clone(),
             environment_id: fixture.environment_id.clone(),
             session_id: fixture.session_id.clone(),
+            event_id: None,
+            daemon_seq: None,
             event: event.clone(),
         };
         let interaction = new_chat_interaction(&frame, generation).unwrap();
@@ -6251,6 +6646,8 @@ mod daemon_connection_tests {
             .append_chat_event(NewChatEvent {
                 session_id: fixture.session_id.clone(),
                 request_id: fixture.request_id.clone(),
+                daemon_seq: None,
+                event_id: None,
                 kind: "permission".into(),
                 payload: serde_json::to_string(&event).unwrap(),
                 interaction: Some(interaction),
@@ -6426,6 +6823,8 @@ mod daemon_connection_tests {
             .append_chat_event(NewChatEvent {
                 session_id: fixture.session_id.clone(),
                 request_id: fixture.request_id.clone(),
+                daemon_seq: None,
+                event_id: None,
                 kind: "terminal".into(),
                 payload: json!({"kind":"terminal","status":"succeeded"}).to_string(),
                 interaction: None,
@@ -6464,6 +6863,7 @@ mod daemon_connection_tests {
             DaemonConnectionWiring {
                 state: fixture.state.clone(),
                 environment_id: environment_id.clone(),
+                system_account: "alice".into(),
                 generation,
                 target_outbound: connection.outbound,
                 target_pending: connection.pending,
@@ -6511,6 +6911,8 @@ mod daemon_connection_tests {
             request_id: request_id.clone(),
             environment_id: environment_id.clone(),
             session_id: session_id.clone(),
+            event_id: None,
+            daemon_seq: None,
             event: ChatEventData::Terminal {
                 status: "succeeded".to_owned(),
                 error: None,
@@ -6623,6 +7025,7 @@ mod daemon_connection_tests {
             DaemonConnectionWiring {
                 state: fixture.state.clone(),
                 environment_id: environment_id.clone(),
+                system_account: "alice".into(),
                 generation,
                 target_outbound: connection.outbound,
                 target_pending: connection.pending,

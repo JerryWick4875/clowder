@@ -2,7 +2,7 @@
 
 - 状态：proposed
 - 日期：2026-12-19
-- 相关：[ADR-0004](0004-sqlite.md)、[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0016](0016-web-direct-chat.md)、[ADR-0017](0017-interaction-approval.md)、[ADR-0018](0018-stop-status.md)
+- 相关：[ADR-0004](0004-sqlite.md)、[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0016](0016-web-direct-chat.md)、[ADR-0017](0017-interaction-approval.md)、[ADR-0018](0018-stop-status.md)、[ADR-0020](0020-server-recovery-reconnect-sync.md)
 
 ## 背景
 

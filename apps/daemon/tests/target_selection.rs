@@ -632,3 +632,132 @@ fn instance_config_rejects_unknown_misspelled_fields() {
     .unwrap();
     assert!(load_instances(&valid).is_ok());
 }
+
+#[tokio::test]
+async fn directory_check_derives_capabilities_from_real_adapter_probe_and_clears_cache_on_unconfirmed_or_failure()
+ {
+    let work = TempDir::new().unwrap();
+    let fake = start_fake().await;
+    let mut registry = registry_with_fake(&work, &fake).await;
+    let directory = work.path().to_string_lossy().into_owned();
+
+    // 1. All enabled/active models have `tools: false` (disabled/deprecated
+    // models with `tools: true` must NOT count) -> interactions=[], interrupt from /api/info.
+    fake.state.lock().unwrap().models = json!({"data": [
+        {"id": "text-only", "providerID": "litellm", "name": "Text Only", "enabled": true, "status": "active", "variants": [], "capabilities": {"tools": false}},
+        {"id": "disabled-tools", "providerID": "litellm", "name": "Disabled", "enabled": false, "status": "active", "variants": [], "capabilities": {"tools": true}},
+        {"id": "deprecated-tools", "providerID": "litellm", "name": "Deprecated", "enabled": true, "status": "deprecated", "variants": [], "capabilities": {"tools": true}}
+    ]});
+    let no_tools = registry
+        .handle(request(
+            TARGET_ACTION_CHECK_DIRECTORY,
+            Some("opencode-work"),
+            Some(&directory),
+        ))
+        .await;
+    assert!(no_tools.ok, "{no_tools:?}");
+    assert!(no_tools.interactions.is_empty());
+    assert!(no_tools.supports_interrupt);
+    let cached_no_tools = registry.probed_capabilities("opencode-work").unwrap();
+    assert!(cached_no_tools.interactions.is_empty());
+    assert!(cached_no_tools.supports_interrupt);
+
+    // 2. Upstream `/api/info` declares `capabilities.interrupt = false` with a
+    // tool-capable model -> interactions populated, supports_interrupt=false.
+    fake.state.lock().unwrap().models = json!({"data": [
+        {"id": "glm--glm-5.4", "providerID": "litellm", "name": "GLM 5.4", "enabled": true, "status": "active", "variants": [], "capabilities": {"tools": true}}
+    ]});
+    fake.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "hostname": "fake",
+        "urls": [],
+        "capabilities": {"interrupt": false}
+    });
+    let no_interrupt = registry
+        .handle(request(
+            TARGET_ACTION_CHECK_DIRECTORY,
+            Some("opencode-work"),
+            Some(&directory),
+        ))
+        .await;
+    assert!(no_interrupt.ok, "{no_interrupt:?}");
+    assert_eq!(no_interrupt.interactions, vec!["permission", "question"]);
+    assert!(!no_interrupt.supports_interrupt);
+    let cached_no_interrupt = registry.probed_capabilities("opencode-work").unwrap();
+    assert_eq!(
+        cached_no_interrupt.interactions,
+        vec!["permission", "question"]
+    );
+    assert!(!cached_no_interrupt.supports_interrupt);
+
+    // 3. Healthy probe populates full capabilities, then an unconfirmable
+    // `/api/info` capability shape clears the cache and returns fail-closed.
+    fake.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "hostname": "fake",
+        "urls": [],
+        "capabilities": {"persistentPty": true}
+    });
+    let healthy = registry
+        .handle(request(
+            TARGET_ACTION_CHECK_DIRECTORY,
+            Some("opencode-work"),
+            Some(&directory),
+        ))
+        .await;
+    assert!(healthy.ok);
+    assert_eq!(healthy.interactions, vec!["permission", "question"]);
+    assert!(healthy.supports_interrupt);
+
+    fake.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "capabilities": {"interrupt": "unconfirmable"}
+    });
+    let unconfirmable = registry
+        .handle(request(
+            TARGET_ACTION_CHECK_DIRECTORY,
+            Some("opencode-work"),
+            Some(&directory),
+        ))
+        .await;
+    assert!(unconfirmable.ok, "{unconfirmable:?}");
+    assert!(unconfirmable.interactions.is_empty());
+    assert!(!unconfirmable.supports_interrupt);
+    assert!(
+        registry.probed_capabilities("opencode-work").is_none(),
+        "unconfirmable probe must clear stale capability cache"
+    );
+
+    // 4. Restore healthy cache, then fail `/api/model` -> cache must be cleared
+    // and error response must stay fail-closed.
+    fake.state.lock().unwrap().info = json!({"version": "2.5.1", "pid": 1234});
+    let restored = registry
+        .handle(request(
+            TARGET_ACTION_CHECK_DIRECTORY,
+            Some("opencode-work"),
+            Some(&directory),
+        ))
+        .await;
+    assert!(restored.ok);
+    assert!(restored.supports_interrupt);
+
+    fake.state.lock().unwrap().models_status = 500;
+    let failed = registry
+        .handle(request(
+            TARGET_ACTION_CHECK_DIRECTORY,
+            Some("opencode-work"),
+            Some(&directory),
+        ))
+        .await;
+    assert!(!failed.ok);
+    assert_eq!(failed.error.as_deref(), Some("query_failed"));
+    assert!(failed.interactions.is_empty());
+    assert!(!failed.supports_interrupt);
+    assert!(
+        registry.probed_capabilities("opencode-work").is_none(),
+        "failed probe must clear stale capability cache"
+    );
+}
