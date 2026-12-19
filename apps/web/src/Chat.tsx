@@ -18,6 +18,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  CircleStop,
   Cpu,
   Folder,
   MessageSquare,
@@ -79,6 +80,17 @@ interface ChatDetail {
   latest_seq: number
   pending_interaction_count: number
   target_capabilities: string[] | null
+  supports_interrupt: boolean
+  active_request_id: string | null
+  stop_pending: boolean
+}
+
+interface StopUiState {
+  pending?: boolean
+  busy?: boolean
+  error?: string
+  /** Highest event seq observed by this tab when it clicked stop. */
+  baseSeq?: number
 }
 
 interface InteractionResource {
@@ -465,6 +477,8 @@ function parseDetail(value: unknown): ChatDetail | null {
       (item): item is string => typeof item === 'string',
     )
   }
+  const supportsInterrupt =
+    isRecord(value.target_capabilities) && value.target_capabilities.supports_interrupt === true
   return {
     session,
     requests,
@@ -474,6 +488,10 @@ function parseDetail(value: unknown): ChatDetail | null {
     pending_interaction_count:
       typeof value.pending_interaction_count === 'number' ? value.pending_interaction_count : 0,
     target_capabilities: targetCapabilities,
+    supports_interrupt: supportsInterrupt,
+    active_request_id:
+      typeof value.active_request_id === 'string' ? value.active_request_id : null,
+    stop_pending: value.stop_pending === true,
   }
 }
 
@@ -900,6 +918,18 @@ async function readInteractionError(response: Response): Promise<{
   }
 }
 
+async function readStopError(response: Response): Promise<string> {
+  let data: unknown = null
+  try {
+    data = await response.json()
+  } catch {
+    // Body is not JSON; keep the safe generic fallback.
+  }
+  return isRecord(data) && typeof data.error === 'string' && data.error.length > 0
+    ? data.error
+    : 'stop_failed'
+}
+
 function classifyErrorState(
   response: Response,
   code: string,
@@ -938,7 +968,8 @@ function chatErrorReason(code: string): string {
     case 'login_unavailable':
       return 'Agent 工具未登录或上游凭据不可用。'
     case 'rate_limited':
-      return '上游暂时限流。'
+    case 'quota_exhausted':
+      return '上游额度已耗尽或暂时限流，本次未执行；不会自动切换账号、模型或自动重试。'
     case 'tool_unavailable':
       return 'Agent 工具暂时不可用。'
     case 'session_mismatch':
@@ -1107,20 +1138,222 @@ function assistantView(events: ChatHistoryEvent[]): AssistantView {
   return { texts, tools, permissions, terminal, sawEvent, started }
 }
 
-function terminalLabel(
-  status: string,
-  error: string | null,
-): { label: string; tone: 'success' | 'danger' | 'warning' } {
+type ChatStateKind = 'running' | 'waiting' | 'succeeded' | 'failed' | 'interrupted' | 'incomplete'
+
+interface TerminalDisplay {
+  label: string
+  tone: 'success' | 'danger' | 'warning'
+  state: ChatStateKind
+  quotaExhausted: boolean
+}
+
+function stopLifecycle(events: ChatHistoryEvent[]): {
+  pending: boolean
+  failed: string | null
+  touched: boolean
+  lastSeq: number
+} {
+  let pending = false
+  let failed: string | null = null
+  let touched = false
+  let lastSeq = 0
+  for (const item of events) {
+    const event = item.event
+    if (!isRecord(event) || typeof event.kind !== 'string') continue
+    if (event.kind === 'stop_requested') {
+      pending = true
+      failed = null
+      touched = true
+      lastSeq = Math.max(lastSeq, item.seq)
+    } else if (event.kind === 'stop_failed') {
+      pending = false
+      failed = typeof event.error === 'string' && event.error.length > 0 ? event.error : 'failed'
+      touched = true
+      lastSeq = Math.max(lastSeq, item.seq)
+    } else if (event.kind === 'terminal') {
+      pending = false
+      failed = null
+      touched = true
+      lastSeq = Math.max(lastSeq, item.seq)
+    }
+  }
+  return { pending, failed, touched, lastSeq }
+}
+
+function resolvedStopPending(
+  local: StopUiState | undefined,
+  lifecycle: ReturnType<typeof stopLifecycle>,
+  serverStopPending: boolean,
+): boolean {
+  // Once the server lifecycle moved past this tab's click (another tab's
+  // stop_requested or a shared stop_failed), its persisted state wins so a
+  // stale local pending flag can never pin "正在停止".
+  const serverAfterClick = lifecycle.touched && lifecycle.lastSeq > (local?.baseSeq ?? 0)
+  if (local?.pending !== undefined) {
+    if (serverAfterClick) return lifecycle.pending
+    return local.pending
+  }
+  if (lifecycle.touched) return lifecycle.pending
+  return serverStopPending
+}
+
+function resolvedStopError(
+  local: StopUiState | undefined,
+  lifecycle: ReturnType<typeof stopLifecycle>,
+  pending: boolean,
+): string {
+  if (pending) return ''
+  const serverFailure = lifecycle.touched && lifecycle.failed
+    ? stopErrorReason(lifecycle.failed)
+    : ''
+  if (local?.pending === true && serverFailure) return serverFailure
+  return local?.error || serverFailure
+}
+
+function activeStopTarget(detail: ChatDetail | null): ChatRequest | null {
+  if (!detail) return null
+  const terminalRequests = new Set(
+    detail.events
+      .filter((item) => isRecord(item.event) && item.event.kind === 'terminal')
+      .map((item) => item.request_id),
+  )
+  return (
+    detail.requests.find(
+      (request) => request.state === 'accepted' && !terminalRequests.has(request.request_id),
+    ) ?? null
+  )
+}
+
+function stopUiKey(sessionId: string, requestId: string): string {
+  return `${sessionId}::${requestId}`
+}
+
+function stopErrorReason(code: string): string {
+  switch (code) {
+    case 'no_active_turn':
+    case 'not_active':
+      return '当前没有可停止的运行，任务可能已经结束。'
+    case 'interrupt_unsupported':
+    case 'unsupported':
+      return '当前实例不支持主动停止。'
+    case 'target_generation_mismatch':
+      return '运行环境连接已变化，请刷新后重试。'
+    case 'environment_offline':
+      return '运行环境已离线，暂时无法停止。'
+    case 'environment_revoked':
+      return '运行环境已撤销，暂时无法停止。'
+    case 'environment_unavailable':
+      return '运行环境当前不可用，暂时无法停止。'
+    case 'unauthorized':
+    case 'account_mismatch':
+    case 'execution_account_mismatch':
+    case 'execution_account_unavailable':
+      return '执行账号或连接未通过核对，停止请求未生效。'
+    case 'conflict':
+    case 'request_conflict':
+      return '停止请求与当前运行状态冲突。'
+    case 'target_unavailable':
+    case 'target_mismatch':
+      return '运行环境当前不可用或目标不一致。'
+    case 'stop_failed':
+      return 'Agent 执行环境未能转交停止请求。'
+    default:
+      return '停止请求失败，请核对当前状态。'
+  }
+}
+
+function terminalErrorDetail(error: string | null): string {
+  switch (error) {
+    case 'auth':
+      return '认证失败'
+    case 'rate_limited':
+    case 'quota_exhausted':
+      return '额度耗尽'
+    case 'provider':
+      return '上游服务错误'
+    case 'invalid_request':
+      return '请求无效'
+    case 'aborted':
+      return '执行被中止'
+    case 'permission_rejected':
+      return '授权被拒绝'
+    case 'tool':
+      return '工具执行失败'
+    case 'http':
+      return '上游请求失败'
+    case 'stream_closed':
+      return '执行流已关闭'
+    case 'stream_error':
+      return '执行流异常'
+    case 'timeout':
+      return '等待执行超时'
+    case 'login_unavailable':
+      return '工具未登录或凭据不可用'
+    case 'session_binding_changed':
+    case 'session_not_owned':
+      return '原生会话绑定已变化'
+    default:
+      return '未知原因'
+  }
+}
+
+function interruptReasonDetail(reason: string | null): string | null {
+  switch (reason) {
+    case 'user':
+      return '用户停止'
+    case 'shutdown':
+      return '运行环境关闭'
+    case 'superseded':
+      return '被新的运行取代'
+    case 'inactivity':
+      return '长时间无活动'
+    default:
+      return null
+  }
+}
+
+function terminalLabel(status: string, error: string | null): TerminalDisplay {
   switch (status) {
     case 'succeeded':
-      if (error) return { label: '流已中断，未确认完成', tone: 'warning' }
-      return { label: '已完成', tone: 'success' }
-    case 'failed':
-      return { label: error ? `执行失败（${error}）` : '执行失败', tone: 'danger' }
-    case 'interrupted':
-      return { label: error ? `已中断（${error}）` : '已中断', tone: 'warning' }
+      if (error) {
+        return {
+          label: '流已中断，未确认完成',
+          tone: 'warning',
+          state: 'incomplete',
+          quotaExhausted: false,
+        }
+      }
+      return { label: '已完成', tone: 'success', state: 'succeeded', quotaExhausted: false }
+    case 'failed': {
+      const quotaExhausted = error === 'rate_limited' || error === 'quota_exhausted'
+      const detail = error ? terminalErrorDetail(error) : ''
+      return {
+        label: quotaExhausted
+          ? '执行失败（额度耗尽）'
+          : detail
+            ? `执行失败（${detail}）`
+            : '执行失败',
+        tone: 'danger',
+        state: 'failed',
+        quotaExhausted,
+      }
+    }
+    case 'interrupted': {
+      const reason = interruptReasonDetail(error)
+      return {
+        label: reason ? `已中断（${reason}）` : '已中断',
+        tone: 'warning',
+        state: 'interrupted',
+        quotaExhausted: false,
+      }
+    }
     default:
-      return { label: '流已中断，未确认完成', tone: 'warning' }
+      return {
+        label: '流已中断，未确认完成',
+        tone: 'warning',
+        state: 'incomplete',
+        quotaExhausted: false,
+      }
   }
 }
 
@@ -1229,7 +1462,7 @@ function TargetHeader({
           </details>
         )}
       </div>
-      {children}
+      <div className={styles.headerActions}>{children}</div>
     </header>
   )
 }
@@ -2006,6 +2239,8 @@ export function Chat({
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
   const interactionInFlight = useRef(new Set<string>())
+  const [stopUi, setStopUi] = useState<Record<string, StopUiState>>({})
+  const stopInFlight = useRef(new Set<string>())
   const pendingSubmissions = useRef(new Map<string, PendingSubmission>())
   const [notice, setNotice] = useState('')
   const composing = useRef(false)
@@ -2171,6 +2406,9 @@ export function Chat({
               latest_seq: Math.max(current.latest_seq, parsed.latest_seq),
               pending_interaction_count: parsed.pending_interaction_count,
               target_capabilities: parsed.target_capabilities,
+              supports_interrupt: parsed.supports_interrupt,
+              active_request_id: parsed.active_request_id,
+              stop_pending: parsed.stop_pending,
             }
           }
           return parsed
@@ -2676,6 +2914,8 @@ export function Chat({
   const showSetup = !activeSessionId && (!target || !collapsed)
   const hintId = useId()
   const errorId = useId()
+  const stopErrorId = useId()
+  const stopReasonId = useId()
   function sendHint() {
     if (connection === 'connecting') return '实时连接建立中，请稍候再发送；历史与草稿会保留。'
     if (connection === 'reconnecting') return '实时连接已断开，恢复后再发送；历史与草稿会保留。'
@@ -2697,6 +2937,145 @@ export function Chat({
       : retryForDraft?.kind === 'submitting'
         ? '继续提交'
         : '发送'
+
+  const stopTargetRequest = activeStopTarget(visibleDetail)
+  const supportsInterrupt = visibleDetail?.supports_interrupt === true
+  const stopTargetKey =
+    visibleDetail && stopTargetRequest
+      ? stopUiKey(visibleDetail.session.id, stopTargetRequest.request_id)
+      : ''
+  const stopTargetLocal = stopTargetKey ? stopUi[stopTargetKey] : undefined
+  const stopTargetEvents =
+    visibleDetail && stopTargetRequest
+      ? visibleDetail.events.filter((item) => item.request_id === stopTargetRequest.request_id)
+      : []
+  const stopTargetLifecycle = stopLifecycle(stopTargetEvents)
+  const stopTargetServerPending = Boolean(
+    visibleDetail?.stop_pending &&
+      stopTargetRequest &&
+      visibleDetail.active_request_id === stopTargetRequest.request_id,
+  )
+  const stopTargetPending = resolvedStopPending(
+    stopTargetLocal,
+    stopTargetLifecycle,
+    stopTargetServerPending,
+  )
+  const stopTargetBusy = Boolean(stopTargetLocal?.busy) || stopTargetPending
+  const canStopRequest =
+    Boolean(stopTargetRequest) &&
+    supportsInterrupt &&
+    activeEnvironment?.status === 'online' &&
+    Boolean(activeEnvironment?.connection_generation) &&
+    connection === 'connected'
+  const stopTargetError = resolvedStopError(
+    stopTargetLocal,
+    stopTargetLifecycle,
+    stopTargetPending,
+  )
+  const stopTargetDescribedBy =
+    [
+      stopTargetError ? stopErrorId : '',
+      !canStopRequest && !stopTargetBusy ? stopReasonId : '',
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined
+
+  async function requestStop(
+    sessionId: string,
+    requestId: string,
+    environmentId: string,
+  ) {
+    const key = stopUiKey(sessionId, requestId)
+    if (stopInFlight.current.has(key)) return
+    const environment = (environments ?? []).find((item) => item.id === environmentId)
+    const generation = environment?.connection_generation
+    if (
+      !environment ||
+      environment.status !== 'online' ||
+      !generation ||
+      connection !== 'connected'
+    ) {
+      setStopUi((current) => ({
+        ...current,
+        [key]: {
+          ...current[key],
+          busy: false,
+          error:
+            !environment || environment.status !== 'online'
+              ? '运行环境当前离线、已撤销或不可用，暂时无法停止。'
+              : connection !== 'connected'
+                ? '实时连接未就绪，暂时无法停止。'
+                : '无法确认运行环境连接代次，暂时无法停止。',
+        },
+      }))
+      return
+    }
+    stopInFlight.current.add(key)
+    const activeAtStart = activeSessionIdRef.current === sessionId
+    function reloadIfActive() {
+      if (activeSessionIdRef.current === sessionId) setDetailReload((value) => value + 1)
+    }
+    const currentDetail =
+      detailRef.current?.session.id === sessionId ? detailRef.current : null
+    const baseSeq = currentDetail
+      ? currentDetail.events
+          .filter((item) => item.request_id === requestId)
+          .reduce((max, item) => Math.max(max, item.seq), 0)
+      : 0
+    setStopUi((current) => ({
+      ...current,
+      [key]: { ...current[key], pending: true, busy: true, error: '', baseSeq },
+    }))
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify({ connection_generation: generation }),
+      })
+      if (response.status === 401) {
+        setStopUi((current) => ({
+          ...current,
+          [key]: { ...current[key], busy: false, pending: undefined },
+        }))
+        onSessionExpired()
+        return
+      }
+      if (response.ok) {
+        // 202 only means the stop request was accepted for delivery; keep the
+        // stopping state until an authoritative terminal event arrives.
+        setStopUi((current) => ({
+          ...current,
+          [key]: { ...current[key], pending: true, busy: false, error: '' },
+        }))
+        reloadIfActive()
+        return
+      }
+      const code = await readStopError(response)
+      const reason = stopErrorReason(code)
+      setStopUi((current) => ({
+        ...current,
+        [key]: { ...current[key], pending: false, busy: false, error: reason },
+      }))
+      if (activeAtStart) reloadIfActive()
+    } catch {
+      setStopUi((current) => ({
+        ...current,
+        [key]: {
+          ...current[key],
+          pending: undefined,
+          busy: false,
+          error: '无法连接服务器，正在核对停止状态。',
+        },
+      }))
+      if (activeAtStart) reloadIfActive()
+    } finally {
+      stopInFlight.current.delete(key)
+    }
+  }
 
   async function submitInteraction(
     sessionId: string,
@@ -2956,6 +3335,39 @@ export function Chat({
           session={activeSession}
           target={activeSessionId ? null : target}
         >
+          {visibleDetail && stopTargetRequest && supportsInterrupt && (
+            <div className={styles.stopControl}>
+              <Button
+                variant="danger"
+                busy={stopTargetBusy}
+                disabled={!canStopRequest || stopTargetPending}
+                aria-describedby={stopTargetDescribedBy}
+                onClick={() => {
+                  if (!visibleDetail || !stopTargetRequest) return
+                  void requestStop(
+                    visibleDetail.session.id,
+                    stopTargetRequest.request_id,
+                    visibleDetail.session.environment_id,
+                  )
+                }}
+              >
+                {!stopTargetBusy && <CircleStop aria-hidden />}
+                {stopTargetBusy ? '正在停止…' : '停止'}
+              </Button>
+              {!canStopRequest && !stopTargetBusy && (
+                <span id={stopReasonId} className={styles.note}>
+                  {activeEnvironment?.status === 'online'
+                    ? '实时连接未就绪，暂时无法停止。'
+                    : '运行环境当前离线、已撤销或不可用，暂时无法停止。'}
+                </span>
+              )}
+            </div>
+          )}
+          {stopTargetError && (
+            <p id={stopErrorId} role="alert" className={styles.error}>
+              {stopTargetError}
+            </p>
+          )}
           {activeEnvironment && (
             <span className={styles.presence} data-state={activeEnvironment.status}>
               {ENVIRONMENT_STATUS_LABEL[activeEnvironment.status]}
@@ -3010,8 +3422,52 @@ export function Chat({
                 const result = view.terminal
                   ? terminalLabel(view.terminal.status, view.terminal.error)
                   : null
+                const requestActive = request.state === 'accepted' && !view.terminal
+                const localStopKey = stopUiKey(visibleDetail.session.id, request.request_id)
+                const localStop = stopUi[localStopKey]
+                const lifecycle = stopLifecycle(events)
+                const serverStopPending =
+                  visibleDetail.stop_pending &&
+                  visibleDetail.active_request_id === request.request_id
+                const stopPending =
+                  requestActive &&
+                  resolvedStopPending(localStop, lifecycle, serverStopPending)
+                const waitingInteractions = requestInteractions.some((interaction) =>
+                  ['pending', 'claimed', 'uncertain'].includes(interaction.state),
+                )
+                let agentState: ChatStateKind | null = null
+                let agentLabel = ''
+                let agentTone: 'success' | 'danger' | 'warning' | 'running' | undefined
+                if (result) {
+                  agentState = result.state
+                  agentLabel = result.label
+                  agentTone = result.tone
+                } else if (request.state === 'accepted') {
+                  if (stopPending) {
+                    agentState = 'waiting'
+                    agentLabel = '正在停止，等待确认'
+                    agentTone = 'warning'
+                  } else if (waitingInteractions) {
+                    agentState = 'waiting'
+                    agentLabel = '等待处理'
+                    agentTone = 'warning'
+                  } else if (view.started) {
+                    agentState = 'running'
+                    agentLabel = '运行中'
+                    agentTone = 'running'
+                  } else {
+                    agentState = 'waiting'
+                    agentLabel = '已提交，等待执行'
+                    agentTone = 'warning'
+                  }
+                }
                 return (
-                  <article key={request.request_id} className={styles.turn} aria-label="一轮对话">
+                  <article
+                    key={request.request_id}
+                    className={styles.turn}
+                    aria-label="一轮对话"
+                    data-state={agentState ?? undefined}
+                  >
                     <div className={styles.userMessage}>
                       <div className={styles.lineHeader}>
                         <strong>你</strong>
@@ -3030,25 +3486,27 @@ export function Chat({
                       <div className={styles.lineHeader}>
                         <Bot aria-hidden />
                         <strong>Agent</strong>
-                        <span className={styles.state} aria-live="polite" aria-atomic="true">
-                          {result ? (
-                            <span data-tone={result.tone}>
-                              {result.tone === 'success' && <Check aria-hidden />}
-                              {result.label}
-                            </span>
-                          ) : request.state === 'accepted' ? (
-                            <span>
-                              {requestInteractions.some((interaction) =>
-                                ['pending', 'claimed', 'uncertain'].includes(interaction.state),
-                              )
-                                ? '等待处理'
-                                : view.started
-                                  ? '运行中'
-                                  : '已提交，等待执行'}
+                        <span
+                          className={styles.state}
+                          aria-live="polite"
+                          aria-atomic="true"
+                          data-state={agentState ?? undefined}
+                        >
+                          {agentState ? (
+                            <span data-tone={agentTone}>
+                              {result?.tone === 'success' && <Check aria-hidden />}
+                              {agentState === 'running' && <span className={styles.runningDot} />}
+                              {agentState === 'interrupted' && <CircleStop aria-hidden />}
+                              {agentLabel}
                             </span>
                           ) : null}
                         </span>
                       </div>
+                      {stopPending && (
+                        <p className={styles.note} role="status">
+                          正在等待 Agent 确认中断；确认前不会标记为已中断。
+                        </p>
+                      )}
                       {request.state !== 'accepted' && !view.sawEvent && (
                         <p className={styles.note}>
                           {request.state === 'failed'
@@ -3056,6 +3514,11 @@ export function Chat({
                             : request.state === 'uncertain'
                               ? '提交结果不确定：消息可能已被接受，尚未收到执行确认。'
                               : '正在提交，尚未收到接受确认。'}
+                        </p>
+                      )}
+                      {result?.quotaExhausted && (
+                        <p className={styles.failureNote}>
+                          上游额度已耗尽或暂时限流，本次运行已失败。不会自动切换账号、模型或自动重试，请确认额度后手动重试。
                         </p>
                       )}
                       {view.texts.map((text) => (

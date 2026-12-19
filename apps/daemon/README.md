@@ -65,9 +65,13 @@ cargo run --locked -p clowder-daemon -- connect \
 
 ### 提问与审批交互
 
-成功的 `check_directory` 响应和 `chat_ack` 通过 `interactions` 声明当前 OpenCode 适配器真实支持的 `permission` 与 `question`（不声明本范围外的 interrupt）。旧 Server/Daemon 缺省该可选字段时保持协议 v1 兼容并 fail-closed。`permission.asked` 上报真实动作、原始资源、按会话规范目录解析的路径/越界标记、说明、工作目录和固定 once/reject；`form.created` 上报有界字段与选项，不转发上游 metadata、原生会话 ID 或原始错误体。资源最多 64 个、字段最多 32 个、单字段选项最多 64 个，单串最多 8 KiB、事件文本最多 32 KiB；未知表单类型仅标 unsupported，不自动回答。
+成功的 `check_directory` 响应和 `chat_ack` 通过 `interactions` 声明当前 OpenCode 适配器真实支持的 `permission` 与 `question`，并通过独立的 `supports_interrupt: true` 声明主动停止能力（见下文与 [ADR-0018](../../docs/adr/0018-stop-status.md)）。旧 Server/Daemon 缺省这些可选字段时保持协议 v1 兼容并 fail-closed。`permission.asked` 上报真实动作、原始资源、按会话规范目录解析的路径/越界标记、说明、工作目录和固定 once/reject；`form.created` 上报有界字段与选项，不转发上游 metadata、原生会话 ID 或原始错误体。资源最多 64 个、字段最多 32 个、单字段选项最多 64 个，单串最多 8 KiB、事件文本最多 32 KiB；未知表单类型仅标 unsupported，不自动回答。
 
 Daemon 按 `(session_id, request_id)` 登记活跃请求，按 `(session_id, request_id, kind, item_id)` 保存连接期内存 pending 权限/表单；收到事件先登记再上报，上游结算、终态、断流和超时统一清理。收到 Server 的 `chat_interaction_reply` 后，以独立每原生会话交互锁串行复核 Server 预期账号、本地配对账号、实际有效 UID、环境、活跃请求、本地 pending 和原生映射，再用适配器 `get_permission`/`get_form` 核对上游精确 ID 与 pending 状态，最后才调用 reply/cancel 并返回完整绑定的 `chat_interaction_ack`。权限只发送 once/reject，从不发送 always；提问只发送经必填、字段、选项、custom 和类型校验的回答或显式取消。未知交互、错会话、旧请求、错误环境/账号、绑定漂移和上游 404/409/410 都安全拒绝，不产生自动决定；拒绝 message 和自由文本回答不写日志。详见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)。
+
+### 主动停止与五态终态
+
+Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-status.md)）：在启动/解析适配器前先登记活跃请求并在 `adopt_session` 核对完成后发布 readiness，冷启动窗口内的停止请求等待结果而不会误报 `not_active`；随后按 `request_id + session_id` 查活跃请求，并核对协议白名单、环境、Server 预期账号、本地配对账号、实际有效 UID 与当前活跃轮次；`chat_stop_ack` 原样回显 `request_id`/`session_id`/`environment_id`/`connection_generation`/`expected_system_account`、`ok` 与白名单 `outcome`（`accepted/not_active/unauthorized/conflict/failed`）。核对通过后调用 OpenCode 适配器真实 `interrupt`（`POST /api/session/{native}/interrupt`）：`interrupted:true` 只返回 `accepted` 并清理该请求本地 pending 审批/提问，绝不自行伪造 `terminal(interrupted)`；只有上游 `session.execution.interrupted`（白名单原因 `user`/`shutdown`/`superseded`/`inactivity`）到达才上报终态。重复停止按活跃轮次幂等，`interrupted:false` 返回 `not_active`，上游错误只归为安全 `conflict`/`failed` 且不泄漏错误体；停止后自然完成先到仍以单一终态 `succeeded` 收敛，不会被迟到的中断覆盖。429/`RateLimited` 映射为 `terminal(failed, error=rate_limited)`，明确的额度/计费错误类别映射为 `quota_exhausted`，不重试、不创建新会话、不切换账号或模型。
 
 ## 命令与退出码
 

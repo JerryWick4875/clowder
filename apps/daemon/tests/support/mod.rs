@@ -21,6 +21,10 @@ pub struct FakeState {
     pub form_detail: Value,
     pub form_detail_status: u16,
     pub interrupt: Value,
+    pub interrupt_status: u16,
+    /// When true, mimic real OpenCode returning interrupted:false for an idle
+    /// session that has not received any prompt yet.
+    pub interrupt_requires_prompt: bool,
     pub interaction_write_status: u16,
     pub session_override: Option<Value>,
     pub session: Value,
@@ -69,6 +73,8 @@ impl Default for FakeState {
             form_detail: json!({"error": "unset"}),
             form_detail_status: 200,
             interrupt: json!({"interrupted": true}),
+            interrupt_status: 200,
+            interrupt_requires_prompt: false,
             interaction_write_status: 204,
             session_override: None,
             session: Value::Null,
@@ -497,6 +503,25 @@ fn route(
         && segments[1] == "session"
         && segments[3] == "interrupt"
     {
+        if st.interrupt_status != 200 {
+            return (
+                st.interrupt_status,
+                Some(json!({
+                    "error": {
+                        "message": "UPSTREAM_INTERRUPT_SECRET",
+                        "response": {"body": "UPSTREAM_INTERRUPT_BODY_SECRET"}
+                    }
+                })),
+            );
+        }
+        if st.interrupt_requires_prompt
+            && !st
+                .session_prompts
+                .iter()
+                .any(|(prompt_sid, _)| prompt_sid.as_str() == segments[2])
+        {
+            return (200, Some(json!({"interrupted": false})));
+        }
         return (200, Some(st.interrupt.clone()));
     }
     if method == "GET"

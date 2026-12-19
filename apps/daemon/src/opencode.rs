@@ -205,6 +205,7 @@ pub struct ModelRef {
 pub enum SafeErrorCategory {
     Auth,
     RateLimited,
+    QuotaExhausted,
     Provider,
     InvalidRequest,
     Aborted,
@@ -219,6 +220,7 @@ impl SafeErrorCategory {
         match self {
             Self::Auth => "auth",
             Self::RateLimited => "rate_limited",
+            Self::QuotaExhausted => "quota_exhausted",
             Self::Provider => "provider",
             Self::InvalidRequest => "invalid_request",
             Self::Aborted => "aborted",
@@ -3188,6 +3190,18 @@ fn categorize_error_kind(kind: &str) -> Option<SafeErrorCategory> {
         "ratelimit" | "ratelimiterror" | "ratelimited" | "toomanyrequests" | "http429" => {
             Some(SafeErrorCategory::RateLimited)
         }
+        // Billing errors are conservatively folded into the quota_exhausted
+        // safe category: precise billing semantics are less important than
+        // guaranteeing a non-retrying, no-account-switch failure path and
+        // not leaking raw provider messages.
+        "quotaexceeded"
+        | "quotaexceedederror"
+        | "insufficientquota"
+        | "insufficientquotaerror"
+        | "exceededquota"
+        | "exceededquotaerror"
+        | "billing"
+        | "billingerror" => Some(SafeErrorCategory::QuotaExhausted),
         "permissionrejected" | "permissiondenied" | "permission" => {
             Some(SafeErrorCategory::PermissionRejected)
         }
