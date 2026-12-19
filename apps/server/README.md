@@ -1,6 +1,6 @@
 # Server 中心服务
 
-Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API、配对邀请、运行环境身份与实时目录。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md) 和 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)。
+Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API、配对邀请、运行环境身份与实时目录。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md) 和 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)；提问与审批见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)。
 
 ## 本机首次初始化
 
@@ -19,12 +19,12 @@ printf '%s\n' "$TEST_PASSWORD" | cargo run --locked -p clowder-server -- init --
 
 账号名为 1 到 64 个 Unicode 字符，不能包含空白或控制字符；密码至少 8 个 Unicode 字符，最多 1024 字节，保存为 Argon2id 哈希（包含随机盐）。重复初始化返回非零并提示不会覆盖已有账号。
 
-`--database` 指向的 SQLite 数据库使用当前 schema v3（`PRAGMA user_version = 3`），同时保存账号、登录会话、运行环境、配对邀请、环境身份与直聊会话/请求/事件（`accounts`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations`、`chat_sessions`、`chat_requests`、`chat_events` 及当前索引）。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希。schema v3 严格校验聊天表定义/状态 CHECK 精确约束与索引唯一性/来源/partial/键列，任何约束被替换或缺失均原样拒绝；schema v2 及更旧数据库按无迁移规则原样拒绝。
+`--database` 指向的 SQLite 数据库使用当前 schema v4（`PRAGMA user_version = 4`），同时保存账号、登录会话、运行环境、配对邀请、环境身份与直聊会话/请求/事件（`accounts`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations`、`chat_sessions`、`chat_requests`、`chat_events`、`chat_interactions` 及当前索引）。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希。schema v4 严格校验聊天表定义/状态 CHECK 精确约束与索引唯一性/来源/partial/键列，任何约束被替换或缺失均原样拒绝；schema v3 及更旧数据库按无迁移规则原样拒绝。
 
-- 新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建当前 v3 结构并设为 Unix `0600`；重复 `init` 只校验并报告已初始化，不改写文件或权限。
-- `serve` 打开数据库时严格校验当前 v3 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；正常登录和配对写入同一个数据库。
+- 新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建当前 v4 结构并设为 Unix `0600`；重复 `init` 只校验并报告已初始化，不改写文件或权限。
+- `serve` 打开数据库时严格校验当前 v4 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；正常登录和配对写入同一个数据库。
 - `serve` 和 `init` 都会拒绝旧版本库（含 #10 的 schema v1）、未知或更高版本、结构不匹配、含非 Clowder 对象、空文件、无关 SQLite 文件，以及符号链接、目录等非常规路径；拒绝时保持文件内容、header 与权限原样。已有文件权限不会被擅自修改。
-- 当前只支持 SQLite 默认回滚日志模式，不支持外部 WAL 模式或从 WAL 转换。在任何只读预检和可写打开之前，`serve` 与 `init` 会结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL 模式，即使主文件本身看似当前 v3 schema，也会以可操作错误拒绝，且不 checkpoint、不修改或删除主文件和 `-wal`/`-shm` 文件、不改变权限。请保持现有文件原样，并使用尚不存在的新路径重新运行 `clowder-server init` 创建新数据库。
+- 当前只支持 SQLite 默认回滚日志模式，不支持外部 WAL 模式或从 WAL 转换。在任何只读预检和可写打开之前，`serve` 与 `init` 会结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL 模式，即使主文件本身看似当前 v4 schema，也会以可操作错误拒绝，且不 checkpoint、不修改或删除主文件和 `-wal`/`-shm` 文件、不改变权限。请保持现有文件原样，并使用尚不存在的新路径重新运行 `clowder-server init` 创建新数据库。
 - 当前不提供数据库迁移、回滚或额外的数据库文件：`--database` 只有一个 SQLite 文件，不创建 `<database>.pairing` 或其他配对库，也不使用跨库账号绑定摘要。详见 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)。
 
 ## 配置可信 HTTPS 并启动
@@ -47,7 +47,7 @@ cargo run --locked -p clowder-server -- serve \
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的当前 schema v3 SQLite 数据库（账号、会话、配对、目录与直聊状态）；旧版本库会被原样拒绝；未初始化时拒绝启动并提示先运行 `init` |
+| `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的当前 schema v4 SQLite 数据库（账号、会话、配对、目录与直聊状态）；旧版本库会被原样拒绝；未初始化时拒绝启动并提示先运行 `init` |
 | `--bind <IP>` | `CLOWDER_BIND` | `127.0.0.1` | 监听地址；局域网访问需显式设为 `0.0.0.0` |
 | `--port <端口>` | `CLOWDER_PORT` | `8443` | 监听端口；`0` 由系统分配端口并打印实际地址 |
 | `--cert <路径>` | `CLOWDER_TLS_CERT` | 无（必填） | PEM 证书链 |
@@ -98,7 +98,8 @@ cargo run --locked -p clowder-server -- serve --help
 
 - `GET /api/sessions`：只列出当前登录账号且至少含一条非 `failed` 请求的会话（按更新时间倒序；仅失败请求的 ghost 会话保留用于幂等但不列出），含会话/环境/设备/账号/实例/目录/模型与首条消息文本，不生成猜测标题；不保存/返回原生会话标识（映射只留在运行环境 Daemon 本地 SQLite）。
 - 会话详情中的归属、请求状态和事件来自同一个 SQLite 读取事务。Daemon WSS 的消息和单帧上限均为 3 MiB + 4 KiB，允许单条 512 KiB 的回复文本经过 JSON 转义。浏览器入站限制保持 64 KiB。
-- `GET /api/sessions/{id}`：返回当前账号拥有的会话、请求列表（含状态 `submitting`/`accepted`/`failed`/`uncertain`）与白名单事件历史；非所属账号与不存在一样返回 `404 not_found`。
+- `GET /api/sessions/{id}`：返回当前账号拥有的会话、请求列表（含状态 `submitting`/`accepted`/`failed`/`uncertain`）与白名单事件历史；非所属账号与不存在一样返回 `404 not_found`。schema v4 还在同一读取事务中返回权威 `interactions`、`latest_seq` 与 `pending_interaction_count`，后者包含 `pending/claimed/uncertain`；`target_capabilities.interactions` 来自当前环境代次和实例的真实能力缓存。新 Daemon 会在成功 `chat_ack` 中同步能力，旧 Daemon 省略该字段并继续 fail-closed。权限/提问状态为 `pending/claimed/applied/expired/not_pending/failed/uncertain`，拒绝成功以 `applied + decision=reject` 表示。
+- `POST /api/sessions/{id}/interactions/{interaction_id}/reply`：需要登录、同源 Origin 与 CSRF，body 为 `{decision, answer?, message?}`。Server 校验账号/会话/请求/环境/当前代次、实例能力与脱敏规格快照，在 IMMEDIATE 事务中以 `pending → claimed` 条件更新保证多客户端仅一个赢家，再发送 `chat_interaction_reply`；赢家返回 `202 {state:"claimed"}`，竞争输家、重复/过期/终态/旧代次返回 409，非法决定/答案/不支持能力返回 422，跨账号/跨会话/未知交互返回 404。claimed/resolved 事件向同账号浏览器 WSS 广播；匹配 ACK 后按白名单 outcome 结算，20 秒超时或传输结果不明为 uncertain，绝不回退 pending 或伪装已授权。自由文本回答不持久化，详情只保留选项 label 或自定义回答字符数。详见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)。
 - `POST /api/sessions`：发送首条消息或续聊。首条消息请求体包含 `request_id`、`environment_id`、`instance_id`、`directory`、`canonical_directory`、`connection_generation`、`model {provider_id,id,variant}`、`text`；续聊包含 `request_id`、`session_id`、`connection_generation`、`text`。`request_id` 为浏览器生成、16–128 位字母数字/`-`/`_` 的稳定请求标识。Server 在发送边界再次核对环境归属、身份 `active`、在线、连接代次与目标格式，通过当前代次门锁向 Daemon 发送 `chat_submit` 并等待 `chat_ack`；所有已有请求分支及首次续聊带 `session_id` 的请求均核对文本、会话与提供的完整目标绑定，不一致返回 `409 request_conflict`、不创建请求记录且不下发；接受后返回 `202`（同一 `request_id` 重传返回同一条持久化会话/请求且不重复下发），确定失败返回 `state: "failed"`，提交中返回 `state: "submitting"`，`uncertain` 经条件更新只允许一个重试者重新下发；Daemon 返回 `request_in_progress` 或 `request_unverified` 时按 `uncertain` 结构化返回并保留请求 ID，ACK 的会话绑定错误由 Broker 统一按 `target_mismatch` 保持不确定，Broker 并校验 ACK 的 `ok`/`error` 组合（缺失/未知错误或矛盾字段归 `InvalidResponse` 保持不确定）；每次下发分配独立 `attempt_id`，状态转换与取消收尾同时校验该标识；仅在确认请求已离开本次 `submitting` 状态后才解除取消守卫职责，其他异常返回路径按当前 attempt 条件收尾为 `uncertain`，收尾失败记录安全类别 `request_settlement_failed` 并返回结构化 uncertain；HTTP 等待任务被取消时只把属于同一 attempt 且仍 `submitting` 的请求条件更新为 `uncertain(request_cancelled)`；状态条件更新未命中时重读持久状态，禁止 `accepted` 被迟到失败/超时或旧 attempt guard 覆盖；Server 维护活动下发尝试集合，存储恢复后同 ID 重传若旧 attempt 已退出则按 `request_id + attempt_id + submitting` 条件收敛为 uncertain 再走唯一重试权，禁止按时间重新下发活跃请求；已开始写入 WSS 的聊天下发与目标查询统一由连接循环独立持有，浏览器取消只结束等待而不中止连接（撤销/代次失效/真实发送故障或有界写入超时仍中止）；独立读取循环保证写入 Pending 期间仍可处理 ACK/响应/事件。Server 校验终态组合语义（succeeded 必须无 error），并拒绝已产生终态后的矛盾/重复终态；认证/环境/会话/请求/代次校验通过的 Daemon 执行事件在同一事务内将对应 submitting/uncertain 请求条件更新为 accepted 并清除提交错误，绝不覆盖 failed，已 accepted 不可降级。进程重启后遗留 `submitting` 的自动启动收敛留给 #16；Server 仅在确认旧 attempt 无活动执行者后于同 ID 重传时条件收敛。Server 按持久化请求顺序决定 `allow_create_session` 并通过协议下发，续聊缺失本地映射时 Daemon 返回 `session_mapping_missing`。Server 只接受经认证的当前 Daemon 连接代次发出、环境/会话/请求关联一致且请求非 `failed` 的白名单 `chat_event`，先校验标识格式再写日志，持久化后推送给会话所属账号的浏览器 WSS；广播 lag 时发 `chat_resync`；断流/未知事件不能变成成功。日志只记录不透明请求/会话/环境标识、实例标识与白名单结果/错误类别，不记录文本、目录或凭据。
 
 ### 配对与 Daemon WSS（不依赖浏览器 cookie）
@@ -123,4 +124,4 @@ just check apps/server
 cargo test --locked -p clowder-server
 ```
 
-集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、单一当前 v3 schema 且无额外数据库文件、旧 v1/无关/结构不匹配/符号链接数据库原样拒绝、当前 v3 主文件叠加未 checkpoint 的 WAL 更高版本时保持主文件、`-wal`/`-shm` 文件及权限原样拒绝、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏、静态文件路径穿越/符号链接逃逸，以及配对邀请的创建/认领/批准/拒绝/过期/并发竞争/一次性消费、候选与目录 WSS 推送、两个独立浏览器会话同见目录、旧连接关闭不覆盖重连状态、独立凭据撤销、认领凭证与原邀请代码/跨会话隔离、离线/已撤销不可调度、WSS 静默断开检测、旧代次关闭不影响新代次、首次/重连目录快照和秘密不出现在日志、列表与 URL。
+集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、单一当前 v4 schema 且无额外数据库文件、旧 v1/无关/结构不匹配/符号链接数据库原样拒绝、当前 v4 主文件叠加未 checkpoint 的 WAL 更高版本时保持主文件、`-wal`/`-shm` 文件及权限原样拒绝、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏、静态文件路径穿越/符号链接逃逸，以及配对邀请的创建/认领/批准/拒绝/过期/并发竞争/一次性消费、候选与目录 WSS 推送、两个独立浏览器会话同见目录、旧连接关闭不覆盖重连状态、独立凭据撤销、认领凭证与原邀请代码/跨会话隔离、离线/已撤销不可调度、WSS 静默断开检测、旧代次关闭不影响新代次、首次/重连目录快照和秘密不出现在日志、列表与 URL。

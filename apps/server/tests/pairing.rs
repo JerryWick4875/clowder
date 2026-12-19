@@ -409,7 +409,7 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn current_v3_schema_is_created_by_init_with_auth_chat_tables_indexes_and_no_sidecar() {
+async fn current_v4_schema_is_created_by_init_with_auth_chat_tables_indexes_and_no_sidecar() {
     let fixture = Fixture::new();
     let db = &fixture.db;
     #[cfg(unix)]
@@ -453,12 +453,13 @@ async fn current_v3_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
         assert_eq!(has_claim_token, 2);
         (version, tables, indexes)
     };
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     assert_eq!(
         tables,
         vec![
             "accounts",
             "chat_events",
+            "chat_interactions",
             "chat_requests",
             "chat_sessions",
             "environment_identities",
@@ -470,6 +471,7 @@ async fn current_v3_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
     assert_eq!(
         indexes,
         vec![
+            "idx_chat_interactions_session_state",
             "idx_chat_requests_session",
             "idx_chat_sessions_account",
             "idx_environment_identities_credential",
@@ -531,7 +533,7 @@ async fn current_v3_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     drop(conn);
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
 }
@@ -667,7 +669,7 @@ async fn foreign_malformed_and_unsafe_database_paths_are_rejected_without_writin
         conn.execute_batch(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT);
              INSERT INTO accounts (id, username) VALUES (1, 'keep');
-             PRAGMA user_version = 3;",
+             PRAGMA user_version = 4;",
         )
         .unwrap();
     }
@@ -1852,7 +1854,7 @@ async fn secrets_never_appear_in_logs_listings_or_urls() {
 }
 
 #[test]
-fn server_v3_rejects_replaced_or_missing_chat_check_and_wrong_chat_index_preserving_files() {
+fn server_v4_rejects_replaced_or_missing_chat_check_and_wrong_chat_index_preserving_files() {
     let dir = tempfile::tempdir().unwrap();
     let (_ca, server_cert) = generate_ca_and_server();
     let cert = dir.path().join("server.pem");
@@ -1864,6 +1866,31 @@ fn server_v3_rejects_replaced_or_missing_chat_check_and_wrong_chat_index_preserv
 
     type SchemaMutation = Box<dyn Fn(&Connection)>;
     let cases: Vec<(&str, SchemaMutation)> = vec![
+        (
+            "interaction-check-replaced.db",
+            Box::new(|conn| {
+                let changed = conn
+                    .execute(
+                        "UPDATE sqlite_schema
+                         SET sql = replace(sql, '''uncertain''', '''unknown''')
+                         WHERE type = 'table' AND name = 'chat_interactions'",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            }),
+        ),
+        (
+            "interaction-index-unique.db",
+            Box::new(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX idx_chat_interactions_session_state;
+                     CREATE UNIQUE INDEX idx_chat_interactions_session_state
+                         ON chat_interactions(session_id, state);",
+                )
+                .unwrap();
+            }),
+        ),
         (
             "check-replaced.db",
             Box::new(|conn| {

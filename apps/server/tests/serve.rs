@@ -887,7 +887,7 @@ fn serve_rejects_wal_current_v2_database_with_future_wal_version_without_touchin
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
-         PRAGMA user_version = 3;",
+         PRAGMA user_version = 4;",
     )
     .unwrap();
     assert!(

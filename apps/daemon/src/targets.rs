@@ -70,6 +70,7 @@ pub fn query_failed_response(request: &TargetRequest) -> TargetResponse {
         directory: request.directory.clone(),
         canonical_directory: None,
         models: Vec::new(),
+        interactions: Vec::new(),
         error: Some("query_failed".to_owned()),
     }
 }
@@ -205,6 +206,7 @@ impl TargetRegistry {
             directory,
             canonical_directory: None,
             models: Vec::new(),
+            interactions: Vec::new(),
             error: Some(error.to_owned()),
         }
     }
@@ -304,6 +306,7 @@ impl TargetRegistry {
             directory: None,
             canonical_directory: None,
             models: Vec::new(),
+            interactions: Vec::new(),
             error: None,
         }
     }
@@ -505,6 +508,7 @@ impl TargetRegistry {
             directory: Some(directory_text),
             canonical_directory: Some(canonical_text),
             models,
+            interactions: vec!["permission".to_owned(), "question".to_owned()],
             error: None,
         }
     }

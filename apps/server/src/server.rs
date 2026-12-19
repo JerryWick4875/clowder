@@ -16,9 +16,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::Handle;
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame,
-    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, MAX_CHAT_EVENT_TEXT_BYTES, PROTOCOL_VERSION,
-    TARGET_RESPONSE_TYPE, TargetResponse, is_valid_instance_id,
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_SUBMIT_TYPE, ChatAck,
+    ChatEventData, ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatSubmit,
+    DAEMON_WS_MAX_MESSAGE_BYTES, InteractionAnswerValue, InteractionDecision, InteractionKind,
+    InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, PROTOCOL_VERSION, TARGET_RESPONSE_TYPE,
+    TargetResponse, is_valid_instance_id, validate_interaction_event, validate_interaction_reply,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
@@ -32,7 +34,8 @@ use crate::limiter::{LoginRateLimiter, RateLimitDecision};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
-    ChatOutbound, TargetBroker, TargetError, TargetOutbound, classify_target_error,
+    ChatOutbound, InteractionOutbound, TargetBroker, TargetError, TargetOutbound,
+    classify_target_error,
 };
 use crate::tls;
 use crate::web::{self, WebState};
@@ -145,6 +148,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
+        .route(
+            "/api/sessions/{id}/interactions/{interaction_id}/reply",
+            post(reply_chat_interaction).layer(DefaultBodyLimit::max(
+                6 * clowder_protocol::MAX_INTERACTION_ANSWER_BYTES + 4096,
+            )),
+        )
         .route("/api/daemon/pairing/claim", post(daemon_claim))
         .route("/api/daemon/pairing/status", post(daemon_status))
         .route("/api/daemon/pairing/complete", post(daemon_complete))
@@ -933,6 +942,12 @@ async fn check_target_directory(
         );
         return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
     }
+    state.targets.set_interaction_capabilities(
+        &record.id,
+        generation,
+        &instance_id,
+        response.interactions.clone(),
+    );
     Json(json!({
         "target": {
             "environment_id": record.id,
@@ -974,6 +989,36 @@ fn chat_request_json(request: &crate::db::ChatRequestRecord) -> serde_json::Valu
         "created_at": request.created_at,
         "updated_at": request.updated_at,
     })
+}
+
+fn chat_interaction_json(interaction: &crate::db::ChatInteractionRecord) -> serde_json::Value {
+    json!({
+        "interaction_id": interaction.interaction_id,
+        "request_id": interaction.request_id,
+        "environment_id": interaction.environment_id,
+        "connection_generation": interaction.connection_generation,
+        "kind": interaction.kind,
+        "item_id": interaction.item_id,
+        "state": interaction.state,
+        "spec": serde_json::from_str::<serde_json::Value>(&interaction.spec_json)
+            .unwrap_or(serde_json::Value::Null),
+        "decision": interaction.decision,
+        "answer_summary": interaction.answer_summary,
+        "outcome": interaction.outcome,
+        "created_at": interaction.created_at,
+        "updated_at": interaction.updated_at,
+    })
+}
+
+fn broadcast_chat_record(state: &AppState, account_id: i64, event: crate::db::ChatEventRecord) {
+    let _ = state.chat_events.send(ChatBroadcast {
+        account_id,
+        session_id: event.session_id,
+        request_id: event.request_id,
+        seq: event.seq,
+        kind: event.kind,
+        payload: event.payload,
+    });
 }
 
 async fn list_chat_sessions(
@@ -1022,12 +1067,405 @@ async fn get_chat_session(
             })
         })
         .collect::<Vec<_>>();
+    let capabilities = state
+        .presence
+        .current_generation(&detail.session.environment_id)
+        .map(|generation| {
+            state.targets.interaction_capabilities(
+                &detail.session.environment_id,
+                generation,
+                &detail.session.instance_id,
+            )
+        })
+        .unwrap_or_default();
     Json(json!({
         "session": chat_session_json(&detail.session),
         "requests": detail.requests.iter().map(chat_request_json).collect::<Vec<_>>(),
         "events": events,
+        "interactions": detail.interactions.iter().map(chat_interaction_json).collect::<Vec<_>>(),
+        "latest_seq": detail.latest_seq,
+        "pending_interaction_count": detail.pending_interaction_count,
+        "target_capabilities": { "interactions": capabilities },
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InteractionReplyPayload {
+    decision: String,
+    #[serde(default)]
+    answer: Option<serde_json::Value>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn interaction_error(status: StatusCode, code: &'static str, state: &str) -> Response {
+    (status, Json(json!({ "error": code, "state": state }))).into_response()
+}
+
+fn truncate_answer_summary(mut value: String) -> String {
+    while value.len() > clowder_protocol::MAX_INTERACTION_ANSWER_SUMMARY_BYTES {
+        value.pop();
+    }
+    value
+}
+
+fn validate_question_decision(
+    spec: &ChatEventData,
+    decision: InteractionDecision,
+    answer: Option<&std::collections::BTreeMap<String, InteractionAnswerValue>>,
+) -> Result<Option<String>, &'static str> {
+    let ChatEventData::Question {
+        fields,
+        cancellable,
+        unsupported,
+        ..
+    } = spec
+    else {
+        return Err("interaction_mismatch");
+    };
+    if decision == InteractionDecision::Cancel {
+        return if *cancellable {
+            Ok(None)
+        } else {
+            Err("not_cancellable")
+        };
+    }
+    if *unsupported {
+        return Err("unsupported");
+    }
+    let answer = answer.ok_or("invalid_answer")?;
+    let mut summaries = Vec::new();
+    for (key, value) in answer {
+        let field = fields
+            .iter()
+            .find(|field| &field.key == key)
+            .ok_or("invalid_answer")?;
+        match (field.kind.as_str(), value) {
+            ("string", InteractionAnswerValue::Text(text)) => {
+                let option = field.options.iter().find(|option| option.value == *text);
+                if option.is_none() && !field.custom {
+                    return Err("invalid_answer");
+                }
+                summaries.push(option.map_or_else(
+                    || format!("已提交自定义回答（{} 字符）", text.chars().count()),
+                    |option| option.label.clone(),
+                ));
+            }
+            ("multiselect", InteractionAnswerValue::Options(options)) => {
+                for selected in options {
+                    let option = field
+                        .options
+                        .iter()
+                        .find(|option| option.value == *selected)
+                        .ok_or("invalid_answer")?;
+                    summaries.push(option.label.clone());
+                }
+            }
+            _ => return Err("invalid_answer"),
+        }
+    }
+    for field in fields {
+        let value = answer.get(&field.key);
+        let present = match value {
+            Some(InteractionAnswerValue::Text(text)) => !text.is_empty(),
+            Some(InteractionAnswerValue::Options(options)) => !options.is_empty(),
+            None => false,
+        };
+        if field.required && !present {
+            return Err("missing_required_answer");
+        }
+    }
+    Ok(Some(truncate_answer_summary(summaries.join(", "))))
+}
+
+async fn reply_chat_interaction(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath((session_id, interaction_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<InteractionReplyPayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Ok(decision) = serde_json::from_value::<InteractionDecision>(json!(payload.decision))
+    else {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_decision");
+    };
+    let answer =
+        match payload.answer.clone().map(
+            serde_json::from_value::<std::collections::BTreeMap<String, InteractionAnswerValue>>,
+        ) {
+            Some(Ok(answer)) => Some(answer),
+            Some(Err(_)) => {
+                return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_answer");
+            }
+            None => None,
+        };
+    let interaction = match state.store.find_chat_interaction_for_account(
+        &session_id,
+        &interaction_id,
+        context.account_id,
+    ) {
+        Ok(Some(interaction)) => interaction,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    if interaction.state != "pending" {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"state": interaction.state, "outcome": interaction.outcome})),
+        )
+            .into_response();
+    }
+    let kind = match interaction.kind.as_str() {
+        "permission" => InteractionKind::Permission,
+        "question" => InteractionKind::Question,
+        _ => return error_response(StatusCode::NOT_FOUND, "not_found"),
+    };
+    let mut reply = ChatInteractionReply {
+        message_type: clowder_protocol::CHAT_INTERACTION_REPLY_TYPE.to_owned(),
+        interaction_id: interaction.interaction_id.clone(),
+        request_id: interaction.request_id.clone(),
+        session_id: interaction.session_id.clone(),
+        environment_id: interaction.environment_id.clone(),
+        expected_system_account: String::new(),
+        kind,
+        decision,
+        answer: answer.clone(),
+        message: payload.message.clone(),
+    };
+    if !valid_chat_opaque(
+        &interaction.interaction_id,
+        clowder_protocol::MAX_INTERACTION_ID_CHARS,
+    ) {
+        return error_response(StatusCode::NOT_FOUND, "not_found");
+    }
+    let environment = match chat_environment_error(&state, &context, &interaction.environment_id) {
+        Ok(environment) => environment,
+        Err((status, code)) => {
+            return interaction_error(status, code, &interaction.state);
+        }
+    };
+    reply.expected_system_account = environment.system_account;
+    if state
+        .presence
+        .current_generation(&interaction.environment_id)
+        != Some(interaction.connection_generation)
+    {
+        return interaction_error(
+            StatusCode::CONFLICT,
+            "target_generation_mismatch",
+            &interaction.state,
+        );
+    }
+    let instance_id = match state
+        .store
+        .find_chat_session_for_account(&session_id, context.account_id)
+    {
+        Ok(Some(session)) => session.instance_id,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    if !state.targets.supports_interaction(
+        &interaction.environment_id,
+        interaction.connection_generation,
+        &instance_id,
+        kind,
+    ) {
+        return interaction_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported",
+            &interaction.state,
+        );
+    }
+    let spec = match serde_json::from_str::<ChatEventData>(&interaction.spec_json) {
+        Ok(spec) => spec,
+        Err(_) => {
+            return interaction_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_interaction",
+                &interaction.state,
+            );
+        }
+    };
+    let answer_summary = match (kind, &spec) {
+        (InteractionKind::Permission, ChatEventData::Permission { .. }) => None,
+        (InteractionKind::Question, ChatEventData::Question { .. }) => {
+            if !matches!(
+                decision,
+                InteractionDecision::Reply | InteractionDecision::Cancel
+            ) {
+                return interaction_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_decision",
+                    &interaction.state,
+                );
+            }
+            match validate_question_decision(&spec, decision, answer.as_ref()) {
+                Ok(summary) => summary,
+                Err(code) => {
+                    return interaction_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        code,
+                        &interaction.state,
+                    );
+                }
+            }
+        }
+        _ => {
+            return interaction_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "interaction_mismatch",
+                &interaction.state,
+            );
+        }
+    };
+    // Protocol validation also enforces kind/decision compatibility, bounded
+    // messages and answer sizes before any state is claimed.
+    if !validate_interaction_reply(&reply) {
+        return interaction_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_decision",
+            &interaction.state,
+        );
+    }
+    let claimed = match state.targets.with_generation_current(
+        &interaction.environment_id,
+        interaction.connection_generation,
+        || {
+            let result = state.store.claim_chat_interaction(
+                &interaction,
+                context.account_id,
+                decision.as_str(),
+                answer_summary.as_deref(),
+                auth::now_unix_secs(),
+            );
+            if let Ok(crate::db::ClaimInteractionResult::Claimed(_, event)) = &result {
+                broadcast_chat_record(&state, context.account_id, event.clone());
+            }
+            result
+        },
+    ) {
+        Some(Ok(result)) => result,
+        Some(Err(_)) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+        None => {
+            return interaction_error(
+                StatusCode::CONFLICT,
+                "target_generation_mismatch",
+                &interaction.state,
+            );
+        }
+    };
+    let crate::db::ClaimInteractionResult::Claimed(interaction, _event) = claimed else {
+        return match claimed {
+            crate::db::ClaimInteractionResult::Conflict(current) => (
+                StatusCode::CONFLICT,
+                Json(json!({"state": current.state, "outcome": current.outcome})),
+            )
+                .into_response(),
+            crate::db::ClaimInteractionResult::NotFound => {
+                error_response(StatusCode::NOT_FOUND, "not_found")
+            }
+            crate::db::ClaimInteractionResult::Claimed(_, _) => unreachable!(),
+        };
+    };
+    tokio::spawn(dispatch_interaction_reply(
+        state.clone(),
+        context.account_id,
+        interaction,
+        reply,
+    ));
+    (StatusCode::ACCEPTED, Json(json!({ "state": "claimed" }))).into_response()
+}
+
+async fn dispatch_interaction_reply(
+    state: AppState,
+    account_id: i64,
+    interaction: crate::db::ChatInteractionRecord,
+    reply: ChatInteractionReply,
+) {
+    match state.store.find_chat_interaction_for_account(
+        &interaction.session_id,
+        &interaction.interaction_id,
+        account_id,
+    ) {
+        Ok(Some(current)) if current.state == "claimed" => {}
+        Ok(_) => return,
+        Err(_) => {
+            settle_interaction_uncertain(&state, account_id, &interaction, "failed");
+            return;
+        }
+    }
+    let system_account = match state
+        .store
+        .find_directory_for_account(&interaction.environment_id, account_id)
+    {
+        Ok(Some(record)) => record.system_account,
+        _ => {
+            settle_interaction_uncertain(&state, account_id, &interaction, "failed");
+            return;
+        }
+    };
+    let result = state
+        .targets
+        .reply_interaction(interaction.connection_generation, &system_account, reply)
+        .await;
+    let now = auth::now_unix_secs();
+    let (new_state, outcome) = match result {
+        Ok(ack) => match ack.outcome {
+            InteractionOutcome::Applied => ("applied", "applied"),
+            InteractionOutcome::NotPending => ("not_pending", "not_pending"),
+            InteractionOutcome::Expired => ("expired", "expired"),
+            InteractionOutcome::Unsupported => ("failed", "unsupported"),
+            InteractionOutcome::Unauthorized => ("failed", "unauthorized"),
+            InteractionOutcome::Conflict => ("failed", "conflict"),
+            InteractionOutcome::Failed => ("failed", "failed"),
+        },
+        Err(TargetError::Timeout) => ("uncertain", "timeout"),
+        Err(_) => ("uncertain", "failed"),
+    };
+    match state
+        .store
+        .settle_chat_interaction(&interaction, account_id, new_state, outcome, now)
+    {
+        Ok(Some((_interaction, event))) => broadcast_chat_record(&state, account_id, event),
+        Ok(None) => {}
+        Err(_) => tracing::error!(
+            interaction_id = %interaction.interaction_id,
+            "interaction settlement persistence failed"
+        ),
+    }
+}
+
+fn settle_interaction_uncertain(
+    state: &AppState,
+    account_id: i64,
+    interaction: &crate::db::ChatInteractionRecord,
+    outcome: &str,
+) {
+    match state.store.settle_chat_interaction(
+        interaction,
+        account_id,
+        "uncertain",
+        outcome,
+        auth::now_unix_secs(),
+    ) {
+        Ok(Some((_interaction, event))) => broadcast_chat_record(state, account_id, event),
+        Ok(None) => {}
+        Err(_) => tracing::error!(
+            interaction_id = %interaction.interaction_id,
+            "interaction uncertain settlement persistence failed"
+        ),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -2207,6 +2645,31 @@ where
     .await
 }
 
+async fn deliver_interaction_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &mut InteractionOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let interaction_id = item.wait_key();
+    let cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        cancelled,
+        invalidated,
+        move |broker| {
+            broker.is_interaction_active_locked(environment_id, generation, &interaction_id)
+        },
+        send,
+    )
+    .await
+}
+
 async fn deliver_outbound_with_timeout<F>(deadline: Duration, future: F) -> OutboundDelivery
 where
     F: Future<Output = OutboundDelivery>,
@@ -2333,9 +2796,26 @@ fn valid_chat_event(data: &ChatEventData) -> bool {
         ChatEventData::Permission {
             permission_id,
             action,
+            resources,
+            message,
+            source_tool,
+            working_directory,
+            options,
         } => {
+            let legacy = resources.is_empty()
+                && message.is_none()
+                && source_tool.is_none()
+                && working_directory.is_empty()
+                && options.is_empty();
             valid_chat_opaque(permission_id, MAX_CHAT_ID_CHARS)
                 && action == &sanitize_permission_action(action)
+                && (legacy || validate_interaction_event(data))
+        }
+        ChatEventData::Question { form_id, .. } => {
+            valid_chat_opaque(form_id, MAX_CHAT_ID_CHARS) && validate_interaction_event(data)
+        }
+        ChatEventData::InteractionClaimed { .. } | ChatEventData::InteractionResolved { .. } => {
+            false
         }
         ChatEventData::Terminal { status, error } => {
             let error_valid = error
@@ -2355,19 +2835,41 @@ fn valid_chat_event(data: &ChatEventData) -> bool {
 
 fn normalized_chat_event(data: ChatEventData) -> ChatEventData {
     match data {
-        ChatEventData::Permission {
-            permission_id,
-            action,
-        } => ChatEventData::Permission {
-            permission_id,
-            action: sanitize_permission_action(&action),
-        },
         ChatEventData::Terminal { status, error } => ChatEventData::Terminal {
             status,
             error: error.and_then(|value| classify_terminal_error(Some(&value)).map(str::to_owned)),
         },
         other => other,
     }
+}
+
+fn new_chat_interaction(
+    frame: &ChatEventFrame,
+    generation: u64,
+) -> Option<crate::db::NewChatInteraction> {
+    let (kind, item_id) = match &frame.event {
+        ChatEventData::Permission {
+            permission_id,
+            resources,
+            working_directory,
+            options,
+            ..
+        } if !(resources.is_empty() && working_directory.is_empty() && options.is_empty()) => {
+            ("permission", permission_id)
+        }
+        ChatEventData::Question { form_id, .. } => ("question", form_id),
+        _ => return None,
+    };
+    Some(crate::db::NewChatInteraction {
+        session_id: frame.session_id.clone(),
+        interaction_id: format!("{kind}:{item_id}"),
+        request_id: frame.request_id.clone(),
+        environment_id: frame.environment_id.clone(),
+        connection_generation: generation,
+        kind: kind.to_owned(),
+        item_id: item_id.clone(),
+        spec_json: serde_json::to_string(&frame.event).ok()?,
+    })
 }
 
 fn handle_chat_event(
@@ -2397,6 +2899,8 @@ fn handle_chat_event(
         );
         return;
     }
+    let interaction = new_chat_interaction(&frame, generation);
+    let expire_interactions = matches!(frame.event, ChatEventData::Terminal { .. });
     // Final Presence/Broker generation check, persisted request/session
     // validation, event append and broadcast all happen inside one shared
     // generation-gate critical section. Lock order is generation gate -> store.
@@ -2442,20 +2946,25 @@ fn handle_chat_event(
                     ChatEventData::Text { .. } => "text",
                     ChatEventData::Tool { .. } => "tool",
                     ChatEventData::Permission { .. } => "permission",
+                    ChatEventData::Question { .. } => "question",
+                    ChatEventData::InteractionClaimed { .. } => "interaction_claimed",
+                    ChatEventData::InteractionResolved { .. } => "interaction_resolved",
                     ChatEventData::Terminal { .. } => "terminal",
                 };
                 let payload = match serde_json::to_string(&frame.event) {
                     Ok(payload) => payload,
                     Err(_) => return false,
                 };
-                let seq = match state.store.append_chat_event(
-                    &frame.session_id,
-                    &frame.request_id,
-                    kind,
-                    &payload,
-                    auth::now_unix_secs(),
-                ) {
-                    Ok(seq) => seq,
+                let records = match state.store.append_chat_event(crate::db::NewChatEvent {
+                    session_id: frame.session_id.clone(),
+                    request_id: frame.request_id.clone(),
+                    kind: kind.to_owned(),
+                    payload,
+                    interaction: interaction.clone(),
+                    expire_interactions,
+                    now: auth::now_unix_secs(),
+                }) {
+                    Ok(records) => records,
                     Err(StoreError::EnvironmentNotFound) => {
                         tracing::warn!(
                             request_id = %frame.request_id,
@@ -2468,14 +2977,9 @@ fn handle_chat_event(
                         return false;
                     }
                 };
-                let _ = state.chat_events.send(ChatBroadcast {
-                    account_id,
-                    session_id: frame.session_id.clone(),
-                    request_id: frame.request_id.clone(),
-                    seq,
-                    kind: kind.to_owned(),
-                    payload,
-                });
+                for event in records {
+                    broadcast_chat_record(state, account_id, event);
+                }
                 true
             });
     if accepted.is_none() {
@@ -2520,6 +3024,12 @@ async fn close_daemon_socket<S>(
     .await;
 }
 
+struct DaemonReaderPending {
+    target: crate::targets::PendingResponses,
+    chat: crate::targets::ChatPendingResponses,
+    interaction: crate::targets::InteractionPendingResponses,
+}
+
 /// Reads and processes Daemon frames independently from the write loop. This
 /// keeps ACKs, responses and execution events flowing even while an outbound
 /// WSS write is blocked on transport backpressure.
@@ -2528,12 +3038,16 @@ async fn run_daemon_reader<St>(
     state: AppState,
     environment_id: String,
     generation: u64,
-    target_pending: crate::targets::PendingResponses,
-    chat_pending: crate::targets::ChatPendingResponses,
+    pending: DaemonReaderPending,
     control: tokio::sync::mpsc::UnboundedSender<DaemonSocketControl>,
 ) where
     St: Stream<Item = Result<Message, axum::Error>> + Unpin + Send + 'static,
 {
+    let DaemonReaderPending {
+        target: target_pending,
+        chat: chat_pending,
+        interaction: interaction_pending,
+    } = pending;
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
         tokio::pin!(idle);
@@ -2554,6 +3068,10 @@ async fn run_daemon_reader<St>(
                             && ack.message_type == CHAT_ACK_TYPE
                         {
                             state.targets.complete_chat(&chat_pending, ack);
+                        } else if let Ok(ack) = serde_json::from_str::<ChatInteractionAck>(text.as_str())
+                            && ack.message_type == CHAT_INTERACTION_ACK_TYPE
+                        {
+                            state.targets.complete_interaction(&interaction_pending, ack);
                         } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
                             && frame.message_type == CHAT_EVENT_TYPE
                         {
@@ -2594,6 +3112,8 @@ struct DaemonConnectionWiring {
     target_pending: crate::targets::PendingResponses,
     chat_outbound: tokio::sync::mpsc::UnboundedReceiver<ChatOutbound>,
     chat_pending: crate::targets::ChatPendingResponses,
+    interaction_outbound: tokio::sync::mpsc::UnboundedReceiver<InteractionOutbound>,
+    interaction_pending: crate::targets::InteractionPendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
 }
@@ -2611,6 +3131,8 @@ where
         target_pending,
         mut chat_outbound,
         chat_pending,
+        mut interaction_outbound,
+        interaction_pending,
         mut target_invalidated,
         write_timeout,
     } = wiring;
@@ -2621,8 +3143,11 @@ where
         state.clone(),
         environment_id.clone(),
         generation,
-        target_pending,
-        chat_pending,
+        DaemonReaderPending {
+            target: target_pending,
+            chat: chat_pending,
+            interaction: interaction_pending,
+        },
         control_tx,
     ));
 
@@ -2635,6 +3160,7 @@ where
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut target_outbound_closed = false;
     let mut chat_outbound_closed = false;
+    let mut interaction_outbound_closed = false;
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -2784,6 +3310,40 @@ where
                     None => chat_outbound_closed = true,
                 }
             }
+            outgoing = interaction_outbound.recv(), if !interaction_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_interaction_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => interaction_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::WriteTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    "interaction outbound write timed out; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => interaction_outbound_closed = true,
+                }
+            }
         }
     }
     reader_handle.abort();
@@ -2817,6 +3377,8 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
     let target_pending = connection.pending;
     let chat_outbound = connection.chat_outbound;
     let chat_pending = connection.chat_pending;
+    let interaction_outbound = connection.interaction_outbound;
+    let interaction_pending = connection.interaction_pending;
     let target_invalidated = connection.invalidated;
     // A revocation racing with registration must not leave a live broker entry.
     match state.store.environment_identity_status(&environment_id) {
@@ -2866,6 +3428,8 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
             target_pending,
             chat_outbound,
             chat_pending,
+            interaction_outbound,
+            interaction_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
         },
@@ -3435,6 +3999,7 @@ mod target_dispatch_tests {
             directory: None,
             canonical_directory: None,
             models: Vec::new(),
+            interactions: Vec::new(),
             error: None,
         }
     }
@@ -4943,6 +5508,7 @@ mod chat_outbound_cancel_tests {
                 session_id: "clw_a".into(),
                 ok: true,
                 error: None,
+                interactions: Vec::new(),
             }
         ));
         let a_result = a_waiter.await.unwrap().expect("A ack on same connection");
@@ -5010,7 +5576,10 @@ mod chat_outbound_cancel_tests {
 #[cfg(test)]
 mod daemon_connection_tests {
     use super::*;
-    use crate::db::{ChatRequestRecord, ChatSessionRecord};
+    use crate::db::{
+        ChatInteractionRecord, ChatRequestRecord, ChatSessionRecord, ClaimInteractionResult,
+        NewChatEvent,
+    };
     use crate::limiter::LoginRateLimiter;
     use clowder_protocol::{CHAT_EVENT_TYPE, TARGET_REQUEST_TYPE};
     use std::pin::Pin;
@@ -5120,6 +5689,14 @@ mod daemon_connection_tests {
                 rusqlite::params![&environment_id],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO pairing_invitations
+                    (id, token_hash, created_by_account_id, created_at, expires_at,
+                     status, environment_id)
+                 VALUES ('pair_bp', x'00', 1, 1, 100, 'consumed', ?1)",
+                rusqlite::params![&environment_id],
+            )
+            .unwrap();
         }
         let session_id = "clw_ses_bp".to_owned();
         let request_id = "req_bp_seed_000001".to_owned();
@@ -5199,6 +5776,56 @@ mod daemon_connection_tests {
         }
     }
 
+    fn seed_permission(
+        fixture: &ConnectionFixture,
+        generation: u64,
+        item_id: &str,
+    ) -> ChatInteractionRecord {
+        let event = serde_json::from_value::<ChatEventData>(json!({
+            "kind":"permission",
+            "permission_id":item_id,
+            "action":"write",
+            "resources":[{
+                "raw":"allowed.txt",
+                "resolved":"/tmp/work/allowed.txt",
+                "outside_workspace":false
+            }],
+            "message":"Write the requested file",
+            "source_tool":"call_1",
+            "working_directory":"/tmp/work",
+            "options":["once","reject"]
+        }))
+        .unwrap();
+        let frame = ChatEventFrame {
+            message_type: CHAT_EVENT_TYPE.to_owned(),
+            request_id: fixture.request_id.clone(),
+            environment_id: fixture.environment_id.clone(),
+            session_id: fixture.session_id.clone(),
+            event: event.clone(),
+        };
+        let interaction = new_chat_interaction(&frame, generation).unwrap();
+        let interaction_id = interaction.interaction_id.clone();
+        fixture
+            .state
+            .store
+            .append_chat_event(NewChatEvent {
+                session_id: fixture.session_id.clone(),
+                request_id: fixture.request_id.clone(),
+                kind: "permission".into(),
+                payload: serde_json::to_string(&event).unwrap(),
+                interaction: Some(interaction),
+                expire_interactions: false,
+                now: 10,
+            })
+            .unwrap();
+        fixture
+            .state
+            .store
+            .find_chat_interaction_for_account(&fixture.session_id, &interaction_id, 1)
+            .unwrap()
+            .unwrap()
+    }
+
     fn controlled_sink(
         block_flush: bool,
     ) -> (
@@ -5223,6 +5850,163 @@ mod daemon_connection_tests {
         )
     }
 
+    #[test]
+    fn interaction_claim_holds_generation_gate_until_cas_commit() {
+        let fixture = connection_fixture();
+        let pending = seed_permission(&fixture, fixture.generation, "per_gate");
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let worker_targets = Arc::clone(&fixture.targets);
+        let worker_store = Arc::clone(&fixture.state.store);
+        let worker_pending = pending.clone();
+        let worker_entered = Arc::clone(&entered);
+        let worker_release = Arc::clone(&release);
+        let environment_id = fixture.environment_id.clone();
+        let generation = fixture.generation;
+        let worker = std::thread::spawn(move || {
+            worker_targets.with_generation_current(&environment_id, generation, || {
+                worker_entered.wait();
+                worker_release.wait();
+                matches!(
+                    worker_store.claim_chat_interaction(&worker_pending, 1, "once", None, 20),
+                    Ok(ClaimInteractionResult::Claimed(_, _))
+                )
+            })
+        });
+        entered.wait();
+        let (replacement_tx, replacement_rx) = std::sync::mpsc::channel();
+        let replacement_targets = Arc::clone(&fixture.targets);
+        let replacement_environment = fixture.environment_id.clone();
+        let replacer = std::thread::spawn(move || {
+            let replacement = replacement_targets
+                .connect(&replacement_environment)
+                .unwrap();
+            replacement_tx.send(replacement.generation).unwrap();
+        });
+        assert!(
+            replacement_rx
+                .recv_timeout(Duration::from_millis(80))
+                .is_err(),
+            "replacement must not invalidate a generation during its claim CAS"
+        );
+        release.wait();
+        assert_eq!(worker.join().unwrap(), Some(true));
+        let new_generation = replacement_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(new_generation > generation);
+        replacer.join().unwrap();
+        assert!(
+            fixture
+                .targets
+                .with_generation_current(&fixture.environment_id, generation, || {
+                    fixture
+                        .state
+                        .store
+                        .claim_chat_interaction(&pending, 1, "reject", None, 21)
+                })
+                .is_none(),
+            "an old generation must not enter the claim CAS after replacement"
+        );
+        let current = fixture
+            .state
+            .store
+            .find_chat_interaction_for_account(&fixture.session_id, "permission:per_gate", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "claimed");
+        assert_eq!(current.decision.as_deref(), Some("once"));
+    }
+
+    #[tokio::test]
+    async fn interaction_ack_timeout_persists_uncertain_and_broadcasts_resolution() {
+        let mut fixture = connection_fixture();
+        let targets = Arc::new(TargetBroker::with_interaction_timeout(
+            Duration::from_millis(30),
+            Arc::clone(&fixture.presence),
+        ));
+        let mut connection = targets.connect(&fixture.environment_id).unwrap();
+        let generation = connection.generation;
+        fixture.state.targets = Arc::clone(&targets);
+        let pending = seed_permission(&fixture, generation, "per_dispatch_timeout");
+        let ClaimInteractionResult::Claimed(claimed, _) = fixture
+            .state
+            .store
+            .claim_chat_interaction(&pending, 1, "once", None, 20)
+            .unwrap()
+        else {
+            panic!("permission must be claimed before dispatch")
+        };
+        let mut broadcasts = fixture.state.chat_events.subscribe();
+        let reply = ChatInteractionReply {
+            message_type: clowder_protocol::CHAT_INTERACTION_REPLY_TYPE.into(),
+            interaction_id: claimed.interaction_id.clone(),
+            request_id: claimed.request_id.clone(),
+            session_id: claimed.session_id.clone(),
+            environment_id: claimed.environment_id.clone(),
+            expected_system_account: "alice".into(),
+            kind: InteractionKind::Permission,
+            decision: InteractionDecision::Once,
+            answer: None,
+            message: None,
+        };
+        let dispatch = tokio::spawn(dispatch_interaction_reply(
+            fixture.state.clone(),
+            1,
+            claimed.clone(),
+            reply,
+        ));
+        let outbound = connection.interaction_outbound.recv().await.unwrap();
+        assert!(outbound.payload.contains("chat_interaction_reply"));
+        tokio::time::timeout(Duration::from_secs(1), dispatch)
+            .await
+            .expect("dispatch must settle after its injected ACK timeout")
+            .unwrap();
+        let current = fixture
+            .state
+            .store
+            .find_chat_interaction_for_account(
+                &fixture.session_id,
+                "permission:per_dispatch_timeout",
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "uncertain");
+        assert_eq!(current.outcome.as_deref(), Some("timeout"));
+        let broadcast = tokio::time::timeout(Duration::from_secs(1), broadcasts.recv())
+            .await
+            .expect("resolution broadcast")
+            .unwrap();
+        assert_eq!(broadcast.kind, "interaction_resolved");
+        assert!(broadcast.payload.contains("\"state\":\"uncertain\""));
+        assert!(broadcast.payload.contains("\"outcome\":\"timeout\""));
+
+        fixture
+            .state
+            .store
+            .append_chat_event(NewChatEvent {
+                session_id: fixture.session_id.clone(),
+                request_id: fixture.request_id.clone(),
+                kind: "terminal".into(),
+                payload: json!({"kind":"terminal","status":"succeeded"}).to_string(),
+                interaction: None,
+                expire_interactions: true,
+                now: 30,
+            })
+            .unwrap();
+        let expired = fixture
+            .state
+            .store
+            .find_chat_interaction_for_account(
+                &fixture.session_id,
+                "permission:per_dispatch_timeout",
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.state, "expired");
+        assert_eq!(expired.outcome.as_deref(), Some("expired"));
+    }
+
     #[tokio::test]
     async fn target_waiter_cancel_under_pending_write_keeps_chat_terminal_and_generation() {
         let fixture = connection_fixture();
@@ -5245,6 +6029,8 @@ mod daemon_connection_tests {
                 target_pending: connection.pending,
                 chat_outbound: connection.chat_outbound,
                 chat_pending: connection.chat_pending,
+                interaction_outbound: connection.interaction_outbound,
+                interaction_pending: connection.interaction_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
             },
@@ -5400,6 +6186,8 @@ mod daemon_connection_tests {
                 target_pending: connection.pending,
                 chat_outbound: connection.chat_outbound,
                 chat_pending: connection.chat_pending,
+                interaction_outbound: connection.interaction_outbound,
+                interaction_pending: connection.interaction_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
             },
