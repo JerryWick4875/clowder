@@ -7,7 +7,7 @@
 //! persisted before acknowledgement so a retransmit with the same stable
 //! request id is answered from the stored result and never executes twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,11 +15,14 @@ use std::time::Duration;
 
 use clowder_protocol::{
     CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_STOP_ACK_TYPE,
-    CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame, ChatInteractionAck,
-    ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES,
+    CHAT_SUBMIT_TYPE, CHAT_SYNC_BATCH_TYPE, CHAT_SYNC_DONE_TYPE, ChatAck, ChatEventAck,
+    ChatEventData, ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck,
+    ChatSubmit, ChatSyncBatch, ChatSyncDone, ChatSyncEvent, ChatSyncRequest, ChatSyncSessionCursor,
+    ChatSyncSessionState, ChatSyncSessionStatus, DAEMON_WS_MAX_MESSAGE_BYTES,
     InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
-    MAX_CHAT_EVENT_TEXT_BYTES, PermissionResource, QuestionField, QuestionOption, StopOutcome,
-    validate_chat_stop, validate_interaction_event, validate_interaction_reply,
+    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, PermissionResource, QuestionField,
+    QuestionOption, StopOutcome, validate_chat_event_ack, validate_chat_stop,
+    validate_chat_sync_request, validate_interaction_event, validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc;
@@ -27,10 +30,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::opencode::{
     AdapterError, AdapterEvent, FormInfo, FormState, InstanceConfig, ModelSelection,
-    OpenCodeAdapter, PermissionDecision, PermissionRequest, TurnStatus,
+    OpenCodeAdapter, PermissionDecision, PermissionRequest, ToolState, TurnStatus,
     resolve_resource_in_directory,
 };
-use crate::targets::{InstanceDef, current_system_account};
+use crate::targets::{
+    InstanceCapabilities, InstanceCapabilitiesCache, InstanceDef, current_system_account,
+};
 
 const MAX_ID_CHARS: usize = 200;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -220,6 +225,7 @@ struct RequestRow {
     environment_id: String,
     instance_id: String,
     _native_session_id: Option<String>,
+    inbox_id: Option<String>,
     directory: String,
     provider_id: String,
     model_id: String,
@@ -229,6 +235,15 @@ struct RequestRow {
     error: Option<String>,
     created_at: i64,
     updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct BufferedEventRow {
+    event_id: String,
+    session_id: String,
+    request_id: String,
+    daemon_seq: i64,
+    event_json: String,
 }
 
 impl RequestRow {
@@ -253,6 +268,7 @@ struct ChatStore {
     conn: Mutex<Connection>,
     event_buffer_max_events: usize,
     event_buffer_max_bytes: usize,
+    round_start_high_water_failure: AtomicBool,
 }
 
 const CHAT_SESSIONS_TABLE_SQL: &str = "CREATE TABLE chat_sessions (
@@ -273,6 +289,7 @@ const CHAT_REQUESTS_TABLE_SQL: &str = "CREATE TABLE chat_requests (
         environment_id TEXT NOT NULL,
         instance_id TEXT NOT NULL,
         native_session_id TEXT,
+        inbox_id TEXT,
         directory TEXT NOT NULL,
         provider_id TEXT NOT NULL,
         model_id TEXT NOT NULL,
@@ -321,6 +338,7 @@ const SCHEMA_SQL: &str = "
         environment_id TEXT NOT NULL,
         instance_id TEXT NOT NULL,
         native_session_id TEXT,
+        inbox_id TEXT,
         directory TEXT NOT NULL,
         provider_id TEXT NOT NULL,
         model_id TEXT NOT NULL,
@@ -640,7 +658,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|_| ChatStoreError::InvalidSchema)?;
-    if version != 2 {
+    if version != 3 {
         return Err(ChatStoreError::UnsupportedSchema);
     }
     let mut stmt = conn
@@ -731,6 +749,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
             ("environment_id", "TEXT", true, 0),
             ("instance_id", "TEXT", true, 0),
             ("native_session_id", "TEXT", false, 0),
+            ("inbox_id", "TEXT", false, 0),
             ("directory", "TEXT", true, 0),
             ("provider_id", "TEXT", true, 0),
             ("model_id", "TEXT", true, 0),
@@ -791,20 +810,21 @@ fn read_request_row(row: &rusqlite::Row<'_>) -> Result<RequestRow, rusqlite::Err
         environment_id: row.get(2)?,
         instance_id: row.get(3)?,
         _native_session_id: row.get(4)?,
-        directory: row.get(5)?,
-        provider_id: row.get(6)?,
-        model_id: row.get(7)?,
-        variant: row.get(8)?,
-        text: row.get(9)?,
-        status: row.get(10)?,
-        error: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        inbox_id: row.get(5)?,
+        directory: row.get(6)?,
+        provider_id: row.get(7)?,
+        model_id: row.get(8)?,
+        variant: row.get(9)?,
+        text: row.get(10)?,
+        status: row.get(11)?,
+        error: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 
 const REQUEST_SELECT: &str = "SELECT request_id, clowder_session_id, environment_id, instance_id,
-            native_session_id, directory, provider_id, model_id, variant,
+            native_session_id, inbox_id, directory, provider_id, model_id, variant,
             text, status, error, created_at, updated_at
      FROM chat_requests";
 
@@ -896,6 +916,7 @@ impl ChatStore {
             conn: Mutex::new(conn),
             event_buffer_max_events: DEFAULT_EVENT_BUFFER_MAX_EVENTS,
             event_buffer_max_bytes: DEFAULT_EVENT_BUFFER_MAX_BYTES,
+            round_start_high_water_failure: AtomicBool::new(false),
         })
     }
 
@@ -950,7 +971,7 @@ impl ChatStore {
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 tx.execute_batch(SCHEMA_SQL)
                     .map_err(|_| ChatStoreError::InitFailed)?;
-                tx.execute_batch("PRAGMA user_version = 2;")
+                tx.execute_batch("PRAGMA user_version = 3;")
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 validate_schema(&tx)?;
                 tx.commit().map_err(|_| ChatStoreError::InitFailed)?;
@@ -959,6 +980,7 @@ impl ChatStore {
                 conn: Mutex::new(conn),
                 event_buffer_max_events: DEFAULT_EVENT_BUFFER_MAX_EVENTS,
                 event_buffer_max_bytes: DEFAULT_EVENT_BUFFER_MAX_BYTES,
+                round_start_high_water_failure: AtomicBool::new(false),
             })
         })();
         if result.is_err() {
@@ -1018,9 +1040,9 @@ impl ChatStore {
         tx.execute(
             "INSERT INTO chat_requests
                 (request_id, clowder_session_id, environment_id, instance_id,
-                 native_session_id, directory, provider_id, model_id, variant,
+                 native_session_id, inbox_id, directory, provider_id, model_id, variant,
                  text, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?11)",
             params![
                 request.request_id,
                 request.clowder_session_id,
@@ -1062,9 +1084,9 @@ impl ChatStore {
         tx.execute(
             "INSERT OR IGNORE INTO chat_requests
                 (request_id, clowder_session_id, environment_id, instance_id,
-                 native_session_id, directory, provider_id, model_id, variant,
+                 native_session_id, inbox_id, directory, provider_id, model_id, variant,
                  text, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'failed', ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, 'failed', ?10, ?11, ?12)",
             params![
                 request.request_id,
                 request.clowder_session_id,
@@ -1129,27 +1151,38 @@ impl ChatStore {
         tx.commit().map_err(|_| ChatStoreError::QueryFailed)
     }
 
-    fn append_event(
-        &self,
-        session_id: &str,
-        request_id: &str,
-        event_json: &str,
-    ) -> Result<bool, ChatStoreError> {
+    fn record_request_inbox(&self, request_id: &str, inbox_id: &str) -> Result<(), ChatStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ChatStoreError::QueryFailed)?;
-        let now = Self::now();
+        tx.execute(
+            "UPDATE chat_requests SET inbox_id = ?1, updated_at = ?2
+             WHERE request_id = ?3",
+            params![inbox_id, Self::now(), request_id],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn append_event_tx(
+        tx: &rusqlite::Transaction<'_>,
+        max_events: usize,
+        max_bytes: usize,
+        session_id: &str,
+        request_id: &str,
+        event_json: &str,
+        now: i64,
+    ) -> Result<Option<(i64, String, bool)>, ChatStoreError> {
         tx.execute(
             "INSERT INTO chat_session_buffers (session_id, truncated, needs_review, updated_at)
              VALUES (?1, 0, 0, ?2) ON CONFLICT(session_id) DO NOTHING",
             params![session_id, now],
         )
         .map_err(|_| ChatStoreError::QueryFailed)?;
-        if event_json.len() > self.event_buffer_max_bytes {
-            mark_session_buffer_truncated(&tx, session_id, now)?;
-            tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
-            return Ok(false);
+        if event_json.len() > max_bytes {
+            mark_session_buffer_truncated(tx, session_id, now)?;
+            return Ok(None);
         }
 
         let (mut count, mut bytes): (i64, i64) = tx
@@ -1160,9 +1193,8 @@ impl ChatStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|_| ChatStoreError::QueryFailed)?;
-        while count >= self.event_buffer_max_events as i64
-            || bytes + event_json.len() as i64 > self.event_buffer_max_bytes as i64
-        {
+        let mut evicted_self = false;
+        while count >= max_events as i64 || bytes + event_json.len() as i64 > max_bytes as i64 {
             let oldest = tx
                 .query_row(
                     "SELECT daemon_seq, session_id, LENGTH(CAST(event_json AS BLOB))
@@ -1179,16 +1211,18 @@ impl ChatStore {
                 .optional()
                 .map_err(|_| ChatStoreError::QueryFailed)?;
             let Some((sequence, evicted_session, evicted_bytes)) = oldest else {
-                mark_session_buffer_truncated(&tx, session_id, now)?;
-                tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
-                return Ok(false);
+                mark_session_buffer_truncated(tx, session_id, now)?;
+                return Ok(None);
             };
             tx.execute(
                 "DELETE FROM chat_outbound_events WHERE daemon_seq = ?1",
                 [sequence],
             )
             .map_err(|_| ChatStoreError::QueryFailed)?;
-            mark_session_buffer_truncated(&tx, &evicted_session, now)?;
+            mark_session_buffer_truncated(tx, &evicted_session, now)?;
+            if evicted_session == session_id {
+                evicted_self = true;
+            }
             count -= 1;
             bytes -= evicted_bytes;
         }
@@ -1212,8 +1246,195 @@ impl ChatStore {
             params![event_id, session_id, request_id, sequence, event_json, now],
         )
         .map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(Some((sequence, event_id, evicted_self)))
+    }
+
+    fn append_event_and_deliver(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        event_json: &str,
+        on_committed: impl FnOnce(i64, &str),
+    ) -> Result<bool, ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let now = Self::now();
+        let appended = Self::append_event_tx(
+            &tx,
+            self.event_buffer_max_events,
+            self.event_buffer_max_bytes,
+            session_id,
+            request_id,
+            event_json,
+            now,
+        )?;
         tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+        let Some((sequence, event_id, _)) = appended else {
+            return Ok(false);
+        };
+        // Hold `store.conn` while attempting live delivery so sync's final
+        // drain observes the exact same lock order (`store.conn -> outbound`)
+        // and live events can never overtake sync replay.
+        on_committed(sequence, &event_id);
         Ok(true)
+    }
+
+    fn session_buffer_flags(&self, session_id: &str) -> Result<(bool, bool), ChatStoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let flags = conn
+            .query_row(
+                "SELECT truncated, needs_review FROM chat_session_buffers WHERE session_id = ?1",
+                params![session_id],
+                |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(flags.unwrap_or((false, false)))
+    }
+
+    fn round_start_high_water(&self) -> Result<i64, ChatStoreError> {
+        if self
+            .round_start_high_water_failure
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(ChatStoreError::QueryFailed);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            "SELECT COALESCE(MAX(daemon_seq), 0) FROM chat_outbound_events",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn unacked_events_for_session(
+        &self,
+        session_id: &str,
+        max_daemon_seq: i64,
+    ) -> Result<Vec<BufferedEventRow>, ChatStoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, session_id, request_id, daemon_seq, event_json
+                 FROM chat_outbound_events
+                 WHERE session_id = ?1 AND acked = 0 AND daemon_seq <= ?2
+                 ORDER BY daemon_seq ASC",
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let rows = stmt
+            .query_map(params![session_id, max_daemon_seq], |row| {
+                Ok(BufferedEventRow {
+                    event_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    request_id: row.get(2)?,
+                    daemon_seq: row.get(3)?,
+                    event_json: row.get(4)?,
+                })
+            })
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    /// Replace any partial/truncated unacked rows for `request_id` with
+    /// conservative snapshot-confirmed whitelisted events using fresh
+    /// monotonic sequence numbers, clearing truncation flags only if the
+    /// snapshot itself fits cleanly without eviction.
+    fn replace_request_buffered_events(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        event_jsons: &[String],
+    ) -> Result<Option<Vec<BufferedEventRow>>, ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let now = Self::now();
+        tx.execute(
+            "DELETE FROM chat_outbound_events
+             WHERE session_id = ?1 AND request_id = ?2 AND acked = 0",
+            params![session_id, request_id],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        let mut rows = Vec::with_capacity(event_jsons.len());
+        let mut evicted_self = false;
+        for event_json in event_jsons {
+            let Some((daemon_seq, event_id, evicted)) = Self::append_event_tx(
+                &tx,
+                self.event_buffer_max_events,
+                self.event_buffer_max_bytes,
+                session_id,
+                request_id,
+                event_json,
+                now,
+            )?
+            else {
+                return Ok(None);
+            };
+            evicted_self |= evicted;
+            rows.push(BufferedEventRow {
+                event_id,
+                session_id: session_id.to_owned(),
+                request_id: request_id.to_owned(),
+                daemon_seq,
+                event_json: event_json.clone(),
+            });
+        }
+        if !evicted_self {
+            tx.execute(
+                "INSERT INTO chat_session_buffers (session_id, truncated, needs_review, updated_at)
+                 VALUES (?1, 0, 0, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     truncated = 0, needs_review = 0, updated_at = excluded.updated_at",
+                params![session_id, now],
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        }
+        if evicted_self {
+            return Ok(None);
+        }
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(Some(rows))
+    }
+
+    fn finish_sync_if_drained(
+        &self,
+        round_start_high_water: i64,
+        excluded_event_ids: &HashSet<String>,
+        on_drained: impl FnOnce(),
+    ) -> Result<Vec<BufferedEventRow>, ChatStoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, session_id, request_id, daemon_seq, event_json
+                 FROM chat_outbound_events
+                 WHERE daemon_seq > ?1 AND acked = 0
+                 ORDER BY daemon_seq ASC",
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let mut rows = stmt
+            .query_map(params![round_start_high_water], |row| {
+                Ok(BufferedEventRow {
+                    event_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    request_id: row.get(2)?,
+                    daemon_seq: row.get(3)?,
+                    event_json: row.get(4)?,
+                })
+            })
+            .map_err(|_| ChatStoreError::QueryFailed)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        drop(stmt);
+        rows.retain(|row| !excluded_event_ids.contains(&row.event_id));
+        if rows.is_empty() {
+            on_drained();
+        }
+        Ok(rows)
     }
 
     fn mark_event_truncated(&self, session_id: &str) -> Result<(), ChatStoreError> {
@@ -1225,25 +1446,40 @@ impl ChatStore {
         tx.commit().map_err(|_| ChatStoreError::QueryFailed)
     }
 
-    fn acknowledge_events(
+    fn acknowledge_event(
         &self,
         session_id: &str,
-        through_sequence: i64,
+        event_id: Option<&str>,
+        daemon_seq: i64,
     ) -> Result<(), ChatStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ChatStoreError::QueryFailed)?;
-        tx.execute(
-            "UPDATE chat_outbound_events SET acked = 1
-             WHERE session_id = ?1 AND daemon_seq <= ?2",
-            params![session_id, through_sequence],
-        )
+        // ACKs are exact confirmations. A numeric ACK without an event_id is
+        // retained for protocol-v1 compatibility but still targets one row.
+        let changed = if let Some(event_id) = event_id {
+            tx.execute(
+                "UPDATE chat_outbound_events SET acked = 1
+                 WHERE session_id = ?1 AND event_id = ?2 AND daemon_seq = ?3 AND acked = 0",
+                params![session_id, event_id, daemon_seq],
+            )
+        } else {
+            tx.execute(
+                "UPDATE chat_outbound_events SET acked = 1
+                 WHERE session_id = ?1 AND daemon_seq = ?2 AND acked = 0",
+                params![session_id, daemon_seq],
+            )
+        }
         .map_err(|_| ChatStoreError::QueryFailed)?;
+        if changed == 0 {
+            tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM chat_outbound_events
-             WHERE session_id = ?1 AND daemon_seq <= ?2 AND acked = 1",
-            params![session_id, through_sequence],
+             WHERE session_id = ?1 AND daemon_seq = ?2 AND acked = 1",
+            params![session_id, daemon_seq],
         )
         .map_err(|_| ChatStoreError::QueryFailed)?;
         tx.commit().map_err(|_| ChatStoreError::QueryFailed)
@@ -1311,12 +1547,30 @@ impl OutboundSender {
             Self::Bounded(sender) => sender.try_send(message).is_ok(),
         }
     }
+
+    async fn send(&self, message: Message) -> bool {
+        match self {
+            Self::Unbounded(sender) => sender.send(message).is_ok(),
+            Self::Bounded(sender) => sender.send(message).await.is_ok(),
+        }
+    }
 }
 
 struct OutboundChannel {
     generation: u64,
+    server_generation: Option<u64>,
     replies: Option<OutboundSender>,
     managed: bool,
+    syncing: bool,
+    live_gap: bool,
+    max_enqueued_seq: i64,
+    sync_round_id: Option<String>,
+    sync_chunk_count: u32,
+    sync_next_chunk: u32,
+    sync_statuses: Vec<ChatSyncSessionStatus>,
+    sync_max_sent_seq: i64,
+    sync_start_high_water_seq: Option<i64>,
+    sync_sent_event_ids: HashSet<String>,
 }
 
 enum PersistDelivery {
@@ -1331,8 +1585,10 @@ pub struct ChatService {
     actual_account: Option<String>,
     account_error: Option<&'static str>,
     definitions: Vec<InstanceDef>,
+    instance_capabilities: InstanceCapabilitiesCache,
     store: ChatStore,
     outbound: Mutex<OutboundChannel>,
+    sync_lock: tokio::sync::Mutex<()>,
     adapters: tokio::sync::Mutex<HashMap<String, std::sync::Arc<OpenCodeAdapter>>>,
     adapter_launch_locks:
         tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
@@ -1368,12 +1624,25 @@ impl ChatService {
             actual_account,
             account_error,
             definitions,
+            instance_capabilities: std::sync::Arc::new(Mutex::new(HashMap::new())),
             store: ChatStore::open(state_dir)?,
             outbound: Mutex::new(OutboundChannel {
                 generation: 0,
+                server_generation: None,
                 replies: None,
                 managed: false,
+                syncing: false,
+                live_gap: false,
+                max_enqueued_seq: 0,
+                sync_round_id: None,
+                sync_chunk_count: 0,
+                sync_next_chunk: 0,
+                sync_statuses: Vec::new(),
+                sync_max_sent_seq: 0,
+                sync_start_high_water_seq: None,
+                sync_sent_event_ids: HashSet::new(),
             }),
+            sync_lock: tokio::sync::Mutex::new(()),
             adapters: tokio::sync::Mutex::new(HashMap::new()),
             adapter_launch_locks: tokio::sync::Mutex::new(HashMap::new()),
             session_locks: tokio::sync::Mutex::new(HashMap::new()),
@@ -1390,27 +1659,125 @@ impl ChatService {
         })
     }
 
+    /// Shared cache of per-instance capabilities populated by normal target
+    /// probing (`TargetRegistry::check_directory`).
+    pub fn capabilities_cache(&self) -> InstanceCapabilitiesCache {
+        std::sync::Arc::clone(&self.instance_capabilities)
+    }
+
+    /// Record probed capabilities for an instance (sanitized to protocol
+    /// whitelist). Tests and target probing use this so reconnect sync reports
+    /// real capabilities rather than hardcoded defaults.
+    pub fn set_instance_capabilities(
+        &self,
+        instance_id: impl Into<String>,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let sanitized: Vec<String> = interactions
+            .into_iter()
+            .filter(|cap| matches!(cap.as_str(), "permission" | "question"))
+            .filter(|cap| seen.insert(cap.clone()))
+            .collect();
+        let mut cache = self
+            .instance_capabilities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.insert(
+            instance_id.into(),
+            InstanceCapabilities {
+                interactions: sanitized,
+                supports_interrupt,
+            },
+        );
+    }
+
+    /// Clear cached capabilities for an instance so reconnect sync fails closed
+    /// until the next successful target probe.
+    pub fn clear_instance_capabilities(&self, instance_id: &str) {
+        let mut cache = self
+            .instance_capabilities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.remove(instance_id);
+    }
+
     /// Publish the current WSS outbound queue. The returned generation is a
-    /// capability for teardown, not a protocol field.
+    /// local capability for teardown, distinct from the Server's
+    /// `connection_generation`.
     pub fn attach_outbound(&self, replies: mpsc::UnboundedSender<Message>) -> u64 {
-        self.attach_sender(OutboundSender::Unbounded(replies))
+        self.attach_sender(OutboundSender::Unbounded(replies), false, None)
+    }
+
+    /// Publish an unbounded outbound queue bound to a Server-assigned
+    /// `connection_generation` (for tests and direct harness callers).
+    pub fn attach_outbound_with_server_generation(
+        &self,
+        replies: mpsc::UnboundedSender<Message>,
+        server_generation: Option<u64>,
+    ) -> u64 {
+        self.attach_sender(OutboundSender::Unbounded(replies), false, server_generation)
     }
 
     /// Production WSS path: a full bounded queue leaves the event unacknowledged
     /// in SQLite instead of growing memory without limit.
     pub fn attach_bounded_outbound(&self, replies: mpsc::Sender<Message>) -> u64 {
-        self.attach_sender(OutboundSender::Bounded(replies))
+        self.attach_sender(OutboundSender::Bounded(replies), false, None)
     }
 
-    fn attach_sender(&self, replies: OutboundSender) -> u64 {
+    /// Production WSS path with Server-assigned `connection_generation` from
+    /// `daemon_ready`.
+    pub fn attach_bounded_outbound_with_server_generation(
+        &self,
+        replies: mpsc::Sender<Message>,
+        server_generation: Option<u64>,
+    ) -> u64 {
+        self.attach_sender(OutboundSender::Bounded(replies), false, server_generation)
+    }
+
+    /// Production WSS reconnect path when `daemon_ready.sync_required == true`:
+    /// pause live emission until `chat_sync_request` replays buffered events in
+    /// strict `daemon_seq` order on the same FIFO channel.
+    pub fn attach_bounded_outbound_for_sync(&self, replies: mpsc::Sender<Message>) -> u64 {
+        self.attach_sender(OutboundSender::Bounded(replies), true, None)
+    }
+
+    /// Production WSS reconnect path with Server-assigned
+    /// `connection_generation` from `daemon_ready`.
+    pub fn attach_bounded_outbound_for_sync_with_server_generation(
+        &self,
+        replies: mpsc::Sender<Message>,
+        server_generation: Option<u64>,
+    ) -> u64 {
+        self.attach_sender(OutboundSender::Bounded(replies), true, server_generation)
+    }
+
+    fn attach_sender(
+        &self,
+        replies: OutboundSender,
+        syncing: bool,
+        server_generation: Option<u64>,
+    ) -> u64 {
         let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
         outbound.generation = outbound.generation.checked_add(1).unwrap_or(1);
+        outbound.server_generation = server_generation.filter(|value| *value > 0);
         outbound.replies = if self.shutting_down.load(Ordering::SeqCst) {
             None
         } else {
             Some(replies)
         };
         outbound.managed = true;
+        outbound.syncing = syncing;
+        outbound.live_gap = false;
+        outbound.max_enqueued_seq = 0;
+        outbound.sync_round_id = None;
+        outbound.sync_chunk_count = 0;
+        outbound.sync_next_chunk = 0;
+        outbound.sync_statuses.clear();
+        outbound.sync_max_sent_seq = 0;
+        outbound.sync_start_high_water_seq = None;
+        outbound.sync_sent_event_ids.clear();
         outbound.generation
     }
 
@@ -1420,6 +1787,11 @@ impl ChatService {
         let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
         if outbound.generation == generation {
             outbound.replies = None;
+            outbound.server_generation = None;
+            outbound.syncing = false;
+            outbound.live_gap = false;
+            outbound.sync_round_id = None;
+            outbound.sync_statuses.clear();
         }
     }
 
@@ -1427,7 +1799,16 @@ impl ChatService {
         let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
         if !outbound.managed && outbound.replies.is_none() {
             outbound.generation = outbound.generation.checked_add(1).unwrap_or(1);
+            outbound.server_generation = None;
             outbound.replies = Some(OutboundSender::Unbounded(replies.clone()));
+            outbound.syncing = false;
+            outbound.live_gap = false;
+            outbound.max_enqueued_seq = 0;
+            outbound.sync_round_id = None;
+            outbound.sync_statuses.clear();
+            outbound.sync_max_sent_seq = 0;
+            outbound.sync_start_high_water_seq = None;
+            outbound.sync_sent_event_ids.clear();
         }
     }
 
@@ -1452,14 +1833,23 @@ impl ChatService {
         self
     }
 
+    /// Inject one local high-water read failure for the reconnect failure-path
+    /// regression. This never changes persisted state and is consumed once.
+    #[doc(hidden)]
+    pub fn inject_round_start_high_water_failure(&self) {
+        self.store
+            .round_start_high_water_failure
+            .store(true, Ordering::SeqCst);
+    }
+
     /// #39 will call this only after an explicit Server acknowledgement. Local
     /// queueing and socket writes never acknowledge or replay events by themselves.
     pub fn acknowledge_buffered_events(
         &self,
         session_id: &str,
-        through_sequence: i64,
+        daemon_seq: i64,
     ) -> Result<(), ChatStoreError> {
-        self.store.acknowledge_events(session_id, through_sequence)
+        self.store.acknowledge_event(session_id, None, daemon_seq)
     }
 
     pub fn spawn_submit(
@@ -1487,6 +1877,870 @@ impl ChatService {
     ) {
         let service = std::sync::Arc::clone(self);
         self.spawn_request_task(async move { service.handle_stop(stop, replies).await });
+    }
+
+    /// Spawn a reconnect sync handler on the same bounded FIFO channel used for
+    /// live `chat_event` frames so replay batches and `chat_sync_done` always
+    /// precede subsequent live events on the wire.
+    pub fn spawn_sync(
+        self: &std::sync::Arc<Self>,
+        request: ChatSyncRequest,
+        chat_outbound: mpsc::Sender<Message>,
+        chat_generation: u64,
+    ) {
+        let service = std::sync::Arc::clone(self);
+        self.spawn_request_task(async move {
+            service
+                .handle_sync_request_inner(
+                    request,
+                    OutboundSender::Bounded(chat_outbound),
+                    Some(chat_generation),
+                )
+                .await;
+        });
+    }
+
+    /// Process a Server `chat_event_ack` frame and prune the exact local row
+    /// matching its session, optional event id, and `through_daemon_seq`. Only ACKs matching the active Server
+    /// `connection_generation` are accepted; missing or mismatched generations
+    /// are ignored fail-closed so late frames from old connections cannot prune
+    /// the local buffer.
+    pub fn handle_event_ack(&self, ack: ChatEventAck) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if !validate_chat_event_ack(&ack) || ack.environment_id != self.environment_id {
+            return;
+        }
+        let generation_matches = {
+            let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.replies.is_some()
+                && outbound.server_generation == Some(ack.connection_generation)
+        };
+        if !generation_matches {
+            return;
+        }
+        let Ok(through_seq) = i64::try_from(ack.through_daemon_seq) else {
+            return;
+        };
+        let _ = self
+            .store
+            .acknowledge_event(&ack.session_id, ack.event_id.as_deref(), through_seq);
+    }
+
+    /// Direct entry point for tests exercising reconnect sync over an unbounded
+    /// channel.
+    pub async fn handle_sync_request(
+        self: &std::sync::Arc<Self>,
+        request: ChatSyncRequest,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        let generation = {
+            let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.managed.then_some(outbound.generation)
+        };
+        self.handle_sync_request_inner(request, OutboundSender::Unbounded(replies), generation)
+            .await;
+    }
+
+    fn is_outbound_generation_current(&self, expected: Option<u64>) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        outbound.generation == expected && outbound.replies.is_some()
+    }
+
+    async fn flush_sync_batch(
+        &self,
+        sender: &OutboundSender,
+        expected_generation: Option<u64>,
+        connection_generation: u64,
+        verified_request_id: Option<&str>,
+        events: &mut Vec<ChatSyncEvent>,
+    ) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        if self.shutting_down.load(Ordering::SeqCst)
+            || !self.is_outbound_generation_current(expected_generation)
+        {
+            events.clear();
+            return false;
+        }
+        let sent_event_ids = events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect::<Vec<_>>();
+        let batch = ChatSyncBatch {
+            message_type: CHAT_SYNC_BATCH_TYPE.to_owned(),
+            environment_id: self.environment_id.clone(),
+            connection_generation,
+            expected_system_account: self.paired_system_account.clone(),
+            verified_request_id: verified_request_id.map(str::to_owned),
+            events: std::mem::take(events),
+        };
+        let Ok(serialized) = serde_json::to_string(&batch) else {
+            return false;
+        };
+        if serialized.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
+            return false;
+        }
+        let sent = sender.send(Message::Text(serialized.into())).await;
+        if sent {
+            let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.sync_sent_event_ids.extend(sent_event_ids);
+        }
+        sent
+    }
+
+    async fn send_buffered_as_batches(
+        &self,
+        sender: &OutboundSender,
+        expected_generation: Option<u64>,
+        connection_generation: u64,
+        rows: &[BufferedEventRow],
+        max_sent_seq: &mut i64,
+        verified_request_id: Option<&str>,
+    ) -> bool {
+        let mut batch_events: Vec<ChatSyncEvent> = Vec::new();
+        for row in rows {
+            let Ok(event) = serde_json::from_str::<ChatEventData>(&row.event_json) else {
+                continue;
+            };
+            let Ok(daemon_seq) = u64::try_from(row.daemon_seq) else {
+                continue;
+            };
+            let candidate = ChatSyncEvent {
+                request_id: row.request_id.clone(),
+                session_id: row.session_id.clone(),
+                event_id: row.event_id.clone(),
+                daemon_seq,
+                event,
+            };
+            if batch_events.len() >= MAX_CHAT_SYNC_BATCH_EVENTS
+                && !self
+                    .flush_sync_batch(
+                        sender,
+                        expected_generation,
+                        connection_generation,
+                        verified_request_id,
+                        &mut batch_events,
+                    )
+                    .await
+            {
+                return false;
+            }
+            batch_events.push(candidate);
+            let probe = ChatSyncBatch {
+                message_type: CHAT_SYNC_BATCH_TYPE.to_owned(),
+                environment_id: self.environment_id.clone(),
+                connection_generation,
+                expected_system_account: self.paired_system_account.clone(),
+                verified_request_id: verified_request_id.map(str::to_owned),
+                events: batch_events.clone(),
+            };
+            let fits = serde_json::to_string(&probe)
+                .is_ok_and(|text| text.len() <= DAEMON_WS_MAX_MESSAGE_BYTES);
+            if !fits {
+                let overflow = batch_events.pop().expect("pushed candidate");
+                if !self
+                    .flush_sync_batch(
+                        sender,
+                        expected_generation,
+                        connection_generation,
+                        verified_request_id,
+                        &mut batch_events,
+                    )
+                    .await
+                {
+                    return false;
+                }
+                batch_events.push(overflow);
+            }
+            if row.daemon_seq > *max_sent_seq {
+                *max_sent_seq = row.daemon_seq;
+            }
+        }
+        self.flush_sync_batch(
+            sender,
+            expected_generation,
+            connection_generation,
+            verified_request_id,
+            &mut batch_events,
+        )
+        .await
+    }
+
+    fn session_instance_capabilities(&self, session: &SessionRow) -> (Vec<String>, bool) {
+        if self.account_error.is_some() {
+            return (Vec::new(), false);
+        }
+        let Some(actual) = self.actual_account.as_deref() else {
+            return (Vec::new(), false);
+        };
+        let valid = self.definitions.iter().any(|def| {
+            def.id == session.instance_id
+                && def
+                    .system_account
+                    .as_deref()
+                    .is_none_or(|account| account == actual)
+        });
+        if !valid {
+            return (Vec::new(), false);
+        }
+        let cache = self
+            .instance_capabilities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match cache.get(&session.instance_id) {
+            Some(caps) => (caps.interactions.clone(), caps.supports_interrupt),
+            // Unprobed or invalidated instance capabilities fail closed.
+            None => (Vec::new(), false),
+        }
+    }
+
+    async fn verify_turn_via_snapshot(
+        &self,
+        session: &SessionRow,
+        request_id: &str,
+        inbox_id: &str,
+    ) -> Result<Vec<BufferedEventRow>, &'static str> {
+        let Some(actual) = self.actual_account.as_deref() else {
+            return Err("snapshot_unavailable");
+        };
+        let Some(def) = self
+            .definitions
+            .iter()
+            .find(|item| item.id == session.instance_id)
+            .cloned()
+        else {
+            return Err("snapshot_unavailable");
+        };
+        if def
+            .system_account
+            .as_deref()
+            .is_some_and(|account| account != actual)
+        {
+            return Err("snapshot_unavailable");
+        }
+        let model = ModelSelection::new(
+            session.provider_id.clone(),
+            session.model_id.clone(),
+            session.variant.clone(),
+        );
+        let cfg = self.instance_config(&def, &session.instance_id, &model);
+        let canonical = OpenCodeAdapter::new(cfg)
+            .validate_directory(Path::new(&session.directory))
+            .map_err(|_| "session_binding_changed")?;
+        if canonical.to_str() != Some(session.directory.as_str()) {
+            return Err("session_binding_changed");
+        }
+        let adapter = self
+            .adapter_for(&def, &session.instance_id, &model)
+            .await
+            .map_err(|_| "snapshot_unavailable")?;
+        adapter
+            .adopt_session(&session.native_session_id, &canonical, &model)
+            .await
+            .map_err(|error| match error {
+                AdapterError::SessionBindingChanged(_) => "session_binding_changed",
+                AdapterError::SessionNotOwned(_) => "session_mapping_missing",
+                _ => "snapshot_unavailable",
+            })?;
+        let recovered = adapter
+            .recover_turn(&session.native_session_id, inbox_id)
+            .await
+            .map_err(|_| "snapshot_unavailable")?;
+        let terminal = match &recovered.status {
+            TurnStatus::Succeeded => ChatEventData::Terminal {
+                status: "succeeded".to_owned(),
+                error: None,
+            },
+            TurnStatus::Failed { error } => ChatEventData::Terminal {
+                status: "failed".to_owned(),
+                error: Some(sanitize_terminal_category(error.category.as_str()).to_owned()),
+            },
+            TurnStatus::Interrupted { reason } => ChatEventData::Terminal {
+                status: "interrupted".to_owned(),
+                error: Some(sanitize_reason(reason)),
+            },
+            TurnStatus::Incomplete { .. } => return Err("history_incomplete"),
+        };
+        let mut events: Vec<ChatEventData> = Vec::new();
+        for tool in recovered.tools {
+            let state = match tool.state {
+                ToolState::Pending => "pending",
+                ToolState::Called => "called",
+                ToolState::Succeeded => "succeeded",
+                ToolState::Failed => "failed",
+            };
+            events.push(ChatEventData::Tool {
+                message_id: tool.assistant_message_id,
+                tool_call_id: tool.id,
+                name: tool.name,
+                state: state.to_owned(),
+            });
+        }
+        for final_text in recovered.final_texts {
+            if final_text.text.len() > MAX_CHAT_EVENT_TEXT_BYTES {
+                return Err("history_incomplete");
+            }
+            events.push(ChatEventData::Text {
+                message_id: final_text.assistant_message_id,
+                text: final_text.text,
+            });
+        }
+        events.push(terminal);
+        let mut jsons = Vec::with_capacity(events.len());
+        for event in events {
+            let probe = ChatEventFrame {
+                message_type: CHAT_EVENT_TYPE.to_owned(),
+                request_id: request_id.to_owned(),
+                environment_id: self.environment_id.clone(),
+                session_id: session.clowder_session_id.clone(),
+                event_id: Some(format!("{request_id}:{}", i64::MAX)),
+                daemon_seq: Some(i64::MAX as u64),
+                event: event.clone(),
+            };
+            let fits = serde_json::to_string(&probe)
+                .is_ok_and(|text| text.len() <= DAEMON_WS_MAX_MESSAGE_BYTES);
+            if !fits {
+                return Err("history_incomplete");
+            }
+            let json = serde_json::to_string(&event).map_err(|_| "history_incomplete")?;
+            jsons.push(json);
+        }
+        match self.store.replace_request_buffered_events(
+            &session.clowder_session_id,
+            request_id,
+            &jsons,
+        ) {
+            Ok(Some(rows)) => Ok(rows),
+            Ok(None) | Err(_) => Err("buffer_truncated"),
+        }
+    }
+
+    async fn sync_one_session(
+        &self,
+        cursor: &ChatSyncSessionCursor,
+        sender: &OutboundSender,
+        expected_generation: Option<u64>,
+        connection_generation: u64,
+        round_start_high_water: i64,
+        max_sent_seq: &mut i64,
+    ) -> Option<ChatSyncSessionStatus> {
+        let last_seq = i64::try_from(cursor.last_daemon_seq).unwrap_or(0);
+        // `last_daemon_seq` is a Server replay cursor only. It never confirms
+        // or deletes local rows because the Server may have missed lower events.
+        if last_seq > *max_sent_seq {
+            *max_sent_seq = last_seq;
+        }
+        let (truncated, needs_review) = self
+            .store
+            .session_buffer_flags(&cursor.session_id)
+            .unwrap_or((true, true));
+        let buffered = self
+            .store
+            .unacked_events_for_session(&cursor.session_id, round_start_high_water)
+            .unwrap_or_default();
+        let local_session = self.store.find_session(&cursor.session_id).ok().flatten();
+        let verification_request_id = cursor
+            .unverified_request_id
+            .as_deref()
+            .or(cursor.active_request_id.as_deref());
+        let is_active_in_memory = match verification_request_id {
+            Some(req_id) => self
+                .active_requests
+                .lock()
+                .await
+                .contains_key(&ActiveRequestKey {
+                    session_id: cursor.session_id.clone(),
+                    request_id: req_id.to_owned(),
+                }),
+            None => false,
+        };
+        let active_interactions = {
+            let pending = self.pending_interactions.lock().await;
+            let mut ids: Vec<String> = pending
+                .iter()
+                .filter(|(key, entry)| key.session_id == cursor.session_id && !entry.claimed)
+                .map(|(_, entry)| entry.interaction_id.clone())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+
+        let Some(local_session) = local_session else {
+            if !self
+                .send_buffered_as_batches(
+                    sender,
+                    expected_generation,
+                    connection_generation,
+                    &buffered,
+                    max_sent_seq,
+                    None,
+                )
+                .await
+            {
+                return None;
+            }
+            if cursor.has_accepted_request || cursor.active_request_id.is_some() {
+                return Some(ChatSyncSessionStatus {
+                    session_id: cursor.session_id.clone(),
+                    state: ChatSyncSessionState::NeedsVerification,
+                    reason: Some("session_mapping_missing".to_owned()),
+                    unverified_request_id: cursor.active_request_id.clone(),
+                    active_interactions: Vec::new(),
+                    interactions: Vec::new(),
+                    supports_interrupt: false,
+                });
+            }
+            return Some(ChatSyncSessionStatus {
+                session_id: cursor.session_id.clone(),
+                state: ChatSyncSessionState::Synced,
+                reason: None,
+                unverified_request_id: None,
+                active_interactions: Vec::new(),
+                interactions: Vec::new(),
+                supports_interrupt: false,
+            });
+        };
+
+        let (interactions, supports_interrupt) = self.session_instance_capabilities(&local_session);
+        let buffer_has_terminal_for_active =
+            cursor.active_request_id.as_deref().is_some_and(|id| {
+                buffered.iter().any(|row| {
+                    row.request_id == id
+                        && matches!(
+                            serde_json::from_str::<ChatEventData>(&row.event_json),
+                            Ok(ChatEventData::Terminal { .. })
+                        )
+                })
+            });
+
+        // Clean incremental replay: buffer not truncated and any open request
+        // is either still live in memory or already terminated in the buffer.
+        if !truncated
+            && !needs_review
+            && (cursor.unverified_request_id.is_none() && cursor.active_request_id.is_none()
+                || is_active_in_memory
+                || (cursor.unverified_request_id.is_none() && buffer_has_terminal_for_active))
+        {
+            if !self
+                .send_buffered_as_batches(
+                    sender,
+                    expected_generation,
+                    connection_generation,
+                    &buffered,
+                    max_sent_seq,
+                    None,
+                )
+                .await
+            {
+                return None;
+            }
+            return Some(ChatSyncSessionStatus {
+                session_id: cursor.session_id.clone(),
+                state: ChatSyncSessionState::Synced,
+                reason: None,
+                unverified_request_id: None,
+                active_interactions,
+                interactions,
+                supports_interrupt,
+            });
+        }
+
+        // Truncated while turn is still actively executing in this Daemon:
+        // keep live turn running, replay remaining unacked rows, and flag the
+        // session for verification without prematurely terminating the turn.
+        if is_active_in_memory {
+            if !self
+                .send_buffered_as_batches(
+                    sender,
+                    expected_generation,
+                    connection_generation,
+                    &buffered,
+                    max_sent_seq,
+                    None,
+                )
+                .await
+            {
+                return None;
+            }
+            return Some(ChatSyncSessionStatus {
+                session_id: cursor.session_id.clone(),
+                state: ChatSyncSessionState::NeedsVerification,
+                reason: Some("buffer_truncated".to_owned()),
+                unverified_request_id: None,
+                active_interactions,
+                interactions,
+                supports_interrupt,
+            });
+        }
+
+        // Truncated or Daemon restarted with an unconfirmed active request:
+        // attempt conservative OpenCode history snapshot verification first.
+        if let Some(req_id) = verification_request_id {
+            // Replay any unacked events belonging to earlier completed requests
+            // first so nothing unrelated is dropped.
+            let other_events: Vec<BufferedEventRow> = buffered
+                .iter()
+                .filter(|row| row.request_id != req_id)
+                .cloned()
+                .collect();
+            if !self
+                .send_buffered_as_batches(
+                    sender,
+                    expected_generation,
+                    connection_generation,
+                    &other_events,
+                    max_sent_seq,
+                    None,
+                )
+                .await
+            {
+                return None;
+            }
+            let inbox_id = self
+                .store
+                .find_request(req_id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.inbox_id);
+            if let Some(inbox_id) = inbox_id {
+                match self
+                    .verify_turn_via_snapshot(&local_session, req_id, &inbox_id)
+                    .await
+                {
+                    Ok(snapshot_rows) => {
+                        if !self
+                            .send_buffered_as_batches(
+                                sender,
+                                expected_generation,
+                                connection_generation,
+                                &snapshot_rows,
+                                max_sent_seq,
+                                Some(req_id),
+                            )
+                            .await
+                        {
+                            return None;
+                        }
+                        return Some(ChatSyncSessionStatus {
+                            session_id: cursor.session_id.clone(),
+                            state: ChatSyncSessionState::Synced,
+                            reason: None,
+                            // On Synced this field is a proof token for the
+                            // specific recovery request verified by snapshot.
+                            unverified_request_id: Some(req_id.to_owned()),
+                            active_interactions: Vec::new(),
+                            interactions,
+                            supports_interrupt,
+                        });
+                    }
+                    Err(reason) => {
+                        // Do not replay partial/truncated events that might
+                        // carry an unconfirmed terminal; conservatively mark
+                        // needs_verification.
+                        if !truncated && !needs_review {
+                            let non_terminal_pre_crash: Vec<BufferedEventRow> = buffered
+                                .iter()
+                                .filter(|row| {
+                                    row.request_id == req_id
+                                        && !matches!(
+                                            serde_json::from_str::<ChatEventData>(&row.event_json),
+                                            Ok(ChatEventData::Terminal { .. })
+                                        )
+                                })
+                                .cloned()
+                                .collect();
+                            if !self
+                                .send_buffered_as_batches(
+                                    sender,
+                                    expected_generation,
+                                    connection_generation,
+                                    &non_terminal_pre_crash,
+                                    max_sent_seq,
+                                    None,
+                                )
+                                .await
+                            {
+                                return None;
+                            }
+                        }
+                        return Some(ChatSyncSessionStatus {
+                            session_id: cursor.session_id.clone(),
+                            state: ChatSyncSessionState::NeedsVerification,
+                            reason: Some(reason.to_owned()),
+                            unverified_request_id: Some(req_id.to_owned()),
+                            active_interactions: Vec::new(),
+                            interactions,
+                            supports_interrupt,
+                        });
+                    }
+                }
+            }
+            let reason = if truncated || needs_review {
+                "buffer_truncated"
+            } else {
+                "daemon_restarted"
+            };
+            return Some(ChatSyncSessionStatus {
+                session_id: cursor.session_id.clone(),
+                state: ChatSyncSessionState::NeedsVerification,
+                reason: Some(reason.to_owned()),
+                unverified_request_id: Some(req_id.to_owned()),
+                active_interactions: Vec::new(),
+                interactions,
+                supports_interrupt,
+            });
+        }
+
+        // No open request on Server, but local buffer had a sticky truncation flag.
+        if !self
+            .send_buffered_as_batches(
+                sender,
+                expected_generation,
+                connection_generation,
+                &buffered,
+                max_sent_seq,
+                None,
+            )
+            .await
+        {
+            return None;
+        }
+        Some(ChatSyncSessionStatus {
+            session_id: cursor.session_id.clone(),
+            state: ChatSyncSessionState::NeedsVerification,
+            reason: Some("buffer_truncated".to_owned()),
+            unverified_request_id: None,
+            active_interactions,
+            interactions,
+            supports_interrupt,
+        })
+    }
+
+    async fn handle_sync_request_inner(
+        &self,
+        request: ChatSyncRequest,
+        sender: OutboundSender,
+        expected_generation: Option<u64>,
+    ) {
+        let _sync_guard = self.sync_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst)
+            || !self.is_outbound_generation_current(expected_generation)
+        {
+            return;
+        }
+        let Some(actual) = self.actual_account.as_deref() else {
+            return;
+        };
+        if self.account_error.is_some()
+            || !validate_chat_sync_request(&request)
+            || request.environment_id != self.environment_id
+            || request.expected_system_account != self.paired_system_account
+            || self.paired_system_account != actual
+        {
+            return;
+        }
+        let (round_id, chunk_index, chunk_count, final_chunk) = (
+            request.sync_round_id.clone(),
+            request.chunk_index,
+            request.chunk_count,
+            request.final_chunk,
+        );
+        let capture_high_water = {
+            let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            if expected_generation.is_some_and(|generation| outbound.generation != generation) {
+                return;
+            }
+            if let Some(current_server_gen) = outbound.server_generation {
+                if current_server_gen != request.connection_generation {
+                    return;
+                }
+            } else {
+                outbound.server_generation = Some(request.connection_generation);
+            }
+            outbound.syncing = true;
+            match (round_id.as_deref(), chunk_index, chunk_count, final_chunk) {
+                (Some(round_id), Some(index), Some(count), Some(_)) => {
+                    if index == 0 {
+                        outbound.sync_round_id = Some(round_id.to_owned());
+                        outbound.sync_chunk_count = count;
+                        outbound.sync_next_chunk = 0;
+                        outbound.sync_statuses.clear();
+                        outbound.sync_max_sent_seq = 0;
+                        outbound.sync_start_high_water_seq = None;
+                        outbound.sync_sent_event_ids.clear();
+                    }
+                    if outbound.sync_round_id.as_deref() != Some(round_id)
+                        || outbound.sync_chunk_count != count
+                        || outbound.sync_next_chunk != index
+                    {
+                        return;
+                    }
+                    index == 0
+                }
+                (None, None, None, None) => {
+                    outbound.sync_start_high_water_seq = None;
+                    outbound.sync_sent_event_ids.clear();
+                    true
+                }
+                _ => return,
+            }
+        };
+
+        // `syncing` is armed before this synchronous store snapshot. No await
+        // occurs between the barrier and the high-water capture.
+        if capture_high_water {
+            let Ok(high_water) = self.store.round_start_high_water() else {
+                // Keep the generation fail-closed. The barrier remains armed
+                // and a later chunk cannot continue without a fresh capture.
+                return;
+            };
+            let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.sync_start_high_water_seq = Some(high_water);
+        }
+
+        let mut max_sent_seq = self
+            .outbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sync_max_sent_seq;
+        let round_start_high_water = self
+            .outbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sync_start_high_water_seq;
+        let Some(round_start_high_water) = round_start_high_water else {
+            // A failed chunk-0 capture must not be treated as high-water 0.
+            // Only a new chunk-0 or non-chunked request may retry capture.
+            return;
+        };
+        let mut statuses = Vec::with_capacity(request.sessions.len());
+        for cursor in &request.sessions {
+            let Some(status) = self
+                .sync_one_session(
+                    cursor,
+                    &sender,
+                    expected_generation,
+                    request.connection_generation,
+                    round_start_high_water,
+                    &mut max_sent_seq,
+                )
+                .await
+            else {
+                return;
+            };
+            statuses.push(status);
+        }
+
+        let is_final = final_chunk.unwrap_or(true);
+        let statuses = if round_id.is_some() {
+            let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.sync_max_sent_seq = max_sent_seq;
+            outbound.sync_next_chunk = outbound.sync_next_chunk.saturating_add(1);
+            statuses
+        } else {
+            statuses
+        };
+        let done = ChatSyncDone {
+            message_type: CHAT_SYNC_DONE_TYPE.to_owned(),
+            environment_id: self.environment_id.clone(),
+            connection_generation: request.connection_generation,
+            expected_system_account: self.paired_system_account.clone(),
+            sessions: statuses,
+        };
+        let Ok(done_serialized) = serde_json::to_string(&done) else {
+            return;
+        };
+        if !self.is_outbound_generation_current(expected_generation)
+            || !sender.send(Message::Text(done_serialized.into())).await
+        {
+            return;
+        }
+        if !is_final {
+            // This is an explicit per-chunk completion. The FIFO barrier stays
+            // armed and the next chunk must arrive before live events drain.
+            return;
+        }
+
+        // Atomically drain any live events persisted during sync in ascending
+        // `daemon_seq` order before releasing the `syncing` barrier, keeping
+        // the strict `store.conn -> outbound` lock order with `persist_and_deliver`.
+        let mut drained_event_ids = HashSet::new();
+        loop {
+            let excluded_event_ids = self
+                .outbound
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .sync_sent_event_ids
+                .clone();
+            let mut excluded_event_ids = excluded_event_ids;
+            excluded_event_ids.extend(drained_event_ids.iter().cloned());
+            let remaining = self.store.finish_sync_if_drained(
+                round_start_high_water,
+                &excluded_event_ids,
+                || {
+                    let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+                    if expected_generation
+                        .is_none_or(|generation| outbound.generation == generation)
+                    {
+                        outbound.syncing = false;
+                        outbound.live_gap = false;
+                        outbound.sync_round_id = None;
+                        outbound.sync_chunk_count = 0;
+                        outbound.sync_next_chunk = 0;
+                        outbound.sync_max_sent_seq = 0;
+                        outbound.sync_start_high_water_seq = None;
+                        outbound.sync_sent_event_ids.clear();
+                        if max_sent_seq > outbound.max_enqueued_seq {
+                            outbound.max_enqueued_seq = max_sent_seq;
+                        }
+                    }
+                },
+            );
+            match remaining {
+                Ok(rows) if rows.is_empty() => break,
+                Ok(rows) => {
+                    for row in rows {
+                        drained_event_ids.insert(row.event_id.clone());
+                        if !self.is_outbound_generation_current(expected_generation) {
+                            return;
+                        }
+                        if row.daemon_seq > max_sent_seq {
+                            max_sent_seq = row.daemon_seq;
+                        }
+                        let Ok(event) = serde_json::from_str::<ChatEventData>(&row.event_json)
+                        else {
+                            continue;
+                        };
+                        let Ok(daemon_seq) = u64::try_from(row.daemon_seq) else {
+                            continue;
+                        };
+                        let frame = ChatEventFrame {
+                            message_type: CHAT_EVENT_TYPE.to_owned(),
+                            request_id: row.request_id,
+                            environment_id: self.environment_id.clone(),
+                            session_id: row.session_id,
+                            event_id: Some(row.event_id),
+                            daemon_seq: Some(daemon_seq),
+                            event,
+                        };
+                        if let Ok(serialized) = serde_json::to_string(&frame)
+                            && serialized.len() <= DAEMON_WS_MAX_MESSAGE_BYTES
+                            && !sender.send(Message::Text(serialized.into())).await
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     fn spawn_request_task(
@@ -1519,6 +2773,7 @@ impl ChatService {
         {
             let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
             outbound.replies = None;
+            outbound.server_generation = None;
             outbound.managed = true;
         }
         let tasks: Vec<tokio::task::AbortHandle> = {
@@ -1546,6 +2801,19 @@ impl ChatService {
     }
 
     fn ack_frame(&self, submit: &ChatSubmit, ok: bool, error: Option<&str>) -> ChatAck {
+        let (interactions, supports_interrupt) = if ok {
+            let cache = self
+                .instance_capabilities
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match cache.get(&submit.instance_id) {
+                Some(caps) => (caps.interactions.clone(), caps.supports_interrupt),
+                // Unprobed or invalidated instance capabilities fail closed.
+                None => (Vec::new(), false),
+            }
+        } else {
+            (Vec::new(), false)
+        };
         ChatAck {
             message_type: CHAT_ACK_TYPE.to_owned(),
             request_id: submit.request_id.clone(),
@@ -1553,12 +2821,8 @@ impl ChatService {
             session_id: submit.session_id.clone(),
             ok,
             error: error.map(str::to_owned),
-            interactions: if ok {
-                vec!["permission".to_owned(), "question".to_owned()]
-            } else {
-                Vec::new()
-            },
-            supports_interrupt: ok,
+            interactions,
+            supports_interrupt,
         }
     }
 
@@ -1569,32 +2833,65 @@ impl ChatService {
     }
 
     fn persist_and_deliver(&self, frame: &ChatEventFrame) -> PersistDelivery {
-        let Ok(serialized) = serde_json::to_string(frame) else {
+        // Check worst-case encoded size (with maximum decimal digits for
+        // daemon_seq/event_id) before persisting so an oversized event never
+        // lands in SQLite.
+        let worst_case = ChatEventFrame {
+            message_type: frame.message_type.clone(),
+            request_id: frame.request_id.clone(),
+            environment_id: frame.environment_id.clone(),
+            session_id: frame.session_id.clone(),
+            event_id: Some(format!("{}:{}", frame.request_id, i64::MAX)),
+            daemon_seq: Some(i64::MAX as u64),
+            event: frame.event.clone(),
+        };
+        let Ok(worst_serialized) = serde_json::to_string(&worst_case) else {
             return PersistDelivery::WireRejected;
         };
-        if serialized.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
+        if worst_serialized.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
             return PersistDelivery::WireRejected;
         }
         let Ok(event_json) = serde_json::to_string(&frame.event) else {
             return PersistDelivery::WireRejected;
         };
-        if !matches!(
-            self.store
-                .append_event(&frame.session_id, &frame.request_id, &event_json),
-            Ok(true)
-        ) {
+        let delivered = self.store.append_event_and_deliver(
+            &frame.session_id,
+            &frame.request_id,
+            &event_json,
+            |sequence, event_id| {
+                let wire_frame = ChatEventFrame {
+                    message_type: frame.message_type.clone(),
+                    request_id: frame.request_id.clone(),
+                    environment_id: frame.environment_id.clone(),
+                    session_id: frame.session_id.clone(),
+                    event_id: Some(event_id.to_owned()),
+                    daemon_seq: u64::try_from(sequence).ok(),
+                    event: frame.event.clone(),
+                };
+                let Ok(serialized) = serde_json::to_string(&wire_frame) else {
+                    return;
+                };
+                if serialized.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
+                    return;
+                }
+                let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+                if outbound.syncing || outbound.live_gap || sequence <= outbound.max_enqueued_seq {
+                    return;
+                }
+                if let Some(replies) = outbound.replies.as_ref() {
+                    if replies.try_send(Message::Text(serialized.into())) {
+                        outbound.max_enqueued_seq = sequence;
+                    } else {
+                        // A failed live try_send creates a gap on this socket;
+                        // hold subsequent live frames in SQLite so Server never
+                        // ACKs past a missing sequence number.
+                        outbound.live_gap = true;
+                    }
+                }
+            },
+        );
+        if !matches!(delivered, Ok(true)) {
             return PersistDelivery::StoreStopped;
-        }
-        // A closed connection is only a transport transition: the durable
-        // unacknowledged row remains available for #39 replay.
-        let replies = self
-            .outbound
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .replies
-            .clone();
-        if let Some(replies) = replies {
-            let _ = replies.try_send(Message::Text(serialized.into()));
         }
         PersistDelivery::Accepted
     }
@@ -1617,6 +2914,8 @@ impl ChatService {
             request_id: submit.request_id.clone(),
             environment_id: self.environment_id.clone(),
             session_id: submit.session_id.clone(),
+            event_id: None,
+            daemon_seq: None,
             event,
         };
         let oversized = match &frame.event {
@@ -1655,6 +2954,7 @@ impl ChatService {
             environment_id: submit.environment_id.clone(),
             instance_id: submit.instance_id.clone(),
             _native_session_id: native,
+            inbox_id: None,
             directory: submit.directory.clone(),
             provider_id: submit.provider_id.clone(),
             model_id: submit.model_id.clone(),
@@ -2503,6 +3803,52 @@ impl ChatService {
                 );
                 return;
             }
+            // Verify upstream native session existence and directory/model
+            // binding before accepting continuation so drifted or vanished
+            // native sessions fail closed with a machine-readable reason.
+            let adapter = match self.adapter_for(&def, &submit.instance_id, &model).await {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    let code = Self::map_error(&error);
+                    let _ = self.store.finish_failed(&submit.request_id, code);
+                    drop(session_guard);
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                    return;
+                }
+            };
+            match self.validate_local_target(&submit) {
+                Ok((_, revalidated, _)) if revalidated == canonical => {}
+                Ok((_, _, _)) | Err("invalid_directory") => {
+                    let _ = self
+                        .store
+                        .finish_failed(&submit.request_id, "invalid_directory");
+                    drop(session_guard);
+                    self.send_ack(
+                        &replies,
+                        self.ack_frame(&submit, false, Some("invalid_directory")),
+                    );
+                    return;
+                }
+                Err(code) => {
+                    let _ = self.store.finish_failed(&submit.request_id, code);
+                    drop(session_guard);
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                    return;
+                }
+            }
+            if let Err(error) = adapter
+                .adopt_session(&session.native_session_id, &canonical, &model)
+                .await
+            {
+                let code = match error {
+                    AdapterError::SessionNotOwned(_) => "session_mapping_missing",
+                    other => Self::map_error(&other),
+                };
+                let _ = self.store.finish_failed(&submit.request_id, code);
+                drop(session_guard);
+                self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                return;
+            }
             (session.native_session_id.clone(), session, false)
         } else {
             if !submit.allow_create_session {
@@ -2743,6 +4089,11 @@ impl ChatService {
                 return;
             }
         };
+        // Persist the upstream inbox id locally so a later Daemon restart or
+        // buffer truncation can conservatively verify this round via history.
+        let _ = self
+            .store
+            .record_request_inbox(&submit.request_id, turn.inbox_id());
         // Publish readiness only after session ownership is verified and the
         // upstream prompt turn is open, so a queued stop can never reach an
         // idle upstream session and receive a misleading interrupted:false.
@@ -3020,6 +4371,289 @@ fn stable_tag(input: &str) -> String {
 #[cfg(test)]
 mod wire_fallback_tests {
     use super::*;
+    use clowder_protocol::{CHAT_EVENT_ACK_TYPE, CHAT_SYNC_REQUEST_TYPE};
+
+    #[test]
+    fn exact_ack_on_monotonic_1_2_3_9_buffer_never_prunes_unconfirmed_rows() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        service.attach_outbound_with_server_generation(tx, Some(5));
+        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        for sequence in [1, 2, 3, 9] {
+            let event_id = format!("req_ack:{sequence}");
+            db.execute(
+                "INSERT INTO chat_outbound_events
+                 (event_id, session_id, request_id, daemon_seq, event_json, acked, created_at)
+                 VALUES (?1, 'session_ack', 'req_ack', ?2, '{}', 0, 1)",
+                params![event_id, sequence],
+            )
+            .unwrap();
+        }
+        let count = || -> i64 {
+            db.query_row(
+                "SELECT COUNT(*) FROM chat_outbound_events WHERE session_id = 'session_ack'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        service.handle_event_ack(ChatEventAck {
+            message_type: CHAT_EVENT_ACK_TYPE.into(),
+            environment_id: "env_pair".into(),
+            connection_generation: 5,
+            session_id: "session_ack".into(),
+            event_id: None,
+            through_daemon_seq: 9,
+        });
+        assert_eq!(count(), 3, "exact ACK(9) must retain 1,2,3");
+        service.handle_event_ack(ChatEventAck {
+            message_type: CHAT_EVENT_ACK_TYPE.into(),
+            environment_id: "env_pair".into(),
+            connection_generation: 5,
+            session_id: "session_ack".into(),
+            event_id: None,
+            through_daemon_seq: 3,
+        });
+        assert_eq!(count(), 2, "exact ACK(3) must retain 1,2");
+        service.handle_event_ack(ChatEventAck {
+            message_type: CHAT_EVENT_ACK_TYPE.into(),
+            environment_id: "env_pair".into(),
+            connection_generation: 5,
+            session_id: "session_ack".into(),
+            event_id: None,
+            through_daemon_seq: 1,
+        });
+        service.handle_event_ack(ChatEventAck {
+            message_type: CHAT_EVENT_ACK_TYPE.into(),
+            environment_id: "env_pair".into(),
+            connection_generation: 5,
+            session_id: "session_ack".into(),
+            event_id: None,
+            through_daemon_seq: 2,
+        });
+        assert_eq!(count(), 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_replays_low_unacked_sequences_below_server_max_cursor() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
+        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        for sequence in [1, 2, 3, 9] {
+            db.execute(
+                "INSERT INTO chat_outbound_events
+                 (event_id, session_id, request_id, daemon_seq, event_json, acked, created_at)
+                 VALUES (?1, 'session_gap', 'req_gap', ?2, ?3, 0, 1)",
+                params![
+                    format!("req_gap:{sequence}"),
+                    sequence,
+                    r#"{"kind":"status","status":"running"}"#
+                ],
+            )
+            .unwrap();
+        }
+        service
+            .store
+            .acknowledge_event("session_gap", Some("req_gap:9"), 9)
+            .unwrap();
+        service
+            .store
+            .acknowledge_event("session_gap", Some("req_gap:3"), 3)
+            .unwrap();
+        let replay = service
+            .store
+            .unacked_events_for_session("session_gap", 9)
+            .unwrap();
+        assert_eq!(
+            replay.iter().map(|row| row.daemon_seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let generation = service.attach_outbound_with_server_generation(tx.clone(), Some(5));
+        service
+            .handle_sync_request_inner(
+                ChatSyncRequest {
+                    message_type: CHAT_SYNC_REQUEST_TYPE.into(),
+                    environment_id: "env_pair".into(),
+                    connection_generation: 5,
+                    expected_system_account: service.paired_system_account.clone(),
+                    sync_round_id: None,
+                    chunk_index: None,
+                    chunk_count: None,
+                    final_chunk: None,
+                    sessions: vec![ChatSyncSessionCursor {
+                        session_id: "session_gap".into(),
+                        last_daemon_seq: 9,
+                        active_request_id: None,
+                        unverified_request_id: None,
+                        has_accepted_request: false,
+                    }],
+                },
+                OutboundSender::Unbounded(tx),
+                Some(generation),
+            )
+            .await;
+        let Message::Text(batch) = rx.try_recv().expect("replay batch") else {
+            panic!("expected replay batch")
+        };
+        let batch: serde_json::Value = serde_json::from_str(batch.as_str()).unwrap();
+        assert_eq!(batch["type"], "chat_sync_batch");
+        assert_eq!(
+            batch["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["daemon_seq"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_round_keeps_live_barrier_until_final_chunk() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let service =
+            ChatService::new("env_pair", account.clone(), Vec::new(), work.path()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let generation = service.attach_outbound_with_server_generation(tx.clone(), Some(7));
+        let request = |index: u32, final_chunk: bool| ChatSyncRequest {
+            message_type: CHAT_SYNC_REQUEST_TYPE.into(),
+            environment_id: "env_pair".into(),
+            connection_generation: 7,
+            expected_system_account: account.clone(),
+            sync_round_id: Some("round-513".into()),
+            chunk_index: Some(index),
+            chunk_count: Some(2),
+            final_chunk: Some(final_chunk),
+            sessions: Vec::new(),
+        };
+        service
+            .handle_sync_request_inner(
+                request(0, false),
+                OutboundSender::Unbounded(tx.clone()),
+                Some(generation),
+            )
+            .await;
+        let first = rx.try_recv().expect("per-chunk done is explicit");
+        let Message::Text(first) = first else {
+            panic!("expected text");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(first.as_str()).unwrap()["type"],
+            "chat_sync_done"
+        );
+        // A live event created between chunks is durable, but the round
+        // barrier keeps it off the wire until the final chunk.
+        assert!(matches!(
+            service.persist_and_deliver(&ChatEventFrame {
+                message_type: CHAT_EVENT_TYPE.into(),
+                request_id: "req_barrier_000001".into(),
+                environment_id: "env_pair".into(),
+                session_id: "barrier_session".into(),
+                event_id: None,
+                daemon_seq: None,
+                event: ChatEventData::Status {
+                    status: "running".into()
+                },
+            }),
+            PersistDelivery::Accepted
+        ));
+        let durable: i64 = service
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chat_outbound_events WHERE session_id = 'barrier_session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            durable, 1,
+            "production delivery path must persist the event"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "non-final chunk must keep live event buffered"
+        );
+        service
+            .handle_sync_request_inner(
+                request(1, true),
+                OutboundSender::Unbounded(tx.clone()),
+                Some(generation),
+            )
+            .await;
+        let second = rx.try_recv().expect("final done");
+        let Message::Text(second) = second else {
+            panic!("expected text");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(second.as_str()).unwrap()["type"],
+            "chat_sync_done"
+        );
+        let drained = rx
+            .try_recv()
+            .expect("final chunk must drain buffered event");
+        let Message::Text(drained) = drained else {
+            panic!("expected drained event after final chunk");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(drained.as_str()).unwrap()["type"],
+            "chat_event"
+        );
+    }
+
+    #[test]
+    fn high_water_freezes_replay_and_drains_new_rows_once() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
+        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        for sequence in [100_i64, 101_i64] {
+            db.execute(
+                "INSERT INTO chat_outbound_events
+                 (event_id, session_id, request_id, daemon_seq, event_json, acked, created_at)
+                 VALUES (?1, 'session_interleave', 'req_interleave', ?2, ?3, 0, 1)",
+                params![
+                    format!("req_interleave:{sequence}"),
+                    sequence,
+                    r#"{"kind":"status","status":"running"}"#
+                ],
+            )
+            .unwrap();
+        }
+        let replay = service
+            .store
+            .unacked_events_for_session("session_interleave", 100)
+            .unwrap();
+        assert_eq!(
+            replay.iter().map(|row| row.daemon_seq).collect::<Vec<_>>(),
+            vec![100]
+        );
+
+        let excluded = HashSet::new();
+        let drained = service
+            .store
+            .finish_sync_if_drained(100, &excluded, || {})
+            .unwrap();
+        assert_eq!(
+            drained.iter().map(|row| row.daemon_seq).collect::<Vec<_>>(),
+            vec![101]
+        );
+
+        let excluded = [String::from("req_interleave:101")].into_iter().collect();
+        let drained_again = service
+            .store
+            .finish_sync_if_drained(100, &excluded, || {})
+            .unwrap();
+        assert!(drained_again.is_empty());
+    }
 
     #[test]
     fn wire_oversized_non_text_event_emits_safe_incomplete_terminal() {

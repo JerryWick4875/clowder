@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, ChatInteractionReply, ChatStop,
-    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION,
+    CHAT_EVENT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
+    CHAT_SYNC_REQUEST_TYPE, ChatEventAck, ChatInteractionReply, ChatStop, ChatSubmit,
+    ChatSyncRequest, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION,
     TARGET_REQUEST_TYPE, TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -106,13 +107,18 @@ async fn connect_once(
     chat: Arc<ChatService>,
     definitions: Vec<InstanceDef>,
 ) -> Result<(), ConnectFailure> {
-    // Target probes remain connection-scoped. ChatService is owned by
-    // run_connect so established turns and their adapters survive reconnects.
-    let registry = Arc::new(Mutex::new(TargetRegistry::new(
-        identity_environment_id,
-        identity_system_account,
-        definitions,
-    )));
+    // Target probes remain connection-scoped, while probed instance capabilities
+    // are shared with ChatService so reconnect sync reports real capabilities.
+    // ChatService is owned by run_connect so established turns and their
+    // adapters survive reconnects.
+    let registry = Arc::new(Mutex::new(
+        TargetRegistry::new(
+            identity_environment_id,
+            identity_system_account,
+            definitions,
+        )
+        .with_capabilities_cache(chat.capabilities_cache()),
+    ));
     let mut request = url
         .into_client_request()
         .map_err(|_| ConnectFailure::Protocol)?;
@@ -146,6 +152,7 @@ async fn connect_once(
     if ready.message_type != "daemon_ready"
         || ready.protocol != PROTOCOL_VERSION
         || ready.environment_id.is_empty()
+        || ready.connection_generation == Some(0)
     {
         return Err(ConnectFailure::Protocol);
     }
@@ -161,7 +168,17 @@ async fn connect_once(
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let (chat_out_tx, mut chat_out_rx) = mpsc::channel::<Message>(256);
-    let chat_generation = chat.attach_bounded_outbound(chat_out_tx);
+    let chat_generation = if ready.sync_required {
+        chat.attach_bounded_outbound_for_sync_with_server_generation(
+            chat_out_tx.clone(),
+            ready.connection_generation,
+        )
+    } else {
+        chat.attach_bounded_outbound_with_server_generation(
+            chat_out_tx.clone(),
+            ready.connection_generation,
+        )
+    };
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
 
@@ -299,6 +316,16 @@ async fn connect_once(
                             && reply.message_type == CHAT_INTERACTION_REPLY_TYPE
                         {
                             chat.spawn_interaction(reply, out_tx.clone());
+                        } else if let Ok(sync_request) =
+                            serde_json::from_str::<ChatSyncRequest>(text.as_str())
+                            && sync_request.message_type == CHAT_SYNC_REQUEST_TYPE
+                        {
+                            chat.spawn_sync(sync_request, chat_out_tx.clone(), chat_generation);
+                        } else if let Ok(ack) =
+                            serde_json::from_str::<ChatEventAck>(text.as_str())
+                            && ack.message_type == CHAT_EVENT_ACK_TYPE
+                        {
+                            chat.handle_event_ack(ack);
                         }
                     }
                     Some(Ok(Message::Binary(_)))

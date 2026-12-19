@@ -163,6 +163,30 @@ pub struct InstanceReport {
     pub pid: Option<u32>,
 }
 
+/// Confirmed instance capabilities derived from a live OpenCode v2 `/api/info`
+/// probe combined with the directory's live model catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbedCapabilities {
+    pub interactions: Vec<String>,
+    pub supports_interrupt: bool,
+}
+
+/// Result of a live directory probe (`GET /api/info` + `GET /api/model`).
+/// `capabilities` is `None` when the adapter cannot confirm capabilities
+/// (unconnected, unsupported version, or unconfirmable `/api/info` capability shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectoryProbe {
+    pub models: Vec<ModelOption>,
+    pub capabilities: Option<ProbedCapabilities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerInfoCapabilities {
+    supports_permission: bool,
+    supports_question: bool,
+    supports_interrupt: bool,
+}
+
 /// A catalog model entry as actually advertised by upstream. `variants` is copied verbatim;
 /// the LiteLLM GLM 5.4 model advertises none.
 #[derive(Debug, Clone, PartialEq)]
@@ -569,6 +593,7 @@ pub struct OpenCodeAdapter {
     owned_sessions: Mutex<BTreeMap<String, SessionBinding>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
     version: String,
+    server_capabilities: Option<ServerInfoCapabilities>,
 }
 
 impl OpenCodeAdapter {
@@ -588,6 +613,7 @@ impl OpenCodeAdapter {
             owned_sessions: Mutex::new(BTreeMap::new()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
             version: String::new(),
+            server_capabilities: None,
         }
     }
 
@@ -601,7 +627,8 @@ impl OpenCodeAdapter {
         let mut adapter = Self::new(cfg);
         adapter.endpoint = Some(EndpointState { base_url, auth });
         let report = adapter.verify_instance().await?;
-        if report.version.split('.').next() != Some("2") {
+        if !is_supported_v2_version(&report.version) {
+            adapter.server_capabilities = None;
             return Err(AdapterError::VersionUnsupported {
                 found: report.version,
             });
@@ -769,7 +796,8 @@ impl OpenCodeAdapter {
                 return Err(e);
             }
         };
-        if report.version.split('.').next() != Some("2") {
+        if !is_supported_v2_version(&report.version) {
+            self.server_capabilities = None;
             child.terminate().await;
             return Err(AdapterError::VersionUnsupported {
                 found: report.version,
@@ -790,6 +818,7 @@ impl OpenCodeAdapter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.version.clear();
+        self.server_capabilities = None;
     }
 
     /// True when this adapter launched a child process that has already exited.
@@ -815,20 +844,28 @@ impl OpenCodeAdapter {
     }
 
     async fn verify_instance(&mut self) -> Result<InstanceReport, AdapterError> {
+        self.server_capabilities = None;
         let (status, text) = self
             .send_raw(reqwest::Method::GET, "/api/info", None)
             .await?;
         if status != 200 {
+            self.version.clear();
             return Err(classify_http_failure(status, "GET /api/info", &text));
         }
-        let info: Value = serde_json::from_str(&text)
-            .map_err(|_| AdapterError::Unknown("server info was not valid JSON".into()))?;
+        let info: Value = serde_json::from_str(&text).map_err(|_| {
+            self.version.clear();
+            AdapterError::Unknown("server info was not valid JSON".into())
+        })?;
         let version = info
             .get("version")
             .and_then(Value::as_str)
-            .ok_or_else(|| AdapterError::Unknown("server info did not report a version".into()))?
+            .ok_or_else(|| {
+                self.version.clear();
+                AdapterError::Unknown("server info did not report a version".into())
+            })?
             .to_string();
         self.version = version.clone();
+        self.server_capabilities = parse_server_info_capabilities(&info, &version);
         let pid = info.get("pid").and_then(Value::as_u64).map(|v| v as u32);
         let base_url = self
             .endpoint
@@ -1007,6 +1044,66 @@ impl OpenCodeAdapter {
     pub async fn list_models(&self, directory: &Path) -> Result<Vec<ModelOption>, AdapterError> {
         let dir = self.validate_directory(directory)?;
         self.list_models_in(&dir, self.cfg.http_timeout).await
+    }
+
+    /// Derive confirmed instance capabilities from the adapter's verified
+    /// `/api/info` probe and a live model catalog. Returns `None` when the
+    /// adapter is not connected, not a verified v2 server, or upstream
+    /// capabilities could not be confirmed (callers must fail closed).
+    pub fn probed_capabilities(&self, models: &[ModelOption]) -> Option<ProbedCapabilities> {
+        if self.endpoint.is_none() || !is_supported_v2_version(&self.version) {
+            return None;
+        }
+        let info_caps = self.server_capabilities?;
+        let has_tool_capable_model = models
+            .iter()
+            .any(|model| model.enabled && model.status != "deprecated" && model.tools);
+        let mut interactions = Vec::new();
+        if has_tool_capable_model {
+            if info_caps.supports_permission {
+                interactions.push("permission".to_owned());
+            }
+            if info_caps.supports_question {
+                interactions.push("question".to_owned());
+            }
+        }
+        Some(ProbedCapabilities {
+            interactions,
+            supports_interrupt: info_caps.supports_interrupt,
+        })
+    }
+
+    /// Re-verify the live upstream instance (`/api/info`), fetch the live model
+    /// catalog (`/api/model`) for `directory`, and derive confirmed capabilities
+    /// from those actual probe responses.
+    pub async fn probe_directory(
+        &mut self,
+        directory: &Path,
+    ) -> Result<DirectoryProbe, AdapterError> {
+        let dir = self.validate_directory(directory)?;
+        if self.endpoint.is_none() {
+            self.server_capabilities = None;
+            return Err(AdapterError::Unknown("instance not started".into()));
+        }
+        let report = self.verify_instance().await?;
+        if !is_supported_v2_version(&report.version) {
+            self.server_capabilities = None;
+            return Err(AdapterError::VersionUnsupported {
+                found: report.version,
+            });
+        }
+        let models = match self.list_models_in(&dir, self.cfg.http_timeout).await {
+            Ok(models) => models,
+            Err(error) => {
+                self.server_capabilities = None;
+                return Err(error);
+            }
+        };
+        let capabilities = self.probed_capabilities(&models);
+        Ok(DirectoryProbe {
+            models,
+            capabilities,
+        })
     }
 
     async fn list_models_in(
@@ -1261,7 +1358,15 @@ impl OpenCodeAdapter {
         if dir.as_os_str() != directory.as_os_str() {
             return Err(AdapterError::SessionBindingChanged(session_id.to_string()));
         }
-        let info = self.fetch_session_info(session_id).await?;
+        let info = self
+            .fetch_session_info(session_id)
+            .await
+            .map_err(|err| match err {
+                AdapterError::Unknown(ref detail) if detail.contains("HTTP 404") => {
+                    AdapterError::SessionNotOwned(session_id.to_string())
+                }
+                other => other,
+            })?;
         let location = info
             .location_directory
             .as_deref()
@@ -1336,7 +1441,15 @@ impl OpenCodeAdapter {
             .get(session_id)
             .cloned()
             .ok_or_else(|| AdapterError::SessionNotOwned(session_id.to_string()))?;
-        let info = self.fetch_session_info(session_id).await?;
+        let info = self
+            .fetch_session_info(session_id)
+            .await
+            .map_err(|err| match err {
+                AdapterError::Unknown(ref detail) if detail.contains("HTTP 404") => {
+                    AdapterError::SessionNotOwned(session_id.to_string())
+                }
+                other => other,
+            })?;
         let changed = || AdapterError::SessionBindingChanged(session_id.to_string());
         let location = info.location_directory.ok_or_else(changed)?;
         let canonical = std::fs::canonicalize(&location).map_err(|_| changed())?;
@@ -2403,6 +2516,65 @@ fn validate_form_answer(form: &FormInfo, answer: &Map<String, Value>) -> Result<
         }
     }
     Ok(())
+}
+
+fn is_supported_v2_version(version: &str) -> bool {
+    version.split('.').next() == Some("2")
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn parse_server_info_capabilities(info: &Value, version: &str) -> Option<ServerInfoCapabilities> {
+    if !is_supported_v2_version(version) {
+        return None;
+    }
+    match info.get("capabilities") {
+        None | Some(Value::Null) => Some(ServerInfoCapabilities {
+            supports_permission: true,
+            supports_question: true,
+            supports_interrupt: true,
+        }),
+        Some(Value::Object(caps)) => {
+            let supports_interrupt = match caps.get("interrupt") {
+                None => true,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return None,
+            };
+            let (supports_permission, supports_question) =
+                if let Some(list) = caps.get("interactions") {
+                    let items = list.as_array()?;
+                    let mut permission = false;
+                    let mut question = false;
+                    for item in items {
+                        let kind = item.as_str()?;
+                        match kind {
+                            "permission" => permission = true,
+                            "question" => question = true,
+                            _ => {}
+                        }
+                    }
+                    (permission, question)
+                } else {
+                    let permission = match caps.get("permission") {
+                        None => true,
+                        Some(Value::Bool(flag)) => *flag,
+                        Some(_) => return None,
+                    };
+                    let question = match caps.get("question") {
+                        None => true,
+                        Some(Value::Bool(flag)) => *flag,
+                        Some(_) => return None,
+                    };
+                    (permission, question)
+                };
+            Some(ServerInfoCapabilities {
+                supports_permission,
+                supports_question,
+                supports_interrupt,
+            })
+        }
+        Some(_) => None,
+    }
 }
 
 fn parse_model_option(value: &Value) -> Option<ModelOption> {
