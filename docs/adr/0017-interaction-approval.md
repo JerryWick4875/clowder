@@ -36,7 +36,7 @@
 
 ### Daemon 活跃绑定与转发
 
-- Daemon 以 `(session_id, request_id)` 登记当前活跃请求，以 `(session_id, request_id, kind, item_id)` 保存内存 pending 权限/表单；收到事件时先登记再上报，收到上游结算、轮次结束、断流或超时时清理。该表不是 `chat_requests` 的持久 pending 状态，也不改变 Daemon `chat.sqlite` v1。
+- Daemon 以 `(session_id, request_id)` 登记当前活跃请求，以 `(session_id, request_id, kind, item_id)` 保存内存 pending 权限/表单；收到事件时先登记再上报，收到上游结算、轮次结束、断流或超时时清理。该表不是 `chat_requests` 的持久 pending 状态。#38 起它随 ChatService 跨 WSS 重连保留；Daemon `chat.sqlite` v2 的等待事件缓冲见 ADR-0019。
 - 每个原生会话使用独立交互锁串行处理回复；不复用整轮执行锁。处理时依次核对 Server 预期账号、本地配对账号、实际有效 UID、环境、活跃请求、本地 pending 和原生映射，再调用 `get_permission`/`get_form` 核对上游精确 ID、原生会话与 pending 状态，最后才 reply/cancel。
 - 任何页面关闭、断线、未知 ID、错会话、旧请求或绑定漂移都不自动允许、拒绝、回答或取消。上游 get/reply/cancel 的 404/409/410 映射为 not_pending；其他错误只返回白名单 outcome。拒绝 message 和自由文本回答不写日志。
 

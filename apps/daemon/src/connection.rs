@@ -66,7 +66,6 @@ enum ConnectFailure {
     Unauthorized,
     Protocol,
     Certificate(String),
-    LocalState(&'static str),
     Transient(String),
 }
 
@@ -104,21 +103,11 @@ async fn connect_once(
     tls_config: Arc<rustls::ClientConfig>,
     identity_environment_id: &str,
     identity_system_account: &str,
+    chat: Arc<ChatService>,
     definitions: Vec<InstanceDef>,
-    state_dir: &std::path::Path,
 ) -> Result<(), ConnectFailure> {
-    // The probe registry and chat service are scoped to this single connection;
-    // dropping them after all connection tasks exit stops every isolated tool
-    // instance they launched. Native session mappings stay in local SQLite.
-    let chat = Arc::new(
-        ChatService::new(
-            identity_environment_id,
-            identity_system_account,
-            definitions.clone(),
-            state_dir,
-        )
-        .map_err(|error| ConnectFailure::LocalState(error.category()))?,
-    );
+    // Target probes remain connection-scoped. ChatService is owned by
+    // run_connect so established turns and their adapters survive reconnects.
     let registry = Arc::new(Mutex::new(TargetRegistry::new(
         identity_environment_id,
         identity_system_account,
@@ -171,9 +160,10 @@ async fn connect_once(
 
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (chat_out_tx, mut chat_out_rx) = mpsc::channel::<Message>(256);
+    let chat_generation = chat.attach_bounded_outbound(chat_out_tx);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
-    let mut chat_tasks: JoinSet<()> = JoinSet::new();
 
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -192,6 +182,20 @@ async fn connect_once(
                 }
                 if out_tx.send(Message::Text("ping".into())).is_err() {
                     return Ok(());
+                }
+            }
+            chat_outgoing = chat_out_rx.recv() => {
+                match chat_outgoing {
+                    Some(message) => {
+                        if send_outbound(OUTBOUND_SEND_TIMEOUT, sink.send(message))
+                            .await
+                            .is_err()
+                        {
+                            eprintln!("中心服务出站写入超时或失败，正在重连…");
+                            return Ok(());
+                        }
+                    }
+                    None => return Ok(()),
                 }
             }
             outgoing = out_rx.recv() => {
@@ -286,39 +290,15 @@ async fn connect_once(
                         } else if let Ok(submit) = serde_json::from_str::<ChatSubmit>(text.as_str())
                             && submit.message_type == CHAT_SUBMIT_TYPE
                         {
-                            let chat = Arc::clone(&chat);
-                            let replies = out_tx.clone();
-                            let cancel_watch = cancel_rx.clone();
-                            chat_tasks.spawn(async move {
-                                if *cancel_watch.borrow() {
-                                    return;
-                                }
-                                chat.handle_submit(submit, replies).await;
-                            });
+                            chat.spawn_submit(submit, out_tx.clone());
                         } else if let Ok(stop) = serde_json::from_str::<ChatStop>(text.as_str())
                             && stop.message_type == CHAT_STOP_TYPE
                         {
-                            let chat = Arc::clone(&chat);
-                            let replies = out_tx.clone();
-                            let cancel_watch = cancel_rx.clone();
-                            chat_tasks.spawn(async move {
-                                if *cancel_watch.borrow() {
-                                    return;
-                                }
-                                chat.handle_stop(stop, replies).await;
-                            });
+                            chat.spawn_stop(stop, out_tx.clone());
                         } else if let Ok(reply) = serde_json::from_str::<ChatInteractionReply>(text.as_str())
                             && reply.message_type == CHAT_INTERACTION_REPLY_TYPE
                         {
-                            let chat = Arc::clone(&chat);
-                            let replies = out_tx.clone();
-                            let cancel_watch = cancel_rx.clone();
-                            chat_tasks.spawn(async move {
-                                if *cancel_watch.borrow() {
-                                    return;
-                                }
-                                chat.handle_interaction(reply, replies).await;
-                            });
+                            chat.spawn_interaction(reply, out_tx.clone());
                         }
                     }
                     Some(Ok(Message::Binary(_)))
@@ -332,15 +312,13 @@ async fn connect_once(
                 }
             }
             Some(_) = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
-            Some(_) = chat_tasks.join_next(), if !chat_tasks.is_empty() => {}
         }
     }
     }.await;
+    chat.detach_outbound(chat_generation);
     let _ = cancel_tx.send(true);
     probe_tasks.abort_all();
     while probe_tasks.join_next().await.is_some() {}
-    chat_tasks.abort_all();
-    while chat_tasks.join_next().await.is_some() {}
     outcome
 }
 
@@ -384,62 +362,76 @@ pub async fn run_connect(
     let tls_config = tls::wss_client_config(&args.ca_cert).map_err(DaemonError::runtime)?;
     let wss_origin = origin.replacen("https://", "wss://", 1);
     let url = format!("{wss_origin}{DAEMON_WS_PATH}");
+    let chat = Arc::new(
+        ChatService::new(
+            &identity.environment_id,
+            &identity.system_account,
+            definitions.clone(),
+            &state_dir,
+        )
+        .map_err(|error| {
+            DaemonError::runtime(format!(
+                "本地会话状态初始化失败（{}），已停止连接。",
+                error.category()
+            ))
+        })?,
+    );
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    loop {
-        let result = tokio::select! {
-            _ = &mut shutdown => {
-                // Dropping the current connection future stops its registry and isolated instances.
-                return Ok(());
+    let outcome = async {
+        loop {
+            let result = tokio::select! {
+                _ = &mut shutdown => {
+                    // Dropping the current connection future stops its registry and isolated instances.
+                    return Ok(());
+                }
+                result = connect_once(
+                    &url,
+                    &identity.credential,
+                    tls_config.clone(),
+                    &identity.environment_id,
+                    &identity.system_account,
+                    Arc::clone(&chat),
+                    definitions.clone(),
+                ) => result,
+            };
+            match result {
+                Ok(()) => {
+                    eprintln!("与中心服务的连接已断开，正在重连…");
+                }
+                Err(ConnectFailure::Revoked) => {
+                    return Err(DaemonError::runtime("运行环境身份已被撤销，停止连接。"));
+                }
+                Err(ConnectFailure::Replaced) => {
+                    return Err(DaemonError::runtime(
+                        "当前运行环境已由更新的连接接管，停止连接。",
+                    ));
+                }
+                Err(ConnectFailure::Unauthorized) => {
+                    return Err(DaemonError::runtime(
+                        "中心服务拒绝了当前运行环境凭据（可能已被撤销或失效）。",
+                    ));
+                }
+                Err(ConnectFailure::Protocol) => {
+                    return Err(DaemonError::runtime("中心服务协议不兼容，停止连接。"));
+                }
+                Err(ConnectFailure::Certificate(message)) => {
+                    return Err(DaemonError::runtime(message));
+                }
+                Err(ConnectFailure::Transient(message)) => {
+                    eprintln!("{message}");
+                }
             }
-            result = connect_once(
-                &url,
-                &identity.credential,
-                tls_config.clone(),
-                &identity.environment_id,
-                &identity.system_account,
-                definitions.clone(),
-                &state_dir,
-            ) => result,
-        };
-        match result {
-            Ok(()) => {
-                eprintln!("与中心服务的连接已断开，正在重连…");
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
             }
-            Err(ConnectFailure::Revoked) => {
-                return Err(DaemonError::runtime("运行环境身份已被撤销，停止连接。"));
-            }
-            Err(ConnectFailure::Replaced) => {
-                return Err(DaemonError::runtime(
-                    "当前运行环境已由更新的连接接管，停止连接。",
-                ));
-            }
-            Err(ConnectFailure::Unauthorized) => {
-                return Err(DaemonError::runtime(
-                    "中心服务拒绝了当前运行环境凭据（可能已被撤销或失效）。",
-                ));
-            }
-            Err(ConnectFailure::Protocol) => {
-                return Err(DaemonError::runtime("中心服务协议不兼容，停止连接。"));
-            }
-            Err(ConnectFailure::Certificate(message)) => {
-                return Err(DaemonError::runtime(message));
-            }
-            Err(ConnectFailure::LocalState(category)) => {
-                return Err(DaemonError::runtime(format!(
-                    "本地会话状态初始化失败（{category}），已停止连接。"
-                )));
-            }
-            Err(ConnectFailure::Transient(message)) => {
-                eprintln!("{message}");
-            }
-        }
-        tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            _ = tokio::time::sleep(RECONNECT_DELAY) => {}
         }
     }
+    .await;
+    chat.shutdown().await;
+    outcome
 }
 
 #[cfg(test)]
