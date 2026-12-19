@@ -2,7 +2,7 @@
 
 - 状态：proposed
 - 日期：2026-12-17
-- 相关：[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0015](0015-target-selection.md)、[ADR-0018](0018-stop-status.md)
+- 相关：[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0015](0015-target-selection.md)、[ADR-0018](0018-stop-status.md)、[ADR-0019](0019-daemon-disconnect-buffer.md)
 
 ## 背景
 
@@ -106,9 +106,10 @@ ADR-0014 约定事件词汇表留在 Daemon，跨进程传输时需要补共享 
 ### Daemon 本地 SQLite 与执行生命周期
 
 - Daemon 在受限状态目录保存独立 `chat.sqlite`（Unix 新建用 `create_new` + `0600`，权限设置失败即
-  终止初始化，`PRAGMA user_version = 1`），只有 `chat_sessions`（Clowder 会话到原生会话、环境、
+  终止初始化，`PRAGMA user_version = 2`），`chat_sessions`（Clowder 会话到原生会话、环境、
   实例、目录、模型映射）和 `chat_requests`（稳定请求标识、绑定字段、文本、pending/accepted/failed
-  状态与安全错误）两张表及预期索引。判断主文件是否存在之前先拒绝任何 `-wal`/`-shm` 文件（含符号
+  状态与安全错误）之外，#38 新增 `chat_outbound_events`、`chat_event_sequence` 与
+  `chat_session_buffers`；有界缓冲、序号和截断语义见 ADR-0019。判断主文件是否存在之前先拒绝任何 `-wal`/`-shm` 文件（含符号
   链接），新建路径在创建文件后、打开 SQLite 前再次确认；发现这些文件返回 `WalUnsupported`，不创建
   主文件、不改动这些文件。已有数据库先用只读不可变连接严格校验版本、对象清单、字段、
   主键、表定义与状态 CHECK 精确约束（与当前版本预期 SQL 规范化匹配，且规范化保留单引号字符串
@@ -135,8 +136,9 @@ ADR-0014 约定事件词汇表留在 Daemon，跨进程传输时需要补共享 
   会话的活跃轮互斥由 ChatService 跨适配器维护，适配器恢复归属入口 `adopt_session` 收窄为
   `pub(crate)` 且只从可信持久化映射调用；失败终态类别共用同一安全转换函数。完成或失败时条件更新
   pending；上次进程遗留的 pending 在打开数据库时按失败关闭，避免重复创建。持久化确认后发送
-  ack，再由 Daemon 异步执行该轮，页面关闭或浏览器断线不会触发取消/中断指令；Daemon WSS 断开时
-  连接级任务随连接取消且不会向工具发送取消。完整网络恢复、历史补查和去重续传留给 #16。
+  ack，再由 Daemon 服务级任务表异步执行该轮，页面关闭、浏览器断线或 Daemon WSS 断开都不会触发
+  取消/中断指令；#38 起活跃轮次与适配器跨重连保留，事件先进入本地有界缓冲，详见 ADR-0019。
+  跨进程补发与去重由 #39 决定，历史补查仍按各自 ticket 处理。
 - Daemon 使用 OpenCode 适配器 `open_turn`/`ActiveTurn` 消费真实增量、文本结束、工具、权限与终态；
   `session.text.delta` 只作为增量，最终文本只接受 `session.text.ended`；`permission.asked` 只展示
   并保留等待状态，从不自动回复；流关闭、解析/流错误或超时在无本终态时报告 `incomplete`，永不报告
@@ -203,7 +205,7 @@ ADR-0014 约定事件词汇表留在 Daemon，跨进程传输时需要补共享 
   Server 的提交按超时进入 `uncertain`，不会执行或重复执行；旧 Server 不发送 chat 帧，新 Daemon
   心跳/目标选择保持兼容。建议先升级 Daemon 再升级 Server，回退反向。
 - Server schema v3 不迁移 v2：按 ADR-0013 的发布前规则，新部署用 `init` 创建 v3，旧库保持原样
-  被拒绝。Daemon `chat.sqlite` 仅当前 v1，未知版本拒绝。
+  被拒绝。Daemon `chat.sqlite` 当前 v2，v1 及未知版本均拒绝；无迁移规则不变。
 - 协议/持久化格式变化需要同时更新 `packages/protocol` README、两端 README 与跨端测试。
 
 ## 备选方案
@@ -214,8 +216,8 @@ ADR-0014 约定事件词汇表留在 Daemon，跨进程传输时需要补共享 
   稳定 `request_id` 持久去重。
 - **把聊天状态放 Server 或 Daemon 单边**：Server 重开后无法列出历史/还原请求，Daemon 重启后丢失
   原生会话映射；采用两端各自 SQLite 与各自职责。
-- **重连时自动恢复/补发本轮**：属于 #16 的完整网络恢复范围，本决定在断流时保守报 `incomplete`，
-  不引入未验证的自动重放。
+- **重连时自动恢复/补发本轮**：跨进程补发属于 #39；上游执行流无法确认终态时仍保守报
+  `incomplete`，Daemon WSS 断线保活则按 ADR-0019 继续执行，不引入未经验证的自动重放。
 
 ## 影响
 
