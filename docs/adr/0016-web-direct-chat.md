@@ -2,7 +2,7 @@
 
 - 状态：proposed
 - 日期：2026-12-17
-- 相关：[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0015](0015-target-selection.md)、[ADR-0018](0018-stop-status.md)、[ADR-0019](0019-daemon-disconnect-buffer.md)
+- 相关：[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0015](0015-target-selection.md)、[ADR-0018](0018-stop-status.md)、[ADR-0019](0019-daemon-disconnect-buffer.md)、[ADR-0020](0020-server-recovery-reconnect-sync.md)
 
 ## 背景
 
