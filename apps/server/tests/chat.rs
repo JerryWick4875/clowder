@@ -2545,11 +2545,51 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
     assert_eq!(check_response.status(), 200);
     for _ in 0..200 {
         let detail = session_detail(&server, &client, &cookie, &session_id).await;
-        let count = detail["events"].as_array().unwrap().len();
-        if count == 1000 {
+        if detail["latest_seq"] == json!(1000) {
+            // The detail response is bounded to the latest page (200 events);
+            // older pages are recovered by cursor without loss or duplicates.
+            assert_eq!(detail["events"].as_array().unwrap().len(), 200);
+            assert_eq!(detail["has_more"], json!(true));
+            assert_eq!(detail["last_seq"], json!(1000));
+            assert_eq!(detail["events"][0]["seq"], json!(801));
+            assert_eq!(detail["events"][199]["seq"], json!(1000));
+            let mut seqs: Vec<i64> = detail["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_i64().unwrap())
+                .collect();
+            let mut cursor = detail["next_cursor"].as_i64().expect("older cursor");
+            loop {
+                let page: Value = client
+                    .get(server.url(&format!(
+                        "/api/sessions/{session_id}/events?before_seq={cursor}&limit=200"
+                    )))
+                    .header("Cookie", &cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let page_events = page["events"].as_array().unwrap();
+                seqs.extend(
+                    page_events
+                        .iter()
+                        .map(|event| event["seq"].as_i64().unwrap()),
+                );
+                if page["has_more"] == json!(true) {
+                    cursor = page["next_cursor"].as_i64().expect("older cursor");
+                } else {
+                    assert!(page["next_cursor"].is_null());
+                    break;
+                }
+            }
+            seqs.sort_unstable();
+            assert_eq!(seqs, (1..=1000).collect::<Vec<_>>());
             let elapsed = started.elapsed();
             println!(
-                "PRESSURE_OK events=1000 second_env_target_check=200 elapsed_ms={}",
+                "PRESSURE_OK events=1000 bounded_detail=200 second_env_target_check=200 elapsed_ms={}",
                 elapsed.as_millis()
             );
             return;

@@ -33,6 +33,8 @@ import styles from './App.module.css'
 
 const MAX_ACTIVE_PENDING_EVENTS = 100
 const MAX_ACTIVE_PENDING_BYTES = 32 * 1024
+const EVENTS_PAGE_LIMIT = 200
+const MAX_OLDER_PAGES_PER_BATCH = 5
 
 export interface ChatEventMessage {
   nonce: number
@@ -78,11 +80,26 @@ interface ChatDetail {
   events: ChatHistoryEvent[]
   interactions: ChatInteraction[]
   latest_seq: number
+  /** Highest seq confirmed by a persisted page response (incremental cursor). */
+  last_seq: number
+  /** Whether older persisted events exist before this loaded window. */
+  has_more: boolean
+  /** Cursor for loading older events with `before_seq`. */
+  next_cursor: number | null
+  history_complete: boolean
   pending_interaction_count: number
   target_capabilities: string[] | null
   supports_interrupt: boolean
   active_request_id: string | null
   stop_pending: boolean
+}
+
+interface ChatEventPage {
+  events: ChatHistoryEvent[]
+  latest_seq: number
+  last_seq: number
+  has_more: boolean
+  next_cursor: number | null
 }
 
 interface StopUiState {
@@ -441,6 +458,47 @@ function parseInteraction(value: unknown): ChatInteraction | null {
   }
 }
 
+function parseHistoryEvent(value: unknown): ChatHistoryEvent | null {
+  if (!isRecord(value) || typeof value.request_id !== 'string' || typeof value.seq !== 'number')
+    return null
+  return {
+    request_id: value.request_id,
+    seq: value.seq,
+    event: value.event,
+    created_at: typeof value.created_at === 'number' ? value.created_at : undefined,
+  }
+}
+
+function parseEventPage(value: unknown): ChatEventPage | null {
+  if (!isRecord(value) || !Array.isArray(value.events)) return null
+  const events: ChatHistoryEvent[] = []
+  for (const item of value.events) {
+    const parsed = parseHistoryEvent(item)
+    if (parsed) events.push(parsed)
+  }
+  if (events.length !== value.events.length) return null
+  events.sort((a, b) => a.seq - b.seq)
+  const eventsMax = events.reduce((max, item) => Math.max(max, item.seq), 0)
+  const latestSeq =
+    typeof value.latest_seq === 'number' ? Math.max(value.latest_seq, eventsMax) : eventsMax
+  const lastSeq =
+    typeof value.last_seq === 'number' ? Math.max(value.last_seq, eventsMax) : eventsMax
+  const hasMore = value.has_more === true
+  const nextCursor =
+    typeof value.next_cursor === 'number'
+      ? value.next_cursor
+      : hasMore && events.length > 0
+        ? events[0]!.seq
+        : null
+  return {
+    events,
+    latest_seq: latestSeq,
+    last_seq: lastSeq,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+  }
+}
+
 function parseDetail(value: unknown): ChatDetail | null {
   if (!isRecord(value)) return null
   const session = parseSession(value.session)
@@ -451,16 +509,22 @@ function parseDetail(value: unknown): ChatDetail | null {
   })
   const events: ChatHistoryEvent[] = []
   for (const item of value.events) {
-    if (!isRecord(item) || typeof item.request_id !== 'string' || typeof item.seq !== 'number')
-      continue
-    events.push({
-      request_id: item.request_id,
-      seq: item.seq,
-      event: item.event,
-      created_at: typeof item.created_at === 'number' ? item.created_at : undefined,
-    })
+    const parsed = parseHistoryEvent(item)
+    if (parsed) events.push(parsed)
   }
   events.sort((a, b) => a.seq - b.seq)
+  const eventsMax = events.reduce((max, item) => Math.max(max, item.seq), 0)
+  const latestSeq =
+    typeof value.latest_seq === 'number' ? Math.max(value.latest_seq, eventsMax) : eventsMax
+  const lastSeq =
+    typeof value.last_seq === 'number' ? Math.max(value.last_seq, eventsMax) : eventsMax
+  const hasMore = value.has_more === true
+  const nextCursor =
+    typeof value.next_cursor === 'number'
+      ? value.next_cursor
+      : hasMore && events.length > 0
+        ? events[0]!.seq
+        : null
   const interactions: ChatInteraction[] = []
   if (Array.isArray(value.interactions)) {
     for (const item of value.interactions) {
@@ -484,7 +548,11 @@ function parseDetail(value: unknown): ChatDetail | null {
     requests,
     events,
     interactions,
-    latest_seq: typeof value.latest_seq === 'number' ? value.latest_seq : 0,
+    latest_seq: latestSeq,
+    last_seq: lastSeq,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+    history_complete: !hasMore,
     pending_interaction_count:
       typeof value.pending_interaction_count === 'number' ? value.pending_interaction_count : 0,
     target_capabilities: targetCapabilities,
@@ -511,6 +579,54 @@ function mergeEvents(
   for (const item of base) bySeq.set(item.seq, item)
   for (const item of incoming) bySeq.set(item.seq, item)
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+}
+
+function mergeDetailEvents(
+  current: ChatDetail,
+  events: ChatHistoryEvent[],
+  latestSeq: number,
+  lastSeq: number,
+): Pick<ChatDetail, 'events' | 'latest_seq' | 'last_seq'> {
+  const merged = mergeEvents(current.events, events)
+  const mergedMax = merged.reduce((max, item) => Math.max(max, item.seq), 0)
+  return {
+    events: merged,
+    latest_seq: Math.max(current.latest_seq, latestSeq, mergedMax),
+    // `last_seq` is the persisted cursor confirmed by server page responses;
+    // WSS-only events may arrive out of order and must not skip a gap.
+    last_seq: Math.max(current.last_seq, lastSeq),
+  }
+}
+
+function mergeDetailSnapshot(current: ChatDetail, fresh: ChatDetail): ChatDetail {
+  const mergedEvents = mergeEvents(current.events, fresh.events)
+  const mergedMax = mergedEvents.reduce((max, item) => Math.max(max, item.seq), 0)
+  // Once the full older history was loaded, keep that coverage; a bounded
+  // fresh snapshot only contributes its latest overlapping page.
+  const keepComplete = current.history_complete
+  // Only accept the fresh page cursor when its oldest event continues the
+  // current persisted tail (or the snapshot is empty). Otherwise a gap larger
+  // than one bounded page would be skipped forever.
+  const freshTailContinuous =
+    fresh.events.length === 0 || fresh.events[0]!.seq <= current.last_seq + 1
+  const acceptedFreshLastSeq = freshTailContinuous ? fresh.last_seq : current.last_seq
+  return {
+    ...current,
+    session: fresh.session,
+    requests: mergeRequests(current.requests, fresh.requests),
+    events: mergedEvents,
+    interactions: mergeInteractionLists(current.interactions, fresh.interactions),
+    latest_seq: Math.max(current.latest_seq, fresh.latest_seq, mergedMax),
+    last_seq: Math.max(current.last_seq, acceptedFreshLastSeq),
+    has_more: keepComplete ? false : current.has_more,
+    next_cursor: keepComplete ? null : current.next_cursor,
+    history_complete: keepComplete ? true : current.history_complete,
+    pending_interaction_count: fresh.pending_interaction_count,
+    target_capabilities: fresh.target_capabilities,
+    supports_interrupt: fresh.supports_interrupt,
+    active_request_id: fresh.active_request_id,
+    stop_pending: fresh.stop_pending,
+  }
 }
 
 function requestStateRank(state: string): number {
@@ -2234,6 +2350,10 @@ export function Chat({
   const [detailReload, setDetailReload] = useState(0)
   const [detailError, setDetailError] = useState('')
   const [detailLoading, setDetailLoading] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState('')
+  const [syncError, setSyncError] = useState('')
+  const focusHistoryAfterLoad = useRef(false)
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({})
   const [sendingKeys, setSendingKeys] = useState<Record<string, boolean>>({})
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
@@ -2255,6 +2375,7 @@ export function Chat({
   const locallyConfirmedSessions = useRef<Map<string, number>>(new Map())
   const previousResync = useRef(chatResync)
   const previousConnection = useRef(connection)
+  const nextDetailIncremental = useRef(false)
   const activeSessionIdRef = useRef<string | null>(null)
   activeSessionIdRef.current = activeSessionId
   const detailRef = useRef<ChatDetail | null>(null)
@@ -2346,12 +2467,164 @@ export function Chat({
     [],
   )
 
+  const fetchIncrementalEvents = useCallback(
+    async (
+      sessionId: string,
+      sinceSeq: number,
+      epoch: number,
+    ): Promise<
+      | { kind: 'ok'; events: ChatHistoryEvent[]; latestSeq: number; lastSeq: number }
+      | { kind: 'unsupported' }
+      | { kind: 'failed' }
+      | { kind: 'expired' }
+    > => {
+      let cursor = sinceSeq
+      let latestSeq = 0
+      let lastSeq = sinceSeq
+      const collected: ChatHistoryEvent[] = []
+      try {
+        while (true) {
+          const response = await fetch(
+            `/api/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${cursor}&limit=${EVENTS_PAGE_LIMIT}`,
+            { credentials: 'same-origin' },
+          )
+          if (epoch !== detailEpoch.current) return { kind: 'failed' }
+          if (response.status === 401) {
+            onSessionExpired()
+            return { kind: 'expired' }
+          }
+          if (response.status === 404) return { kind: 'unsupported' }
+          if (!response.ok) return { kind: 'failed' }
+          const data: unknown = await response.json()
+          if (epoch !== detailEpoch.current) return { kind: 'failed' }
+          const page = parseEventPage(data)
+          if (!page) return { kind: 'failed' }
+          collected.push(...page.events)
+          latestSeq = Math.max(latestSeq, page.latest_seq)
+          lastSeq = Math.max(lastSeq, page.last_seq)
+          if (!page.has_more) break
+          const nextCursor =
+            page.next_cursor ?? page.events[page.events.length - 1]?.seq ?? null
+          if (nextCursor === null || nextCursor <= cursor) break
+          cursor = nextCursor
+        }
+        return { kind: 'ok', events: collected, latestSeq, lastSeq }
+      } catch {
+        return { kind: 'failed' }
+      }
+    },
+    [onSessionExpired],
+  )
+
+  const loadOlderPages = useCallback(
+    async (
+      sessionId: string,
+      epoch: number,
+      startCursor: number,
+      maxPages = MAX_OLDER_PAGES_PER_BATCH,
+    ) => {
+      setHistoryLoading(true)
+      let cursor = startCursor
+      let failed = false
+      let pages = 0
+      try {
+        while (pages < maxPages) {
+          const response = await fetch(
+            `/api/sessions/${encodeURIComponent(sessionId)}/events?before_seq=${cursor}&limit=${EVENTS_PAGE_LIMIT}`,
+            { credentials: 'same-origin' },
+          )
+          if (epoch !== detailEpoch.current) return
+          if (response.status === 401) {
+            onSessionExpired()
+            return
+          }
+          if (!response.ok) {
+            failed = true
+            break
+          }
+          const data: unknown = await response.json()
+          if (epoch !== detailEpoch.current) return
+          const page = parseEventPage(data)
+          if (!page) {
+            failed = true
+            break
+          }
+          const nextCursor =
+            page.has_more && page.events.length > 0
+              ? (page.next_cursor ?? page.events[0]!.seq)
+              : null
+          const done = nextCursor === null || nextCursor >= cursor
+          const current = detailRef.current
+          if (!current || current.session.id !== sessionId) return
+          const merged = mergeDetailEvents(current, page.events, page.latest_seq, current.last_seq)
+          const nextDetail: ChatDetail = {
+            ...current,
+            ...merged,
+            has_more: !done,
+            next_cursor: done ? null : nextCursor,
+            history_complete: done,
+          }
+          setHistoryError('')
+          detailRef.current = nextDetail
+          setDetail(nextDetail)
+          pages += 1
+          if (done || pages >= maxPages) break
+          cursor = nextCursor!
+        }
+        if (failed && epoch === detailEpoch.current) {
+          setHistoryError('无法加载更早历史，请稍后重试。')
+        }
+      } catch {
+        if (epoch === detailEpoch.current) {
+          setHistoryError('无法加载更早历史，请稍后重试。')
+        }
+      } finally {
+        if (epoch === detailEpoch.current) setHistoryLoading(false)
+      }
+    },
+    [onSessionExpired],
+  )
+
   const loadSessionDetail = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, incrementalRequested: boolean) => {
       const epoch = ++detailEpoch.current
+      const existingAtStart =
+        detailRef.current?.session.id === sessionId ? detailRef.current : null
+      const sinceSeq = existingAtStart?.last_seq ?? 0
+      if (!existingAtStart) {
+        setSyncError('')
+        focusHistoryAfterLoad.current = false
+      }
       setDetailLoading(true)
       setDetailError('')
+      setHistoryError('')
+      setHistoryLoading(false)
+      let syncResolved = false
       try {
+        let incremental: {
+          events: ChatHistoryEvent[]
+          latestSeq: number
+          lastSeq: number
+        } | null = null
+        if (incrementalRequested && existingAtStart) {
+          const result = await fetchIncrementalEvents(sessionId, sinceSeq, epoch)
+          if (result.kind === 'expired') return
+          if (epoch !== detailEpoch.current) return
+          if (result.kind === 'ok') {
+            incremental = {
+              events: result.events,
+              latestSeq: result.latestSeq,
+              lastSeq: result.lastSeq,
+            }
+            syncResolved = true
+          } else if (result.kind === 'unsupported') {
+            // Older servers without the cursor endpoint keep the bounded
+            // detail fallback without surfacing a new-server failure.
+            syncResolved = true
+          } else {
+            setSyncError('无法补齐缺失的会话事件，请稍后重试。')
+          }
+        }
         const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
           credentials: 'same-origin',
         })
@@ -2395,24 +2668,35 @@ export function Chat({
             confirmSubmission(request.request_id, sessionId, request.text)
           }
         }
-        setDetail((current) => {
-          if (current && current.session.id === parsed.session.id) {
-            return {
-              ...current,
-              session: parsed.session,
-              requests: mergeRequests(current.requests, parsed.requests),
-              events: mergeEvents(current.events, parsed.events),
-              interactions: mergeInteractionLists(current.interactions, parsed.interactions),
-              latest_seq: Math.max(current.latest_seq, parsed.latest_seq),
-              pending_interaction_count: parsed.pending_interaction_count,
-              target_capabilities: parsed.target_capabilities,
-              supports_interrupt: parsed.supports_interrupt,
-              active_request_id: parsed.active_request_id,
-              stop_pending: parsed.stop_pending,
-            }
+        const base =
+          detailRef.current?.session.id === sessionId ? detailRef.current : existingAtStart
+        let nextDetail = base ? mergeDetailSnapshot(base, parsed) : parsed
+        if (incremental) {
+          nextDetail = {
+            ...nextDetail,
+            ...mergeDetailEvents(
+              nextDetail,
+              incremental.events,
+              incremental.latestSeq,
+              incremental.lastSeq,
+            ),
           }
-          return parsed
-        })
+        }
+        detailRef.current = nextDetail
+        setDetail(nextDetail)
+        // Clear a previous incremental sync error only after the detail
+        // snapshot parsed and merged successfully; a failed detail refresh
+        // must keep the error entry and retry affordance visible.
+        if (syncResolved) setSyncError('')
+        if (
+          nextDetail.has_more &&
+          nextDetail.next_cursor !== null &&
+          !nextDetail.history_complete
+        ) {
+          // Do not hold first-page loading open while older pages backfill;
+          // epoch guards still cancel stale batches on session switches.
+          void loadOlderPages(sessionId, epoch, nextDetail.next_cursor)
+        }
       } catch {
         if (epoch === detailEpoch.current) {
           setDetailError('无法连接服务器，加载会话历史失败，请稍后重试。')
@@ -2421,7 +2705,7 @@ export function Chat({
         if (epoch === detailEpoch.current) setDetailLoading(false)
       }
     },
-    [onSessionExpired, confirmSubmission],
+    [onSessionExpired, confirmSubmission, fetchIncrementalEvents, loadOlderPages],
   )
 
   const startNewSession = useCallback(() => {
@@ -2430,6 +2714,8 @@ export function Chat({
     setActiveSessionId(null)
     setDetail(null)
     setDetailError('')
+    setSyncError('')
+    focusHistoryAfterLoad.current = false
     setDetailReload((value) => value + 1)
   }, [])
 
@@ -2634,6 +2920,7 @@ export function Chat({
     if (chatResync === previousResync.current) return
     previousResync.current = chatResync
     if (activeSessionIdRef.current) {
+      nextDetailIncremental.current = true
       setDetailReload((value) => value + 1)
       setNotice('实时事件存在缺口，已重新加载当前会话历史。')
     }
@@ -2643,6 +2930,7 @@ export function Chat({
     const previous = previousConnection.current
     previousConnection.current = connection
     if (connection === 'connected' && previous !== 'connected' && activeSessionIdRef.current) {
+      nextDetailIncremental.current = true
       setDetailReload((value) => value + 1)
     }
   }, [connection])
@@ -2654,6 +2942,10 @@ export function Chat({
       activePending.current = null
       setDetailError('')
       setDetailLoading(false)
+      setHistoryLoading(false)
+      setHistoryError('')
+      setSyncError('')
+      focusHistoryAfterLoad.current = false
       return
     }
     if (activePending.current && activePending.current.sessionId !== activeSessionId) {
@@ -2663,12 +2955,16 @@ export function Chat({
       activeOverflow.current = null
     }
     setDetail((current) => (current && current.session.id === activeSessionId ? current : null))
-    void loadSessionDetail(activeSessionId)
+    const incremental = nextDetailIncremental.current
+    nextDetailIncremental.current = false
+    void loadSessionDetail(activeSessionId, incremental)
   }, [activeSessionId, detailReload, loadSessionDetail])
 
   const selectSession = (sessionId: string) => {
     selectionEpoch.current += 1
     setNotice('')
+    setSyncError('')
+    focusHistoryAfterLoad.current = false
     setActiveSessionId(sessionId)
     setDetailReload((value) => value + 1)
   }
@@ -2907,6 +3203,19 @@ export function Chat({
   }
 
   const { viewport, thread, reading, jumpToEnd } = useHistoryScroll(activeSessionId)
+  useEffect(() => {
+    if (
+      visibleDetail &&
+      !detailLoading &&
+      !historyLoading &&
+      !historyError &&
+      !syncError &&
+      focusHistoryAfterLoad.current
+    ) {
+      focusHistoryAfterLoad.current = false
+      viewport.current?.focus({ preventScroll: true })
+    }
+  }, [visibleDetail, detailLoading, historyLoading, historyError, syncError, viewport])
   const [collapsed, setCollapsed] = useState(false)
   useEffect(() => {
     if (!target) setCollapsed(false)
@@ -3388,6 +3697,69 @@ export function Chat({
             <Button onClick={() => setDetailReload((value) => value + 1)}>重试</Button>
           </div>
         )}
+        {visibleDetail && syncError && (
+          <div className={styles.historyStatus}>
+            <p role="alert" className={styles.error}>
+              {syncError}
+            </p>
+            <Button
+              busy={detailLoading}
+              onClick={() => {
+                if (!detailLoading) {
+                  focusHistoryAfterLoad.current = true
+                  void loadSessionDetail(visibleDetail.session.id, true)
+                }
+              }}
+            >
+              重试补齐事件
+            </Button>
+          </div>
+        )}
+        {visibleDetail && historyError && (
+          <div className={styles.historyStatus}>
+            <p role="alert" className={styles.error}>
+              {historyError}
+            </p>
+            <Button
+              onClick={() => {
+                const cursor = visibleDetail.next_cursor
+                if (cursor !== null && !historyLoading) {
+                  focusHistoryAfterLoad.current = true
+                  void loadOlderPages(visibleDetail.session.id, detailEpoch.current, cursor)
+                }
+              }}
+              busy={historyLoading}
+            >
+              重试加载更早历史
+            </Button>
+          </div>
+        )}
+        {visibleDetail && historyLoading && !historyError && (
+          <div className={styles.historyStatus}>
+            <p role="status" aria-live="polite" className={styles.note}>
+              正在加载更早历史…
+            </p>
+          </div>
+        )}
+        {visibleDetail &&
+          visibleDetail.has_more &&
+          visibleDetail.next_cursor !== null &&
+          !historyLoading &&
+          !historyError && (
+            <div className={styles.historyStatus}>
+              <Button
+                onClick={() => {
+                  const cursor = visibleDetail.next_cursor
+                  if (cursor !== null && !historyLoading) {
+                    focusHistoryAfterLoad.current = true
+                    void loadOlderPages(visibleDetail.session.id, detailEpoch.current, cursor)
+                  }
+                }}
+              >
+                加载更早历史
+              </Button>
+            </div>
+          )}
         <div
           className={styles.messageHistory}
           ref={viewport}
