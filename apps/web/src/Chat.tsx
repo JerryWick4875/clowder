@@ -55,6 +55,8 @@ interface ChatSession {
   created_at: number
   updated_at: number
   first_message: string | null
+  needs_verification: boolean
+  verification_reason: string | null
 }
 
 interface ChatRequest {
@@ -92,6 +94,12 @@ interface ChatDetail {
   supports_interrupt: boolean
   active_request_id: string | null
   stop_pending: boolean
+  /** Server-authoritative recovery flags from #39 (`needs_verification` etc.). */
+  continuation_known: boolean
+  continuation_available: boolean
+  continuation_unavailable_reason: string | null
+  verification_reason: string | null
+  needs_verification: boolean
 }
 
 interface ChatEventPage {
@@ -317,6 +325,11 @@ function parseSession(value: unknown): ChatSession | null {
     created_at: typeof value.created_at === 'number' ? value.created_at : 0,
     updated_at: typeof value.updated_at === 'number' ? value.updated_at : 0,
     first_message: typeof value.first_message === 'string' ? value.first_message : null,
+    needs_verification: value.needs_verification === true,
+    verification_reason:
+      typeof value.verification_reason === 'string' && value.verification_reason.length > 0
+        ? value.verification_reason
+        : null,
   }
 }
 
@@ -543,6 +556,18 @@ function parseDetail(value: unknown): ChatDetail | null {
   }
   const supportsInterrupt =
     isRecord(value.target_capabilities) && value.target_capabilities.supports_interrupt === true
+  const continuationReason =
+    typeof value.continuation_unavailable_reason === 'string' &&
+    value.continuation_unavailable_reason.length > 0
+      ? value.continuation_unavailable_reason
+      : null
+  const continuationKnown =
+    typeof value.continuation_available === 'boolean' ||
+    typeof value.continuation_unavailable_reason === 'string'
+  const verificationReason =
+    typeof value.verification_reason === 'string' && value.verification_reason.length > 0
+      ? value.verification_reason
+      : session.verification_reason
   return {
     session,
     requests,
@@ -560,6 +585,14 @@ function parseDetail(value: unknown): ChatDetail | null {
     active_request_id:
       typeof value.active_request_id === 'string' ? value.active_request_id : null,
     stop_pending: value.stop_pending === true,
+    continuation_known: continuationKnown,
+    continuation_available:
+      continuationKnown && continuationReason === null
+        ? value.continuation_available === true
+        : !continuationKnown,
+    continuation_unavailable_reason: continuationReason,
+    verification_reason: verificationReason,
+    needs_verification: value.needs_verification === true || session.needs_verification,
   }
 }
 
@@ -571,6 +604,19 @@ function sessionSummaryFromJson(value: unknown): ChatSession[] {
   })
 }
 
+function eventRecord(item: ChatHistoryEvent): Record<string, unknown> | null {
+  return isRecord(item.event) ? item.event : null
+}
+
+function isNeedsVerificationTerminal(item: ChatHistoryEvent): boolean {
+  const event = eventRecord(item)
+  return (
+    event?.kind === 'terminal' &&
+    event.status === 'incomplete' &&
+    event.error === 'needs_verification'
+  )
+}
+
 function mergeEvents(
   base: ChatHistoryEvent[],
   incoming: ChatHistoryEvent[],
@@ -578,7 +624,21 @@ function mergeEvents(
   const bySeq = new Map<number, ChatHistoryEvent>()
   for (const item of base) bySeq.set(item.seq, item)
   for (const item of incoming) bySeq.set(item.seq, item)
-  return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+  const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+  // A snapshot-verified terminal replaces the conservative needs_verification
+  // terminal server-side (ADR-0020). Drop the stale conservative copy kept in
+  // memory once the replacement terminal is merged.
+  const replaced = new Set<string>()
+  for (const item of merged) {
+    const event = eventRecord(item)
+    if (
+      event?.kind === 'terminal' &&
+      !(event.status === 'incomplete' && event.error === 'needs_verification')
+    ) {
+      replaced.add(item.request_id)
+    }
+  }
+  return merged.filter((item) => !(replaced.has(item.request_id) && isNeedsVerificationTerminal(item)))
 }
 
 function mergeDetailEvents(
@@ -626,6 +686,15 @@ function mergeDetailSnapshot(current: ChatDetail, fresh: ChatDetail): ChatDetail
     supports_interrupt: fresh.supports_interrupt,
     active_request_id: fresh.active_request_id,
     stop_pending: fresh.stop_pending,
+    needs_verification: fresh.needs_verification,
+    verification_reason: fresh.verification_reason,
+    continuation_known: fresh.continuation_known ? true : current.continuation_known,
+    continuation_available: fresh.continuation_known
+      ? fresh.continuation_available
+      : current.continuation_available,
+    continuation_unavailable_reason: fresh.continuation_known
+      ? fresh.continuation_unavailable_reason
+      : current.continuation_unavailable_reason,
   }
 }
 
@@ -1063,6 +1132,86 @@ function classifyErrorState(
   return 'uncertain'
 }
 
+const CONTINUATION_UNAVAILABLE_CODES = new Set([
+  'session_mapping_missing',
+  'session_binding_changed',
+  'session_mismatch',
+  'session_not_owned',
+])
+
+function isContinuationUnavailableCode(code: string): boolean {
+  return CONTINUATION_UNAVAILABLE_CODES.has(code)
+}
+
+function detailContinuationUnavailableReason(detail: ChatDetail): string | null {
+  if (detail.continuation_known) {
+    if (detail.continuation_unavailable_reason) return detail.continuation_unavailable_reason
+    if (!detail.continuation_available) return 'continuation_unavailable'
+    return null
+  }
+  // Older snapshots without #39 recovery fields fall back to explicit
+  // continuation errors already present in their requests or events.
+  for (const request of detail.requests) {
+    if (request.error && isContinuationUnavailableCode(request.error)) return request.error
+  }
+  for (const item of detail.events) {
+    const event = eventRecord(item)
+    if (
+      event?.kind === 'terminal' &&
+      typeof event.error === 'string' &&
+      isContinuationUnavailableCode(event.error)
+    ) {
+      return event.error
+    }
+  }
+  return null
+}
+
+function requestAwaitsVerification(
+  request: ChatRequest,
+  events: ChatHistoryEvent[],
+): boolean {
+  return (
+    request.state === 'uncertain' ||
+    request.error === 'needs_verification' ||
+    events.some(isNeedsVerificationTerminal)
+  )
+}
+
+function continuationUnavailableDetail(code: string | null): string {
+  switch (code) {
+    case 'session_mapping_missing':
+      return '本地执行环境缺少该会话的原生上下文映射，无法继续此会话的原生上下文。'
+    case 'session_binding_changed':
+      return '原生会话绑定已变化（目录或模型与当前会话不一致），无法继续此会话的原生上下文。'
+    case 'session_mismatch':
+      return '原生会话绑定与当前会话记录不一致，无法继续此会话的原生上下文。'
+    case 'session_not_owned':
+      return '该原生会话不属于当前会话绑定，无法继续此会话的原生上下文。'
+    default:
+      return '当前会话无法继续原生上下文，服务端未提供更多原因。'
+  }
+}
+
+function verificationReasonDetail(reason: string | null): string {
+  switch (reason) {
+    case 'buffer_truncated':
+      return '断线期间的事件缓存发生过截断，部分执行结果未能确认。'
+    case 'daemon_restarted':
+      return '执行环境重启，部分执行结果未能确认。'
+    case 'history_incomplete':
+      return '历史事件不完整，部分执行结果未能确认。'
+    case 'snapshot_unavailable':
+      return '无法读取上游历史快照，部分执行结果未能确认。'
+    case 'session_mapping_missing':
+      return '本地执行环境缺少会话映射，无法确认原生上下文中的结果。'
+    case 'session_binding_changed':
+      return '原生会话绑定已变化，无法确认原生上下文中的结果。'
+    default:
+      return '服务端无法确认部分执行结果的最终状态。'
+  }
+}
+
 function chatErrorReason(code: string): string {
   switch (code) {
     case 'invalid_directory':
@@ -1154,11 +1303,26 @@ function normalizedTerminal(status: string, error: string | null): { status: str
   return { status, error }
 }
 
+function isConservativeNeedsVerificationTerminal(terminal: {
+  status: string
+  error: string | null
+}): boolean {
+  return terminal.status === 'incomplete' && terminal.error === 'needs_verification'
+}
+
 function mergeTerminal(
   existing: { status: string; error: string | null } | null,
   next: { status: string; error: string | null },
 ): { status: string; error: string | null } {
   if (!existing) return next
+  // Only a snapshot-verified terminal may replace the conservative
+  // needs_verification marker persisted by #39 sync recovery.
+  if (
+    isConservativeNeedsVerificationTerminal(existing) &&
+    !isConservativeNeedsVerificationTerminal(next)
+  ) {
+    return next
+  }
   const existingSuccess = existing.status === 'succeeded'
   const nextSuccess = next.status === 'succeeded'
   if (existingSuccess && !nextSuccess) return next
@@ -1429,7 +1593,9 @@ function interruptReasonDetail(reason: string | null): string | null {
 }
 
 function terminalLabel(status: string, error: string | null): TerminalDisplay {
-  switch (status) {
+  const terminalCase =
+    status === 'incomplete' && error === 'needs_verification' ? 'needs_verification' : status
+  switch (terminalCase) {
     case 'succeeded':
       if (error) {
         return {
@@ -1463,6 +1629,13 @@ function terminalLabel(status: string, error: string | null): TerminalDisplay {
         quotaExhausted: false,
       }
     }
+    case 'needs_verification':
+      return {
+        label: '流已中断，结果待核对',
+        tone: 'warning',
+        state: 'incomplete',
+        quotaExhausted: false,
+      }
     default:
       return {
         label: '流已中断，未确认完成',
@@ -1614,6 +1787,7 @@ function InteractionCard({
   capabilities,
   environmentStatus,
   connection,
+  archived,
   ui,
   onSubmit,
   onRefresh,
@@ -1623,6 +1797,7 @@ function InteractionCard({
   capabilities: string[] | null
   environmentStatus: TargetEnvironment['status'] | null
   connection: 'connecting' | 'connected' | 'reconnecting'
+  archived?: boolean
   ui?: InteractionUiState
   onSubmit: (payload: InteractionReplyPayload) => void
   onRefresh: () => void
@@ -1649,7 +1824,11 @@ function InteractionCard({
   const capabilityAllowed = capabilities !== null && capabilities.includes(interaction.kind)
   const environmentOnline = environmentStatus === 'online'
   const actionsAvailable =
-    view.state === 'pending' && !view.blocked && capabilityAllowed && environmentOnline
+    view.state === 'pending' &&
+    !view.blocked &&
+    capabilityAllowed &&
+    environmentOnline &&
+    !archived
   const connectionReady = connection === 'connected'
   const busy = view.busy
   const permissionOptions = permissionSpec
@@ -1715,7 +1894,11 @@ function InteractionCard({
       ? '尚未处理，Agent 正在等待你的审批。'
       : '尚未处理，Agent 正在等待你的回答。'
 
-  if (view.blocked && view.state === 'pending') {
+  if (archived && view.state === 'pending') {
+    badgeLabel = '只读归档'
+    badgeTone = 'neutral'
+    statusText = '会话已进入只读归档，不能继续处理该待办。'
+  } else if (view.blocked && view.state === 'pending') {
     badgeLabel = '无法提交'
     badgeTone = 'danger'
     statusText = '无法继续提交，请查看下方原因。'
@@ -2317,6 +2500,9 @@ function InteractionCard({
       {actionsAvailable && !connectionReady && (
         <p className={styles.note}>实时连接已断开，恢复后再处理该待办。</p>
       )}
+      {archived && view.state === 'pending' && (
+        <p className={styles.note}>该会话仅可只读查看，不能继续提交待办决定。</p>
+      )}
     </article>
   )
 }
@@ -2343,6 +2529,7 @@ export function Chat({
   onSessionExpired: () => void
 }) {
   const [sessions, setSessions] = useState<ChatSession[] | null>(null)
+  const [unavailableReasons, setUnavailableReasons] = useState<Record<string, string>>({})
   const [sessionsError, setSessionsError] = useState('')
   const [reloadSessions, setReloadSessions] = useState(0)
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
@@ -2380,6 +2567,12 @@ export function Chat({
   activeSessionIdRef.current = activeSessionId
   const detailRef = useRef<ChatDetail | null>(null)
   detailRef.current = detail
+  const sessionsRef = useRef<ChatSession[] | null>(null)
+  sessionsRef.current = sessions
+  const composerRef = useRef<HTMLDivElement>(null)
+  const archiveBannerRef = useRef<HTMLElement>(null)
+  const pendingArchiveFocus = useRef<string | null>(null)
+  const announcedVerification = useRef(new Set<string>())
 
   const hasEnvironments = environments !== null && environments.length > 0
   const bindingKey = targetBindingKey(target)
@@ -2415,6 +2608,50 @@ export function Chat({
         : [],
     [visibleDetail],
   )
+  const localUnavailableReason = activeSessionId
+    ? (unavailableReasons[activeSessionId] ?? null)
+    : null
+  const continuationUnavailableDetailCode = localUnavailableReason
+    ? localUnavailableReason
+    : visibleDetail
+      ? detailContinuationUnavailableReason(visibleDetail)
+      : null
+  const continuationUnavailable = continuationUnavailableDetailCode !== null
+  const needsVerification = Boolean(
+    visibleDetail &&
+      (visibleDetail.needs_verification ||
+        visibleDetail.verification_reason !== null ||
+        visibleDetail.requests.some(
+          (request) => request.state === 'uncertain' || request.error === 'needs_verification',
+        ) ||
+        sessionInteractions.some((interaction) => interaction.state === 'uncertain') ||
+        visibleDetail.events.some(isNeedsVerificationTerminal)),
+  )
+  const verificationReason = visibleDetail?.verification_reason ?? null
+  const canManualRetry = Boolean(
+    visibleDetail &&
+      !continuationUnavailable &&
+      connection === 'connected' &&
+      !sending &&
+      activeEnvironment &&
+      activeEnvironment.status === 'online' &&
+      typeof activeEnvironment.connection_generation === 'number' &&
+      activeEnvironment.connection_generation > 0,
+  )
+  function manualRetryBlockedReason(): string {
+    if (continuationUnavailable) return '会话仅可只读查看，不能重试。'
+    if (connection === 'connecting') return '实时连接建立中，恢复后再重试。'
+    if (connection === 'reconnecting') return '实时连接已断开，恢复后再重试。'
+    if (!activeEnvironment || activeEnvironment.status !== 'online')
+      return '运行环境当前离线、已撤销或不可用，暂时不能重试。'
+    if (
+      typeof activeEnvironment.connection_generation !== 'number' ||
+      activeEnvironment.connection_generation <= 0
+    )
+      return '暂时无法确认运行环境连接代次，暂不能重试。'
+    if (sending) return '正在提交，请稍候。'
+    return ''
+  }
 
   const previousBindingKey = useRef(bindingKey)
   useEffect(() => {
@@ -2424,6 +2661,39 @@ export function Chat({
     // conversations stay bound to their own session id and persisted target.
     if (activeSessionIdRef.current === null) selectionEpoch.current += 1
   }, [bindingKey])
+
+  // Announce a newly observed pending-verification banner once per session
+  // episode via the existing composer status line instead of making the whole
+  // banner a live region.
+  useEffect(() => {
+    if (!activeSessionId || !visibleDetail) return
+    if (needsVerification) {
+      if (!announcedVerification.current.has(activeSessionId)) {
+        announcedVerification.current.add(activeSessionId)
+        setNotice('会话结果待核对')
+      }
+    } else {
+      announcedVerification.current.delete(activeSessionId)
+      setNotice((current) => (current === '会话结果待核对' ? '' : current))
+    }
+  }, [activeSessionId, visibleDetail, needsVerification])
+
+  // When a submitted continuation fails into read-only archive while focus was
+  // in the composer, move focus to the archive banner's primary action instead
+  // of letting it fall to document.body.
+  useEffect(() => {
+    const pending = pendingArchiveFocus.current
+    if (!pending) return
+    if (activeSessionId !== pending) {
+      pendingArchiveFocus.current = null
+      return
+    }
+    if (!visibleDetail || !continuationUnavailable) return
+    pendingArchiveFocus.current = null
+    archiveBannerRef.current
+      ?.querySelector<HTMLButtonElement>('button')
+      ?.focus({ preventScroll: true })
+  }, [activeSessionId, visibleDetail, continuationUnavailable])
 
   // A POST, the persisted snapshot and a WSS event can arrive in any order.
   // Only the attempt still owning this request can settle its composer.
@@ -2644,6 +2914,22 @@ export function Chat({
           setDetailError('会话历史格式无效，已停止使用该响应。')
           return
         }
+        if (parsed.continuation_known) {
+          setUnavailableReasons((current) => {
+            const local = current[sessionId]
+            if (!local) return current
+            const resolvedPersisted =
+              parsed.continuation_available &&
+              !parsed.continuation_unavailable_reason &&
+              isContinuationUnavailableCode(local)
+            const authoritativeFailure =
+              !parsed.continuation_available && parsed.continuation_unavailable_reason !== null
+            if (!resolvedPersisted && !authoritativeFailure) return current
+            const next = { ...current }
+            delete next[sessionId]
+            return next
+          })
+        }
         // A refreshed snapshot is authoritative: transient blocks (for example
         // a 409 without a final state) clear once the interaction is still pending.
         setInteractionUi((current) => {
@@ -2781,6 +3067,8 @@ export function Chat({
     let progressed = false
     let activeId = activeSessionIdRef.current
     let interactionResolvedForActive = false
+    let recoverySyncForActive = false
+    let recoverySessionsChanged = false
     const activeBatches = new Map<string, ChatHistoryEvent[]>()
     for (const message of chatEvents) {
       if (message.nonce <= processedEventNonce.current) continue
@@ -2821,14 +3109,43 @@ export function Chat({
         )
         setDetailReload((value) => value + 1)
       }
-      const entry: ChatHistoryEvent = { request_id: requestId, seq, event: data.event }
+      const incomingEvent = data.event
+      const nonConservativeTerminal =
+        isRecord(incomingEvent) &&
+        incomingEvent.kind === 'terminal' &&
+        typeof incomingEvent.status === 'string' &&
+        !(incomingEvent.status === 'incomplete' && incomingEvent.error === 'needs_verification')
+      if (nonConservativeTerminal) {
+        const currentDetail = detailRef.current
+        const detailForSession =
+          currentDetail?.session.id === sessionId ? currentDetail : null
+        const hadConservativeTerminal = Boolean(
+          detailForSession?.events.some(
+            (item) => item.request_id === requestId && isNeedsVerificationTerminal(item),
+          ),
+        )
+        const sessionPendingVerification = Boolean(
+          (detailForSession &&
+            (detailForSession.needs_verification ||
+              detailForSession.verification_reason !== null ||
+              detailForSession.session.needs_verification)) ||
+            sessionsRef.current?.some(
+              (item) => item.id === sessionId && item.needs_verification,
+            ),
+        )
+        if (hadConservativeTerminal || sessionPendingVerification) {
+          recoverySessionsChanged = true
+          if (sessionId === activeId) recoverySyncForActive = true
+        }
+      }
+      const entry: ChatHistoryEvent = { request_id: requestId, seq, event: incomingEvent }
       if (sessionId === activeId) {
         const batch = activeBatches.get(sessionId) ?? []
         if (!batch.some((item) => item.seq === seq)) batch.push(entry)
         activeBatches.set(sessionId, batch)
         if (
-          isRecord(data.event) &&
-          data.event.kind === 'interaction_resolved' &&
+          isRecord(incomingEvent) &&
+          incomingEvent.kind === 'interaction_resolved' &&
           detailRef.current?.session.id === sessionId
         ) {
           interactionResolvedForActive = true
@@ -2836,6 +3153,8 @@ export function Chat({
       }
     }
     if (interactionResolvedForActive) setDetailReload((value) => value + 1)
+    if (recoverySessionsChanged) setReloadSessions((value) => value + 1)
+    if (recoverySyncForActive) setDetailReload((value) => value + 1)
     if (activeId && activeBatches.has(activeId)) {
       const batch = activeBatches.get(activeId)!
       if (detailRef.current?.session.id !== activeId) {
@@ -2929,7 +3248,9 @@ export function Chat({
   useEffect(() => {
     const previous = previousConnection.current
     previousConnection.current = connection
-    if (connection === 'connected' && previous !== 'connected' && activeSessionIdRef.current) {
+    if (connection !== 'connected' || previous === 'connected') return
+    if (previous === 'reconnecting') setReloadSessions((value) => value + 1)
+    if (activeSessionIdRef.current) {
       nextDetailIncremental.current = true
       setDetailReload((value) => value + 1)
     }
@@ -2971,6 +3292,7 @@ export function Chat({
 
   const canSend =
     !sending &&
+    !continuationUnavailable &&
     draft.trim().length > 0 &&
     connection === 'connected' &&
     (activeSessionId
@@ -2983,20 +3305,29 @@ export function Chat({
         )
       : Boolean(target))
 
-  async function submitMessage() {
-    if (!canSend || composing.current) return
-    const startSessionId = activeSessionId
-    const startDraftKey = draftKey
-    const startDraftVersion = drafts[startDraftKey]?.version ?? 0
-    const startSubmissionKey = submissionKey
+  async function submitMessage(manualRetry?: {
+    requestId: string
+    text: string
+    sessionId: string
+  }) {
+    if (manualRetry) {
+      if (!canManualRetry || activeSessionId !== manualRetry.sessionId || composing.current) return
+    } else if (!canSend || composing.current) {
+      return
+    }
+    const startSessionId = manualRetry?.sessionId ?? activeSessionId
+    const startDraftKey = startSessionId ?? draftKey
+    // Manual retry must preserve whatever draft the user currently has.
+    const startDraftVersion = manualRetry ? -1 : (drafts[startDraftKey]?.version ?? 0)
+    const startSubmissionKey = startSessionId ? `session:${startSessionId}` : submissionKey
     const startBindingKey = startSessionId ?? bindingKey
     // A newer first send supersedes the previous auto-open intent, even on
     // the same target. Both requests can still appear in the list.
     if (!startSessionId) selectionEpoch.current += 1
     const startEpoch = selectionEpoch.current
-    const text = draft
+    const text = manualRetry?.text ?? draft
     if (!text.trim()) return
-    const requestId = retryForDraft?.requestId ?? newRequestId()
+    const requestId = manualRetry?.requestId ?? retryForDraft?.requestId ?? newRequestId()
     const pending = {
       requestId,
       text,
@@ -3011,6 +3342,12 @@ export function Chat({
       if (pendingSubmissions.current.get(requestId) !== pending) return
       if (!kind) pendingSubmissions.current.delete(requestId)
       if (!startSessionId) setReloadSessions((value) => value + 1)
+      if (manualRetry) {
+        // Keep the composer's draft-level retry/feedback state intact while
+        // surfacing the manual request retry outcome.
+        setNotice(message)
+        return
+      }
       const retry = kind ? { requestId, text, kind, bindingKey: startBindingKey } : undefined
       setFeedback((current) => ({
         ...current,
@@ -3018,12 +3355,14 @@ export function Chat({
       }))
     }
     setSendingKeys((current) => ({ ...current, [startSubmissionKey]: true }))
-    setFeedback((current) => {
-      if (!current[startSubmissionKey]) return current
-      const next = { ...current }
-      delete next[startSubmissionKey]
-      return next
-    })
+    if (!manualRetry) {
+      setFeedback((current) => {
+        if (!current[startSubmissionKey]) return current
+        const next = { ...current }
+        delete next[startSubmissionKey]
+        return next
+      })
+    }
     if (startEpoch === selectionEpoch.current) setNotice('')
     // Mark the draft as owned by this submission target without changing its
     // edit version. A later edit bumps the version and cannot be cleared by
@@ -3142,6 +3481,21 @@ export function Chat({
       if (pendingSubmissions.current.get(requestId) !== pending) return
       const outcome = classifyErrorState(response, info.code, info.state)
       const reason = chatErrorReason(info.code)
+      const continuationFailure =
+        startSessionId && isContinuationUnavailableCode(info.code) ? info.code : null
+      if (continuationFailure && startSessionId) {
+        if (
+          activeSessionIdRef.current === startSessionId &&
+          composerRef.current?.contains(document.activeElement)
+        ) {
+          pendingArchiveFocus.current = startSessionId
+        }
+        setUnavailableReasons((current) =>
+          current[startSessionId] === continuationFailure
+            ? current
+            : { ...current, [startSessionId]: continuationFailure },
+        )
+      }
       const activeId = activeSessionIdRef.current
       const activeDetail = detailRef.current
       const viewingSameExistingFailure = startSessionId !== null && activeId === startSessionId
@@ -3177,7 +3531,13 @@ export function Chat({
         setDetailReload((value) => value + 1)
       }
       if (outcome === 'failed') {
-        report(`${reason} 消息未提交，请保留输入后重试。`)
+        if (continuationFailure) {
+          report(
+            `${continuationUnavailableDetail(continuationFailure)} 消息未提交，历史已保留，请新建会话。`,
+          )
+        } else {
+          report(`${reason} 消息未提交，请保留输入后重试。`)
+        }
       } else if (outcome === 'submitting') {
         report(`${reason} 请求仍在提交中。`, 'submitting')
       } else {
@@ -3225,7 +3585,9 @@ export function Chat({
   const errorId = useId()
   const stopErrorId = useId()
   const stopReasonId = useId()
+  const retryHintBase = useId()
   function sendHint() {
+    if (continuationUnavailable) return '该会话无法继续原生上下文，历史已保留为只读；请新建会话。'
     if (connection === 'connecting') return '实时连接建立中，请稍候再发送；历史与草稿会保留。'
     if (connection === 'reconnecting') return '实时连接已断开，恢复后再发送；历史与草稿会保留。'
     if (!activeSessionId && !target) return '可以先写草稿，选好目标并校验目录后再发送。'
@@ -3273,6 +3635,7 @@ export function Chat({
   const canStopRequest =
     Boolean(stopTargetRequest) &&
     supportsInterrupt &&
+    !continuationUnavailable &&
     activeEnvironment?.status === 'online' &&
     Boolean(activeEnvironment?.connection_generation) &&
     connection === 'connected'
@@ -3631,6 +3994,9 @@ export function Chat({
                     </small>
                     <span className={styles.visuallyHidden}>{session.id}</span>
                   </span>
+                  {session.needs_verification && (
+                    <small className={styles.warning}>待核对</small>
+                  )}
                   {drafts[session.id]?.text && <small>草稿</small>}
                 </button>
               </li>
@@ -3665,9 +4031,11 @@ export function Chat({
               </Button>
               {!canStopRequest && !stopTargetBusy && (
                 <span id={stopReasonId} className={styles.note}>
-                  {activeEnvironment?.status === 'online'
-                    ? '实时连接未就绪，暂时无法停止。'
-                    : '运行环境当前离线、已撤销或不可用，暂时无法停止。'}
+                  {continuationUnavailable
+                    ? '会话仅可只读查看，无法停止。'
+                    : activeEnvironment?.status === 'online'
+                      ? '实时连接未就绪，暂时无法停止。'
+                      : '运行环境当前离线、已撤销或不可用，暂时无法停止。'}
                 </span>
               )}
             </div>
@@ -3760,6 +4128,59 @@ export function Chat({
               </Button>
             </div>
           )}
+        {visibleDetail && continuationUnavailable && (
+          <section
+            ref={archiveBannerRef}
+            className={styles.recoveryBanner}
+            data-tone="danger"
+            aria-label="无法继续会话"
+          >
+            <div className={styles.recoveryHeader}>
+              <Badge tone="danger">只读归档</Badge>
+              <strong>无法继续此会话</strong>
+            </div>
+            <p>{continuationUnavailableDetail(continuationUnavailableDetailCode)}</p>
+            <p className={styles.note}>
+              历史记录已保留，仅可查阅；不能继续发送消息或处理待办。请基于当前目标新建会话。
+            </p>
+            <div className={styles.recoveryActions}>
+              <Button variant="primary" onClick={startNewSession}>
+                <Plus aria-hidden />
+                新建会话
+              </Button>
+            </div>
+          </section>
+        )}
+        {visibleDetail && needsVerification && (
+          <section className={styles.recoveryBanner} data-tone="warning" aria-label="结果待核对">
+            <div className={styles.recoveryHeader}>
+              <Badge tone="warning">待核对</Badge>
+              <strong>结果待核对</strong>
+            </div>
+            <p>{verificationReasonDetail(verificationReason)}</p>
+            {continuationUnavailable ? (
+              <p className={styles.note}>
+                不会自动重发消息或审批决定。历史中仍有待核对记录；当前会话为只读归档，请新建会话。
+              </p>
+            ) : (
+              <>
+                <p className={styles.note}>
+                  不会自动重发消息或审批决定。请先核对会话历史；确认仍需要继续时，可显式手动重试原请求。
+                </p>
+                <div className={styles.recoveryActions}>
+                  <Button
+                    busy={detailLoading}
+                    onClick={() => {
+                      if (!detailLoading) setDetailReload((value) => value + 1)
+                    }}
+                  >
+                    核对最新状态
+                  </Button>
+                </div>
+              </>
+            )}
+          </section>
+        )}
         <div
           className={styles.messageHistory}
           ref={viewport}
@@ -3807,6 +4228,7 @@ export function Chat({
                 const waitingInteractions = requestInteractions.some((interaction) =>
                   ['pending', 'claimed', 'uncertain'].includes(interaction.state),
                 )
+                const requestNeedsVerification = requestAwaitsVerification(request, events)
                 let agentState: ChatStateKind | null = null
                 let agentLabel = ''
                 let agentTone: 'success' | 'danger' | 'warning' | 'running' | undefined
@@ -3874,6 +4296,48 @@ export function Chat({
                           ) : null}
                         </span>
                       </div>
+                      {requestNeedsVerification &&
+                        visibleDetail &&
+                        !continuationUnavailable && (
+                          <div
+                            className={styles.requestRecovery}
+                            role="group"
+                            aria-label={`请求 ${request.request_id} 待核对操作`}
+                          >
+                            <span className={styles.note}>
+                              该请求结果待核对，不会自动重发。
+                            </span>
+                            <Button
+                              disabled={!canManualRetry}
+                              title={`沿用原请求 ID：${request.request_id}`}
+                              aria-describedby={
+                                canManualRetry
+                                  ? undefined
+                                  : `${retryHintBase}-${request.request_id}`
+                              }
+                              onClick={() => {
+                                void submitMessage({
+                                  requestId: request.request_id,
+                                  text: request.text,
+                                  sessionId: visibleDetail.session.id,
+                                })
+                              }}
+                            >
+                              {request.state === 'uncertain' ||
+                              request.error === 'needs_verification'
+                                ? '按原请求 ID 重试'
+                                : '按原请求 ID 重新核实'}
+                            </Button>
+                            {!canManualRetry && (
+                              <span
+                                id={`${retryHintBase}-${request.request_id}`}
+                                className={styles.note}
+                              >
+                                {manualRetryBlockedReason()}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       {stopPending && (
                         <p className={styles.note} role="status">
                           正在等待 Agent 确认中断；确认前不会标记为已中断。
@@ -3938,6 +4402,7 @@ export function Chat({
                                 capabilities={visibleDetail.target_capabilities}
                                 environmentStatus={activeEnvironment?.status ?? null}
                                 connection={connection}
+                                archived={continuationUnavailable}
                                 ui={interactionUi[uiKey]}
                                 onSubmit={(payload) => {
                                   void submitInteraction(
@@ -4021,10 +4486,11 @@ export function Chat({
             </Button>
           </div>
         )}
-        <div className={styles.composer}>
+        <div ref={composerRef} className={styles.composer}>
           <Textarea
             label="消息"
             aria-describedby={activeError ? `${hintId} ${errorId}` : hintId}
+            disabled={continuationUnavailable}
             rows={3}
             placeholder="输入消息…"
             onFocus={() => {

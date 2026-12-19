@@ -268,6 +268,7 @@ function SecureApp({ location }: { location: AppLocation }) {
   // Incremented whenever the realtime channel delivers a directory snapshot.
   // A REST request that started before a newer WSS update must be discarded.
   const directoryEpoch = useRef(0)
+  const previousConnection = useRef<Connection>('connecting')
 
   useDocumentTheme(dark ? 'dark' : 'light')
 
@@ -372,6 +373,44 @@ function SecureApp({ location }: { location: AppLocation }) {
       cancelled = true
     }
   }, [phase, account, reloadEnvironments, expireSession])
+
+  // After a transient WSS reconnect, refresh the environment directory over
+  // REST as a fallback beside the server's reconnect snapshot. Keep the
+  // existing directory visible while the refresh is in flight and discard a
+  // late REST result if a newer WSS snapshot already arrived.
+  useEffect(() => {
+    const previous = previousConnection.current
+    previousConnection.current = connection
+    if (phase !== 'ready' || !account) return
+    if (connection !== 'connected' || previous !== 'reconnecting') return
+    let cancelled = false
+    const requestEpoch = directoryEpoch.current
+    async function refreshEnvironments() {
+      try {
+        const response = await fetch('/api/environments', { credentials: 'same-origin' })
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        if (response.status === 401) {
+          expireSession()
+          return
+        }
+        if (!response.ok) {
+          setEnvironmentError(ENVIRONMENT_FAULT)
+          return
+        }
+        const data: unknown = await response.json()
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        setEnvironments(parseEnvironmentList(data))
+        setEnvironmentError('')
+      } catch {
+        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        setEnvironmentError(ENVIRONMENT_FAULT)
+      }
+    }
+    void refreshEnvironments()
+    return () => {
+      cancelled = true
+    }
+  }, [connection, phase, account, expireSession])
 
   useEffect(() => {
     if (phase !== 'ready' || !account) return
