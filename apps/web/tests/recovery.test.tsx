@@ -1,6 +1,7 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
+import { App } from '../src/App'
 import { Chat, type ChatEventMessage } from '../src/Chat'
 import type { ChatTarget, TargetEnvironment } from '../src/TargetSelection'
 
@@ -22,6 +23,36 @@ function deferred<T>() {
     resolve = res
   })
   return { promise, resolve }
+}
+
+function fakeWebSocketClass() {
+  return class FakeWebSocket {
+    static instances: FakeWebSocket[] = []
+    url: string
+    onopen: ((event: Event) => void) | null = null
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onclose: ((event: CloseEvent) => void) | null = null
+    onerror: ((event: Event) => void) | null = null
+    send = vi.fn()
+    close = vi.fn()
+
+    constructor(url: string) {
+      this.url = url
+      FakeWebSocket.instances.push(this)
+    }
+
+    open() {
+      this.onopen?.(new Event('open'))
+    }
+
+    serverClose(code: number, reason: string) {
+      this.onclose?.({ code, reason, wasClean: false } as CloseEvent)
+    }
+
+    serverMessage(data: unknown) {
+      this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent)
+    }
+  }
 }
 
 const environments: TargetEnvironment[] = [
@@ -74,7 +105,15 @@ function makeSession(id: string, first: string) {
   }
 }
 
-function makeRequest(id: string, sessionId: string, text: string) {
+function makeRequest(id: string, sessionId: string, text: string): {
+  request_id: string
+  session_id: string
+  text: string
+  state: string
+  error: string | null
+  created_at: number
+  updated_at: number
+} {
   return {
     request_id: id,
     session_id: sessionId,
@@ -1167,4 +1206,1423 @@ test('web_connection_reconnect_triggers_incremental_after_seq_sync', async () =>
   expect(afterRequests).toEqual([`/api/sessions/${session.id}/events?after_seq=2&limit=200`])
   expect(screen.getAllByText('重连补齐回答')).toHaveLength(1)
   expect(screen.getAllByRole('article', { name: '一轮对话' })).toHaveLength(1)
+})
+
+test('web_reconnect_after_server_restart_restores_directory_and_incremental_events_without_auto_resend', async () => {
+  class FakeWebSocket {
+    static instances: FakeWebSocket[] = []
+    url: string
+    onopen: ((event: Event) => void) | null = null
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onclose: ((event: CloseEvent) => void) | null = null
+    onerror: ((event: Event) => void) | null = null
+    send = vi.fn()
+    close = vi.fn()
+
+    constructor(url: string) {
+      this.url = url
+      FakeWebSocket.instances.push(this)
+    }
+
+    open() {
+      this.onopen?.(new Event('open'))
+    }
+
+    serverClose(code: number, reason: string) {
+      this.onclose?.({ code, reason, wasClean: false } as CloseEvent)
+    }
+
+    serverMessage(data: unknown) {
+      this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent)
+    }
+  }
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+
+  const session = makeSession('clw_ses_restart', '重启后的会话')
+  const request = makeRequest('req_restart_00000001', session.id, '重启后的会话')
+  const initialEvents = [
+    {
+      request_id: request.request_id,
+      seq: 1,
+      event: {
+        kind: 'tool',
+        message_id: 'msg_restart',
+        tool_call_id: 'tool_restart_read',
+        name: 'read',
+        state: 'succeeded',
+      },
+    },
+    {
+      request_id: request.request_id,
+      seq: 2,
+      event: { kind: 'text', message_id: 'msg_restart', text: '重启前回答' },
+    },
+  ]
+  const afterEvents = [
+    ...initialEvents,
+    {
+      request_id: request.request_id,
+      seq: 3,
+      event: {
+        kind: 'interaction_resolved',
+        interaction_kind: 'permission',
+        item_id: 'per_restart',
+        state: 'applied',
+        outcome: 'applied',
+        decision: 'once',
+      },
+    },
+    {
+      request_id: request.request_id,
+      seq: 4,
+      event: {
+        kind: 'text',
+        message_id: 'msg_restart_after',
+        text: '重启后补齐回答',
+      },
+    },
+    {
+      request_id: request.request_id,
+      seq: 5,
+      event: { kind: 'terminal', status: 'succeeded', error: null },
+    },
+  ]
+  const initialDetail = detailPayload(session, {
+    requests: [request],
+    events: initialEvents,
+    interactions: [permissionInteraction('per_restart', request.request_id, 'pending')],
+    latestSeq: 2,
+    lastSeq: 2,
+    hasMore: false,
+  })
+  const afterDetail = detailPayload(session, {
+    requests: [request],
+    events: afterEvents,
+    interactions: [permissionInteraction('per_restart', request.request_id, 'applied')],
+    latestSeq: 5,
+    lastSeq: 5,
+    hasMore: false,
+  })
+  const offlineEnvironment = {
+    id: 'env_laptop_alice',
+    name: 'laptop',
+    device_name: 'laptop',
+    system_account: 'alice',
+    status: 'offline',
+    schedulable: false,
+    connection_generation: null,
+  }
+  const onlineEnvironment = {
+    id: 'env_laptop_alice',
+    name: 'laptop',
+    device_name: 'laptop',
+    system_account: 'alice',
+    status: 'online',
+    schedulable: true,
+    connection_generation: 8,
+  }
+  let serverRestarted = false
+  let environmentCalls = 0
+  const afterRequests: string[] = []
+  const posts: Record<string, unknown>[] = []
+  const replyWrites: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') {
+      return json(200, { account: { username: 'alice' }, csrf_token: 'csrf-token-123' })
+    }
+    if (url === '/api/environments') {
+      environmentCalls += 1
+      return json(200, {
+        environments: [serverRestarted ? onlineEnvironment : offlineEnvironment],
+      })
+    }
+    if (url === '/api/pairing') return json(200, { invitations: [] })
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return json(202, { session, request })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [session] })
+    if (url === `/api/sessions/${session.id}`) {
+      return json(200, serverRestarted ? afterDetail : initialDetail)
+    }
+    if (url.startsWith(`/api/sessions/${session.id}/events?after_seq=`)) {
+      afterRequests.push(url)
+      const parsed = new URL(url, 'https://example.invalid')
+      const cursor = Number(parsed.searchParams.get('after_seq'))
+      return json(
+        200,
+        eventPage(
+          afterEvents.filter((item) => item.seq > cursor),
+          { latestSeq: 5, lastSeq: 5, hasMore: false, nextCursor: null },
+        ),
+      )
+    }
+    if (url.includes('/interactions/')) {
+      replyWrites.push(url)
+      return json(202, {})
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<App />)
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const firstSocket = FakeWebSocket.instances[0]!
+  await act(async () => {
+    firstSocket.open()
+    firstSocket.serverMessage({
+      type: 'directory',
+      environments: [offlineEnvironment],
+      invitations: [],
+    })
+  })
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  await user.click(await screen.findByRole('button', { name: /重启后的会话/ }))
+  expect(await screen.findByText('重启前回答')).toBeTruthy()
+  expect(screen.getByText('工具调用：read')).toBeTruthy()
+  expect(screen.getByRole('article', { name: '权限审批' })).toBeTruthy()
+
+  const draftBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  await user.type(draftBox, '断线时保留的草稿')
+  expect(draftBox.value).toBe('断线时保留的草稿')
+  expect(posts).toHaveLength(0)
+  expect(replyWrites).toHaveLength(0)
+
+  act(() => firstSocket.serverClose(1006, ''))
+  expect(await screen.findByText('实时连接已断开，正在重连…')).toBeTruthy()
+  expect(screen.getByText('实时连接已断开，恢复后再发送；历史与草稿会保留。')).toBeTruthy()
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+  expect(draftBox.value).toBe('断线时保留的草稿')
+  expect(posts).toHaveLength(0)
+  expect(replyWrites).toHaveLength(0)
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 4000 })
+  const secondSocket = FakeWebSocket.instances[1]!
+  serverRestarted = true
+  await act(async () => {
+    secondSocket.open()
+    secondSocket.serverMessage({
+      type: 'directory',
+      environments: [onlineEnvironment],
+      invitations: [],
+    })
+  })
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  expect(await screen.findByText('重启后补齐回答')).toBeTruthy()
+  await waitFor(() =>
+    expect(afterRequests).toContain(
+      `/api/sessions/${session.id}/events?after_seq=2&limit=200`,
+    ),
+  )
+  await waitFor(() => expect(environmentCalls).toBeGreaterThanOrEqual(2))
+  await waitFor(() => expect(screen.getAllByText('在线').length).toBeGreaterThan(0))
+
+  const history = screen.getByRole('region', { name: '消息历史' })
+  expect(within(history).getAllByText('重启前回答')).toHaveLength(1)
+  expect(within(history).getAllByText('重启后补齐回答')).toHaveLength(1)
+  expect(within(history).getAllByText('工具调用：read')).toHaveLength(1)
+  expect(within(history).getAllByText('已完成')).toHaveLength(2)
+  expect(screen.getAllByRole('article', { name: '一轮对话' })).toHaveLength(1)
+  expect(
+    screen.getByRole('article', { name: '一轮对话' }).getAttribute('data-state'),
+  ).toBe('succeeded')
+  const resolvedCard = screen.getByRole('article', { name: '权限审批' }) as HTMLElement
+  expect(within(resolvedCard).getByText('已处理')).toBeTruthy()
+  expect(resolvedCard.textContent).toContain('已确认：仅允许这一次。')
+  expect(within(resolvedCard).queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(
+    afterRequests.filter((url) => url.includes('after_seq=2&limit=200')),
+  ).toHaveLength(1)
+  const restoredDraft = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(restoredDraft.value).toBe('断线时保留的草稿')
+  expect(restoredDraft.disabled).toBe(false)
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(false)
+  expect(posts).toHaveLength(0)
+  expect(replyWrites).toHaveLength(0)
+})
+
+test('web_renders_needs_verification_state_conservatively_and_preserves_draft', async () => {
+  const session = {
+    ...makeSession('clw_ses_verify', '待核对会话'),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+  }
+  const request = {
+    ...makeRequest('req_verify_00000001', session.id, '需要核对的原问题'),
+    state: 'accepted',
+    error: null,
+  }
+  const uncertainRequest = {
+    ...makeRequest('req_verify_uncertain_1', session.id, '重启时未确认的问题'),
+    state: 'uncertain',
+    error: 'server_restarted',
+  }
+  const detail = {
+    ...detailPayload(session, {
+      requests: [request, uncertainRequest],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_verify', text: '已收到的部分回答' },
+        },
+        {
+          request_id: request.request_id,
+          seq: 2,
+          event: { kind: 'terminal', status: 'incomplete', error: 'needs_verification' },
+        },
+      ],
+      interactions: [
+        permissionInteraction('per_verify', request.request_id, 'expired', {
+          outcome: 'expired',
+        }),
+      ],
+      latestSeq: 2,
+      lastSeq: 2,
+      hasMore: false,
+    }),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  let detailCalls = 0
+  const posts: Record<string, unknown>[] = []
+  const replyWrites: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      posts.push(body)
+      return json(202, {
+        session,
+        request: {
+          ...request,
+          request_id: String(body.request_id),
+          text: String(body.text),
+        },
+      })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [session] })
+    if (url === `/api/sessions/${session.id}`) {
+      detailCalls += 1
+      return json(200, detail)
+    }
+    if (url.includes('/interactions/')) {
+      replyWrites.push(url)
+      return json(202, {})
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...baseProps} />)
+
+  await user.click(await screen.findByRole('button', { name: /待核对会话/ }))
+  const banner = await screen.findByRole('region', { name: '结果待核对' })
+  expect(within(banner).getByText('待核对')).toBeTruthy()
+  expect(within(banner).getByText('结果待核对')).toBeTruthy()
+  expect(banner.getAttribute('aria-live')).toBeNull()
+  expect(
+    within(banner).getByText('断线期间的事件缓存发生过截断，部分执行结果未能确认。'),
+  ).toBeTruthy()
+  expect(within(banner).getByText(/不会自动重发消息或审批决定/)).toBeTruthy()
+  expect(screen.getByText('流已中断，结果待核对')).toBeTruthy()
+  const verificationAnnouncement = await screen.findByText('会话结果待核对')
+  expect(verificationAnnouncement.getAttribute('role')).toBe('status')
+  const expiredCard = screen.getByRole('article', { name: '权限审批' }) as HTMLElement
+  expect(within(expiredCard).getByText('已过期')).toBeTruthy()
+  expect(within(expiredCard).queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+
+  const draftBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  await user.type(draftBox, '保留的未提交草稿')
+  expect(draftBox.value).toBe('保留的未提交草稿')
+  expect(screen.queryByText('会话结果待核对')).toBeNull()
+  expect(posts).toHaveLength(0)
+  expect(replyWrites).toHaveLength(0)
+
+  await user.click(within(banner).getByRole('button', { name: '核对最新状态' }))
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+  expect(draftBox.value).toBe('保留的未提交草稿')
+  expect(screen.queryByText('会话结果待核对')).toBeNull()
+  expect(posts).toHaveLength(0)
+  expect(replyWrites).toHaveLength(0)
+
+  function findTurn(text: string) {
+    const turn = screen
+      .getAllByRole('article', { name: '一轮对话' })
+      .find((item) => item.textContent?.includes(text))
+    if (!turn) throw new Error('missing turn ' + text)
+    return turn
+  }
+  const verifyTurn = findTurn('需要核对的原问题')
+  expect(within(verifyTurn).getByText('该请求结果待核对，不会自动重发。')).toBeTruthy()
+  await user.click(
+    within(verifyTurn).getByRole('button', { name: '按原请求 ID 重新核实' }),
+  )
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toEqual({
+    request_id: request.request_id,
+    session_id: session.id,
+    connection_generation: 7,
+    text: request.text,
+  })
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(3))
+  expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe(
+    '保留的未提交草稿',
+  )
+
+  const uncertainTurn = findTurn('重启时未确认的问题')
+  const uncertainRetry = within(uncertainTurn).getByRole('button', {
+    name: '按原请求 ID 重试',
+  }) as HTMLButtonElement
+  await waitFor(() => expect(uncertainRetry.disabled).toBe(false))
+  await user.click(uncertainRetry)
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]).toEqual({
+    request_id: uncertainRequest.request_id,
+    session_id: session.id,
+    connection_generation: 7,
+    text: uncertainRequest.text,
+  })
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(4))
+  expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe(
+    '保留的未提交草稿',
+  )
+  expect(posts).toHaveLength(2)
+  expect(replyWrites).toHaveLength(0)
+})
+
+test('web_unavailable_native_session_explains_reason_disables_input_and_guides_new_session', async () => {
+  const sessionA = makeSession('clw_ses_unavailable', '绑定变化的会话')
+  const sessionB = makeSession('clw_ses_missing', '映射缺失的会话')
+  const requestA = makeRequest('req_unavail_a_000001', sessionA.id, '绑定变化的会话')
+  const requestB = makeRequest('req_unavail_b_000001', sessionB.id, '映射缺失的会话')
+  const initialDetailA = {
+    ...detailPayload(sessionA, {
+      requests: [requestA],
+      events: [
+        {
+          request_id: requestA.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_a', text: '绑定变化前的历史' },
+        },
+      ],
+      latestSeq: 1,
+      lastSeq: 1,
+      hasMore: false,
+    }),
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  const archivedDetailA = {
+    ...detailPayload(sessionA, {
+      requests: [{ ...requestA, state: 'failed', error: 'session_binding_changed' }],
+      events: [
+        {
+          request_id: requestA.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_a', text: '绑定变化前的历史' },
+        },
+      ],
+      latestSeq: 1,
+      lastSeq: 1,
+      hasMore: false,
+    }),
+    continuation_available: false,
+    continuation_unavailable_reason: 'session_binding_changed',
+  }
+  const archivedDetailB = {
+    ...detailPayload(sessionB, {
+      requests: [requestB],
+      events: [
+        {
+          request_id: requestB.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_b', text: '映射缺失前的历史' },
+        },
+      ],
+      interactions: [permissionInteraction('per_missing', requestB.request_id, 'pending')],
+      latestSeq: 1,
+      lastSeq: 1,
+      hasMore: false,
+    }),
+    continuation_available: false,
+    continuation_unavailable_reason: 'session_mapping_missing',
+  }
+  let aArchived = false
+  const posts: Record<string, unknown>[] = []
+  const replyWrites: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      aArchived = true
+      return json(409, { error: 'session_binding_changed', state: 'failed' })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === `/api/sessions/${sessionA.id}`) {
+      return json(200, aArchived ? archivedDetailA : initialDetailA)
+    }
+    if (url === `/api/sessions/${sessionB.id}`) {
+      return json(200, archivedDetailB)
+    }
+    if (url.includes('/interactions/')) {
+      replyWrites.push(url)
+      return json(202, {})
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...baseProps} />)
+
+  await user.click(await screen.findByRole('button', { name: /绑定变化的会话/ }))
+  expect(await screen.findByText('绑定变化前的历史')).toBeTruthy()
+  const draftBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(draftBox.disabled).toBe(false)
+  await user.type(draftBox, '归档后仍保留的草稿')
+  const sendButton = screen.getByRole('button', { name: '发送' }) as HTMLButtonElement
+  sendButton.focus()
+  await user.click(sendButton)
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({
+    session_id: sessionA.id,
+    text: '归档后仍保留的草稿',
+  })
+
+  const archiveBanner = await screen.findByRole('region', { name: '无法继续会话' })
+  expect(within(archiveBanner).getByText('只读归档')).toBeTruthy()
+  expect(within(archiveBanner).getByText('无法继续此会话')).toBeTruthy()
+  expect(
+    within(archiveBanner).getByText(
+      '原生会话绑定已变化（目录或模型与当前会话不一致），无法继续此会话的原生上下文。',
+    ),
+  ).toBeTruthy()
+  expect(within(archiveBanner).getByText(/历史记录已保留，仅可查阅/)).toBeTruthy()
+  const newSessionShortcut = within(archiveBanner).getByRole('button', {
+    name: '新建会话',
+  })
+  await waitFor(() => expect(document.activeElement).toBe(newSessionShortcut))
+  expect(screen.getByText('绑定变化前的历史')).toBeTruthy()
+  const archivedBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(archivedBox.disabled).toBe(true)
+  expect(archivedBox.value).toBe('归档后仍保留的草稿')
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+  expect(posts).toHaveLength(1)
+  expect(replyWrites).toHaveLength(0)
+
+  await user.click(within(archiveBanner).getByRole('button', { name: '新建会话' }))
+  expect(screen.queryByRole('region', { name: '无法继续会话' })).toBeNull()
+  const newBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(newBox.disabled).toBe(false)
+  expect(screen.getByText('发送第一条消息')).toBeTruthy()
+  expect(screen.getAllByText('laptop · alice · opencode-work').length).toBeGreaterThan(0)
+  await user.type(newBox, '新会话草稿')
+
+  await user.click(screen.getByRole('button', { name: /映射缺失的会话/ }))
+  expect(await screen.findByText('映射缺失前的历史')).toBeTruthy()
+  const missingBanner = await screen.findByRole('region', { name: '无法继续会话' })
+  expect(
+    within(missingBanner).getByText(
+      '本地执行环境缺少该会话的原生上下文映射，无法继续此会话的原生上下文。',
+    ),
+  ).toBeTruthy()
+  const missingBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(missingBox.disabled).toBe(true)
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+  const archivedCard = screen.getByRole('article', { name: '权限审批' }) as HTMLElement
+  expect(within(archivedCard).getByText('只读归档')).toBeTruthy()
+  expect(
+    within(archivedCard).getByText('该会话仅可只读查看，不能继续提交待办决定。'),
+  ).toBeTruthy()
+  expect(within(archivedCard).queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(posts).toHaveLength(1)
+  expect(replyWrites).toHaveLength(0)
+})
+
+test('web_two_browsers_converge_to_identical_history_and_interaction_state_after_disconnect', async () => {
+  const session = makeSession('clw_ses_browsers', '双浏览器会话')
+  const request = makeRequest('req_browsers_000001', session.id, '双浏览器会话')
+  const initialEvents = [
+    {
+      request_id: request.request_id,
+      seq: 1,
+      event: {
+        kind: 'tool',
+        message_id: 'msg_browsers',
+        tool_call_id: 'tool_browsers',
+        name: 'read',
+        state: 'succeeded',
+      },
+    },
+    {
+      request_id: request.request_id,
+      seq: 2,
+      event: { kind: 'text', message_id: 'msg_browsers', text: '共享历史回答' },
+    },
+  ]
+  const initialDetail = detailPayload(session, {
+    requests: [request],
+    events: initialEvents,
+    interactions: [
+      permissionInteraction('per_shared', request.request_id, 'pending'),
+      questionInteraction('frm_shared', request.request_id, 'pending'),
+    ],
+    latestSeq: 2,
+    lastSeq: 2,
+    hasMore: false,
+  })
+  const allEvents = [
+    ...initialEvents,
+    {
+      request_id: request.request_id,
+      seq: 3,
+      event: {
+        kind: 'interaction_resolved',
+        interaction_kind: 'permission',
+        item_id: 'per_shared',
+        state: 'applied',
+        outcome: 'applied',
+        decision: 'once',
+      },
+    },
+    {
+      request_id: request.request_id,
+      seq: 4,
+      event: {
+        kind: 'interaction_resolved',
+        interaction_kind: 'question',
+        item_id: 'frm_shared',
+        state: 'expired',
+        outcome: 'expired',
+      },
+    },
+    {
+      request_id: request.request_id,
+      seq: 5,
+      event: { kind: 'terminal', status: 'incomplete', error: 'needs_verification' },
+    },
+  ]
+  const updatedSession = {
+    ...session,
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+  }
+  const serverDetail = {
+    ...detailPayload(updatedSession, {
+      requests: [request],
+      events: allEvents,
+      interactions: [
+        permissionInteraction('per_shared', request.request_id, 'applied'),
+        questionInteraction('frm_shared', request.request_id, 'expired', {
+          outcome: 'expired',
+        }),
+      ],
+      latestSeq: 5,
+      lastSeq: 5,
+      hasMore: false,
+    }),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  let serverUpdated = false
+  const afterRequests: string[] = []
+  const writeCalls: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === 'POST') {
+      writeCalls.push(url)
+      return json(202, { session, request })
+    }
+    if (url === '/api/sessions') {
+      return json(200, { sessions: [serverUpdated ? updatedSession : session] })
+    }
+    if (url === `/api/sessions/${session.id}`) {
+      return json(200, serverUpdated ? serverDetail : initialDetail)
+    }
+    if (url.startsWith(`/api/sessions/${session.id}/events?after_seq=`)) {
+      afterRequests.push(url)
+      const parsed = new URL(url, 'https://example.invalid')
+      const cursor = Number(parsed.searchParams.get('after_seq'))
+      const events = allEvents.filter((item) => item.seq > cursor)
+      return json(
+        200,
+        eventPage(events, { latestSeq: 5, lastSeq: 5, hasMore: false, nextCursor: null }),
+      )
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const browserA = render(<Chat {...baseProps} />)
+  const browserB = render(<Chat {...baseProps} />)
+  const containerA = browserA.container
+  const containerB = browserB.container
+
+  await user.click(
+    await within(containerA).findByRole('button', { name: /双浏览器会话/ }),
+  )
+  await user.click(
+    await within(containerB).findByRole('button', { name: /双浏览器会话/ }),
+  )
+  expect(await within(containerA).findByText('共享历史回答')).toBeTruthy()
+  expect(await within(containerB).findByText('共享历史回答')).toBeTruthy()
+  expect(within(containerA).getByRole('button', { name: '仅允许这一次' })).toBeTruthy()
+  expect(within(containerB).getByRole('button', { name: '仅允许这一次' })).toBeTruthy()
+  expect(within(containerA).getByRole('button', { name: '提交回答' })).toBeTruthy()
+  expect(within(containerB).getByRole('button', { name: '提交回答' })).toBeTruthy()
+
+  const boxA = within(containerA).getByRole('textbox', { name: '消息' })
+  const boxB = within(containerB).getByRole('textbox', { name: '消息' })
+  await user.type(boxA, 'A 草稿')
+  await user.type(boxB, 'B 草稿')
+
+  browserA.rerender(<Chat {...baseProps} connection="reconnecting" />)
+  browserB.rerender(<Chat {...baseProps} connection="reconnecting" />)
+  expect(
+    within(containerA).getByText('实时连接已断开，恢复后再发送；历史与草稿会保留。'),
+  ).toBeTruthy()
+  expect(
+    within(containerB).getByText('实时连接已断开，恢复后再发送；历史与草稿会保留。'),
+  ).toBeTruthy()
+  expect(
+    (within(containerA).getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+  expect(
+    (within(containerB).getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+  expect(writeCalls).toHaveLength(0)
+
+  serverUpdated = true
+  browserA.rerender(<Chat {...baseProps} connection="connected" />)
+  await within(containerA).findByText('流已中断，结果待核对')
+  const bannerA = within(containerA).getByRole('region', { name: '结果待核对' })
+  await waitFor(() => expect(within(bannerA).getByText('待核对')).toBeTruthy())
+  await waitFor(() => expect(within(containerA).getByText('已过期')).toBeTruthy())
+  const permissionA = within(containerA).getByRole('article', {
+    name: '权限审批',
+  }) as HTMLElement
+  expect(within(permissionA).getByText('已处理')).toBeTruthy()
+  expect(permissionA.textContent).toContain('已确认：仅允许这一次。')
+  expect(within(permissionA).queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(within(containerA).queryByRole('button', { name: '提交回答' })).toBeNull()
+  await waitFor(() =>
+    expect(within(containerA).getByText('共享历史回答')).toBeTruthy(),
+  )
+
+  browserB.rerender(<Chat {...baseProps} connection="connected" />)
+  await within(containerB).findByText('流已中断，结果待核对')
+  const bannerB = within(containerB).getByRole('region', { name: '结果待核对' })
+  await waitFor(() => expect(within(bannerB).getByText('待核对')).toBeTruthy())
+  await waitFor(() => expect(within(containerB).getByText('已过期')).toBeTruthy())
+  const permissionB = within(containerB).getByRole('article', {
+    name: '权限审批',
+  }) as HTMLElement
+  expect(within(permissionB).getByText('已处理')).toBeTruthy()
+  expect(permissionB.textContent).toContain('已确认：仅允许这一次。')
+  expect(within(permissionB).queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(within(containerB).queryByRole('button', { name: '提交回答' })).toBeNull()
+
+  const historyA = within(containerA).getByRole('region', { name: '消息历史' }).textContent
+  const historyB = within(containerB).getByRole('region', { name: '消息历史' }).textContent
+  expect(historyA).toBe(historyB)
+  expect(bannerA.textContent).toBe(bannerB.textContent)
+  expect(bannerA.textContent).toContain('断线期间的事件缓存发生过截断，部分执行结果未能确认。')
+  for (const container of [containerA, containerB]) {
+    expect(within(container).getAllByRole('article', { name: '一轮对话' })).toHaveLength(1)
+    expect(within(container).getAllByText('共享历史回答')).toHaveLength(1)
+    expect(within(container).getAllByText('工具调用：read')).toHaveLength(1)
+    expect(within(container).getAllByText('流已中断，结果待核对')).toHaveLength(1)
+    const sessionButton = within(container).getByRole('button', { name: /双浏览器会话/ })
+    expect(within(sessionButton).getByText('待核对')).toBeTruthy()
+  }
+  expect(
+    (within(containerA).getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value,
+  ).toBe('A 草稿')
+  expect(
+    (within(containerB).getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value,
+  ).toBe('B 草稿')
+  expect(afterRequests).toHaveLength(2)
+  expect(
+    afterRequests.filter(
+      (url) => url === `/api/sessions/${session.id}/events?after_seq=2&limit=200`,
+    ),
+  ).toHaveLength(2)
+  expect(writeCalls).toHaveLength(0)
+})
+
+test('web_verified_snapshot_replaces_conservative_needs_verification_terminal_and_clears_banner', async () => {
+  const session = {
+    ...makeSession('clw_ses_verified', '快照核对会话'),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+  }
+  const request = makeRequest('req_verify_snapshot_1', session.id, '快照核对会话')
+  const conservativeDetail = {
+    ...detailPayload(session, {
+      requests: [request],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_verified', text: '已保存的部分回答' },
+        },
+        {
+          request_id: request.request_id,
+          seq: 2,
+          event: { kind: 'terminal', status: 'incomplete', error: 'needs_verification' },
+        },
+      ],
+      latestSeq: 2,
+      lastSeq: 2,
+      hasMore: false,
+    }),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  const verifiedSession = {
+    ...session,
+    needs_verification: false,
+    verification_reason: null,
+  }
+  const verifiedDetail = {
+    ...detailPayload(verifiedSession, {
+      requests: [request],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_verified', text: '已保存的部分回答' },
+        },
+        {
+          request_id: request.request_id,
+          seq: 3,
+          event: { kind: 'terminal', status: 'succeeded', error: null },
+        },
+      ],
+      latestSeq: 3,
+      lastSeq: 3,
+      hasMore: false,
+    }),
+    needs_verification: false,
+    verification_reason: null,
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  let detailCalls = 0
+  const posts: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === 'POST') {
+      posts.push(url)
+      return json(202, {})
+    }
+    if (url === '/api/sessions') {
+      return json(200, {
+        sessions: [detailCalls === 0 ? session : verifiedSession],
+      })
+    }
+    if (url === `/api/sessions/${session.id}`) {
+      detailCalls += 1
+      return json(200, detailCalls === 1 ? conservativeDetail : verifiedDetail)
+    }
+    if (url === `/api/sessions/${session.id}/events?after_seq=2&limit=200`) {
+      return json(
+        200,
+        eventPage(
+          [
+            {
+              request_id: request.request_id,
+              seq: 3,
+              event: { kind: 'terminal', status: 'succeeded', error: null },
+            },
+          ],
+          { latestSeq: 3, lastSeq: 3, hasMore: false, nextCursor: null },
+        ),
+      )
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...baseProps} />)
+  await user.click(await screen.findByRole('button', { name: /快照核对会话/ }))
+  expect(await screen.findByRole('region', { name: '结果待核对' })).toBeTruthy()
+  expect(screen.getByText('流已中断，结果待核对')).toBeTruthy()
+
+  rerender(<Chat {...baseProps} chatResync={1} />)
+  expect(await screen.findByText('已完成')).toBeTruthy()
+  await waitFor(() =>
+    expect(screen.queryByRole('region', { name: '结果待核对' })).toBeNull(),
+  )
+  expect(screen.queryByText('流已中断，结果待核对')).toBeNull()
+  expect(screen.getAllByText('已保存的部分回答')).toHaveLength(1)
+  expect(screen.getAllByRole('article', { name: '一轮对话' })).toHaveLength(1)
+  expect(
+    screen.getByRole('article', { name: '一轮对话' }).getAttribute('data-state'),
+  ).toBe('succeeded')
+  expect(posts).toHaveLength(0)
+})
+
+test('web_archived_session_with_needs_verification_keeps_read_only_archive_guidance', async () => {
+  const session = {
+    ...makeSession('clw_ses_arch_verify', '归档待核对会话'),
+    needs_verification: true,
+    verification_reason: 'history_incomplete',
+  }
+  const request = makeRequest('req_arch_verify_0001', session.id, '归档待核对会话')
+  const detail = {
+    ...detailPayload(session, {
+      requests: [request],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_arch', text: '归档中的历史回答' },
+        },
+        {
+          request_id: request.request_id,
+          seq: 2,
+          event: { kind: 'terminal', status: 'incomplete', error: 'needs_verification' },
+        },
+      ],
+      latestSeq: 2,
+      lastSeq: 2,
+      hasMore: false,
+    }),
+    needs_verification: true,
+    verification_reason: 'history_incomplete',
+    continuation_available: false,
+    continuation_unavailable_reason: 'session_mapping_missing',
+  }
+  const posts: string[] = []
+  const replies: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts.push(url)
+      return json(202, {})
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [session] })
+    if (url === `/api/sessions/${session.id}`) return json(200, detail)
+    if (url.includes('/interactions/')) {
+      replies.push(url)
+      return json(202, {})
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...baseProps} />)
+
+  await user.click(await screen.findByRole('button', { name: /归档待核对会话/ }))
+  const archiveBanner = await screen.findByRole('region', { name: '无法继续会话' })
+  const pendingBanner = await screen.findByRole('region', { name: '结果待核对' })
+  expect(within(pendingBanner).getByText('待核对')).toBeTruthy()
+  expect(
+    within(pendingBanner).getByText('历史事件不完整，部分执行结果未能确认。'),
+  ).toBeTruthy()
+  expect(pendingBanner.textContent).toContain('当前会话为只读归档，请新建会话。')
+  expect(pendingBanner.textContent).not.toContain('可显式手动重试原请求')
+  expect(within(pendingBanner).queryByRole('button', { name: '核对最新状态' })).toBeNull()
+  expect(screen.queryByRole('button', { name: /按原请求 ID/ })).toBeNull()
+  expect(within(archiveBanner).getByRole('button', { name: '新建会话' })).toBeTruthy()
+  expect(screen.getByText('归档中的历史回答')).toBeTruthy()
+  const box = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(box.disabled).toBe(true)
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+  expect(posts).toHaveLength(0)
+  expect(replies).toHaveLength(0)
+})
+
+test('web_wss_verified_terminal_reconciles_needs_verification_without_manual_resync', async () => {
+  const needsSession = {
+    ...makeSession('clw_ses_wss_verify', '实时核实会话'),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+  }
+  const verifiedSession = {
+    ...needsSession,
+    needs_verification: false,
+    verification_reason: null,
+  }
+  const request = makeRequest('req_wss_verify_00001', needsSession.id, '实时核实会话')
+  const conservativeDetail = {
+    ...detailPayload(needsSession, {
+      requests: [request],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_wss_verify', text: '待核对历史回答' },
+        },
+        {
+          request_id: request.request_id,
+          seq: 2,
+          event: { kind: 'terminal', status: 'incomplete', error: 'needs_verification' },
+        },
+      ],
+      latestSeq: 2,
+      lastSeq: 2,
+      hasMore: false,
+    }),
+    needs_verification: true,
+    verification_reason: 'buffer_truncated',
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  const verifiedDetail = {
+    ...detailPayload(verifiedSession, {
+      requests: [request],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_wss_verify', text: '待核对历史回答' },
+        },
+        {
+          request_id: request.request_id,
+          seq: 3,
+          event: { kind: 'terminal', status: 'succeeded', error: null },
+        },
+      ],
+      latestSeq: 3,
+      lastSeq: 3,
+      hasMore: false,
+    }),
+    needs_verification: false,
+    verification_reason: null,
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  let serverVerified = false
+  let detailCalls = 0
+  let listCalls = 0
+  const posts: string[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === 'POST') {
+      posts.push(url)
+      return json(202, {})
+    }
+    if (url === '/api/sessions') {
+      listCalls += 1
+      return json(200, {
+        sessions: [serverVerified ? verifiedSession : needsSession],
+      })
+    }
+    if (url === `/api/sessions/${needsSession.id}`) {
+      detailCalls += 1
+      return json(200, serverVerified ? verifiedDetail : conservativeDetail)
+    }
+    if (url.startsWith(`/api/sessions/${needsSession.id}/events?after_seq=`)) {
+      return json(
+        200,
+        eventPage(
+          [
+            {
+              request_id: request.request_id,
+              seq: 3,
+              event: { kind: 'terminal', status: 'succeeded', error: null },
+            },
+          ],
+          { latestSeq: 3, lastSeq: 3, hasMore: false, nextCursor: null },
+        ),
+      )
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const { rerender } = render(<Chat {...baseProps} />)
+  await user.click(await screen.findByRole('button', { name: /实时核实会话/ }))
+  expect(await screen.findByRole('region', { name: '结果待核对' })).toBeTruthy()
+  expect(screen.getByText('流已中断，结果待核对')).toBeTruthy()
+  const sessionButton = screen.getByRole('button', { name: /实时核实会话/ })
+  expect(within(sessionButton).getByText('待核对')).toBeTruthy()
+  expect(detailCalls).toBe(1)
+
+  serverVerified = true
+  rerender(
+    <Chat
+      {...baseProps}
+      chatEvents={[
+        {
+          nonce: 1,
+          data: {
+            type: 'chat_event',
+            session_id: needsSession.id,
+            request_id: request.request_id,
+            seq: 3,
+            event: { kind: 'terminal', status: 'succeeded', error: null },
+          },
+        },
+      ]}
+    />,
+  )
+  expect(await screen.findByText('已完成')).toBeTruthy()
+  await waitFor(() =>
+    expect(screen.queryByRole('region', { name: '结果待核对' })).toBeNull(),
+  )
+  await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2))
+  await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(2))
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole('button', { name: /实时核实会话/ })).queryByText('待核对'),
+    ).toBeNull(),
+  )
+  expect(screen.queryByText('流已中断，结果待核对')).toBeNull()
+  expect(screen.queryByText('会话结果待核对')).toBeNull()
+  expect(screen.getAllByText('待核对历史回答')).toHaveLength(1)
+  expect(screen.getAllByRole('article', { name: '一轮对话' })).toHaveLength(1)
+  expect(
+    screen.getByRole('article', { name: '一轮对话' }).getAttribute('data-state'),
+  ).toBe('succeeded')
+  expect(posts).toHaveLength(0)
+})
+
+test('web_reconnect_rest_fallback_restores_directory_without_wss_snapshot', async () => {
+  const FakeWebSocket = fakeWebSocketClass()
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  const offlineEnvironment = {
+    id: 'env_rest_fallback',
+    name: 'fallback-device',
+    device_name: 'fallback-device',
+    system_account: 'alice',
+    status: 'offline',
+    schedulable: false,
+    connection_generation: null,
+  }
+  const onlineEnvironment = {
+    ...offlineEnvironment,
+    status: 'online',
+    schedulable: true,
+    connection_generation: 11,
+  }
+  let online = false
+  let environmentCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') {
+      return json(200, { account: { username: 'alice' }, csrf_token: 'csrf-token-123' })
+    }
+    if (url === '/api/environments') {
+      environmentCalls += 1
+      return json(200, {
+        environments: [online ? onlineEnvironment : offlineEnvironment],
+      })
+    }
+    if (url === '/api/pairing') return json(200, { invitations: [] })
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<App />)
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const firstSocket = FakeWebSocket.instances[0]!
+  await act(async () => {
+    firstSocket.open()
+    firstSocket.serverMessage({
+      type: 'directory',
+      environments: [offlineEnvironment],
+      invitations: [],
+    })
+  })
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  await waitFor(() => expect(environmentCalls).toBeGreaterThanOrEqual(1))
+
+  act(() => firstSocket.serverClose(1006, ''))
+  expect(await screen.findByText('实时连接已断开，正在重连…')).toBeTruthy()
+  online = true
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 4000 })
+  const secondSocket = FakeWebSocket.instances[1]!
+  // Reconnect without any WSS directory snapshot: only the REST fallback can
+  // restore the directory.
+  await act(async () => {
+    secondSocket.open()
+  })
+  await waitFor(() => expect(environmentCalls).toBeGreaterThanOrEqual(2))
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
+  const environmentId = await screen.findByText('env_rest_fallback')
+  const row = environmentId.closest('li') as HTMLElement
+  await waitFor(() => expect(within(row).getByText('在线')).toBeTruthy())
+  expect(within(row).getByText('fallback-device')).toBeTruthy()
+})
+
+test('web_reconnect_rest_response_late_after_wss_snapshot_is_discarded', async () => {
+  const FakeWebSocket = fakeWebSocketClass()
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  const offlineEnvironment = {
+    id: 'env_epoch_initial',
+    name: 'initial-device',
+    device_name: 'initial-device',
+    system_account: 'alice',
+    status: 'offline',
+    schedulable: false,
+    connection_generation: null,
+  }
+  const wssEnvironment = {
+    id: 'env_wss_source',
+    name: 'wss-device',
+    device_name: 'wss-device',
+    system_account: 'alice',
+    status: 'online',
+    schedulable: true,
+    connection_generation: 12,
+  }
+  const staleRestEnvironment = {
+    id: 'env_rest_stale',
+    name: 'rest-stale',
+    device_name: 'rest-stale',
+    system_account: 'alice',
+    status: 'online',
+    schedulable: true,
+    connection_generation: 12,
+  }
+  const restGate = deferred<Response>()
+  let environmentCalls = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') {
+      return json(200, { account: { username: 'alice' }, csrf_token: 'csrf-token-123' })
+    }
+    if (url === '/api/environments') {
+      environmentCalls += 1
+      if (environmentCalls === 1) {
+        return json(200, { environments: [offlineEnvironment] })
+      }
+      return restGate.promise
+    }
+    if (url === '/api/pairing') return json(200, { invitations: [] })
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<App />)
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  const firstSocket = FakeWebSocket.instances[0]!
+  await act(async () => {
+    firstSocket.open()
+    firstSocket.serverMessage({
+      type: 'directory',
+      environments: [offlineEnvironment],
+      invitations: [],
+    })
+  })
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  act(() => firstSocket.serverClose(1006, ''))
+  expect(await screen.findByText('实时连接已断开，正在重连…')).toBeTruthy()
+
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 4000 })
+  const secondSocket = FakeWebSocket.instances[1]!
+  await act(async () => {
+    secondSocket.open()
+  })
+  // The reconnect REST refresh is now in flight; the WSS snapshot arrives
+  // after it started and must win over the late REST response.
+  await waitFor(() => expect(environmentCalls).toBeGreaterThanOrEqual(2))
+  await act(async () => {
+    secondSocket.serverMessage({
+      type: 'directory',
+      environments: [wssEnvironment],
+      invitations: [],
+    })
+  })
+  expect(await screen.findByText('实时连接正常')).toBeTruthy()
+  expect(screen.getByText('env_wss_source')).toBeTruthy()
+
+  await act(async () => {
+    restGate.resolve(json(200, { environments: [staleRestEnvironment] }))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+  expect(screen.getByText('env_wss_source')).toBeTruthy()
+  expect(screen.getByText('wss-device')).toBeTruthy()
+  expect(screen.queryByText('env_rest_stale')).toBeNull()
+  expect(screen.queryByText('rest-stale')).toBeNull()
+})
+
+test('web_continuation_lock_from_session_mismatch_unlocks_when_detail_available', async () => {
+  const session = makeSession('clw_ses_unlock', '解锁会话')
+  const request = makeRequest('req_unlock_first_0001', session.id, '解锁会话')
+  const detailFields = (continuationAvailable: boolean) => ({
+    ...detailPayload(session, {
+      requests: [request],
+      events: [
+        {
+          request_id: request.request_id,
+          seq: 1,
+          event: { kind: 'text', message_id: 'msg_unlock', text: '解锁前历史' },
+        },
+      ],
+      latestSeq: 1,
+      lastSeq: 1,
+      hasMore: false,
+    }),
+    continuation_available: continuationAvailable,
+    continuation_unavailable_reason: null,
+  })
+  const initialDetail = detailFields(true)
+  const unlockedDetail = detailFields(true)
+  const detailGate = deferred<Response>()
+  let detailCalls = 0
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return json(409, { error: 'session_mismatch', state: 'failed' })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [session] })
+    if (url === `/api/sessions/${session.id}`) {
+      detailCalls += 1
+      if (detailCalls === 1) return json(200, initialDetail)
+      return detailGate.promise
+    }
+    if (url.includes('/interactions/')) {
+      throw new Error('continuation lock must not reply to interactions: ' + url)
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...baseProps} />)
+
+  await user.click(await screen.findByRole('button', { name: /解锁会话/ }))
+  expect(await screen.findByText('解锁前历史')).toBeTruthy()
+  const box = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  await user.type(box, '不会丢的草稿')
+  const sendButton = screen.getByRole('button', { name: '发送' }) as HTMLButtonElement
+  sendButton.focus()
+  await user.click(sendButton)
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({
+    session_id: session.id,
+    text: '不会丢的草稿',
+  })
+  expect(await screen.findByRole('region', { name: '无法继续会话' })).toBeTruthy()
+  expect(
+    (screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).disabled,
+  ).toBe(true)
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(true)
+
+  await act(async () => {
+    detailGate.resolve(json(200, unlockedDetail))
+    await detailGate.promise
+  })
+  await waitFor(() =>
+    expect(screen.queryByRole('region', { name: '无法继续会话' })).toBeNull(),
+  )
+  const restoredBox = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  expect(restoredBox.disabled).toBe(false)
+  expect(restoredBox.value).toBe('不会丢的草稿')
+  expect(
+    (screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled,
+  ).toBe(false)
+  expect(detailCalls).toBeGreaterThanOrEqual(2)
+  expect(posts).toHaveLength(1)
+})
+
+test('web_manual_request_retry_keeps_same_session_draft_retry_feedback', async () => {
+  const session = {
+    ...makeSession('clw_ses_keep_feedback', '保留反馈会话'),
+    needs_verification: true,
+    verification_reason: 'daemon_restarted',
+  }
+  const request = {
+    ...makeRequest('req_keep_feedback_001', session.id, '原请求问题'),
+    state: 'uncertain',
+    error: 'server_restarted',
+  }
+  const detail = {
+    ...detailPayload(session, {
+      requests: [request],
+      events: [],
+      latestSeq: 0,
+      lastSeq: 0,
+      hasMore: false,
+    }),
+    needs_verification: true,
+    verification_reason: 'daemon_restarted',
+    continuation_available: true,
+    continuation_unavailable_reason: null,
+  }
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      posts.push(body)
+      if (posts.length === 1) {
+        return json(503, { error: 'request_timeout', state: 'uncertain' })
+      }
+      return json(202, {
+        session,
+        request: {
+          ...request,
+          request_id: String(body.request_id),
+          text: String(body.text),
+          state: 'accepted',
+          error: null,
+        },
+      })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [session] })
+    if (url === `/api/sessions/${session.id}`) return json(200, detail)
+    if (url.includes('/interactions/')) {
+      throw new Error('manual retry must not reply to interactions: ' + url)
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...baseProps} />)
+
+  await user.click(await screen.findByRole('button', { name: /保留反馈会话/ }))
+  expect(await screen.findByRole('region', { name: '结果待核对' })).toBeTruthy()
+  const box = screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement
+  await user.type(box, '草稿里的新问题')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  const composerRetry = await screen.findByRole('button', { name: '重试提交' })
+  expect(box.value).toBe('草稿里的新问题')
+  expect(screen.getByText(/草稿未变，重试将复用请求 ID/)).toBeTruthy()
+
+  const requestRetry = screen.getByRole('button', { name: '按原请求 ID 重试' })
+  await user.click(requestRetry)
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]).toEqual({
+    request_id: request.request_id,
+    session_id: session.id,
+    connection_generation: 7,
+    text: request.text,
+  })
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: '重试提交' })).toBe(composerRetry),
+  )
+  expect(
+    (screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value,
+  ).toBe('草稿里的新问题')
+  expect(posts).toHaveLength(2)
 })
