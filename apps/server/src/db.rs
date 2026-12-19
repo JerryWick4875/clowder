@@ -527,12 +527,36 @@ pub enum BeginChatStopResult {
     NoActiveTurn,
 }
 
+/// Default and upper bounds for persisted event pages returned by the detail
+/// and incremental events endpoints.
+pub const CHAT_EVENTS_DEFAULT_LIMIT: usize = 200;
+pub const CHAT_EVENTS_MAX_LIMIT: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatEventCursor {
+    Latest,
+    After(i64),
+    Before(i64),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatEventPage {
+    pub events: Vec<ChatEventRecord>,
+    pub latest_seq: i64,
+    pub last_seq: i64,
+    pub has_more: bool,
+    pub next_cursor: Option<i64>,
+}
+
 pub struct ChatSessionDetail {
     pub session: ChatSessionRecord,
     pub requests: Vec<ChatRequestRecord>,
     pub events: Vec<ChatEventRecord>,
     pub interactions: Vec<ChatInteractionRecord>,
     pub latest_seq: i64,
+    pub last_seq: i64,
+    pub event_has_more: bool,
+    pub next_cursor: Option<i64>,
     pub pending_interaction_count: usize,
     pub active_request_id: Option<String>,
     pub stop_pending: bool,
@@ -2537,7 +2561,9 @@ impl Store {
         Self::read_chat_session(&conn, session_id, account_id)
     }
 
-    /// Read ownership, request states and events from the same SQLite snapshot.
+    /// Read ownership, request states, interactions and the latest bounded
+    /// event page from the same SQLite read snapshot. Active/stop state is
+    /// derived from persisted history rather than only from the returned page.
     pub fn chat_session_detail(
         &self,
         session_id: &str,
@@ -2549,9 +2575,13 @@ impl Store {
             return Ok(None);
         };
         let requests = Self::read_session_requests(&tx, session_id)?;
-        let events = Self::read_session_events(&tx, session_id)?;
+        let page = Self::read_event_page(
+            &tx,
+            session_id,
+            ChatEventCursor::Latest,
+            CHAT_EVENTS_DEFAULT_LIMIT,
+        )?;
         let interactions = Self::read_session_interactions(&tx, session_id)?;
-        let latest_seq = events.last().map_or(0, |event| event.seq);
         let pending_interaction_count = interactions
             .iter()
             .filter(|interaction| {
@@ -2561,42 +2591,71 @@ impl Store {
                 )
             })
             .count();
-        let terminal_requests: std::collections::HashSet<&str> = events
-            .iter()
-            .filter(|event| event.kind == "terminal")
-            .map(|event| event.request_id.as_str())
-            .collect();
-        // Keep this selection aligned with active_chat_request_for_account:
-        // read_session_requests reads chat_requests in rowid ASC order and the
-        // stop endpoint also selects ORDER BY rowid ASC LIMIT 1.
-        let active = requests.iter().find(|request| {
-            request.state == "accepted" && !terminal_requests.contains(request.request_id.as_str())
-        });
-        let stop_pending = active.is_some_and(|request| {
-            events
-                .iter()
-                .rev()
-                .find(|event| {
-                    event.request_id == request.request_id
-                        && matches!(
-                            event.kind.as_str(),
-                            "stop_requested" | "stop_failed" | "terminal"
-                        )
-                })
-                .is_some_and(|event| event.kind == "stop_requested")
-        });
-        let active_request_id = active.map(|request| request.request_id.clone());
+        let active_request_id: Option<String> = tx
+            .query_row(
+                "SELECT r.request_id FROM chat_requests r
+                 WHERE r.session_id = ?1 AND r.state = 'accepted'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM chat_events e
+                       WHERE e.session_id = r.session_id
+                         AND e.request_id = r.request_id
+                         AND e.kind = 'terminal'
+                   )
+                 ORDER BY r.rowid LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stop_pending = match active_request_id.as_deref() {
+            Some(request_id) => {
+                let last_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM chat_events
+                         WHERE session_id = ?1 AND request_id = ?2
+                           AND kind IN ('stop_requested', 'stop_failed', 'terminal')
+                         ORDER BY seq DESC LIMIT 1",
+                        params![session_id, request_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                last_kind.as_deref() == Some("stop_requested")
+            }
+            None => false,
+        };
         tx.commit()?;
         Ok(Some(ChatSessionDetail {
             session,
             requests,
-            events,
+            events: page.events,
             interactions,
-            latest_seq,
+            latest_seq: page.latest_seq,
+            last_seq: page.last_seq,
+            event_has_more: page.has_more,
+            next_cursor: page.next_cursor,
             pending_interaction_count,
             active_request_id,
             stop_pending,
         }))
+    }
+
+    /// Read one bounded event page for an owned session in a single read
+    /// snapshot, together with the session's authoritative latest sequence.
+    pub fn chat_session_event_page(
+        &self,
+        session_id: &str,
+        account_id: i64,
+        cursor: ChatEventCursor,
+        limit: usize,
+    ) -> Result<Option<ChatEventPage>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        if Self::read_chat_session(&tx, session_id, account_id)?.is_none() {
+            return Ok(None);
+        }
+        let limit = limit.clamp(1, CHAT_EVENTS_MAX_LIMIT);
+        let page = Self::read_event_page(&tx, session_id, cursor, limit)?;
+        tx.commit()?;
+        Ok(Some(page))
     }
 
     fn read_chat_session(
@@ -2677,29 +2736,117 @@ impl Store {
         Ok(requests)
     }
 
-    fn read_session_events(
+    fn read_chat_event_row(row: &rusqlite::Row<'_>) -> Result<ChatEventRecord, rusqlite::Error> {
+        Ok(ChatEventRecord {
+            session_id: row.get(0)?,
+            request_id: row.get(1)?,
+            seq: row.get(2)?,
+            kind: row.get(3)?,
+            payload: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    }
+
+    /// Read a bounded page in ascending `seq` order. The `(session_id, seq)`
+    /// primary key already provides the ordered index for every cursor mode.
+    fn read_event_page(
         conn: &Connection,
         session_id: &str,
-    ) -> Result<Vec<ChatEventRecord>, StoreError> {
-        let mut stmt = conn.prepare(
-            "SELECT session_id, request_id, seq, kind, payload, created_at
-             FROM chat_events WHERE session_id = ?1 ORDER BY seq",
-        )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(ChatEventRecord {
-                session_id: row.get(0)?,
-                request_id: row.get(1)?,
-                seq: row.get(2)?,
-                kind: row.get(3)?,
-                payload: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?;
+        cursor: ChatEventCursor,
+        limit: usize,
+    ) -> Result<ChatEventPage, StoreError> {
+        let fetch_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
         let mut events = Vec::new();
-        for row in rows {
-            events.push(row?);
-        }
-        Ok(events)
+        let (has_more, next_cursor) = match cursor {
+            ChatEventCursor::After(after_seq) => {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, request_id, seq, kind, payload, created_at
+                     FROM chat_events
+                     WHERE session_id = ?1 AND seq > ?2
+                     ORDER BY seq ASC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![session_id, after_seq, fetch_limit],
+                    Self::read_chat_event_row,
+                )?;
+                for row in rows {
+                    events.push(row?);
+                }
+                let has_more = events.len() > limit;
+                if has_more {
+                    events.truncate(limit);
+                }
+                let next_cursor = if has_more {
+                    events.last().map(|event| event.seq)
+                } else {
+                    None
+                };
+                (has_more, next_cursor)
+            }
+            ChatEventCursor::Before(before_seq) => {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, request_id, seq, kind, payload, created_at
+                     FROM chat_events
+                     WHERE session_id = ?1 AND seq < ?2
+                     ORDER BY seq DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![session_id, before_seq, fetch_limit],
+                    Self::read_chat_event_row,
+                )?;
+                for row in rows {
+                    events.push(row?);
+                }
+                let has_more = events.len() > limit;
+                if has_more {
+                    events.truncate(limit);
+                }
+                events.reverse();
+                let next_cursor = if has_more {
+                    events.first().map(|event| event.seq)
+                } else {
+                    None
+                };
+                (has_more, next_cursor)
+            }
+            ChatEventCursor::Latest => {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, request_id, seq, kind, payload, created_at
+                     FROM chat_events
+                     WHERE session_id = ?1
+                     ORDER BY seq DESC LIMIT ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![session_id, fetch_limit], Self::read_chat_event_row)?;
+                for row in rows {
+                    events.push(row?);
+                }
+                let has_more = events.len() > limit;
+                if has_more {
+                    events.truncate(limit);
+                }
+                events.reverse();
+                let next_cursor = if has_more {
+                    events.first().map(|event| event.seq)
+                } else {
+                    None
+                };
+                (has_more, next_cursor)
+            }
+        };
+        let latest_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM chat_events WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let last_seq = events.last().map_or(0, |event| event.seq);
+        Ok(ChatEventPage {
+            events,
+            latest_seq,
+            last_seq,
+            has_more,
+            next_cursor,
+        })
     }
 
     const CHAT_INTERACTION_SELECT: &'static str =

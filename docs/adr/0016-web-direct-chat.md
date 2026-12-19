@@ -190,6 +190,13 @@ ADR-0014 约定事件词汇表留在 Daemon，跨进程传输时需要补共享 
   等待授权显示“等待授权”与白名单动作及后续提供处理入口的说明（无操作按钮）；`incomplete` 显示
   “流已中断，未确认完成”而不是完成。
 
+### 事件游标、有界分页与刷新恢复（#16）
+
+- **Server schema v4 不变**：`chat_events` 已有主键 `(session_id, seq)` 为游标范围扫描提供有序索引，不新增表、列或迁移。`GET /api/sessions/{id}` 在同一 SQLite 读取事务中读取归属、请求、待办、能力相关派生状态（`active_request_id`/`stop_pending` 依据完整历史计算）与**最近一页有界事件**（默认 200 条），并返回 `latest_seq`、`last_seq`、`has_more`、`next_cursor`；响应不再无上限返回全部事件。兼容窗口：既有消费方读取 `events` 与既有字段保持兼容，需要完整历史的消费方按游标翻页。
+- **事件游标接口**：新增 `GET /api/sessions/{id}/events`，要求登录 Cookie 且跨账号/未知会话统一 `404 not_found`。查询参数 `after_seq`（`>= 0`）按升序增量读取缺失事件，`before_seq`（`>= 1`）按升序返回更早的事件页，均不能与另一个游标同时提供；`limit` 默认 200、合法范围 `1..=500`。非法游标返回 `400 {"error":"invalid_cursor"}`，非法 limit 返回 `400 {"error":"invalid_limit"}`，未知参数返回 `400 {"error":"invalid_query"}`。响应 `{ "session_id", "events", "latest_seq", "last_seq", "has_more", "next_cursor" }`：`has_more` 表示请求方向上仍有下一页；`next_cursor` 存在下一页时作为同方向下一次请求的游标（`after_seq` 方向为本页最后一条 `seq`，`before_seq`/默认方向为本页第一条 `seq`），否则为 `null`；`last_seq` 为本页最后一条事件序号（空页为 0）。归属检查、事件页与 `latest_seq` 在同一读取事务完成。
+- **Web 恢复与合并**：打开/刷新会话时使用有界详情页并在首页返回后结束详情级加载态，随后以 `before_seq` 分批向前补齐更早历史（单批最多自动 5 页，剩余由“加载更早历史”按钮按需继续）；打开/切换以及后续非增量详情刷新在 `history_complete=false` 且 `has_more=true` 时都会自动继续下一批最多 5 页（每批有界，避免 epoch 取消或交互更新后的后台补齐停滞）。加载/失败/重试及手动加载/同步失败状态可见可访问，重试成功后焦点回到消息历史区域；刷新重连或 `chat_resync` 时使用已确认的 `last_seq` 以 `after_seq` 分页补齐缺失事件并合并最新请求/待办/能力快照。增量接口 404 按旧 Server 无端点回退；500/网络等真实失败显示错误与“重试补齐事件”且不静默推进游标，只有随后详情解析与合并成功后才清除该同步错误（详情失败时保留错误入口）；合并 fresh 详情页时仅在 `fresh.events` 为空或页首 `seq <= 当前 last_seq + 1` 时接受其 `last_seq`，否则保留原游标。事件只按 `seq` 合并去重，`last_seq` 只由服务端持久化页响应推进，实时 WSS 事件不推进游标以免漏条；旧快照不能覆盖已合并的较新事件，请求终态与已处理待办（`applied`/`rejected` 对应的 `applied + decision`/`expired` 等）只向前收敛，不会回到 `pending`、重复生效或重新发送回复。
+- **范围边界**：本决定不涉及 Daemon 断线本地缓存（#38）、Server 重启收敛与重连补发（#39）或 Web 断线待核对引导（#40）；不改变 `PROTOCOL_VERSION`、`packages/protocol`、`apps/daemon` 或认证/配对模型。
+
 ## 兼容窗口与升级顺序
 
 - 新增文本帧不改变 `PROTOCOL_VERSION = 1`。混合部署时旧 Daemon 忽略未知 `chat_submit` 帧，新
