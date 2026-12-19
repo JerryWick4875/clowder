@@ -71,6 +71,7 @@ pub fn query_failed_response(request: &TargetRequest) -> TargetResponse {
         canonical_directory: None,
         models: Vec::new(),
         interactions: Vec::new(),
+        supports_interrupt: false,
         error: Some("query_failed".to_owned()),
     }
 }
@@ -207,6 +208,7 @@ impl TargetRegistry {
             canonical_directory: None,
             models: Vec::new(),
             interactions: Vec::new(),
+            supports_interrupt: false,
             error: Some(error.to_owned()),
         }
     }
@@ -307,6 +309,7 @@ impl TargetRegistry {
             canonical_directory: None,
             models: Vec::new(),
             interactions: Vec::new(),
+            supports_interrupt: false,
             error: None,
         }
     }
@@ -509,6 +512,7 @@ impl TargetRegistry {
             canonical_directory: Some(canonical_text),
             models,
             interactions: vec!["permission".to_owned(), "question".to_owned()],
+            supports_interrupt: true,
             error: None,
         }
     }

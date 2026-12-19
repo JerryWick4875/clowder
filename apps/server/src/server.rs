@@ -16,11 +16,12 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::Handle;
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_SUBMIT_TYPE, ChatAck,
-    ChatEventData, ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatSubmit,
-    DAEMON_WS_MAX_MESSAGE_BYTES, InteractionAnswerValue, InteractionDecision, InteractionKind,
-    InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, PROTOCOL_VERSION, TARGET_RESPONSE_TYPE,
-    TargetResponse, is_valid_instance_id, validate_interaction_event, validate_interaction_reply,
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_STOP_ACK_TYPE, CHAT_STOP_TYPE,
+    CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame, ChatInteractionAck,
+    ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES,
+    InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
+    MAX_CHAT_EVENT_TEXT_BYTES, PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse,
+    is_valid_instance_id, validate_interaction_event, validate_interaction_reply,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
@@ -34,7 +35,7 @@ use crate::limiter::{LoginRateLimiter, RateLimitDecision};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
-    ChatOutbound, InteractionOutbound, TargetBroker, TargetError, TargetOutbound,
+    ChatOutbound, InteractionOutbound, StopOutbound, TargetBroker, TargetError, TargetOutbound,
     classify_target_error,
 };
 use crate::tls;
@@ -148,6 +149,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
+        .route(
+            "/api/sessions/{id}/stop",
+            post(stop_chat).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/sessions/{id}/interactions/{interaction_id}/reply",
             post(reply_chat_interaction).layer(DefaultBodyLimit::max(
@@ -942,11 +947,12 @@ async fn check_target_directory(
         );
         return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
     }
-    state.targets.set_interaction_capabilities(
+    state.targets.set_capabilities(
         &record.id,
         generation,
         &instance_id,
         response.interactions.clone(),
+        response.supports_interrupt,
     );
     Json(json!({
         "target": {
@@ -1067,14 +1073,21 @@ async fn get_chat_session(
             })
         })
         .collect::<Vec<_>>();
-    let capabilities = state
+    let (capabilities, supports_interrupt) = state
         .presence
         .current_generation(&detail.session.environment_id)
         .map(|generation| {
-            state.targets.interaction_capabilities(
-                &detail.session.environment_id,
-                generation,
-                &detail.session.instance_id,
+            (
+                state.targets.interaction_capabilities(
+                    &detail.session.environment_id,
+                    generation,
+                    &detail.session.instance_id,
+                ),
+                state.targets.supports_interrupt(
+                    &detail.session.environment_id,
+                    generation,
+                    &detail.session.instance_id,
+                ),
             )
         })
         .unwrap_or_default();
@@ -1085,9 +1098,243 @@ async fn get_chat_session(
         "interactions": detail.interactions.iter().map(chat_interaction_json).collect::<Vec<_>>(),
         "latest_seq": detail.latest_seq,
         "pending_interaction_count": detail.pending_interaction_count,
-        "target_capabilities": { "interactions": capabilities },
+        "active_request_id": detail.active_request_id,
+        "stop_pending": detail.stop_pending,
+        "target_capabilities": {
+            "interactions": capabilities,
+            "supports_interrupt": supports_interrupt,
+        },
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopChatPayload {
+    connection_generation: u64,
+}
+
+fn record_stop_failure(
+    state: &AppState,
+    account_id: i64,
+    session_id: &str,
+    request_id: &str,
+    error: &'static str,
+) {
+    match state.store.fail_chat_stop(
+        session_id,
+        request_id,
+        account_id,
+        error,
+        auth::now_unix_secs(),
+    ) {
+        Ok(Some(event)) => broadcast_chat_record(state, account_id, event),
+        Ok(None) => {}
+        Err(_) => tracing::error!(
+            session_id = %session_id,
+            request_id = %request_id,
+            error,
+            "chat stop failure persistence failed"
+        ),
+    }
+}
+
+async fn stop_chat(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<StopChatPayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if payload.connection_generation == 0 {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let session = match state
+        .store
+        .find_chat_session_for_account(&id, context.account_id)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!("chat stop session lookup failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    let record = match chat_environment_error(&state, &context, &session.environment_id) {
+        Ok(record) => record,
+        Err((status, code)) => return chat_error_with_state(status, code, "failed"),
+    };
+    if state.presence.current_generation(&session.environment_id)
+        != Some(payload.connection_generation)
+    {
+        return chat_error_with_state(StatusCode::CONFLICT, "target_generation_mismatch", "failed");
+    }
+    if !state.targets.supports_interrupt(
+        &session.environment_id,
+        payload.connection_generation,
+        &session.instance_id,
+    ) {
+        return chat_error_with_state(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "interrupt_unsupported",
+            "failed",
+        );
+    }
+    let active = match state
+        .store
+        .active_chat_request_for_account(&session.id, context.account_id)
+    {
+        Ok(Some(active)) => active,
+        Ok(None) => return chat_error_with_state(StatusCode::CONFLICT, "no_active_turn", "failed"),
+        Err(_) => {
+            tracing::error!("chat stop active request lookup failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    match state.store.begin_chat_stop(
+        &session.id,
+        &active.request_id,
+        context.account_id,
+        auth::now_unix_secs(),
+    ) {
+        Ok(crate::db::BeginChatStopResult::Created(event)) => {
+            broadcast_chat_record(&state, context.account_id, event);
+        }
+        Ok(crate::db::BeginChatStopResult::AlreadyPending) => {
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({"state": "stop_requested", "request_id": active.request_id})),
+            )
+                .into_response();
+        }
+        Ok(crate::db::BeginChatStopResult::NoActiveTurn) => {
+            return chat_error_with_state(StatusCode::CONFLICT, "no_active_turn", "failed");
+        }
+        Err(_) => {
+            tracing::error!("chat stop marker persistence failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    }
+    let stop = ChatStop {
+        message_type: CHAT_STOP_TYPE.to_owned(),
+        request_id: active.request_id.clone(),
+        session_id: session.id.clone(),
+        environment_id: session.environment_id.clone(),
+        connection_generation: payload.connection_generation,
+        expected_system_account: record.system_account.clone(),
+    };
+    let result = state
+        .targets
+        .stop_chat(payload.connection_generation, &record.system_account, stop)
+        .await;
+    match result {
+        Ok(ack) => match ack.outcome {
+            StopOutcome::Accepted => {
+                tracing::info!(
+                    session_id = %session.id,
+                    request_id = %active.request_id,
+                    environment_id = %session.environment_id,
+                    "chat stop acknowledged"
+                );
+                (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"state": "stop_requested", "request_id": active.request_id})),
+                )
+                    .into_response()
+            }
+            StopOutcome::NotActive => {
+                record_stop_failure(
+                    &state,
+                    context.account_id,
+                    &session.id,
+                    &active.request_id,
+                    "not_active",
+                );
+                chat_error_with_state(StatusCode::CONFLICT, "not_active", "failed")
+            }
+            StopOutcome::Unauthorized => {
+                record_stop_failure(
+                    &state,
+                    context.account_id,
+                    &session.id,
+                    &active.request_id,
+                    "unauthorized",
+                );
+                chat_error_with_state(StatusCode::CONFLICT, "unauthorized", "failed")
+            }
+            StopOutcome::Conflict => {
+                record_stop_failure(
+                    &state,
+                    context.account_id,
+                    &session.id,
+                    &active.request_id,
+                    "conflict",
+                );
+                chat_error_with_state(StatusCode::CONFLICT, "conflict", "failed")
+            }
+            StopOutcome::Failed => {
+                record_stop_failure(
+                    &state,
+                    context.account_id,
+                    &session.id,
+                    &active.request_id,
+                    "stop_failed",
+                );
+                chat_error_with_state(StatusCode::BAD_GATEWAY, "stop_failed", "failed")
+            }
+        },
+        Err(TargetError::Timeout) => {
+            // The frame may have reached the Daemon; keep the persisted stop
+            // marker waiting for an authoritative terminal instead of faking
+            // either failure or interruption.
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({"state": "stop_requested", "request_id": active.request_id})),
+            )
+                .into_response()
+        }
+        Err(TargetError::GenerationMismatch) => {
+            record_stop_failure(
+                &state,
+                context.account_id,
+                &session.id,
+                &active.request_id,
+                "target_generation_mismatch",
+            );
+            chat_error_with_state(StatusCode::CONFLICT, "target_generation_mismatch", "failed")
+        }
+        Err(TargetError::Unavailable) => {
+            record_stop_failure(
+                &state,
+                context.account_id,
+                &session.id,
+                &active.request_id,
+                "target_unavailable",
+            );
+            chat_error_with_state(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "target_unavailable",
+                "failed",
+            )
+        }
+        Err(TargetError::Mismatch | TargetError::InvalidResponse) => {
+            record_stop_failure(
+                &state,
+                context.account_id,
+                &session.id,
+                &active.request_id,
+                "target_mismatch",
+            );
+            chat_error_with_state(StatusCode::BAD_GATEWAY, "target_mismatch", "failed")
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -2552,7 +2799,7 @@ enum OutboundDelivery {
 /// terminates the shared connection.
 async fn deliver_shared_outbound<F, E, A>(
     broker: &TargetBroker,
-    cancelled: tokio::sync::watch::Receiver<bool>,
+    cancelled: Option<&mut tokio::sync::watch::Receiver<bool>>,
     invalidated: &mut tokio::sync::watch::Receiver<bool>,
     is_active: A,
     send: F,
@@ -2576,7 +2823,10 @@ where
                 });
             }
             if !send_started {
-                if *cancelled.borrow() {
+                if cancelled
+                    .as_ref()
+                    .is_some_and(|receiver| *receiver.borrow())
+                {
                     return Poll::Ready(OutboundDelivery::StaleRequest);
                 }
                 if !is_active(broker) {
@@ -2611,10 +2861,10 @@ where
     F: Future<Output = Result<(), E>>,
 {
     let request_id = item.request_id.clone();
-    let cancelled = item.cancelled.clone();
+    let mut cancelled = item.cancelled.clone();
     deliver_shared_outbound(
         broker,
-        cancelled,
+        Some(&mut cancelled),
         invalidated,
         move |broker| broker.is_active_locked(environment_id, generation, &request_id),
         send,
@@ -2634,10 +2884,10 @@ where
     F: Future<Output = Result<(), E>>,
 {
     let request_id = item.request_id.clone();
-    let cancelled = item.cancelled.clone();
+    let mut cancelled = item.cancelled.clone();
     deliver_shared_outbound(
         broker,
-        cancelled,
+        Some(&mut cancelled),
         invalidated,
         move |broker| broker.is_chat_active_locked(environment_id, generation, &request_id),
         send,
@@ -2657,14 +2907,38 @@ where
     F: Future<Output = Result<(), E>>,
 {
     let interaction_id = item.wait_key();
-    let cancelled = item.cancelled.clone();
+    let mut cancelled = item.cancelled.clone();
     deliver_shared_outbound(
         broker,
-        cancelled,
+        Some(&mut cancelled),
         invalidated,
         move |broker| {
             broker.is_interaction_active_locked(environment_id, generation, &interaction_id)
         },
+        send,
+    )
+    .await
+}
+
+async fn deliver_stop_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    // Once the Server persisted stop_requested, the queued stop frame belongs
+    // to the connection write loop; only generation replacement/revocation or
+    // a real transport failure may discard it. HTTP waiter cancellation only
+    // stops waiting for chat_stop_ack, so there is no cancellation signal.
+    deliver_shared_outbound(
+        broker,
+        None,
+        invalidated,
+        move |broker| broker.is_stop_active_locked(environment_id, generation),
         send,
     )
     .await
@@ -2723,6 +2997,7 @@ fn classify_terminal_error(raw: Option<&str>) -> Option<&'static str> {
     Some(match value {
         "auth" => "auth",
         "rate_limited" => "rate_limited",
+        "quota_exhausted" => "quota_exhausted",
         "provider" => "provider",
         "invalid_request" => "invalid_request",
         "aborted" => "aborted",
@@ -2814,9 +3089,10 @@ fn valid_chat_event(data: &ChatEventData) -> bool {
         ChatEventData::Question { form_id, .. } => {
             valid_chat_opaque(form_id, MAX_CHAT_ID_CHARS) && validate_interaction_event(data)
         }
-        ChatEventData::InteractionClaimed { .. } | ChatEventData::InteractionResolved { .. } => {
-            false
-        }
+        ChatEventData::InteractionClaimed { .. }
+        | ChatEventData::InteractionResolved { .. }
+        | ChatEventData::StopRequested
+        | ChatEventData::StopFailed { .. } => false,
         ChatEventData::Terminal { status, error } => {
             let error_valid = error
                 .as_deref()
@@ -2949,6 +3225,8 @@ fn handle_chat_event(
                     ChatEventData::Question { .. } => "question",
                     ChatEventData::InteractionClaimed { .. } => "interaction_claimed",
                     ChatEventData::InteractionResolved { .. } => "interaction_resolved",
+                    ChatEventData::StopRequested => "stop_requested",
+                    ChatEventData::StopFailed { .. } => "stop_failed",
                     ChatEventData::Terminal { .. } => "terminal",
                 };
                 let payload = match serde_json::to_string(&frame.event) {
@@ -3028,6 +3306,7 @@ struct DaemonReaderPending {
     target: crate::targets::PendingResponses,
     chat: crate::targets::ChatPendingResponses,
     interaction: crate::targets::InteractionPendingResponses,
+    stop: crate::targets::StopPendingResponses,
 }
 
 /// Reads and processes Daemon frames independently from the write loop. This
@@ -3047,6 +3326,7 @@ async fn run_daemon_reader<St>(
         target: target_pending,
         chat: chat_pending,
         interaction: interaction_pending,
+        stop: stop_pending,
     } = pending;
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
@@ -3072,6 +3352,10 @@ async fn run_daemon_reader<St>(
                             && ack.message_type == CHAT_INTERACTION_ACK_TYPE
                         {
                             state.targets.complete_interaction(&interaction_pending, ack);
+                        } else if let Ok(ack) = serde_json::from_str::<ChatStopAck>(text.as_str())
+                            && ack.message_type == CHAT_STOP_ACK_TYPE
+                        {
+                            state.targets.complete_stop(&stop_pending, ack);
                         } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
                             && frame.message_type == CHAT_EVENT_TYPE
                         {
@@ -3114,6 +3398,8 @@ struct DaemonConnectionWiring {
     chat_pending: crate::targets::ChatPendingResponses,
     interaction_outbound: tokio::sync::mpsc::UnboundedReceiver<InteractionOutbound>,
     interaction_pending: crate::targets::InteractionPendingResponses,
+    stop_outbound: tokio::sync::mpsc::UnboundedReceiver<StopOutbound>,
+    stop_pending: crate::targets::StopPendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
 }
@@ -3133,6 +3419,8 @@ where
         chat_pending,
         mut interaction_outbound,
         interaction_pending,
+        mut stop_outbound,
+        stop_pending,
         mut target_invalidated,
         write_timeout,
     } = wiring;
@@ -3147,6 +3435,7 @@ where
             target: target_pending,
             chat: chat_pending,
             interaction: interaction_pending,
+            stop: stop_pending,
         },
         control_tx,
     ));
@@ -3161,6 +3450,7 @@ where
     let mut target_outbound_closed = false;
     let mut chat_outbound_closed = false;
     let mut interaction_outbound_closed = false;
+    let mut stop_outbound_closed = false;
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -3344,6 +3634,39 @@ where
                     None => interaction_outbound_closed = true,
                 }
             }
+            outgoing = stop_outbound.recv(), if !stop_outbound_closed => {
+                match outgoing {
+                    Some(item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_stop_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => stop_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::WriteTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    "stop outbound write timed out; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => stop_outbound_closed = true,
+                }
+            }
         }
     }
     reader_handle.abort();
@@ -3379,6 +3702,8 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
     let chat_pending = connection.chat_pending;
     let interaction_outbound = connection.interaction_outbound;
     let interaction_pending = connection.interaction_pending;
+    let stop_outbound = connection.stop_outbound;
+    let stop_pending = connection.stop_pending;
     let target_invalidated = connection.invalidated;
     // A revocation racing with registration must not leave a live broker entry.
     match state.store.environment_identity_status(&environment_id) {
@@ -3430,6 +3755,8 @@ async fn handle_daemon_socket(mut socket: WebSocket, state: AppState, environmen
             chat_pending,
             interaction_outbound,
             interaction_pending,
+            stop_outbound,
+            stop_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
         },
@@ -4000,6 +4327,7 @@ mod target_dispatch_tests {
             canonical_directory: None,
             models: Vec::new(),
             interactions: Vec::new(),
+            supports_interrupt: false,
             error: None,
         }
     }
@@ -5509,6 +5837,7 @@ mod chat_outbound_cancel_tests {
                 ok: true,
                 error: None,
                 interactions: Vec::new(),
+                supports_interrupt: false,
             }
         ));
         let a_result = a_waiter.await.unwrap().expect("A ack on same connection");
@@ -6031,6 +6360,8 @@ mod daemon_connection_tests {
                 chat_pending: connection.chat_pending,
                 interaction_outbound: connection.interaction_outbound,
                 interaction_pending: connection.interaction_pending,
+                stop_outbound: connection.stop_outbound,
+                stop_pending: connection.stop_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
             },
@@ -6188,6 +6519,8 @@ mod daemon_connection_tests {
                 chat_pending: connection.chat_pending,
                 interaction_outbound: connection.interaction_outbound,
                 interaction_pending: connection.interaction_pending,
+                stop_outbound: connection.stop_outbound,
+                stop_pending: connection.stop_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
             },
@@ -6223,5 +6556,145 @@ mod daemon_connection_tests {
             TargetError::Unavailable
         );
         assert!(sink_state.lock().unwrap().sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_ack_timeout_returns_accepted_and_keeps_marker() {
+        let mut fixture = connection_fixture();
+        let targets = Arc::new(TargetBroker::with_interaction_timeout(
+            Duration::from_millis(30),
+            Arc::clone(&fixture.presence),
+        ));
+        let mut connection = targets.connect(&fixture.environment_id).unwrap();
+        let generation = connection.generation;
+        fixture.state.targets = Arc::clone(&targets);
+        targets.set_interrupt_capability(
+            &fixture.environment_id,
+            generation,
+            "opencode-work",
+            true,
+        );
+        let context = AuthContext {
+            session_id: 1,
+            account_id: 1,
+            username: "alice".into(),
+            csrf_token: "csrf".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("https://test.local"));
+        headers.insert("x-csrf-token", HeaderValue::from_static("csrf"));
+        let uri: Uri = format!(
+            "https://test.local/api/sessions/{}/stop",
+            fixture.session_id
+        )
+        .parse()
+        .unwrap();
+        let response = stop_chat(
+            State(fixture.state.clone()),
+            Extension(context.clone()),
+            AxumPath(fixture.session_id.clone()),
+            headers.clone(),
+            uri.clone(),
+            Ok(Json(StopChatPayload {
+                connection_generation: generation,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let outbound = connection
+            .stop_outbound
+            .recv()
+            .await
+            .expect("stop frame queued before HTTP timeout");
+        assert!(outbound.payload.contains(CHAT_STOP_TYPE));
+        assert!(outbound.payload.contains(&fixture.request_id));
+        let detail = fixture
+            .state
+            .store
+            .chat_session_detail(&fixture.session_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.active_request_id.as_deref(),
+            Some(fixture.request_id.as_str())
+        );
+        assert!(detail.stop_pending);
+        assert!(
+            detail
+                .events
+                .iter()
+                .any(|event| event.kind == "stop_requested")
+        );
+        assert!(detail.events.iter().all(|event| event.kind != "terminal"));
+
+        // An already pending marker is idempotent and does not queue a duplicate
+        // frame; the queued frame above remains owned by the connection loop.
+        let repeated = stop_chat(
+            State(fixture.state.clone()),
+            Extension(context),
+            AxumPath(fixture.session_id.clone()),
+            headers,
+            uri,
+            Ok(Json(StopChatPayload {
+                connection_generation: generation,
+            })),
+        )
+        .await;
+        assert_eq!(repeated.status(), StatusCode::ACCEPTED);
+        assert!(connection.stop_outbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_stop_waiter_still_delivers_outbound_frame() {
+        let mut fixture = connection_fixture();
+        let generation = fixture.generation;
+        let environment_id = fixture.environment_id.clone();
+        let request_id = fixture.request_id.clone();
+        fixture.targets.set_interrupt_capability(
+            &environment_id,
+            generation,
+            "opencode-work",
+            true,
+        );
+        let stop = ChatStop {
+            message_type: CHAT_STOP_TYPE.into(),
+            request_id,
+            session_id: fixture.session_id.clone(),
+            environment_id: environment_id.clone(),
+            connection_generation: generation,
+            expected_system_account: "alice".into(),
+        };
+        let waiter = tokio::spawn({
+            let targets = Arc::clone(&fixture.targets);
+            let stop = stop.clone();
+            async move { targets.stop_chat(generation, "alice", stop).await }
+        });
+        let mut invalidated = fixture.connection.invalidated.clone();
+        let outbound = fixture
+            .connection
+            .stop_outbound
+            .recv()
+            .await
+            .expect("stop frame queued");
+        waiter.abort();
+        let _ = waiter.await;
+        let mut sent = false;
+        let delivery = deliver_stop_outbound(
+            &fixture.targets,
+            &environment_id,
+            generation,
+            &mut invalidated,
+            async {
+                sent = true;
+                Ok::<(), ()>(())
+            },
+        )
+        .await;
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert!(
+            sent,
+            "cancelled HTTP waiter must not discard queued stop frame"
+        );
+        assert!(outbound.payload.contains(CHAT_STOP_TYPE));
     }
 }

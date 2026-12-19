@@ -340,6 +340,7 @@ body {
   gap: var(--space-2);
 }
 .sessionButton {
+  position: relative;
   width: 100%;
   text-align: left;
   padding: var(--row-gap) var(--space-3);
@@ -410,14 +411,52 @@ body {
   overflow: auto;
   flex: none;
   align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+.headerActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.headerActions .error {
+  flex-basis: 100%;
+  font-size: var(--size-caption);
+  text-align: right;
+}
+.stopControl {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.stopControl button:disabled[aria-busy='true'] {
+  opacity: 1;
+}
+.stopControl button:disabled:not([aria-busy='true']) {
+  opacity: 1;
+  background: var(--canvas);
+  color: var(--muted);
+  border-color: var(--control-edge);
 }
 .targetInfo {
   min-width: 0;
+  max-width: 100%;
 }
 .targetLine {
   gap: var(--space-2) var(--space-6);
   flex-wrap: wrap;
   margin-top: var(--space-1);
+  min-width: 0;
+}
+.targetLine > span {
+  min-width: 0;
+  max-width: 100%;
 }
 .targetLine svg,
 .sessionButton:not([aria-current]) svg {
@@ -532,9 +571,31 @@ body {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+  color: var(--success);
 }
 .state [data-tone='success'] svg {
   color: var(--success);
+}
+.state [data-tone='running'] {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--accent);
+}
+.runningDot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.failureNote {
+  margin: 0;
+  padding: var(--row-gap) var(--space-3);
+  border-left: var(--space-1) solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  color: var(--text);
 }
 .state[data-tone='warning'],
 .state [data-tone='warning'],
@@ -934,6 +995,13 @@ body:has(.workspace) [role='option'] small {
     flex-shrink: 0;
     display: flex;
     overflow-x: auto;
+    min-width: 0;
+    width: 100%;
+  }
+  .sessionText strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
   }
   .sessionItems li {
     width: min(16rem, 80%);
@@ -950,6 +1018,19 @@ body:has(.workspace) [role='option'] small {
   }
   .interactionCard {
     padding: var(--space-2) var(--space-3);
+  }
+  .chatHeader {
+    max-height: 45%;
+  }
+  .headerActions {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+  .headerActions .error {
+    text-align: left;
+  }
+  .stopControl {
+    justify-content: flex-start;
   }
   .interactionHeader {
     flex-direction: column;

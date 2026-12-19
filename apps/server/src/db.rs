@@ -521,6 +521,12 @@ pub enum ClaimInteractionResult {
     NotFound,
 }
 
+pub enum BeginChatStopResult {
+    Created(ChatEventRecord),
+    AlreadyPending,
+    NoActiveTurn,
+}
+
 pub struct ChatSessionDetail {
     pub session: ChatSessionRecord,
     pub requests: Vec<ChatRequestRecord>,
@@ -528,6 +534,8 @@ pub struct ChatSessionDetail {
     pub interactions: Vec<ChatInteractionRecord>,
     pub latest_seq: i64,
     pub pending_interaction_count: usize,
+    pub active_request_id: Option<String>,
+    pub stop_pending: bool,
 }
 
 pub struct Store {
@@ -2092,6 +2100,167 @@ impl Store {
         Self::read_chat_request(&conn, request_id, Some(account_id))
     }
 
+    /// Find the oldest accepted request of a session that has no terminal event.
+    /// Stop requests target this active turn only; completed or rejected
+    /// requests are never treated as stoppable.
+    pub fn active_chat_request_for_account(
+        &self,
+        session_id: &str,
+        account_id: i64,
+    ) -> Result<Option<ChatRequestRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = |row: &rusqlite::Row<'_>| {
+            Ok(ChatRequestRecord {
+                request_id: row.get(0)?,
+                session_id: row.get(1)?,
+                account_id: row.get(2)?,
+                environment_id: row.get(3)?,
+                instance_id: row.get(4)?,
+                directory: row.get(5)?,
+                canonical_directory: row.get(6)?,
+                provider_id: row.get(7)?,
+                model_id: row.get(8)?,
+                variant: row.get(9)?,
+                text: row.get(10)?,
+                state: row.get(11)?,
+                error: row.get(12)?,
+                attempt_id: row.get(13)?,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
+            })
+        };
+        Ok(conn
+            .query_row(
+                "SELECT r.request_id, r.session_id, r.account_id, r.environment_id,
+                        r.instance_id, r.directory, r.canonical_directory, r.provider_id,
+                        r.model_id, r.variant, r.text, r.state, r.error, r.attempt_id,
+                        r.created_at, r.updated_at
+                 FROM chat_requests r
+                 JOIN chat_sessions s ON s.id = r.session_id
+                 WHERE r.session_id = ?1 AND s.account_id = ?2 AND r.account_id = ?2
+                   AND r.state = 'accepted'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM chat_events e
+                       WHERE e.session_id = r.session_id AND e.request_id = r.request_id
+                         AND e.kind = 'terminal'
+                   )
+                 ORDER BY r.rowid ASC LIMIT 1",
+                params![session_id, account_id],
+                row,
+            )
+            .optional()?)
+    }
+
+    /// Persist the Server-authoritative stop-request marker before dispatching
+    /// `chat_stop`. Repeated calls for an already pending stop are idempotent;
+    /// a terminal event racing ahead rejects the stop without faking one.
+    pub fn begin_chat_stop(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        account_id: i64,
+        now: i64,
+    ) -> Result<BeginChatStopResult, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM chat_requests
+                 WHERE request_id = ?1 AND session_id = ?2 AND account_id = ?3",
+                params![request_id, session_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if state.as_deref() != Some("accepted") {
+            tx.commit()?;
+            return Ok(BeginChatStopResult::NoActiveTurn);
+        }
+        let terminal_exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chat_events
+             WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'",
+            params![session_id, request_id],
+            |row| row.get(0),
+        )?;
+        if terminal_exists > 0 {
+            tx.commit()?;
+            return Ok(BeginChatStopResult::NoActiveTurn);
+        }
+        let last_stop: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM chat_events
+                 WHERE session_id = ?1 AND request_id = ?2
+                   AND kind IN ('stop_requested', 'stop_failed')
+                 ORDER BY seq DESC LIMIT 1",
+                params![session_id, request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if last_stop.as_deref() == Some("stop_requested") {
+            tx.commit()?;
+            return Ok(BeginChatStopResult::AlreadyPending);
+        }
+        let payload = serde_json::json!({"kind": "stop_requested"}).to_string();
+        let event =
+            Self::append_event_tx(&tx, session_id, request_id, "stop_requested", &payload, now)?;
+        tx.commit()?;
+        Ok(BeginChatStopResult::Created(event))
+    }
+
+    /// Record a whitelist stop failure only while the stop marker is still the
+    /// latest stop lifecycle event and no terminal has arrived.
+    pub fn fail_chat_stop(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        account_id: i64,
+        error: &str,
+        now: i64,
+    ) -> Result<Option<ChatEventRecord>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM chat_requests
+                 WHERE request_id = ?1 AND session_id = ?2 AND account_id = ?3",
+                params![request_id, session_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if state.as_deref() != Some("accepted") {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let terminal_exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chat_events
+             WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'",
+            params![session_id, request_id],
+            |row| row.get(0),
+        )?;
+        if terminal_exists > 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let last_stop: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM chat_events
+                 WHERE session_id = ?1 AND request_id = ?2
+                   AND kind IN ('stop_requested', 'stop_failed')
+                 ORDER BY seq DESC LIMIT 1",
+                params![session_id, request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if last_stop.as_deref() != Some("stop_requested") {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let payload = serde_json::json!({"kind": "stop_failed", "error": error}).to_string();
+        let event =
+            Self::append_event_tx(&tx, session_id, request_id, "stop_failed", &payload, now)?;
+        tx.commit()?;
+        Ok(Some(event))
+    }
+
     /// Persist the request (and, for a first message, its single session row)
     /// atomically. A retransmit of an existing request id returns the stored
     /// row without creating a second session or request; `created` is false.
@@ -2392,6 +2561,31 @@ impl Store {
                 )
             })
             .count();
+        let terminal_requests: std::collections::HashSet<&str> = events
+            .iter()
+            .filter(|event| event.kind == "terminal")
+            .map(|event| event.request_id.as_str())
+            .collect();
+        // Keep this selection aligned with active_chat_request_for_account:
+        // read_session_requests reads chat_requests in rowid ASC order and the
+        // stop endpoint also selects ORDER BY rowid ASC LIMIT 1.
+        let active = requests.iter().find(|request| {
+            request.state == "accepted" && !terminal_requests.contains(request.request_id.as_str())
+        });
+        let stop_pending = active.is_some_and(|request| {
+            events
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.request_id == request.request_id
+                        && matches!(
+                            event.kind.as_str(),
+                            "stop_requested" | "stop_failed" | "terminal"
+                        )
+                })
+                .is_some_and(|event| event.kind == "stop_requested")
+        });
+        let active_request_id = active.map(|request| request.request_id.clone());
         tx.commit()?;
         Ok(Some(ChatSessionDetail {
             session,
@@ -2400,6 +2594,8 @@ impl Store {
             interactions,
             latest_seq,
             pending_interaction_count,
+            active_request_id,
+            stop_pending,
         }))
     }
 
