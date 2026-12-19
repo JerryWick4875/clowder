@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_INTERACTION_REPLY_TYPE, CHAT_SUBMIT_TYPE, ChatInteractionReply, ChatSubmit,
-    DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION,
+    CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, ChatInteractionReply, ChatStop,
+    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION,
     TARGET_REQUEST_TYPE, TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -294,6 +294,18 @@ async fn connect_once(
                                     return;
                                 }
                                 chat.handle_submit(submit, replies).await;
+                            });
+                        } else if let Ok(stop) = serde_json::from_str::<ChatStop>(text.as_str())
+                            && stop.message_type == CHAT_STOP_TYPE
+                        {
+                            let chat = Arc::clone(&chat);
+                            let replies = out_tx.clone();
+                            let cancel_watch = cancel_rx.clone();
+                            chat_tasks.spawn(async move {
+                                if *cancel_watch.borrow() {
+                                    return;
+                                }
+                                chat.handle_stop(stop, replies).await;
                             });
                         } else if let Ok(reply) = serde_json::from_str::<ChatInteractionReply>(text.as_str())
                             && reply.message_type == CHAT_INTERACTION_REPLY_TYPE

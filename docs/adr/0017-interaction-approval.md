@@ -2,7 +2,7 @@
 
 - 状态：proposed
 - 日期：2026-12-18
-- 相关：[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0015](0015-target-selection.md)、[ADR-0016](0016-web-direct-chat.md)
+- 相关：[ADR-0014](0014-opencode-native-adapter.md)、[ADR-0015](0015-target-selection.md)、[ADR-0016](0016-web-direct-chat.md)、[ADR-0018](0018-stop-status.md)
 
 ## 背景
 
