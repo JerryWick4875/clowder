@@ -151,6 +151,10 @@ pub struct TargetResponse {
     /// means no interaction controls may be dispatched to this Daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interactions: Vec<String>,
+    /// Whether the checked instance supports actively stopping an active turn.
+    /// Older Daemons omit this field and therefore remain fail-closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_interrupt: bool,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -203,6 +207,9 @@ pub struct ChatAck {
     /// Daemons omit this field and therefore remain fail-closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interactions: Vec<String>,
+    /// Whether the active Daemon instance supports active turn interruption.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_interrupt: bool,
 }
 
 pub const MAX_INTERACTION_STRING_BYTES: usize = 8 * 1024;
@@ -399,6 +406,14 @@ pub enum ChatEventData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answer_summary: Option<String>,
     },
+    /// Server-authoritative marker persisted when a stop request was accepted
+    /// for delivery to the Daemon. Daemons may not send this kind.
+    StopRequested,
+    /// Server-authoritative marker persisted when forwarding or acknowledging
+    /// a stop request failed before any terminal confirmation.
+    StopFailed {
+        error: String,
+    },
     Terminal {
         status: String,
         #[serde(default)]
@@ -439,6 +454,64 @@ pub struct ChatInteractionAck {
     pub decision: InteractionDecision,
     pub ok: bool,
     pub outcome: InteractionOutcome,
+}
+
+pub const CHAT_STOP_TYPE: &str = "chat_stop";
+pub const CHAT_STOP_ACK_TYPE: &str = "chat_stop_ack";
+
+/// Result of forwarding a stop request to the upstream agent. `accepted` only
+/// means the interrupt call was forwarded; the turn becomes interrupted only
+/// when a later whitelist `terminal(interrupted)` event confirms it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    Accepted,
+    NotActive,
+    Unauthorized,
+    Conflict,
+    Failed,
+}
+
+impl StopOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::NotActive => "not_active",
+            Self::Unauthorized => "unauthorized",
+            Self::Conflict => "conflict",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Server -> Daemon stop request bound to one active turn and the current
+/// connection generation. The Daemon must re-check every binding field before
+/// calling the upstream interrupt endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStop {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub expected_system_account: String,
+}
+
+/// Daemon -> Server acknowledgement echoing the complete stop binding. `ok`
+/// only records that the stop was received/forwarded, never that the task has
+/// already become interrupted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStopAck {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub expected_system_account: String,
+    pub ok: bool,
+    pub outcome: StopOutcome,
 }
 
 fn valid_interaction_id(value: &str) -> bool {
@@ -568,6 +641,43 @@ pub fn validate_interaction_ack(ack: &ChatInteractionAck) -> bool {
         )
         && valid_kind_decision(ack.kind, ack.decision)
         && ack.ok == matches!(ack.outcome, InteractionOutcome::Applied)
+}
+
+fn valid_stop_binding(
+    request_id: &str,
+    session_id: &str,
+    environment_id: &str,
+    connection_generation: u64,
+    expected_system_account: &str,
+) -> bool {
+    connection_generation > 0
+        && valid_interaction_id(request_id)
+        && valid_interaction_id(session_id)
+        && valid_interaction_id(environment_id)
+        && valid_interaction_id(expected_system_account)
+}
+
+pub fn validate_chat_stop(stop: &ChatStop) -> bool {
+    stop.message_type == CHAT_STOP_TYPE
+        && valid_stop_binding(
+            &stop.request_id,
+            &stop.session_id,
+            &stop.environment_id,
+            stop.connection_generation,
+            &stop.expected_system_account,
+        )
+}
+
+pub fn validate_chat_stop_ack(ack: &ChatStopAck) -> bool {
+    ack.message_type == CHAT_STOP_ACK_TYPE
+        && valid_stop_binding(
+            &ack.request_id,
+            &ack.session_id,
+            &ack.environment_id,
+            ack.connection_generation,
+            &ack.expected_system_account,
+        )
+        && ack.ok == matches!(ack.outcome, StopOutcome::Accepted)
 }
 
 /// Validate the bounded, sanitized interaction event payloads shared with Server.
@@ -931,5 +1041,91 @@ mod interaction_tests {
         let mut oversized_ack = ack.clone();
         oversized_ack.expected_system_account = "x".repeat(MAX_INTERACTION_ID_CHARS + 1);
         assert!(!validate_interaction_ack(&oversized_ack));
+    }
+
+    #[test]
+    fn protocol_stop_frames_enforce_binding_and_whitelist() {
+        let stop = ChatStop {
+            message_type: CHAT_STOP_TYPE.into(),
+            request_id: "req_stop_protocol_001".into(),
+            session_id: "clw_ses_stop".into(),
+            environment_id: "env_stop".into(),
+            connection_generation: 3,
+            expected_system_account: "alice".into(),
+        };
+        assert!(validate_chat_stop(&stop));
+        let encoded = serde_json::to_string(&stop).unwrap();
+        assert_eq!(serde_json::from_str::<ChatStop>(&encoded).unwrap(), stop);
+
+        let mut wrong_type = stop.clone();
+        wrong_type.message_type = "chat_submit".into();
+        assert!(!validate_chat_stop(&wrong_type));
+        let mut zero_generation = stop.clone();
+        zero_generation.connection_generation = 0;
+        assert!(!validate_chat_stop(&zero_generation));
+        let mut control_account = stop.clone();
+        control_account.expected_system_account = "ali\nce".into();
+        assert!(!validate_chat_stop(&control_account));
+        let mut oversized = stop.clone();
+        oversized.session_id = "s".repeat(MAX_INTERACTION_ID_CHARS + 1);
+        assert!(!validate_chat_stop(&oversized));
+
+        let ack = ChatStopAck {
+            message_type: CHAT_STOP_ACK_TYPE.into(),
+            request_id: stop.request_id.clone(),
+            session_id: stop.session_id.clone(),
+            environment_id: stop.environment_id.clone(),
+            connection_generation: stop.connection_generation,
+            expected_system_account: stop.expected_system_account.clone(),
+            ok: true,
+            outcome: StopOutcome::Accepted,
+        };
+        assert!(validate_chat_stop_ack(&ack));
+        let mut impossible_ok = ack.clone();
+        impossible_ok.outcome = StopOutcome::NotActive;
+        assert!(!validate_chat_stop_ack(&impossible_ok));
+        let mut impossible_failure = ack.clone();
+        impossible_failure.ok = false;
+        impossible_failure.outcome = StopOutcome::Failed;
+        assert!(validate_chat_stop_ack(&impossible_failure));
+        let mut unknown_outcome = serde_json::to_value(&ack).unwrap();
+        unknown_outcome["outcome"] = serde_json::json!("interrupted");
+        assert!(serde_json::from_value::<ChatStopAck>(unknown_outcome).is_err());
+        let mut unknown_field = serde_json::to_value(&stop).unwrap();
+        unknown_field["unexpected"] = serde_json::json!(true);
+        // Unknown wire fields stay ignored for forward compatibility; the
+        // explicit binding fields remain strictly required.
+        assert!(serde_json::from_value::<ChatStop>(unknown_field).is_ok());
+
+        assert_eq!(
+            serde_json::to_value(ChatEventData::StopRequested).unwrap(),
+            serde_json::json!({"kind": "stop_requested"})
+        );
+        assert_eq!(
+            serde_json::to_value(ChatEventData::StopFailed {
+                error: "not_active".into()
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "stop_failed", "error": "not_active"})
+        );
+
+        let old_response: TargetResponse = serde_json::from_value(serde_json::json!({
+            "type": "target_response",
+            "request_id": "tgt_1",
+            "environment_id": "env_stop",
+            "action": "check_directory",
+            "ok": true
+        }))
+        .unwrap();
+        assert!(!old_response.supports_interrupt);
+        let old_ack: ChatAck = serde_json::from_value(serde_json::json!({
+            "type": "chat_ack",
+            "request_id": "req_stop_protocol_001",
+            "environment_id": "env_stop",
+            "session_id": "clw_ses_stop",
+            "ok": true
+        }))
+        .unwrap();
+        assert!(!old_ack.supports_interrupt);
     }
 }

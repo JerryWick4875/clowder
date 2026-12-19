@@ -13,11 +13,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_SUBMIT_TYPE, ChatAck,
-    ChatEventData, ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatSubmit,
-    DAEMON_WS_MAX_MESSAGE_BYTES, InteractionAnswerValue, InteractionDecision, InteractionKind,
-    InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, PermissionResource, QuestionField,
-    QuestionOption, validate_interaction_event, validate_interaction_reply,
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE, CHAT_STOP_ACK_TYPE,
+    CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame, ChatInteractionAck,
+    ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES,
+    InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
+    MAX_CHAT_EVENT_TEXT_BYTES, PermissionResource, QuestionField, QuestionOption, StopOutcome,
+    validate_chat_stop, validate_interaction_event, validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc;
@@ -105,6 +106,7 @@ fn sanitize_terminal_category(raw: &str) -> &'static str {
     match raw {
         "auth" => "auth",
         "rate_limited" => "rate_limited",
+        "quota_exhausted" => "quota_exhausted",
         "provider" => "provider",
         "invalid_request" => "invalid_request",
         "aborted" => "aborted",
@@ -941,10 +943,23 @@ struct ActiveRequestKey {
     request_id: String,
 }
 
-#[derive(Debug, Clone)]
+/// `None` = adapter launch/configuration still in progress, `Some(None)` =
+/// resolution failed, `Some(Some(adapter))` = ready to receive interrupt calls.
+type AdapterResolution = Option<Option<std::sync::Arc<OpenCodeAdapter>>>;
+
+struct AdapterStartup {
+    result: Result<std::sync::Arc<OpenCodeAdapter>, AdapterError>,
+    ready: tokio::sync::watch::Sender<AdapterResolution>,
+}
+
+#[derive(Clone)]
 struct ActiveRequest {
     environment_id: String,
     native_session_id: String,
+    adapter: tokio::sync::watch::Receiver<AdapterResolution>,
+    /// Remembers that an in-flight interrupt was already forwarded so repeated
+    /// stop frames stay idempotent until this turn reaches its terminal state.
+    stop_forwarded: std::sync::Arc<tokio::sync::Mutex<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1046,6 +1061,7 @@ impl ChatService {
             } else {
                 Vec::new()
             },
+            supports_interrupt: ok,
         }
     }
 
@@ -1314,14 +1330,18 @@ impl ChatService {
         self.pending_interactions.lock().await.remove(key);
     }
 
-    async fn clear_active_request(&self, key: &ActiveRequestKey) {
-        self.active_requests.lock().await.remove(key);
+    async fn clear_request_interactions(&self, key: &ActiveRequestKey) {
         self.pending_interactions
             .lock()
             .await
             .retain(|pending_key, _| {
                 pending_key.session_id != key.session_id || pending_key.request_id != key.request_id
             });
+    }
+
+    async fn clear_active_request(&self, key: &ActiveRequestKey) {
+        self.active_requests.lock().await.remove(key);
+        self.clear_request_interactions(key).await;
     }
 
     fn interaction_ack(
@@ -1637,6 +1657,124 @@ impl ChatService {
         self.send_interaction_ack(&replies, &reply, outcome);
     }
 
+    fn stop_ack(&self, stop: &ChatStop, outcome: StopOutcome) -> ChatStopAck {
+        ChatStopAck {
+            message_type: CHAT_STOP_ACK_TYPE.to_owned(),
+            request_id: stop.request_id.clone(),
+            session_id: stop.session_id.clone(),
+            environment_id: stop.environment_id.clone(),
+            connection_generation: stop.connection_generation,
+            expected_system_account: stop.expected_system_account.clone(),
+            ok: outcome == StopOutcome::Accepted,
+            outcome,
+        }
+    }
+
+    fn send_stop_ack(
+        &self,
+        replies: &mpsc::UnboundedSender<Message>,
+        stop: &ChatStop,
+        outcome: StopOutcome,
+    ) {
+        let ack = self.stop_ack(stop, outcome);
+        if let Ok(serialized) = serde_json::to_string(&ack) {
+            let _ = replies.send(Message::Text(serialized.into()));
+        }
+    }
+
+    fn map_stop_error(error: &AdapterError) -> StopOutcome {
+        match error {
+            AdapterError::SessionNotOwned(_)
+            | AdapterError::SessionBindingChanged(_)
+            | AdapterError::Protocol(_) => StopOutcome::Conflict,
+            AdapterError::RateLimited => StopOutcome::Failed,
+            _ => StopOutcome::Failed,
+        }
+    }
+
+    pub async fn handle_stop(
+        self: &std::sync::Arc<Self>,
+        stop: ChatStop,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        if !validate_chat_stop(&stop) {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Conflict);
+            return;
+        }
+        let Some(actual) = self.actual_account.as_deref() else {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Unauthorized);
+            return;
+        };
+        if self.account_error.is_some()
+            || stop.environment_id != self.environment_id
+            || stop.expected_system_account != self.paired_system_account
+            || self.paired_system_account != actual
+        {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Unauthorized);
+            return;
+        }
+        let active_key = ActiveRequestKey {
+            session_id: stop.session_id.clone(),
+            request_id: stop.request_id.clone(),
+        };
+        let active = self.active_requests.lock().await.get(&active_key).cloned();
+        let Some(active) = active else {
+            let outcome =
+                if self.active_requests.lock().await.keys().any(|key| {
+                    key.request_id == stop.request_id && key.session_id != stop.session_id
+                }) {
+                    StopOutcome::Unauthorized
+                } else {
+                    StopOutcome::NotActive
+                };
+            self.send_stop_ack(&replies, &stop, outcome);
+            return;
+        };
+        if active.environment_id != stop.environment_id {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Unauthorized);
+            return;
+        }
+        // The active request is registered before adapter resolution so a
+        // stop frame racing a cold adapter launch never sees not_active; wait
+        // for the launch result before deciding whether the interrupt can be
+        // forwarded.
+        let mut adapter_rx = active.adapter.clone();
+        let adapter = loop {
+            if let Some(resolved) = adapter_rx.borrow().clone() {
+                break resolved;
+            }
+            if adapter_rx.changed().await.is_err() {
+                break None;
+            }
+        };
+        let Some(adapter) = adapter else {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Failed);
+            return;
+        };
+        // Serialize repeated stop frames for the same active turn. The first
+        // caller performs the upstream interrupt; later callers observe the
+        // forwarded flag and converge to the same idempotent acknowledgement.
+        let mut forwarded = active.stop_forwarded.lock().await;
+        if *forwarded {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Accepted);
+            return;
+        }
+        let outcome = match adapter.interrupt(&active.native_session_id).await {
+            Ok(true) => {
+                *forwarded = true;
+                // A confirmed interrupt cancels pending permissions/forms
+                // upstream; drop local pending entries so late replies cannot
+                // still target them before terminal(interrupted) arrives.
+                self.clear_request_interactions(&active_key).await;
+                StopOutcome::Accepted
+            }
+            Ok(false) => StopOutcome::NotActive,
+            Err(error) => Self::map_stop_error(&error),
+        };
+        drop(forwarded);
+        self.send_stop_ack(&replies, &stop, outcome);
+    }
+
     fn map_error(error: &AdapterError) -> &'static str {
         match error {
             AdapterError::NotInstalled => "tool_unavailable",
@@ -1949,30 +2087,53 @@ impl ChatService {
             session_id: submit.session_id.clone(),
             request_id: submit.request_id.clone(),
         };
+        // Register the active turn before resolving/launching the adapter so
+        // chat_stop can never race ahead and observe not_active during a cold
+        // adapter launch; handle_stop waits on this watch channel until the
+        // adapter result is published.
+        let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
         self.active_requests.lock().await.insert(
             active_key.clone(),
             ActiveRequest {
                 environment_id: submit.environment_id.clone(),
                 native_session_id: native_session_id.to_owned(),
+                adapter: adapter_rx,
+                stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             },
         );
-        self.run_turn_inner(submit, def, canonical, model, native_session_id, replies)
-            .await;
+        let startup = AdapterStartup {
+            result: self.adapter_for(def, &submit.instance_id, model).await,
+            ready: adapter_tx,
+        };
+        self.run_turn_inner(
+            submit,
+            canonical,
+            model,
+            native_session_id,
+            startup,
+            replies,
+        )
+        .await;
         self.clear_active_request(&active_key).await;
     }
 
     async fn run_turn_inner(
         self: &std::sync::Arc<Self>,
         submit: &ChatSubmit,
-        def: &InstanceDef,
         canonical: &Path,
         model: &ModelSelection,
         native_session_id: &str,
+        startup: AdapterStartup,
         replies: mpsc::UnboundedSender<Message>,
     ) {
-        let adapter = match self.adapter_for(def, &submit.instance_id, model).await {
+        let AdapterStartup {
+            result: adapter_result,
+            ready: adapter_tx,
+        } = startup;
+        let adapter = match adapter_result {
             Ok(adapter) => adapter,
             Err(error) => {
+                let _ = adapter_tx.send(Some(None));
                 self.send_event(
                     &replies,
                     submit,
@@ -1991,6 +2152,7 @@ impl ChatService {
             .adopt_session(native_session_id, canonical, model)
             .await
         {
+            let _ = adapter_tx.send(Some(None));
             self.send_event(
                 &replies,
                 submit,
@@ -2004,6 +2166,7 @@ impl ChatService {
         let mut turn = match adapter.open_turn(native_session_id, &submit.text).await {
             Ok(turn) => turn,
             Err(error) => {
+                let _ = adapter_tx.send(Some(None));
                 self.send_event(
                     &replies,
                     submit,
@@ -2015,6 +2178,10 @@ impl ChatService {
                 return;
             }
         };
+        // Publish readiness only after session ownership is verified and the
+        // upstream prompt turn is open, so a queued stop can never reach an
+        // idle upstream session and receive a misleading interrupted:false.
+        let _ = adapter_tx.send(Some(Some(std::sync::Arc::clone(&adapter))));
         let mut running_sent = false;
         let mut tool_names: HashMap<String, Option<String>> = HashMap::new();
         let mut terminal_sent = false;
