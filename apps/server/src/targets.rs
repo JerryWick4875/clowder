@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatSubmit, TARGET_ACTION_CHECK_DIRECTORY,
-    TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE, TargetRequest,
-    TargetResponse,
+    CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatInteractionAck,
+    ChatInteractionReply, ChatSubmit, TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES,
+    TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE, TargetRequest, TargetResponse,
+    validate_interaction_ack, validate_interaction_reply,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -20,6 +21,7 @@ use crate::auth;
 use crate::presence::Presence;
 
 const TARGET_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+const INTERACTION_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 static REGISTRATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_registration_id() -> String {
@@ -44,6 +46,14 @@ pub fn classify_target_error(raw: Option<&str>) -> &'static str {
         Some("query_failed") => "query_failed",
         _ => "query_failed",
     }
+}
+
+fn valid_interaction_capabilities(capabilities: &[String]) -> bool {
+    let mut seen = HashMap::new();
+    capabilities.iter().all(|capability| {
+        matches!(capability.as_str(), "permission" | "question")
+            && seen.insert(capability.as_str(), ()).is_none()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +82,16 @@ pub struct ChatPendingRequest {
 
 pub type ChatPendingResponses = Arc<Mutex<HashMap<String, ChatPendingRequest>>>;
 type ChatPendingMap = ChatPendingResponses;
+
+pub struct InteractionPendingRequest {
+    registration_id: String,
+    sender: oneshot::Sender<ChatInteractionAck>,
+    expected: ChatInteractionReply,
+    cancel: watch::Sender<bool>,
+}
+
+pub type InteractionPendingResponses = Arc<Mutex<HashMap<String, InteractionPendingRequest>>>;
+type InteractionPendingMap = InteractionPendingResponses;
 
 struct PendingRequestGuard {
     gate: Arc<Mutex<()>>,
@@ -127,11 +147,34 @@ pub struct ChatOutbound {
     pub cancelled: watch::Receiver<bool>,
 }
 
+pub struct InteractionOutbound {
+    pub request_id: String,
+    pub session_id: String,
+    pub interaction_id: String,
+    pub generation: u64,
+    pub payload: String,
+    pub cancelled: watch::Receiver<bool>,
+}
+
+fn interaction_wait_key(request_id: &str, session_id: &str, interaction_id: &str) -> String {
+    // Protocol identifier validation excludes control characters, so NUL is an
+    // unambiguous internal delimiter and is never serialized to the wire.
+    format!("{request_id}\0{session_id}\0{interaction_id}")
+}
+
+impl InteractionOutbound {
+    pub(crate) fn wait_key(&self) -> String {
+        interaction_wait_key(&self.request_id, &self.session_id, &self.interaction_id)
+    }
+}
+
 pub struct TargetConnection {
     pub outbound: mpsc::UnboundedReceiver<TargetOutbound>,
     pub pending: PendingResponses,
     pub chat_outbound: mpsc::UnboundedReceiver<ChatOutbound>,
     pub chat_pending: ChatPendingResponses,
+    pub interaction_outbound: mpsc::UnboundedReceiver<InteractionOutbound>,
+    pub interaction_pending: InteractionPendingResponses,
     pub invalidated: watch::Receiver<bool>,
     pub generation: u64,
 }
@@ -142,12 +185,16 @@ struct ConnectionEntry {
     pending: PendingMap,
     chat_outbound: mpsc::UnboundedSender<ChatOutbound>,
     chat_pending: ChatPendingMap,
+    interaction_outbound: mpsc::UnboundedSender<InteractionOutbound>,
+    interaction_pending: InteractionPendingMap,
+    capabilities: HashMap<String, Vec<String>>,
     invalidated: watch::Sender<bool>,
 }
 
 pub struct TargetBroker {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     timeout: Duration,
+    interaction_timeout: Duration,
     /// Serializes Presence + Broker registration/release/revocation with
     /// request enqueue so both generation views switch atomically.
     generation_gate: Arc<Mutex<()>>,
@@ -164,9 +211,17 @@ impl TargetBroker {
         Self {
             connections: Mutex::new(HashMap::new()),
             timeout,
+            interaction_timeout: INTERACTION_ACK_TIMEOUT,
             generation_gate: Arc::new(Mutex::new(())),
             presence,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_interaction_timeout(timeout: Duration, presence: Arc<Presence>) -> Self {
+        let mut broker = Self::with_timeout(timeout, presence);
+        broker.interaction_timeout = timeout;
+        broker
     }
 
     fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -199,6 +254,18 @@ impl TargetBroker {
         }
     }
 
+    fn clear_interaction_pending(pending: &InteractionPendingMap) {
+        let entries: Vec<InteractionPendingRequest> = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
     fn register_locked(&self, environment_id: &str, generation: u64) -> Option<TargetConnection> {
         let mut guard = self
             .connections
@@ -213,11 +280,14 @@ impl TargetBroker {
             let _ = previous.invalidated.send(true);
             Self::clear_pending(&previous.pending);
             Self::clear_chat_pending(&previous.chat_pending);
+            Self::clear_interaction_pending(&previous.interaction_pending);
         }
         let (outbound, receiver) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (chat_outbound, chat_receiver) = mpsc::unbounded_channel();
         let chat_pending: ChatPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (interaction_outbound, interaction_receiver) = mpsc::unbounded_channel();
+        let interaction_pending: InteractionPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (invalidated, invalidated_rx) = watch::channel(false);
         guard.insert(
             environment_id.to_owned(),
@@ -227,6 +297,9 @@ impl TargetBroker {
                 pending: Arc::clone(&pending),
                 chat_outbound,
                 chat_pending: Arc::clone(&chat_pending),
+                interaction_outbound,
+                interaction_pending: Arc::clone(&interaction_pending),
+                capabilities: HashMap::new(),
                 invalidated,
             },
         );
@@ -235,6 +308,8 @@ impl TargetBroker {
             pending,
             chat_outbound: chat_receiver,
             chat_pending,
+            interaction_outbound: interaction_receiver,
+            interaction_pending,
             invalidated: invalidated_rx,
             generation,
         })
@@ -274,6 +349,7 @@ impl TargetBroker {
             let _ = entry.invalidated.send(true);
             Self::clear_pending(&entry.pending);
             Self::clear_chat_pending(&entry.chat_pending);
+            Self::clear_interaction_pending(&entry.interaction_pending);
         }
     }
 
@@ -289,6 +365,7 @@ impl TargetBroker {
             let _ = entry.invalidated.send(true);
             Self::clear_pending(&entry.pending);
             Self::clear_chat_pending(&entry.chat_pending);
+            Self::clear_interaction_pending(&entry.interaction_pending);
         }
         self.presence.revoke(environment_id);
     }
@@ -419,10 +496,12 @@ impl TargetBroker {
                 expected_system_account.to_owned(),
             )
             .await?;
+        let valid_capabilities = valid_interaction_capabilities(&response.interactions);
         if response.action != TARGET_ACTION_CHECK_DIRECTORY
             || response.instance_id.as_deref() != Some(instance_id)
             || response.directory.as_deref() != Some(directory)
             || (response.ok && response.canonical_directory.is_none())
+            || !valid_capabilities
         {
             tracing::warn!(
                 environment_id,
@@ -433,6 +512,58 @@ impl TargetBroker {
             return Err(TargetError::Mismatch);
         }
         Ok((generation, response))
+    }
+
+    pub fn set_interaction_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        capabilities: Vec<String>,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            entry
+                .capabilities
+                .insert(instance_id.to_owned(), capabilities);
+        }
+    }
+
+    pub fn interaction_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> Vec<String> {
+        let _gate = self.lock_gate();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.capabilities.get(instance_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn supports_interaction(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        kind: clowder_protocol::InteractionKind,
+    ) -> bool {
+        self.interaction_capabilities(environment_id, generation, instance_id)
+            .iter()
+            .any(|capability| capability == kind.as_str())
     }
 
     async fn request(
@@ -695,29 +826,34 @@ impl TargetBroker {
     }
 
     fn valid_chat_ack_semantics(ack: &ChatAck) -> bool {
+        let capabilities_valid = valid_interaction_capabilities(&ack.interactions);
         match (ack.ok, ack.error.as_deref()) {
-            (true, None) => true,
-            (false, Some(error)) => matches!(
-                error,
-                "invalid_directory"
-                    | "instance_not_found"
-                    | "account_mismatch"
-                    | "environment_mismatch"
-                    | "execution_account_mismatch"
-                    | "execution_account_unavailable"
-                    | "login_unavailable"
-                    | "rate_limited"
-                    | "tool_unavailable"
-                    | "request_conflict"
-                    | "request_in_progress"
-                    | "request_unverified"
-                    | "session_mismatch"
-                    | "session_binding_changed"
-                    | "session_not_owned"
-                    | "session_mapping_missing"
-                    | "invalid_request"
-                    | "query_failed"
-            ),
+            (true, None) => capabilities_valid,
+            (false, Some(error)) => {
+                capabilities_valid
+                    && ack.interactions.is_empty()
+                    && matches!(
+                        error,
+                        "invalid_directory"
+                            | "instance_not_found"
+                            | "account_mismatch"
+                            | "environment_mismatch"
+                            | "execution_account_mismatch"
+                            | "execution_account_unavailable"
+                            | "login_unavailable"
+                            | "rate_limited"
+                            | "tool_unavailable"
+                            | "request_conflict"
+                            | "request_in_progress"
+                            | "request_unverified"
+                            | "session_mismatch"
+                            | "session_binding_changed"
+                            | "session_not_owned"
+                            | "session_mapping_missing"
+                            | "invalid_request"
+                            | "query_failed"
+                    )
+            }
             _ => false,
         }
     }
@@ -879,7 +1015,194 @@ impl TargetBroker {
         if !still_current {
             return Err(TargetError::Unavailable);
         }
+        if ack.ok && !ack.interactions.is_empty() {
+            self.set_interaction_capabilities(
+                environment_id,
+                generation,
+                &submit.instance_id,
+                ack.interactions.clone(),
+            );
+        }
         Ok((generation, ack))
+    }
+
+    pub(crate) fn is_interaction_active_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        interaction_id: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        entry.generation == generation
+            && entry
+                .interaction_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(interaction_id)
+                .is_some_and(|pending| !pending.sender.is_closed())
+    }
+
+    pub fn complete_interaction(
+        &self,
+        pending: &InteractionPendingMap,
+        ack: ChatInteractionAck,
+    ) -> bool {
+        if !validate_interaction_ack(&ack) {
+            return false;
+        }
+        let wait_key = interaction_wait_key(&ack.request_id, &ack.session_id, &ack.interaction_id);
+        let _gate = self.lock_gate();
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = guard.get(&wait_key).is_some_and(|pending| {
+            let expected = &pending.expected;
+            ack.request_id == expected.request_id
+                && ack.session_id == expected.session_id
+                && ack.environment_id == expected.environment_id
+                && ack.expected_system_account == expected.expected_system_account
+                && ack.kind == expected.kind
+                && ack.decision == expected.decision
+        });
+        if !matches {
+            return false;
+        }
+        guard
+            .remove(&wait_key)
+            .is_some_and(|entry| entry.sender.send(ack).is_ok())
+    }
+
+    pub async fn reply_interaction(
+        &self,
+        expected_generation: u64,
+        expected_system_account: &str,
+        mut reply: ChatInteractionReply,
+    ) -> Result<ChatInteractionAck, TargetError> {
+        reply.message_type = CHAT_INTERACTION_REPLY_TYPE.to_owned();
+        reply.expected_system_account = expected_system_account.to_owned();
+        if !validate_interaction_reply(&reply) {
+            return Err(TargetError::InvalidResponse);
+        }
+        let interaction_id = reply.interaction_id.clone();
+        let wait_key = interaction_wait_key(&reply.request_id, &reply.session_id, &interaction_id);
+        let environment_id = reply.environment_id.clone();
+        let (sender, mut receiver) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pending, registration_id) = {
+            let _gate = self.lock_gate();
+            if self.presence.current_generation(&environment_id) != Some(expected_generation) {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(&environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != expected_generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let mut waiters = entry
+                .interaction_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waiters.contains_key(&wait_key) {
+                return Err(TargetError::Unavailable);
+            }
+            let registration_id = next_registration_id();
+            waiters.insert(
+                wait_key.clone(),
+                InteractionPendingRequest {
+                    registration_id: registration_id.clone(),
+                    sender,
+                    expected: reply.clone(),
+                    cancel: cancel_tx,
+                },
+            );
+            drop(waiters);
+            let serialized =
+                serde_json::to_string(&reply).map_err(|_| TargetError::InvalidResponse)?;
+            if entry
+                .interaction_outbound
+                .send(InteractionOutbound {
+                    request_id: reply.request_id.clone(),
+                    session_id: reply.session_id.clone(),
+                    interaction_id: interaction_id.clone(),
+                    generation: expected_generation,
+                    payload: serialized,
+                    cancelled: cancel_rx,
+                })
+                .is_err()
+            {
+                let mut waiters = entry
+                    .interaction_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = waiters.remove(&wait_key) {
+                    let _ = entry.cancel.send(true);
+                }
+                return Err(TargetError::Unavailable);
+            }
+            (Arc::clone(&entry.interaction_pending), registration_id)
+        };
+        struct InteractionPendingGuard {
+            gate: Arc<Mutex<()>>,
+            pending: InteractionPendingMap,
+            wait_key: String,
+            registration_id: String,
+        }
+        impl Drop for InteractionPendingGuard {
+            fn drop(&mut self) {
+                let _gate = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let removed = {
+                    let mut waiters = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if waiters
+                        .get(&self.wait_key)
+                        .is_some_and(|entry| entry.registration_id == self.registration_id)
+                    {
+                        waiters.remove(&self.wait_key)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.cancel.send(true);
+                }
+            }
+        }
+        let _guard = InteractionPendingGuard {
+            gate: Arc::clone(&self.generation_gate),
+            pending,
+            wait_key,
+            registration_id,
+        };
+        match tokio::time::timeout(self.interaction_timeout, &mut receiver).await {
+            Ok(Ok(ack)) => {
+                if self.is_generation_current(&environment_id, expected_generation) {
+                    Ok(ack)
+                } else {
+                    Err(TargetError::Unavailable)
+                }
+            }
+            Ok(Err(_)) => Err(TargetError::Unavailable),
+            Err(_) => Err(TargetError::Timeout),
+        }
     }
 }
 
@@ -935,11 +1258,51 @@ mod chat_waiter_tests {
                 session_id: "clw_ses_waiter".into(),
                 ok: true,
                 error: None,
+                interactions: vec!["permission".into(), "question".into()],
             }
         ));
         let first_result = first.await.unwrap().expect("first waiter completes");
         assert!(first_result.1.ok);
         assert_eq!(first_result.0, generation);
+        assert_eq!(
+            broker.interaction_capabilities("env_waiter", generation, "opencode-work"),
+            vec!["permission", "question"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod interaction_timeout_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interaction_ack_timeout_returns_uncertain_transport_result() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::with_interaction_timeout(
+            Duration::from_millis(30),
+            presence,
+        ));
+        let mut connection = broker.connect("env_interaction_timeout").unwrap();
+        let generation = connection.generation;
+        let reply = ChatInteractionReply {
+            message_type: CHAT_INTERACTION_REPLY_TYPE.into(),
+            interaction_id: "permission:per_timeout".into(),
+            request_id: "req_interaction_timeout".into(),
+            session_id: "clw_ses_interaction_timeout".into(),
+            environment_id: "env_interaction_timeout".into(),
+            expected_system_account: "alice".into(),
+            kind: clowder_protocol::InteractionKind::Permission,
+            decision: clowder_protocol::InteractionDecision::Once,
+            answer: None,
+            message: None,
+        };
+        let dispatch = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move { broker.reply_interaction(generation, "alice", reply).await })
+        };
+        let queued = connection.interaction_outbound.recv().await.unwrap();
+        assert!(queued.payload.contains(CHAT_INTERACTION_REPLY_TYPE));
+        assert_eq!(dispatch.await.unwrap().unwrap_err(), TargetError::Timeout);
     }
 }
 
@@ -1036,5 +1399,23 @@ mod generation_gate_tests {
                 .is_none(),
             "revoked generation cannot commit after revocation completed"
         );
+    }
+}
+
+#[cfg(test)]
+mod capability_validation_tests {
+    use super::valid_interaction_capabilities;
+
+    #[test]
+    fn interaction_capabilities_require_known_unique_values() {
+        assert!(valid_interaction_capabilities(&[
+            "permission".into(),
+            "question".into(),
+        ]));
+        assert!(!valid_interaction_capabilities(&[
+            "permission".into(),
+            "permission".into(),
+        ]));
+        assert!(!valid_interaction_capabilities(&["interrupt".into()]));
     }
 }

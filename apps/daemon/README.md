@@ -60,8 +60,14 @@ cargo run --locked -p clowder-daemon -- connect \
 
 单条增量或最终文本最多 512 KiB（UTF-8）。Daemon 还会核对序列化后的消息大小，超过上限时仅将该轮标为 `incomplete(stream_error)`，不向共享连接写入超限帧。
 
-`connect` 除目标选择外处理 Server 的 `chat_submit` 帧（见 [ADR-0016](../../docs/adr/0016-web-direct-chat.md)）：
+`connect` 除目标选择外处理 Server 的 `chat_submit` 与 `chat_interaction_reply` 帧（见 [ADR-0016](../../docs/adr/0016-web-direct-chat.md)）：
 在实例/目录/账号复核后，首次消息通过适配器 `create_session` 创建原生会话，续聊通过 `adopt_session` 在同一原生会话上重查目录与模型绑定；每次审批/续聊前仍由适配器核对绑定。原生会话标识与 Clowder 会话标识的映射只保存在 Daemon 本地，不通过协议、Server 或 Web 传输/展示。Daemon 在受限状态目录保存独立 `chat.sqlite`（Unix 用 `create_new` 创建并设为 `0600`，权限设置失败即终止；`PRAGMA user_version = 1`），只有 `chat_sessions` 与 `chat_requests` 两张表及 `idx_chat_requests_session` 索引，持久化 Clowder 会话到原生会话/环境/实例/目录/模型映射及稳定 `request_id`、文本和 pending/accepted/failed 状态；打开已有库前先只读不可变校验版本、对象清单、字段、主键、表定义与状态 CHECK 精确约束（仅归一化引号外空白与大小写，保留字符串字面量逐字节内容）及 `PRAGMA index_list`/`index_xinfo` 的索引唯一性/来源/部分索引属性/键列，拒绝无关 v0、未知版本、同名错误结构或唯一/部分索引、错误 CHECK、WAL 与非安全路径并保持原样；判断主文件前先拒绝任何 `-wal`/`-shm` 文件（含符号链接），新建路径打开 SQLite 前再次确认，发现这些文件时不创建主文件，错误以独立安全类别报告（`chat_state_*`）。首次请求在产生上游创建副作用前用 `IMMEDIATE` 事务插入 pending 占位取得执行权，同一会话首次映射串行化；同一 `request_id` 重传先查本地记录并核对完整绑定/文本，命中已接受或失败结果时直接回 ack、不重新依赖当前目录/实例可用性，不重复创建会话或发送 prompt；绑定不一致返回 `request_conflict`。只有 `allow_create_session=true` 且缺少本地会话映射时才可首次创建原生会话；续聊缺少映射返回确定错误 `session_mapping_missing`，不调用 `create_session`/prompt，首条消息重传仍按原请求去重。等待既有 pending 超时返回 `request_in_progress`，查询既有 pending 失败返回 `request_unverified`；确认后异步执行该轮，页面/浏览器关闭不发取消或中断；适配器只消费真实增量、文本结束、工具、权限与终态，流断开/错误/静默超时无终态时报告 `incomplete`（等待授权期间同样先展示 `permission`，超时后 `incomplete(timeout)`；外层逐事件超时默认 180 秒，测试可注入更短超时），`permission.asked` 只保留等待状态、不自动回复。实例根目录标签使用稳定 FNV-1a 摘要，不依赖 Rust `DefaultHasher` 跨版本稳定性。普通会话创建失败不驱逐共享适配器；适配器按 `adapter_key` 串行启动、不同键并行复用；同一原生会话的活跃轮互斥在 ChatService 层跨适配器维护，`adopt_session` 为 crate 内部恢复入口且仅从可信持久化映射调用，并逐字节核对重新解析目录与持久化规范目录；首次创建在适配器启动后、上游创建前重新核对规范目录；失败终态类别共用安全转换；不同会话可并行；适配器表、会话锁表与原生会话轮次锁表在连接生命周期内不主动清理（个人规模已知限制；后续清理必须确保没有持有者与等待者，避免重新引入并发执行）；完整跨设备恢复留给 #16。依赖 `rusqlite` 与 Server 已使用版本一致（MIT、bundled SQLite，不引入新的 SQLite 传递依赖），用于本地受限状态存储。
+
+### 提问与审批交互
+
+成功的 `check_directory` 响应和 `chat_ack` 通过 `interactions` 声明当前 OpenCode 适配器真实支持的 `permission` 与 `question`（不声明本范围外的 interrupt）。旧 Server/Daemon 缺省该可选字段时保持协议 v1 兼容并 fail-closed。`permission.asked` 上报真实动作、原始资源、按会话规范目录解析的路径/越界标记、说明、工作目录和固定 once/reject；`form.created` 上报有界字段与选项，不转发上游 metadata、原生会话 ID 或原始错误体。资源最多 64 个、字段最多 32 个、单字段选项最多 64 个，单串最多 8 KiB、事件文本最多 32 KiB；未知表单类型仅标 unsupported，不自动回答。
+
+Daemon 按 `(session_id, request_id)` 登记活跃请求，按 `(session_id, request_id, kind, item_id)` 保存连接期内存 pending 权限/表单；收到事件先登记再上报，上游结算、终态、断流和超时统一清理。收到 Server 的 `chat_interaction_reply` 后，以独立每原生会话交互锁串行复核 Server 预期账号、本地配对账号、实际有效 UID、环境、活跃请求、本地 pending 和原生映射，再用适配器 `get_permission`/`get_form` 核对上游精确 ID 与 pending 状态，最后才调用 reply/cancel 并返回完整绑定的 `chat_interaction_ack`。权限只发送 once/reject，从不发送 always；提问只发送经必填、字段、选项、custom 和类型校验的回答或显式取消。未知交互、错会话、旧请求、错误环境/账号、绑定漂移和上游 404/409/410 都安全拒绝，不产生自动决定；拒绝 message 和自由文本回答不写日志。详见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)。
 
 ## 命令与退出码
 
