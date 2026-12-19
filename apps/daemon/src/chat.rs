@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use clowder_protocol::{
@@ -36,6 +37,8 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DIRECTORY_CHARS: usize = 4096;
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_PENDING_WAIT: Duration = Duration::from_secs(15);
+const DEFAULT_EVENT_BUFFER_MAX_EVENTS: usize = 2048;
+const DEFAULT_EVENT_BUFFER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Independent, safe local-state failure categories for connection logs/stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +251,8 @@ enum BeginOutcome {
 
 struct ChatStore {
     conn: Mutex<Connection>,
+    event_buffer_max_events: usize,
+    event_buffer_max_bytes: usize,
 }
 
 const CHAT_SESSIONS_TABLE_SQL: &str = "CREATE TABLE chat_sessions (
@@ -276,6 +281,25 @@ const CHAT_REQUESTS_TABLE_SQL: &str = "CREATE TABLE chat_requests (
         status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'failed')),
         error TEXT,
         created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )";
+const CHAT_EVENT_SEQUENCE_TABLE_SQL: &str = "CREATE TABLE chat_event_sequence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_daemon_seq INTEGER NOT NULL CHECK (next_daemon_seq > 0)
+    )";
+const CHAT_OUTBOUND_EVENTS_TABLE_SQL: &str = "CREATE TABLE chat_outbound_events (
+        event_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        daemon_seq INTEGER NOT NULL UNIQUE CHECK (daemon_seq > 0),
+        event_json TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)),
+        created_at INTEGER NOT NULL
+    )";
+const CHAT_SESSION_BUFFERS_TABLE_SQL: &str = "CREATE TABLE chat_session_buffers (
+        session_id TEXT PRIMARY KEY,
+        truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+        needs_review INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
         updated_at INTEGER NOT NULL
     )";
 const SCHEMA_SQL: &str = "
@@ -308,6 +332,28 @@ const SCHEMA_SQL: &str = "
         updated_at INTEGER NOT NULL
     );
     CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
+    CREATE TABLE chat_event_sequence (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_daemon_seq INTEGER NOT NULL CHECK (next_daemon_seq > 0)
+    );
+    INSERT INTO chat_event_sequence (id, next_daemon_seq) VALUES (1, 1);
+    CREATE TABLE chat_outbound_events (
+        event_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        daemon_seq INTEGER NOT NULL UNIQUE CHECK (daemon_seq > 0),
+        event_json TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1)),
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_chat_outbound_events_session
+        ON chat_outbound_events(session_id, daemon_seq);
+    CREATE TABLE chat_session_buffers (
+        session_id TEXT PRIMARY KEY,
+        truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+        needs_review INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+        updated_at INTEGER NOT NULL
+    );
 ";
 
 fn encode_sqlite_path(path: &Path) -> String {
@@ -535,11 +581,66 @@ fn validate_table_indexes(
     Ok(())
 }
 
+fn validate_outbound_indexes(conn: &Connection) -> Result<(), ChatStoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA index_list(\"chat_outbound_events\")")
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let indexes = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })
+        .map_err(|_| ChatStoreError::InvalidSchema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let mut primary = false;
+    let mut sequence = false;
+    let mut session = false;
+    for (name, unique, origin, partial) in indexes {
+        if partial {
+            return Err(ChatStoreError::InvalidSchema);
+        }
+        let columns = index_key_columns(conn, &name)?;
+        match (origin.as_str(), name.as_str()) {
+            ("pk", _) => {
+                if primary || !unique || columns != vec!["event_id".to_owned()] {
+                    return Err(ChatStoreError::InvalidSchema);
+                }
+                primary = true;
+            }
+            ("u", _) => {
+                if sequence || !unique || columns != vec!["daemon_seq".to_owned()] {
+                    return Err(ChatStoreError::InvalidSchema);
+                }
+                sequence = true;
+            }
+            ("c", "idx_chat_outbound_events_session") => {
+                if session
+                    || unique
+                    || columns != vec!["session_id".to_owned(), "daemon_seq".to_owned()]
+                {
+                    return Err(ChatStoreError::InvalidSchema);
+                }
+                session = true;
+            }
+            _ => return Err(ChatStoreError::InvalidSchema),
+        }
+    }
+    if !primary || !sequence || !session {
+        return Err(ChatStoreError::InvalidSchema);
+    }
+    Ok(())
+}
+
 fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|_| ChatStoreError::InvalidSchema)?;
-    if version != 1 {
+    if version != 2 {
         return Err(ChatStoreError::UnsupportedSchema);
     }
     let mut stmt = conn
@@ -556,8 +657,12 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ChatStoreError::InvalidSchema)?;
     let expected = [
+        ("table", "chat_event_sequence"),
+        ("table", "chat_outbound_events"),
         ("table", "chat_requests"),
+        ("table", "chat_session_buffers"),
         ("table", "chat_sessions"),
+        ("index", "idx_chat_outbound_events_session"),
         ("index", "idx_chat_requests_session"),
     ];
     if objects.len() != expected.len()
@@ -570,6 +675,37 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     {
         return Err(ChatStoreError::InvalidSchema);
     }
+    check_table(
+        conn,
+        "chat_event_sequence",
+        &[
+            ("id", "INTEGER", false, 1),
+            ("next_daemon_seq", "INTEGER", true, 0),
+        ],
+    )?;
+    check_table(
+        conn,
+        "chat_outbound_events",
+        &[
+            ("event_id", "TEXT", false, 1),
+            ("session_id", "TEXT", true, 0),
+            ("request_id", "TEXT", true, 0),
+            ("daemon_seq", "INTEGER", true, 0),
+            ("event_json", "TEXT", true, 0),
+            ("acked", "INTEGER", true, 0),
+            ("created_at", "INTEGER", true, 0),
+        ],
+    )?;
+    check_table(
+        conn,
+        "chat_session_buffers",
+        &[
+            ("session_id", "TEXT", false, 1),
+            ("truncated", "INTEGER", true, 0),
+            ("needs_review", "INTEGER", true, 0),
+            ("updated_at", "INTEGER", true, 0),
+        ],
+    )?;
     check_table(
         conn,
         "chat_sessions",
@@ -608,12 +744,37 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     )?;
     let sessions_sql = actual_table_sql(conn, "chat_sessions")?;
     let requests_sql = actual_table_sql(conn, "chat_requests")?;
+    let outbound_sql = actual_table_sql(conn, "chat_outbound_events")?;
+    let buffers_sql = actual_table_sql(conn, "chat_session_buffers")?;
+    let sequence_sql = actual_table_sql(conn, "chat_event_sequence")?;
     if normalize_sql(&sessions_sql) != normalize_sql(CHAT_SESSIONS_TABLE_SQL)
         || normalize_sql(&requests_sql) != normalize_sql(CHAT_REQUESTS_TABLE_SQL)
+        || normalize_sql(&outbound_sql) != normalize_sql(CHAT_OUTBOUND_EVENTS_TABLE_SQL)
+        || normalize_sql(&sequence_sql) != normalize_sql(CHAT_EVENT_SEQUENCE_TABLE_SQL)
+        || normalize_sql(&buffers_sql) != normalize_sql(CHAT_SESSION_BUFFERS_TABLE_SQL)
     {
         return Err(ChatStoreError::InvalidSchema);
     }
     validate_table_indexes(conn, "chat_sessions", "clowder_session_id", None)?;
+    validate_table_indexes(conn, "chat_session_buffers", "session_id", None)?;
+    validate_outbound_indexes(conn)?;
+    let next_sequence: i64 = conn
+        .query_row(
+            "SELECT next_daemon_seq FROM chat_event_sequence WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    let max_sequence: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(daemon_seq), 0) FROM chat_outbound_events",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ChatStoreError::InvalidSchema)?;
+    if next_sequence <= 0 || next_sequence <= max_sequence {
+        return Err(ChatStoreError::InvalidSchema);
+    }
     validate_table_indexes(
         conn,
         "chat_requests",
@@ -647,6 +808,22 @@ const REQUEST_SELECT: &str = "SELECT request_id, clowder_session_id, environment
             text, status, error, created_at, updated_at
      FROM chat_requests";
 
+fn mark_session_buffer_truncated(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    now: i64,
+) -> Result<(), ChatStoreError> {
+    tx.execute(
+        "INSERT INTO chat_session_buffers (session_id, truncated, needs_review, updated_at)
+         VALUES (?1, 1, 1, ?2)
+         ON CONFLICT(session_id) DO UPDATE SET
+             truncated = 1, needs_review = 1, updated_at = excluded.updated_at",
+        params![session_id, now],
+    )
+    .map(|_| ())
+    .map_err(|_| ChatStoreError::QueryFailed)
+}
+
 fn read_session_row(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Error> {
     Ok(SessionRow {
         clowder_session_id: row.get(0)?,
@@ -679,6 +856,18 @@ impl ChatStore {
     }
 
     fn open_existing(path: &Path) -> Result<Self, ChatStoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata =
+                std::fs::symlink_metadata(path).map_err(|_| ChatStoreError::UnsafePath)?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(ChatStoreError::UnsafePath);
+            }
+            if metadata.permissions().mode() & 0o7777 != 0o600 {
+                return Err(ChatStoreError::Permission);
+            }
+        }
         reject_wal(path)?;
         let uri = format!("{}?mode=ro&immutable=1", encode_sqlite_path(path));
         let readonly = Connection::open_with_flags(
@@ -705,6 +894,8 @@ impl ChatStore {
         .map_err(|_| ChatStoreError::QueryFailed)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            event_buffer_max_events: DEFAULT_EVENT_BUFFER_MAX_EVENTS,
+            event_buffer_max_bytes: DEFAULT_EVENT_BUFFER_MAX_BYTES,
         })
     }
 
@@ -759,13 +950,15 @@ impl ChatStore {
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 tx.execute_batch(SCHEMA_SQL)
                     .map_err(|_| ChatStoreError::InitFailed)?;
-                tx.execute_batch("PRAGMA user_version = 1;")
+                tx.execute_batch("PRAGMA user_version = 2;")
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 validate_schema(&tx)?;
                 tx.commit().map_err(|_| ChatStoreError::InitFailed)?;
             }
             Ok(Self {
                 conn: Mutex::new(conn),
+                event_buffer_max_events: DEFAULT_EVENT_BUFFER_MAX_EVENTS,
+                event_buffer_max_bytes: DEFAULT_EVENT_BUFFER_MAX_BYTES,
             })
         })();
         if result.is_err() {
@@ -935,6 +1128,126 @@ impl ChatStore {
         }
         tx.commit().map_err(|_| ChatStoreError::QueryFailed)
     }
+
+    fn append_event(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        event_json: &str,
+    ) -> Result<bool, ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let now = Self::now();
+        tx.execute(
+            "INSERT INTO chat_session_buffers (session_id, truncated, needs_review, updated_at)
+             VALUES (?1, 0, 0, ?2) ON CONFLICT(session_id) DO NOTHING",
+            params![session_id, now],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        if event_json.len() > self.event_buffer_max_bytes {
+            mark_session_buffer_truncated(&tx, session_id, now)?;
+            tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+            return Ok(false);
+        }
+
+        let (mut count, mut bytes): (i64, i64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(event_json AS BLOB))), 0)
+                 FROM chat_outbound_events",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        while count >= self.event_buffer_max_events as i64
+            || bytes + event_json.len() as i64 > self.event_buffer_max_bytes as i64
+        {
+            let oldest = tx
+                .query_row(
+                    "SELECT daemon_seq, session_id, LENGTH(CAST(event_json AS BLOB))
+                     FROM chat_outbound_events ORDER BY daemon_seq LIMIT 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|_| ChatStoreError::QueryFailed)?;
+            let Some((sequence, evicted_session, evicted_bytes)) = oldest else {
+                mark_session_buffer_truncated(&tx, session_id, now)?;
+                tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+                return Ok(false);
+            };
+            tx.execute(
+                "DELETE FROM chat_outbound_events WHERE daemon_seq = ?1",
+                [sequence],
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+            mark_session_buffer_truncated(&tx, &evicted_session, now)?;
+            count -= 1;
+            bytes -= evicted_bytes;
+        }
+        let sequence: i64 = tx
+            .query_row(
+                "SELECT next_daemon_seq FROM chat_event_sequence WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.execute(
+            "UPDATE chat_event_sequence SET next_daemon_seq = ?1 WHERE id = 1",
+            [sequence.checked_add(1).ok_or(ChatStoreError::QueryFailed)?],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        let event_id = format!("{request_id}:{sequence}");
+        tx.execute(
+            "INSERT INTO chat_outbound_events
+                (event_id, session_id, request_id, daemon_seq, event_json, acked, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![event_id, session_id, request_id, sequence, event_json, now],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(true)
+    }
+
+    fn mark_event_truncated(&self, session_id: &str) -> Result<(), ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        mark_session_buffer_truncated(&tx, session_id, Self::now())?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)
+    }
+
+    fn acknowledge_events(
+        &self,
+        session_id: &str,
+        through_sequence: i64,
+    ) -> Result<(), ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.execute(
+            "UPDATE chat_outbound_events SET acked = 1
+             WHERE session_id = ?1 AND daemon_seq <= ?2",
+            params![session_id, through_sequence],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.execute(
+            "DELETE FROM chat_outbound_events
+             WHERE session_id = ?1 AND daemon_seq <= ?2 AND acked = 1",
+            params![session_id, through_sequence],
+        )
+        .map_err(|_| ChatStoreError::QueryFailed)?;
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -985,6 +1298,33 @@ struct PendingInteraction {
     claimed: bool,
 }
 
+#[derive(Clone)]
+enum OutboundSender {
+    Unbounded(mpsc::UnboundedSender<Message>),
+    Bounded(mpsc::Sender<Message>),
+}
+
+impl OutboundSender {
+    fn try_send(&self, message: Message) -> bool {
+        match self {
+            Self::Unbounded(sender) => sender.send(message).is_ok(),
+            Self::Bounded(sender) => sender.try_send(message).is_ok(),
+        }
+    }
+}
+
+struct OutboundChannel {
+    generation: u64,
+    replies: Option<OutboundSender>,
+    managed: bool,
+}
+
+enum PersistDelivery {
+    Accepted,
+    WireRejected,
+    StoreStopped,
+}
+
 pub struct ChatService {
     environment_id: String,
     paired_system_account: String,
@@ -992,12 +1332,17 @@ pub struct ChatService {
     account_error: Option<&'static str>,
     definitions: Vec<InstanceDef>,
     store: ChatStore,
+    outbound: Mutex<OutboundChannel>,
     adapters: tokio::sync::Mutex<HashMap<String, std::sync::Arc<OpenCodeAdapter>>>,
     adapter_launch_locks:
         tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     session_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     native_turn_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     active_requests: tokio::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>,
+    turn_tasks: Mutex<HashMap<ActiveRequestKey, tokio::task::AbortHandle>>,
+    request_tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    next_request_task: AtomicU64,
+    shutting_down: AtomicBool,
     pending_interactions: tokio::sync::Mutex<HashMap<PendingInteractionKey, PendingInteraction>>,
     interaction_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     turn_timeout: Duration,
@@ -1024,16 +1369,66 @@ impl ChatService {
             account_error,
             definitions,
             store: ChatStore::open(state_dir)?,
+            outbound: Mutex::new(OutboundChannel {
+                generation: 0,
+                replies: None,
+                managed: false,
+            }),
             adapters: tokio::sync::Mutex::new(HashMap::new()),
             adapter_launch_locks: tokio::sync::Mutex::new(HashMap::new()),
             session_locks: tokio::sync::Mutex::new(HashMap::new()),
             native_turn_locks: tokio::sync::Mutex::new(HashMap::new()),
             active_requests: tokio::sync::Mutex::new(HashMap::new()),
+            turn_tasks: Mutex::new(HashMap::new()),
+            request_tasks: Mutex::new(HashMap::new()),
+            next_request_task: AtomicU64::new(1),
+            shutting_down: AtomicBool::new(false),
             pending_interactions: tokio::sync::Mutex::new(HashMap::new()),
             interaction_locks: tokio::sync::Mutex::new(HashMap::new()),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             pending_wait: DEFAULT_PENDING_WAIT,
         })
+    }
+
+    /// Publish the current WSS outbound queue. The returned generation is a
+    /// capability for teardown, not a protocol field.
+    pub fn attach_outbound(&self, replies: mpsc::UnboundedSender<Message>) -> u64 {
+        self.attach_sender(OutboundSender::Unbounded(replies))
+    }
+
+    /// Production WSS path: a full bounded queue leaves the event unacknowledged
+    /// in SQLite instead of growing memory without limit.
+    pub fn attach_bounded_outbound(&self, replies: mpsc::Sender<Message>) -> u64 {
+        self.attach_sender(OutboundSender::Bounded(replies))
+    }
+
+    fn attach_sender(&self, replies: OutboundSender) -> u64 {
+        let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        outbound.generation = outbound.generation.checked_add(1).unwrap_or(1);
+        outbound.replies = if self.shutting_down.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(replies)
+        };
+        outbound.managed = true;
+        outbound.generation
+    }
+
+    /// Disconnect only if the callback still belongs to the active generation.
+    /// A late close from an old socket must not detach its replacement.
+    pub fn detach_outbound(&self, generation: u64) {
+        let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        if outbound.generation == generation {
+            outbound.replies = None;
+        }
+    }
+
+    fn ensure_outbound(&self, replies: &mpsc::UnboundedSender<Message>) {
+        let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        if !outbound.managed && outbound.replies.is_none() {
+            outbound.generation = outbound.generation.checked_add(1).unwrap_or(1);
+            outbound.replies = Some(OutboundSender::Unbounded(replies.clone()));
+        }
     }
 
     /// Test/operator-controlled turn timeout. Silent streams and waits that
@@ -1046,6 +1441,108 @@ impl ChatService {
     pub fn with_pending_wait(mut self, wait: Duration) -> Self {
         self.pending_wait = wait;
         self
+    }
+
+    /// Bounded local event spill limits; tests can use smaller windows without
+    /// changing the production defaults or the wire protocol.
+    pub fn with_event_buffer_limits(mut self, max_events: usize, max_bytes: usize) -> Self {
+        assert!(max_events > 0 && max_bytes > 0);
+        self.store.event_buffer_max_events = max_events;
+        self.store.event_buffer_max_bytes = max_bytes;
+        self
+    }
+
+    /// #39 will call this only after an explicit Server acknowledgement. Local
+    /// queueing and socket writes never acknowledge or replay events by themselves.
+    pub fn acknowledge_buffered_events(
+        &self,
+        session_id: &str,
+        through_sequence: i64,
+    ) -> Result<(), ChatStoreError> {
+        self.store.acknowledge_events(session_id, through_sequence)
+    }
+
+    pub fn spawn_submit(
+        self: &std::sync::Arc<Self>,
+        submit: ChatSubmit,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        let service = std::sync::Arc::clone(self);
+        self.spawn_request_task(async move { service.handle_submit(submit, replies).await });
+    }
+
+    pub fn spawn_interaction(
+        self: &std::sync::Arc<Self>,
+        reply: ChatInteractionReply,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        let service = std::sync::Arc::clone(self);
+        self.spawn_request_task(async move { service.handle_interaction(reply, replies).await });
+    }
+
+    pub fn spawn_stop(
+        self: &std::sync::Arc<Self>,
+        stop: ChatStop,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        let service = std::sync::Arc::clone(self);
+        self.spawn_request_task(async move { service.handle_stop(stop, replies).await });
+    }
+
+    fn spawn_request_task(
+        self: &std::sync::Arc<Self>,
+        operation: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let id = self.next_request_task.fetch_add(1, Ordering::Relaxed);
+        let mut tasks = self.request_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|_, task| !task.is_finished());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let service = std::sync::Arc::clone(self);
+        let task = tokio::spawn(async move {
+            operation.await;
+            service
+                .request_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+        });
+        tasks.insert(id, task.abort_handle());
+    }
+
+    /// Terminal process/environment shutdown, never used for a transient WSS
+    /// reconnect. Abort service-owned work before dropping every adapter so no
+    /// child process can outlive revocation or a fatal connection failure.
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        {
+            let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.replies = None;
+            outbound.managed = true;
+        }
+        let tasks: Vec<tokio::task::AbortHandle> = {
+            let turns = self.turn_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            let requests = self.request_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            turns.values().chain(requests.values()).cloned().collect()
+        };
+        for task in &tasks {
+            task.abort();
+        }
+        while tasks.iter().any(|task| !task.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.turn_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.request_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.active_requests.lock().await.clear();
+        self.pending_interactions.lock().await.clear();
+        self.adapters.lock().await.clear();
     }
 
     fn ack_frame(&self, submit: &ChatSubmit, ok: bool, error: Option<&str>) -> ChatAck {
@@ -1071,12 +1568,50 @@ impl ChatService {
         }
     }
 
-    fn send_event(
-        &self,
-        replies: &mpsc::UnboundedSender<Message>,
-        submit: &ChatSubmit,
-        event: ChatEventData,
-    ) -> bool {
+    fn persist_and_deliver(&self, frame: &ChatEventFrame) -> PersistDelivery {
+        let Ok(serialized) = serde_json::to_string(frame) else {
+            return PersistDelivery::WireRejected;
+        };
+        if serialized.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
+            return PersistDelivery::WireRejected;
+        }
+        let Ok(event_json) = serde_json::to_string(&frame.event) else {
+            return PersistDelivery::WireRejected;
+        };
+        if !matches!(
+            self.store
+                .append_event(&frame.session_id, &frame.request_id, &event_json),
+            Ok(true)
+        ) {
+            return PersistDelivery::StoreStopped;
+        }
+        // A closed connection is only a transport transition: the durable
+        // unacknowledged row remains available for #39 replay.
+        let replies = self
+            .outbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replies
+            .clone();
+        if let Some(replies) = replies {
+            let _ = replies.try_send(Message::Text(serialized.into()));
+        }
+        PersistDelivery::Accepted
+    }
+
+    fn send_event(&self, submit: &ChatSubmit, event: ChatEventData) -> bool {
+        if !matches!(
+            event,
+            ChatEventData::Status { .. }
+                | ChatEventData::Delta { .. }
+                | ChatEventData::Text { .. }
+                | ChatEventData::Tool { .. }
+                | ChatEventData::Permission { .. }
+                | ChatEventData::Question { .. }
+                | ChatEventData::Terminal { .. }
+        ) {
+            return false;
+        }
         let mut frame = ChatEventFrame {
             message_type: CHAT_EVENT_TYPE.to_owned(),
             request_id: submit.request_id.clone(),
@@ -1093,24 +1628,23 @@ impl ChatService {
             }
             _ => false,
         };
-        if !oversized
-            && let Ok(serialized) = serde_json::to_string(&frame)
-            && serialized.len() <= DAEMON_WS_MAX_MESSAGE_BYTES
-        {
-            return replies.send(Message::Text(serialized.into())).is_ok();
+        if !oversized {
+            match self.persist_and_deliver(&frame) {
+                PersistDelivery::Accepted => return true,
+                PersistDelivery::StoreStopped => return false,
+                PersistDelivery::WireRejected => {}
+            }
         }
 
         // Never enqueue an oversized frame or send a later success for a
-        // response whose content the Server cannot persist.
+        // response whose content the Server cannot persist. The omitted raw
+        // content makes the durable buffer intentionally incomplete.
+        let _ = self.store.mark_event_truncated(&submit.session_id);
         frame.event = ChatEventData::Terminal {
             status: "incomplete".to_owned(),
             error: Some("stream_error".to_owned()),
         };
-        if let Ok(serialized) = serde_json::to_string(&frame)
-            && serialized.len() <= DAEMON_WS_MAX_MESSAGE_BYTES
-        {
-            let _ = replies.send(Message::Text(serialized.into()));
-        }
+        let _ = self.persist_and_deliver(&frame);
         false
     }
 
@@ -1459,6 +1993,9 @@ impl ChatService {
         reply: ChatInteractionReply,
         replies: mpsc::UnboundedSender<Message>,
     ) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         if !validate_interaction_reply(&reply) {
             self.send_interaction_ack(&replies, &reply, InteractionOutcome::Conflict);
             return;
@@ -1697,6 +2234,9 @@ impl ChatService {
         stop: ChatStop,
         replies: mpsc::UnboundedSender<Message>,
     ) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         if !validate_chat_stop(&stop) {
             self.send_stop_ack(&replies, &stop, StopOutcome::Conflict);
             return;
@@ -1873,6 +2413,12 @@ impl ChatService {
         submit: ChatSubmit,
         replies: mpsc::UnboundedSender<Message>,
     ) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        // Direct embedders that do not manage WSS generations still get the
+        // historical channel behavior; connection.rs attaches explicitly.
+        self.ensure_outbound(&replies);
         if let Err(code) = self.validate_identity(&submit) {
             self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
             return;
@@ -2057,15 +2603,46 @@ impl ChatService {
         }
         drop(session_guard);
         self.send_ack(&replies, self.ack_frame(&submit, true, None));
-        self.run_turn(
-            &submit,
-            &def,
-            &canonical,
-            &model,
-            &native_session_id,
-            replies,
-        )
-        .await;
+        let completed = self.spawn_turn(submit, def, canonical, model, native_session_id);
+        // Preserve the caller's completion semantics without owning the actual
+        // execution future. Aborting this wait during WSS teardown cannot drop
+        // ActiveTurn, its SSE stream, or the adapter's child process.
+        let _ = completed.await;
+    }
+
+    fn spawn_turn(
+        self: &std::sync::Arc<Self>,
+        submit: ChatSubmit,
+        def: InstanceDef,
+        canonical: PathBuf,
+        model: ModelSelection,
+        native_session_id: String,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let key = ActiveRequestKey {
+            session_id: submit.session_id.clone(),
+            request_id: submit.request_id.clone(),
+        };
+        let service = std::sync::Arc::clone(self);
+        let cleanup_key = key.clone();
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        let mut tasks = self.turn_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|_, task| !task.is_finished());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return completed_rx;
+        }
+        let task = tokio::spawn(async move {
+            service
+                .run_turn(&submit, &def, &canonical, &model, &native_session_id)
+                .await;
+            service
+                .turn_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&cleanup_key);
+            let _ = completed_tx.send(());
+        });
+        tasks.insert(key, task.abort_handle());
+        completed_rx
     }
 
     async fn run_turn(
@@ -2075,7 +2652,6 @@ impl ChatService {
         canonical: &Path,
         model: &ModelSelection,
         native_session_id: &str,
-        replies: mpsc::UnboundedSender<Message>,
     ) {
         // Cross-adapter per-native-session mutual exclusion lives at the
         // service layer so adapter cache eviction can never bypass it.
@@ -2105,15 +2681,8 @@ impl ChatService {
             result: self.adapter_for(def, &submit.instance_id, model).await,
             ready: adapter_tx,
         };
-        self.run_turn_inner(
-            submit,
-            canonical,
-            model,
-            native_session_id,
-            startup,
-            replies,
-        )
-        .await;
+        self.run_turn_inner(submit, canonical, model, native_session_id, startup)
+            .await;
         self.clear_active_request(&active_key).await;
     }
 
@@ -2124,7 +2693,6 @@ impl ChatService {
         model: &ModelSelection,
         native_session_id: &str,
         startup: AdapterStartup,
-        replies: mpsc::UnboundedSender<Message>,
     ) {
         let AdapterStartup {
             result: adapter_result,
@@ -2135,7 +2703,6 @@ impl ChatService {
             Err(error) => {
                 let _ = adapter_tx.send(Some(None));
                 self.send_event(
-                    &replies,
                     submit,
                     ChatEventData::Terminal {
                         status: "failed".to_owned(),
@@ -2154,7 +2721,6 @@ impl ChatService {
         {
             let _ = adapter_tx.send(Some(None));
             self.send_event(
-                &replies,
                 submit,
                 ChatEventData::Terminal {
                     status: "failed".to_owned(),
@@ -2168,7 +2734,6 @@ impl ChatService {
             Err(error) => {
                 let _ = adapter_tx.send(Some(None));
                 self.send_event(
-                    &replies,
                     submit,
                     ChatEventData::Terminal {
                         status: "failed".to_owned(),
@@ -2190,7 +2755,6 @@ impl ChatService {
                 Ok(Ok(Some(event))) => event,
                 Ok(Ok(None)) => {
                     self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: "incomplete".to_owned(),
@@ -2201,7 +2765,6 @@ impl ChatService {
                 }
                 Ok(Err(_)) => {
                     self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: "incomplete".to_owned(),
@@ -2212,7 +2775,6 @@ impl ChatService {
                 }
                 Err(_) => {
                     self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: "incomplete".to_owned(),
@@ -2225,7 +2787,6 @@ impl ChatService {
             if !running_sent {
                 running_sent = true;
                 if !self.send_event(
-                    &replies,
                     submit,
                     ChatEventData::Status {
                         status: "running".to_owned(),
@@ -2376,7 +2937,6 @@ impl ChatService {
                 AdapterEvent::ExecutionSucceeded { .. } => {
                     terminal_sent = true;
                     let _ = self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: "succeeded".to_owned(),
@@ -2389,7 +2949,6 @@ impl ChatService {
                     terminal_sent = true;
                     let safe = sanitize_terminal_category(error.category.as_str());
                     let _ = self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: "failed".to_owned(),
@@ -2401,7 +2960,6 @@ impl ChatService {
                 AdapterEvent::ExecutionInterrupted { reason, .. } => {
                     terminal_sent = true;
                     let _ = self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: "interrupted".to_owned(),
@@ -2413,7 +2971,7 @@ impl ChatService {
                 _ => None,
             };
             if let Some(outgoing) = outgoing
-                && !self.send_event(&replies, submit, outgoing)
+                && !self.send_event(submit, outgoing)
             {
                 return;
             }
@@ -2434,7 +2992,6 @@ impl ChatService {
                         None => ("incomplete".to_owned(), Some("stream_closed".to_owned())),
                     };
                     let _ = self.send_event(
-                        &replies,
                         submit,
                         ChatEventData::Terminal {
                             status: status.0,
@@ -2458,4 +3015,90 @@ fn stable_tag(input: &str) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod wire_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn wire_oversized_non_text_event_emits_safe_incomplete_terminal() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        service.attach_outbound(tx);
+        let submit = ChatSubmit {
+            message_type: CHAT_SUBMIT_TYPE.into(),
+            request_id: "req_wire_unit_000001".into(),
+            session_id: "clw_wire_unit".into(),
+            environment_id: "env_pair".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/isolated".into(),
+            expected_system_account: None,
+            allow_create_session: false,
+            provider_id: "litellm".into(),
+            model_id: "model".into(),
+            variant: "default".into(),
+            text: "controlled".into(),
+        };
+        let accepted = service.send_event(
+            &submit,
+            ChatEventData::Tool {
+                message_id: "msg_wire".into(),
+                tool_call_id: "call_wire".into(),
+                name: Some("n".repeat(DAEMON_WS_MAX_MESSAGE_BYTES + 1)),
+                state: "pending".into(),
+            },
+        );
+        assert!(!accepted, "oversized content must stop the active turn");
+        let message = rx.try_recv().expect("safe incomplete fallback frame");
+        let Message::Text(text) = message else {
+            panic!("expected text frame");
+        };
+        let frame: ChatEventFrame = serde_json::from_str(text.as_str()).unwrap();
+        assert!(matches!(
+            frame.event,
+            ChatEventData::Terminal { status, error }
+                if status == "incomplete" && error.as_deref() == Some("stream_error")
+        ));
+        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT event_json FROM chat_outbound_events ORDER BY daemon_seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.contains("incomplete") && stored.contains("stream_error"));
+        assert!(!stored.contains("nnnn"));
+        let flags: (i64, i64) = db
+            .query_row(
+                "SELECT truncated, needs_review FROM chat_session_buffers WHERE session_id = 'clw_wire_unit'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(flags, (1, 1));
+    }
+
+    #[test]
+    fn managed_detach_does_not_reinstall_unmanaged_channel() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let generation = service.attach_outbound(tx.clone());
+        service.detach_outbound(generation);
+        service.ensure_outbound(&tx);
+        assert!(
+            service
+                .outbound
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replies
+                .is_none(),
+            "managed teardown must leave the service offline until a new generation attaches"
+        );
+    }
 }

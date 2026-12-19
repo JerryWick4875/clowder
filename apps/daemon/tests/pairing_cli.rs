@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,7 +61,10 @@ struct StubState {
     auth_headers: Mutex<Vec<Option<String>>>,
     ws_connections: AtomicUsize,
     ws_subscribed: AtomicUsize,
+    ws_unavailable: AtomicUsize,
+    ws_rejections: AtomicUsize,
     target_responses: Mutex<Vec<Value>>,
+    chat_frames: Mutex<Vec<Value>>,
     control: broadcast::Sender<WsControl>,
 }
 
@@ -82,7 +86,10 @@ impl StubState {
             auth_headers: Mutex::new(Vec::new()),
             ws_connections: AtomicUsize::new(0),
             ws_subscribed: AtomicUsize::new(0),
+            ws_unavailable: AtomicUsize::new(0),
+            ws_rejections: AtomicUsize::new(0),
             target_responses: Mutex::new(Vec::new()),
+            chat_frames: Mutex::new(Vec::new()),
             control,
         })
     }
@@ -276,6 +283,10 @@ async fn ws(
     if authorization != Some(format!("Bearer {}", state.credential)) {
         return error(StatusCode::UNAUTHORIZED, "invalid_credential");
     }
+    if state.ws_unavailable.load(Ordering::SeqCst) != 0 {
+        state.ws_rejections.fetch_add(1, Ordering::SeqCst);
+        return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    }
     upgrade.on_upgrade(move |socket| ws_handler(socket, state))
 }
 
@@ -330,10 +341,16 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
                             if socket.send(Message::Text(json!({ "type": "pong" }).to_string().into())).await.is_err() {
                                 return;
                             }
-                        } else if let Ok(value) = serde_json::from_str::<Value>(&text)
-                            && value.get("type").and_then(Value::as_str) == Some("target_response")
-                        {
-                            state.target_responses.lock().unwrap().push(value);
+                        } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            match value.get("type").and_then(Value::as_str) {
+                                Some("target_response") => {
+                                    state.target_responses.lock().unwrap().push(value);
+                                }
+                                Some("chat_ack" | "chat_event" | "chat_interaction_ack") => {
+                                    state.chat_frames.lock().unwrap().push(value);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
@@ -1348,6 +1365,30 @@ fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) 
     }
 }
 
+fn wait_chat_frame<F>(stub: &StubServer, description: &str, predicate: F) -> Value
+where
+    F: Fn(&Value) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(found) = stub
+            .state
+            .chat_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|value| predicate(value))
+            .cloned()
+        {
+            return found;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {description}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
     let dir = tempfile::tempdir().unwrap();
@@ -1473,6 +1514,252 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         || !process_alive(new_pid),
         "fresh tool instance stops when daemon exits",
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explicit_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("chat-disconnect-state");
+    let account = clowder_daemon::targets::current_system_account().unwrap();
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("chat-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+    let pid_file = dir.path().join("chat-tool.pid");
+    let script = dir.path().join("opencode-chat-disconnect.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            pid_file.display(),
+            fake.base_url()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = dir.path().join("chat-instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances":[{
+            "id":"opencode-work","tool":"opencode","binary":script,
+            "root":dir.path().join("chat-root"),"allowed_directories":[work],
+            "system_account":account.clone()
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "initial chat websocket",
+    );
+    let submit = |request_id: &str, allow_create: bool| {
+        json!({
+            "type":"chat_submit","request_id":request_id,"session_id":"clw_real_wss",
+            "environment_id":"env-randomized","instance_id":"opencode-work",
+            "directory":work,"expected_system_account":account.clone(),
+            "allow_create_session":allow_create,"provider_id":"litellm",
+            "model_id":"glm--glm-5.4","variant":"default","text":"controlled execution"
+        })
+    };
+    let _ = stub.state.control.send(WsControl::Text(
+        submit("req_real_wss_turn_001", true).to_string(),
+    ));
+    let ack = wait_chat_frame(&stub, "first chat ack", |frame| {
+        frame["type"] == "chat_ack" && frame["request_id"] == "req_real_wss_turn_001"
+    });
+    assert_eq!(ack["ok"], true);
+    assert!(
+        fake.wait_for(|state| state.session_prompts.len() == 1)
+            .await
+    );
+    let native = fake.state.lock().unwrap().session_prompts[0].0.clone();
+    let inbox = fake.state.lock().unwrap().session_prompts[0].1.clone();
+    fake.send_event(json!({
+        "type":"session.inbox.delivered","id":"evt_real_wss_delivery_1",
+        "data":{"sessionID":native,"inboxID":inbox}
+    }));
+    wait_chat_frame(&stub, "first running status", |frame| {
+        frame["request_id"] == "req_real_wss_turn_001" && frame["event"]["kind"] == "status"
+    });
+    let original_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    stub.state.ws_unavailable.store(1, Ordering::SeqCst);
+    let _ = stub.state.control.send(WsControl::Drop);
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            stub.state
+                .request_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.as_str() == "/api/daemon/ws")
+                .count()
+                >= 2
+        },
+        "rejected reconnect while Server is temporarily unavailable",
+    );
+    fake.send_event(json!({
+        "type":"session.text.delta","id":"evt_real_wss_offline_delta",
+        "data":{"sessionID":native,"assistantMessageID":"msg_real_wss","ordinal":0,"delta":"offline execution continued"}
+    }));
+    fake.send_event(json!({
+        "type":"session.execution.succeeded","id":"evt_real_wss_offline_done",
+        "data":{"sessionID":native}
+    }));
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            rusqlite::Connection::open(state_dir.join("chat.sqlite"))
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_outbound_events
+                 WHERE request_id = 'req_real_wss_turn_001' AND event_json LIKE '%succeeded%'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        },
+        "first terminal persisted across WSS disconnect",
+    );
+    assert!(
+        process_alive(original_pid),
+        "disconnect must not stop the adapter child"
+    );
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|(method, path, _)| { !(method == "POST" && path.ends_with("/interrupt")) })
+    );
+    stub.state.ws_unavailable.store(0, Ordering::SeqCst);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "second websocket after execution disconnect and transient 503",
+    );
+
+    let _ = stub.state.control.send(WsControl::Text(
+        submit("req_real_wss_turn_002", false).to_string(),
+    ));
+    let second_ack = wait_chat_frame(&stub, "second chat ack", |frame| {
+        frame["type"] == "chat_ack" && frame["request_id"] == "req_real_wss_turn_002"
+    });
+    assert_eq!(second_ack["ok"], true);
+    assert!(
+        fake.wait_for(|state| state.session_prompts.len() == 2)
+            .await
+    );
+    let second_inbox = fake.state.lock().unwrap().session_prompts[1].1.clone();
+    fake.send_event(json!({
+        "type":"session.inbox.delivered","id":"evt_real_wss_delivery_2",
+        "data":{"sessionID":native,"inboxID":second_inbox}
+    }));
+    wait_chat_frame(&stub, "second running status", |frame| {
+        frame["request_id"] == "req_real_wss_turn_002" && frame["event"]["kind"] == "status"
+    });
+    let permission = json!({
+        "id":"per_real_wss_offline","sessionID":native,"action":"write",
+        "resources":["allowed.txt"],"save":["*"],"message":"explicit approval required",
+        "source":{"type":"tool","messageID":"msg_real_wss","id":"call_real_wss"}
+    });
+    fake.state.lock().unwrap().permission_detail = json!({"data":permission});
+    let rejected_before = stub.state.ws_rejections.load(Ordering::SeqCst);
+    stub.state.ws_unavailable.store(1, Ordering::SeqCst);
+    let _ = stub.state.control.send(WsControl::Drop);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_rejections.load(Ordering::SeqCst) > rejected_before,
+        "permission turn enters a newly confirmed 503 rejection window",
+    );
+    fake.send_event(json!({
+        "type":"permission.asked","id":"evt_real_wss_permission","data":permission
+    }));
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            rusqlite::Connection::open(state_dir.join("chat.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chat_outbound_events
+                 WHERE request_id = 'req_real_wss_turn_002' AND event_json LIKE '%per_real_wss_offline%'",
+                [], |row| row.get::<_, i64>(0),
+            ).unwrap() == 1
+        },
+        "offline permission persisted",
+    );
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|(method, path, _)| { !(method == "POST" && path.ends_with("/reply")) }),
+        "offline permission must not be automatically answered"
+    );
+    assert!(process_alive(original_pid));
+    stub.state.ws_unavailable.store(0, Ordering::SeqCst);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 3,
+        "third websocket after permission disconnect",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type":"chat_interaction_reply","interaction_id":"permission:per_real_wss_offline",
+            "request_id":"req_real_wss_turn_002","session_id":"clw_real_wss",
+            "environment_id":"env-randomized","expected_system_account":account,
+            "kind":"permission","decision":"once"
+        })
+        .to_string(),
+    ));
+    let interaction = wait_chat_frame(&stub, "explicit post-reconnect approval", |frame| {
+        frame["type"] == "chat_interaction_ack"
+            && frame["interaction_id"] == "permission:per_real_wss_offline"
+    });
+    assert_eq!(interaction["outcome"], "applied");
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|(method, path, _)| {
+                method == "POST" && path.ends_with("/permission/per_real_wss_offline/reply")
+            })
+            .count(),
+        1
+    );
+    assert!(process_alive(original_pid));
+    let serialized_frames =
+        serde_json::to_string(&stub.state.chat_frames.lock().unwrap().clone()).unwrap();
+    assert!(
+        !serialized_frames.contains(&native),
+        "native session ID must stay local"
+    );
+
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(5));
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(original_pid),
+        "fatal environment revocation stops the active adapter child",
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!logs.contains(&stub.state.credential));
+    fake.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2067,6 +2354,11 @@ async fn connect_reports_independent_safe_local_state_error_without_connecting()
         )
         .unwrap();
     }
+    std::fs::set_permissions(
+        state_dir.join("chat.sqlite"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let before = std::fs::read(state_dir.join("chat.sqlite")).unwrap();
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
     let output = wait_child(child, Duration::from_secs(10));

@@ -30,6 +30,7 @@ pub struct FakeState {
     pub session: Value,
     pub sessions: HashMap<String, Value>,
     pub session_create_gate: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+    pub interaction_reply_gate: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
     pub fail_session_create_once: bool,
     pub session_prompts: Vec<(String, String)>,
     pub prompt_seq: usize,
@@ -80,6 +81,7 @@ impl Default for FakeState {
             session: Value::Null,
             sessions: HashMap::new(),
             session_create_gate: None,
+            interaction_reply_gate: None,
             fail_session_create_once: false,
             session_prompts: Vec::new(),
             prompt_seq: 0,
@@ -261,6 +263,13 @@ async fn handle_connection(
     }
     if method == "POST" && path == "/api/session" {
         let gate = state.lock().unwrap().session_create_gate.clone();
+        if let Some((entered, mut release)) = gate {
+            let _ = entered.send(true);
+            let _ = release.wait_for(|value| *value).await;
+        }
+    }
+    if method == "POST" && path.ends_with("/reply") {
+        let gate = state.lock().unwrap().interaction_reply_gate.clone();
         if let Some((entered, mut release)) = gate {
             let _ = entered.send(true);
             let _ = release.wait_for(|value| *value).await;
