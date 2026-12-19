@@ -1,11 +1,13 @@
-import { Badge, Button, Empty, Textarea } from '@clowder/ui'
+import { Badge, Button, Empty, Input, Textarea } from '@clowder/ui'
 import {
   useCallback,
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type FocusEvent,
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
@@ -73,7 +75,107 @@ interface ChatDetail {
   session: ChatSession
   requests: ChatRequest[]
   events: ChatHistoryEvent[]
+  interactions: ChatInteraction[]
+  latest_seq: number
+  pending_interaction_count: number
+  target_capabilities: string[] | null
 }
+
+interface InteractionResource {
+  raw: string
+  resolved: string | null
+  outsideWorkspace: boolean
+}
+
+interface QuestionOption {
+  value: string
+  label: string
+  description: string | null
+}
+
+interface QuestionField {
+  key: string
+  kind: string
+  title: string | null
+  description: string | null
+  required: boolean
+  custom: boolean
+  options: QuestionOption[]
+}
+
+interface PermissionSpec {
+  kind: 'permission'
+  permission_id: string
+  action: string
+  resources: InteractionResource[]
+  message: string | null
+  source_tool: string | null
+  working_directory: string
+  options: string[]
+}
+
+interface QuestionSpec {
+  kind: 'question'
+  form_id: string
+  title: string | null
+  description: string | null
+  cancellable: boolean
+  unsupported: boolean
+  fields: QuestionField[]
+}
+
+type InteractionSpec = PermissionSpec | QuestionSpec
+
+interface ChatInteraction {
+  interaction_id: string
+  request_id: string
+  environment_id: string
+  connection_generation: number
+  kind: 'permission' | 'question'
+  item_id: string
+  state: string
+  spec: InteractionSpec
+  decision: string | null
+  answer_summary: string | null
+  outcome: string | null
+  created_at: number
+  updated_at: number
+}
+
+type InteractionReplyPayload =
+  | { decision: 'once' }
+  | { decision: 'reject'; message?: string }
+  | { decision: 'reply'; answer: Record<string, string | string[]> }
+  | { decision: 'cancel'; message?: string }
+
+interface InteractionUiState {
+  busy?: boolean
+  action?: string
+  error?: string
+  notice?: string
+  overrideState?: string
+  overrideDecision?: string | null
+  overrideOutcome?: string | null
+  blocked?: boolean
+  blockedPermanent?: boolean
+  blockedReason?: string
+}
+
+interface InteractionViewState {
+  state: string
+  decision: string | null
+  outcome: string | null
+  answerSummary: string | null
+  updatedAt: number
+  blocked: boolean
+  blockedReason: string
+  busy: boolean
+  action: string | null
+  error: string
+  notice: string
+}
+
+const INTERACTION_DECISIONS = new Set(['once', 'reject', 'reply', 'cancel'])
 
 interface ToolRecord {
   id: string
@@ -207,6 +309,126 @@ function parseRequest(value: unknown): ChatRequest | null {
   }
 }
 
+function parsePermissionSpec(raw: Record<string, unknown>): PermissionSpec | null {
+  if (raw.kind !== undefined && raw.kind !== 'permission') return null
+  if (typeof raw.permission_id !== 'string') return null
+  const resources: InteractionResource[] = []
+  if (Array.isArray(raw.resources)) {
+    for (const item of raw.resources) {
+      if (!isRecord(item) || typeof item.raw !== 'string') continue
+      resources.push({
+        raw: item.raw,
+        resolved: typeof item.resolved === 'string' ? item.resolved : null,
+        outsideWorkspace: item.outside_workspace === true,
+      })
+    }
+  }
+  const options = Array.isArray(raw.options)
+    ? raw.options.filter((item): item is string => typeof item === 'string')
+    : []
+  return {
+    kind: 'permission',
+    permission_id: raw.permission_id,
+    action: typeof raw.action === 'string' ? raw.action : 'unknown',
+    resources,
+    message: typeof raw.message === 'string' ? raw.message : null,
+    source_tool: typeof raw.source_tool === 'string' ? raw.source_tool : null,
+    working_directory: typeof raw.working_directory === 'string' ? raw.working_directory : '',
+    options,
+  }
+}
+
+function parseQuestionField(value: unknown): QuestionField | null {
+  if (!isRecord(value) || typeof value.key !== 'string' || typeof value.kind !== 'string')
+    return null
+  const options: QuestionOption[] = []
+  if (Array.isArray(value.options)) {
+    for (const item of value.options) {
+      if (
+        !isRecord(item) ||
+        typeof item.value !== 'string' ||
+        typeof item.label !== 'string'
+      )
+        continue
+      options.push({
+        value: item.value,
+        label: item.label,
+        description: typeof item.description === 'string' ? item.description : null,
+      })
+    }
+  }
+  return {
+    key: value.key,
+    kind: value.kind,
+    title: typeof value.title === 'string' ? value.title : null,
+    description: typeof value.description === 'string' ? value.description : null,
+    required: value.required === true,
+    custom: value.custom === true,
+    options,
+  }
+}
+
+function parseQuestionSpec(raw: Record<string, unknown>): QuestionSpec | null {
+  if (raw.kind !== undefined && raw.kind !== 'question') return null
+  if (typeof raw.form_id !== 'string') return null
+  const fields: QuestionField[] = []
+  if (Array.isArray(raw.fields)) {
+    for (const item of raw.fields) {
+      const field = parseQuestionField(item)
+      if (field) fields.push(field)
+    }
+  }
+  return {
+    kind: 'question',
+    form_id: raw.form_id,
+    title: typeof raw.title === 'string' ? raw.title : null,
+    description: typeof raw.description === 'string' ? raw.description : null,
+    cancellable: raw.cancellable === true,
+    unsupported: raw.unsupported === true,
+    fields,
+  }
+}
+
+function parseInteractionSpec(kind: 'permission' | 'question', raw: unknown): InteractionSpec | null {
+  if (!isRecord(raw)) return null
+  return kind === 'permission' ? parsePermissionSpec(raw) : parseQuestionSpec(raw)
+}
+
+function parseInteraction(value: unknown): ChatInteraction | null {
+  if (!isRecord(value)) return null
+  if (value.kind !== 'permission' && value.kind !== 'question') return null
+  if (
+    typeof value.interaction_id !== 'string' ||
+    typeof value.request_id !== 'string' ||
+    typeof value.item_id !== 'string'
+  )
+    return null
+  const spec = parseInteractionSpec(value.kind, value.spec)
+  if (!spec) return null
+  // Unknown future states stay read-only instead of becoming actionable.
+  const state =
+    typeof value.state === 'string' && value.state.length > 0 ? value.state : 'unknown'
+  return {
+    interaction_id: value.interaction_id,
+    request_id: value.request_id,
+    environment_id: typeof value.environment_id === 'string' ? value.environment_id : '',
+    connection_generation:
+      typeof value.connection_generation === 'number' ? value.connection_generation : 0,
+    kind: value.kind,
+    item_id: value.item_id,
+    state,
+    spec,
+    decision:
+      typeof value.decision === 'string' && INTERACTION_DECISIONS.has(value.decision)
+        ? value.decision
+        : null,
+    answer_summary: typeof value.answer_summary === 'string' ? value.answer_summary : null,
+    outcome: typeof value.outcome === 'string' ? value.outcome : null,
+    created_at: typeof value.created_at === 'number' ? value.created_at : 0,
+    updated_at: typeof value.updated_at === 'number' ? value.updated_at : 0,
+  }
+}
+
 function parseDetail(value: unknown): ChatDetail | null {
   if (!isRecord(value)) return null
   const session = parseSession(value.session)
@@ -227,7 +449,32 @@ function parseDetail(value: unknown): ChatDetail | null {
     })
   }
   events.sort((a, b) => a.seq - b.seq)
-  return { session, requests, events }
+  const interactions: ChatInteraction[] = []
+  if (Array.isArray(value.interactions)) {
+    for (const item of value.interactions) {
+      const parsed = parseInteraction(item)
+      if (parsed) interactions.push(parsed)
+    }
+  }
+  let targetCapabilities: string[] | null = null
+  if (
+    isRecord(value.target_capabilities) &&
+    Array.isArray(value.target_capabilities.interactions)
+  ) {
+    targetCapabilities = value.target_capabilities.interactions.filter(
+      (item): item is string => typeof item === 'string',
+    )
+  }
+  return {
+    session,
+    requests,
+    events,
+    interactions,
+    latest_seq: typeof value.latest_seq === 'number' ? value.latest_seq : 0,
+    pending_interaction_count:
+      typeof value.pending_interaction_count === 'number' ? value.pending_interaction_count : 0,
+    target_capabilities: targetCapabilities,
+  }
 }
 
 function sessionSummaryFromJson(value: unknown): ChatSession[] {
@@ -289,6 +536,301 @@ function upsertRequest(requests: ChatRequest[], incoming: ChatRequest): ChatRequ
   return next
 }
 
+function interactionStateRank(state: string): number {
+  if (state === 'pending') return 0
+  if (state === 'claimed') return 1
+  if (state === 'applied' || state === 'expired' || state === 'not_pending' || state === 'failed')
+    return 3
+  // `uncertain` and any unknown future state are read-only and newer than pending/claimed.
+  return 2
+}
+
+function mergeInteraction(existing: ChatInteraction, fresh: ChatInteraction): ChatInteraction {
+  const existingRank = interactionStateRank(existing.state)
+  const freshRank = interactionStateRank(fresh.state)
+  if (existingRank > freshRank) {
+    return {
+      ...fresh,
+      state: existing.state,
+      decision: existing.decision ?? fresh.decision,
+      answer_summary: existing.answer_summary ?? fresh.answer_summary,
+      outcome: existing.outcome ?? fresh.outcome,
+      updated_at: existing.updated_at,
+    }
+  }
+  if (freshRank > existingRank) return fresh
+  return {
+    ...fresh,
+    decision: fresh.decision ?? existing.decision,
+    answer_summary: fresh.answer_summary ?? existing.answer_summary,
+    outcome: fresh.outcome ?? existing.outcome,
+    updated_at: fresh.updated_at || existing.updated_at,
+  }
+}
+
+function mergeInteractionLists(
+  current: ChatInteraction[],
+  snapshot: ChatInteraction[],
+): ChatInteraction[] {
+  const currentById = new Map(current.map((item) => [item.interaction_id, item]))
+  const ordered: ChatInteraction[] = []
+  const seen = new Set<string>()
+  for (const item of snapshot) {
+    if (seen.has(item.interaction_id)) continue
+    const existing = currentById.get(item.interaction_id)
+    ordered.push(existing ? mergeInteraction(existing, item) : item)
+    seen.add(item.interaction_id)
+  }
+  for (const item of current) {
+    if (!seen.has(item.interaction_id)) {
+      ordered.push(item)
+      seen.add(item.interaction_id)
+    }
+  }
+  return ordered
+}
+
+function reconcileInteractions(
+  base: ChatInteraction[],
+  events: ChatHistoryEvent[],
+): ChatInteraction[] {
+  const map = new Map<string, ChatInteraction>()
+  for (const item of base) map.set(item.interaction_id, item)
+  const orderedEvents = [...events].sort((a, b) => a.seq - b.seq)
+  for (const item of orderedEvents) {
+    const event = item.event
+    if (!isRecord(event) || typeof event.kind !== 'string') continue
+    if (event.kind === 'permission' || event.kind === 'question') {
+      const kind = event.kind
+      const spec = parseInteractionSpec(kind, event)
+      if (!spec) continue
+      if (
+        spec.kind === 'permission' &&
+        spec.resources.length === 0 &&
+        !spec.working_directory &&
+        spec.options.length === 0
+      ) {
+        // Older simplified permission events have no persisted interaction.
+        continue
+      }
+      if (
+        spec.kind === 'question' &&
+        spec.fields.length === 0 &&
+        !spec.title &&
+        !spec.description &&
+        !spec.cancellable
+      ) {
+        // Older simplified question events have no persisted interaction.
+        continue
+      }
+      const itemId = spec.kind === 'permission' ? spec.permission_id : spec.form_id
+      const interactionId = `${kind}:${itemId}`
+      if (map.has(interactionId)) continue
+      map.set(interactionId, {
+        interaction_id: interactionId,
+        request_id: item.request_id,
+        environment_id: '',
+        connection_generation: 0,
+        kind,
+        item_id: itemId,
+        state: 'pending',
+        spec,
+        decision: null,
+        answer_summary: null,
+        outcome: null,
+        created_at: item.created_at ?? 0,
+        updated_at: item.created_at ?? 0,
+      })
+      continue
+    }
+    if (event.kind === 'interaction_claimed') {
+      if (
+        (event.interaction_kind !== 'permission' && event.interaction_kind !== 'question') ||
+        typeof event.item_id !== 'string'
+      )
+        continue
+      const interactionId = `${event.interaction_kind}:${event.item_id}`
+      const existing = map.get(interactionId)
+      if (!existing) continue
+      if (interactionStateRank(existing.state) < interactionStateRank('claimed')) {
+        map.set(interactionId, {
+          ...existing,
+          state: 'claimed',
+          updated_at: item.created_at ?? existing.updated_at,
+        })
+      }
+      continue
+    }
+    if (event.kind === 'interaction_resolved') {
+      if (
+        (event.interaction_kind !== 'permission' && event.interaction_kind !== 'question') ||
+        typeof event.item_id !== 'string' ||
+        typeof event.state !== 'string' ||
+        event.state.length === 0
+      )
+        continue
+      const interactionId = `${event.interaction_kind}:${event.item_id}`
+      const existing = map.get(interactionId)
+      if (!existing) continue
+      if (interactionStateRank(existing.state) <= interactionStateRank(event.state)) {
+        const decision =
+          typeof event.decision === 'string' && INTERACTION_DECISIONS.has(event.decision)
+            ? event.decision
+            : existing.decision
+        map.set(interactionId, {
+          ...existing,
+          state: event.state,
+          outcome: typeof event.outcome === 'string' ? event.outcome : existing.outcome,
+          decision,
+          answer_summary:
+            typeof event.answer_summary === 'string'
+              ? event.answer_summary
+              : existing.answer_summary,
+          updated_at: item.created_at ?? existing.updated_at,
+        })
+      }
+      continue
+    }
+    if (event.kind === 'terminal' && typeof event.status === 'string') {
+      for (const [interactionId, existing] of map) {
+        if (
+          existing.request_id === item.request_id &&
+          ['pending', 'claimed', 'uncertain'].includes(existing.state)
+        ) {
+          map.set(interactionId, {
+            ...existing,
+            state: 'expired',
+            outcome: existing.outcome ?? 'expired',
+            updated_at: item.created_at ?? existing.updated_at,
+          })
+        }
+      }
+    }
+  }
+  return [...map.values()]
+}
+
+function interactionStateFromConflict(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function interactionUiKey(sessionId: string, interactionId: string): string {
+  return `${sessionId}::${interactionId}`
+}
+
+function effectiveInteraction(
+  interaction: ChatInteraction,
+  ui: InteractionUiState | undefined,
+): InteractionViewState {
+  let state = interaction.state
+  let decision = interaction.decision
+  let outcome = interaction.outcome
+  const answerSummary = interaction.answer_summary
+  let updatedAt = interaction.updated_at
+  if (ui?.overrideState) {
+    const overrideRank = interactionStateRank(ui.overrideState)
+    const currentRank = interactionStateRank(state)
+    if (overrideRank > currentRank) {
+      state = ui.overrideState
+      if (ui.overrideDecision !== undefined) decision = ui.overrideDecision
+      if (ui.overrideOutcome !== undefined) outcome = ui.overrideOutcome
+      updatedAt = 0
+    } else if (overrideRank === currentRank && ui.overrideDecision && !decision) {
+      decision = ui.overrideDecision
+    }
+  }
+  if (ui?.overrideDecision && !decision && state === 'claimed') {
+    decision = ui.overrideDecision
+  }
+  if (ui?.overrideOutcome && !outcome) outcome = ui.overrideOutcome
+  const blocked = Boolean(ui?.blocked) && state === 'pending'
+  return {
+    state,
+    decision,
+    outcome,
+    answerSummary,
+    updatedAt,
+    blocked,
+    blockedReason: blocked ? (ui?.blockedReason ?? ui?.error ?? '') : '',
+    busy: Boolean(ui?.busy),
+    action: ui?.action ?? null,
+    error: state === 'pending' ? (ui?.error ?? '') : '',
+    notice: ui?.notice ?? '',
+  }
+}
+
+function interactionErrorReason(code: string): string {
+  switch (code) {
+    case 'unsupported':
+      return '当前运行环境不支持处理此待办类型，无法提交。'
+    case 'invalid_decision':
+      return '提交的决定无效。'
+    case 'invalid_answer':
+      return '回答内容不符合提问提供的字段或选项。'
+    case 'missing_required_answer':
+      return '请填写所有必填字段。'
+    case 'not_cancellable':
+      return '该提问不支持取消。'
+    case 'interaction_mismatch':
+      return '待办类型与提交的决定不匹配。'
+    case 'invalid_interaction':
+      return '待办内容无效，无法提交。'
+    case 'target_generation_mismatch':
+      return '运行环境连接已变化，该待办不能按旧连接提交。'
+    case 'environment_offline':
+      return '运行环境已离线，无法提交待办。'
+    case 'environment_revoked':
+      return '运行环境已撤销，无法提交待办。'
+    case 'environment_unavailable':
+      return '运行环境当前不可用，无法提交待办。'
+    case 'target_unavailable':
+    case 'target_mismatch':
+      return '运行环境当前不可用或目标不一致。'
+    default:
+      return '提交待办失败，请核对服务端当前状态。'
+  }
+}
+
+function interactionOutcomeReason(outcome: string | null): string {
+  switch (outcome) {
+    case 'unsupported':
+      return '运行环境不支持此操作。'
+    case 'unauthorized':
+      return '执行账号或连接未通过核对。'
+    case 'conflict':
+      return '待办状态冲突，决定未生效。'
+    case 'not_pending':
+      return 'Agent 运行环境已不再等待此决定。'
+    case 'expired':
+      return '待办已过期。'
+    case 'timeout':
+      return '等待 Agent 确认超时，结果未确认。'
+    case 'failed':
+      return 'Agent 执行环境未能应用该决定。'
+    default:
+      return outcome ? `服务端结果：${outcome}。` : '服务端未能处理该决定。'
+  }
+}
+
+function interactionDecisionLabel(decision: string | null): string {
+  if (decision === 'once') return '仅允许这一次'
+  if (decision === 'reject') return '已拒绝'
+  if (decision === 'cancel') return '已取消提问'
+  if (decision === 'reply') return '已回答'
+  return '已处理'
+}
+
+function formatInteractionTime(seconds: number): string {
+  if (!seconds || !Number.isFinite(seconds)) return ''
+  const date = new Date(seconds * 1000)
+  if (Number.isNaN(date.getTime())) return ''
+  try {
+    return date.toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+  } catch {
+    return date.toISOString()
+  }
+}
+
 function mergeSessionLists(
   current: ChatSession[] | null,
   snapshot: ChatSession[],
@@ -338,6 +880,24 @@ async function readErrorInfo(response: Response): Promise<ErrorInfo> {
   const code = isRecord(data) && typeof data.error === 'string' ? data.error : 'query_failed'
   const state = isRecord(data) && typeof data.state === 'string' ? data.state : null
   return { code, state }
+}
+
+async function readInteractionError(response: Response): Promise<{
+  code: string
+  state: string | null
+  outcome: string | null
+}> {
+  let data: unknown = null
+  try {
+    data = await response.json()
+  } catch {
+    // Body is not JSON; keep the status-based fallback.
+  }
+  return {
+    code: isRecord(data) && typeof data.error === 'string' ? data.error : '',
+    state: isRecord(data) && typeof data.state === 'string' ? data.state : null,
+    outcome: isRecord(data) && typeof data.outcome === 'string' ? data.outcome : null,
+  }
 }
 
 function classifyErrorState(
@@ -529,6 +1089,8 @@ function assistantView(events: ChatHistoryEvent[]): AssistantView {
       if (!permissions.some((item) => item.id === event.permission_id)) {
         permissions.push({ id: event.permission_id, action: event.action })
       }
+    } else if (event.kind === 'question' && typeof event.form_id === 'string') {
+      sawEvent = true
     } else if (event.kind === 'terminal' && typeof event.status === 'string') {
       sawEvent = true
       started = true
@@ -672,6 +1234,744 @@ function TargetHeader({
   )
 }
 
+function InteractionLocation({
+  session,
+  workingDirectory,
+}: {
+  session: ChatSession
+  workingDirectory: string
+}) {
+  const directory = workingDirectory || session.canonical_directory || session.directory
+  return (
+    <dl className={styles.interactionMeta}>
+      <div>
+        <dt>执行位置</dt>
+        <dd className={styles.interactionLocation}>
+          <span>{`设备：${session.device_name}`}</span>
+          <span>{`系统账号：${session.system_account}`}</span>
+          <span>{`实例：${session.instance_id}`}</span>
+          <span>
+            工作目录：<code>{directory}</code>
+          </span>
+        </dd>
+      </div>
+    </dl>
+  )
+}
+
+function InteractionCard({
+  interaction,
+  session,
+  capabilities,
+  environmentStatus,
+  connection,
+  ui,
+  onSubmit,
+  onRefresh,
+}: {
+  interaction: ChatInteraction
+  session: ChatSession
+  capabilities: string[] | null
+  environmentStatus: TargetEnvironment['status'] | null
+  connection: 'connecting' | 'connected' | 'reconnecting'
+  ui?: InteractionUiState
+  onSubmit: (payload: InteractionReplyPayload) => void
+  onRefresh: () => void
+}) {
+  const baseId = useId()
+  const titleId = `${baseId}-title`
+  const errorId = `${baseId}-error`
+  const cardRef = useRef<HTMLElement>(null)
+  const focusInsideRef = useRef(false)
+  const view = effectiveInteraction(interaction, ui)
+  const isPermission = interaction.kind === 'permission' && interaction.spec.kind === 'permission'
+  const permissionSpec = isPermission ? (interaction.spec as PermissionSpec) : null
+  const questionSpec =
+    interaction.kind === 'question' && interaction.spec.kind === 'question'
+      ? (interaction.spec as QuestionSpec)
+      : null
+  const [rejectMessage, setRejectMessage] = useState('')
+  const [cancelMessage, setCancelMessage] = useState('')
+  const [singleChoice, setSingleChoice] = useState<Record<string, string>>({})
+  const [customText, setCustomText] = useState<Record<string, string>>({})
+  const [multiChoice, setMultiChoice] = useState<Record<string, string[]>>({})
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+
+  const capabilityAllowed = capabilities !== null && capabilities.includes(interaction.kind)
+  const environmentOnline = environmentStatus === 'online'
+  const actionsAvailable =
+    view.state === 'pending' && !view.blocked && capabilityAllowed && environmentOnline
+  const connectionReady = connection === 'connected'
+  const busy = view.busy
+  const permissionOptions = permissionSpec
+    ? [...new Set(permissionSpec.options.filter((item) => item === 'once' || item === 'reject'))]
+    : []
+  const questionUnsupported = Boolean(questionSpec?.unsupported)
+  const questionInputsEnabled = actionsAvailable && !questionUnsupported && !busy && connectionReady
+  const questionCanReply = actionsAvailable && !questionUnsupported
+  const questionCanCancel = actionsAvailable && Boolean(questionSpec?.cancellable)
+  const controlsDisabled = !actionsAvailable || busy || !connectionReady
+  const errorDescribedBy = view.error && view.state === 'pending' ? errorId : undefined
+
+  // A focused input/button can unmount after a WSS settlement or a recheck
+  // refresh, which drops focus to <body>. Keep the card as the fallback focus
+  // target whenever focus was inside it before the DOM changed.
+  useEffect(() => {
+    if (!focusInsideRef.current) return
+    const card = cardRef.current
+    if (!card) return
+    const active = document.activeElement
+    if (active === card) return
+    if (active instanceof HTMLElement && card.contains(active)) {
+      if (active instanceof HTMLButtonElement && active.disabled) {
+        card.focus({ preventScroll: true })
+        focusInsideRef.current = false
+      }
+      return
+    }
+    if (!active || active === document.body) {
+      card.focus({ preventScroll: true })
+    }
+    focusInsideRef.current = false
+  })
+
+  function handleFocusCapture() {
+    focusInsideRef.current = true
+  }
+
+  function handleBlurCapture(event: FocusEvent<HTMLElement>) {
+    const next = event.relatedTarget
+    if (next instanceof Node && event.currentTarget.contains(next)) return
+    if (next instanceof HTMLElement && next !== document.body) {
+      focusInsideRef.current = false
+    }
+  }
+
+  function markActionFocus() {
+    const active = document.activeElement
+    if (active instanceof HTMLElement && cardRef.current?.contains(active)) {
+      focusInsideRef.current = true
+    }
+  }
+
+  function requestRefresh() {
+    markActionFocus()
+    onRefresh()
+  }
+
+  let badgeLabel = interaction.kind === 'permission' ? '待审批' : '待回答'
+  let badgeTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' = 'warning'
+  let statusText =
+    interaction.kind === 'permission'
+      ? '尚未处理，Agent 正在等待你的审批。'
+      : '尚未处理，Agent 正在等待你的回答。'
+
+  if (view.blocked && view.state === 'pending') {
+    badgeLabel = '无法提交'
+    badgeTone = 'danger'
+    statusText = '无法继续提交，请查看下方原因。'
+  } else if (view.busy) {
+    badgeLabel = '提交中…'
+    badgeTone = 'warning'
+    statusText = '正在提交，请稍候…'
+  } else if (view.state === 'claimed') {
+    badgeLabel = '已提交，等待确认'
+    badgeTone = 'warning'
+    statusText = view.decision
+      ? `已提交「${interactionDecisionLabel(view.decision)}」，正在等待服务端确认，暂不可再次操作。`
+      : '已提交，正在等待服务端确认，暂不可再次操作。'
+  } else if (view.state === 'uncertain') {
+    badgeLabel = '结果待确认'
+    badgeTone = 'warning'
+    statusText = '提交结果暂未确认，请等待服务端同步最终结果。'
+  } else if (view.state === 'applied') {
+    badgeLabel = '已处理'
+    badgeTone = 'success'
+    const decisionText = interactionDecisionLabel(view.decision)
+    statusText = view.decision
+      ? `已确认：${decisionText}${view.answerSummary ? `（${view.answerSummary}）` : ''}。`
+      : view.answerSummary
+        ? `已确认：${view.answerSummary}。`
+        : '服务端已确认处理完成。'
+  } else if (view.state === 'expired') {
+    badgeLabel = '已过期'
+    badgeTone = 'neutral'
+    statusText = '待办已过期，不能继续处理。'
+  } else if (view.state === 'not_pending') {
+    badgeLabel = '已失效'
+    badgeTone = 'neutral'
+    statusText = 'Agent 运行环境已不再等待此决定，可能已在其他位置处理。'
+  } else if (view.state === 'failed') {
+    badgeLabel = '处理失败'
+    badgeTone = 'danger'
+    statusText = `处理失败：${interactionOutcomeReason(view.outcome)}`
+  } else if (view.state === 'pending') {
+    if (!capabilityAllowed) {
+      statusText =
+        capabilities === null
+          ? '未获取到运行环境能力，暂不能提交。'
+          : '当前运行环境未声明支持处理此待办，无法提交。'
+    } else if (!environmentOnline) {
+      statusText =
+        environmentStatus === null
+          ? '未获取到运行环境状态，暂不能提交。'
+          : '运行环境当前离线、已撤销或不可用，暂不能提交。'
+    } else if (questionSpec?.unsupported) {
+      statusText = questionSpec.cancellable
+        ? '此提问包含当前版本不支持的字段，无法在此回答，但可以取消该提问。'
+        : '此提问包含当前版本不支持的字段，且不可取消，当前无法处理。'
+    }
+  } else {
+    badgeLabel = '状态未知'
+    badgeTone = 'neutral'
+    statusText = '服务端返回了未识别的待办状态，暂时只能只读查看。'
+  }
+
+  const cardTone =
+    view.state === 'pending'
+      ? view.blocked
+        ? 'danger'
+        : 'warning'
+      : view.state === 'applied'
+        ? 'success'
+        : view.state === 'failed'
+          ? 'danger'
+          : view.state === 'claimed' || view.state === 'uncertain'
+            ? 'warning'
+            : 'neutral'
+  const timeText = formatInteractionTime(view.updatedAt)
+  const terminal =
+    view.state === 'applied' ||
+    view.state === 'expired' ||
+    view.state === 'not_pending' ||
+    view.state === 'failed'
+
+  function fieldLabel(field: QuestionField): string {
+    return field.title ?? field.key
+  }
+
+  function fieldAnswer(field: QuestionField): string | string[] | null {
+    if (field.kind === 'string') {
+      if (field.options.length > 0) {
+        const custom = customText[field.key] ?? ''
+        if (custom.length > 0) return custom
+        return singleChoice[field.key] ?? null
+      }
+      if (field.custom) {
+        const custom = customText[field.key] ?? ''
+        return custom.length > 0 ? custom : null
+      }
+      return null
+    }
+    if (field.kind === 'multiselect') {
+      const selected = multiChoice[field.key] ?? []
+      return selected.length > 0 ? selected : null
+    }
+    return null
+  }
+
+  function clearFieldError(key: string) {
+    setFieldErrors((current) => {
+      if (!current[key]) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+  }
+
+  function setSingleValue(field: QuestionField, value: string) {
+    setSingleChoice((current) => ({ ...current, [field.key]: value }))
+    setCustomText((current) => {
+      if (!current[field.key]) return current
+      const next = { ...current }
+      delete next[field.key]
+      return next
+    })
+    clearFieldError(field.key)
+  }
+
+  function setCustomValue(field: QuestionField, value: string) {
+    setCustomText((current) => ({ ...current, [field.key]: value }))
+    if (value.length > 0) {
+      setSingleChoice((current) => {
+        if (!current[field.key]) return current
+        const next = { ...current }
+        delete next[field.key]
+        return next
+      })
+    }
+    clearFieldError(field.key)
+  }
+
+  function toggleMultiValue(field: QuestionField, value: string) {
+    const current = multiChoice[field.key] ?? []
+    const set = new Set(current)
+    if (set.has(value)) set.delete(value)
+    else set.add(value)
+    const ordered = field.options.map((option) => option.value).filter((item) => set.has(item))
+    setMultiChoice((prev) => ({ ...prev, [field.key]: ordered }))
+    clearFieldError(field.key)
+  }
+
+  function submitReply() {
+    if (!questionSpec || !questionCanReply || busy) return
+    const errors: Record<string, string> = {}
+    const answer: Record<string, string | string[]> = {}
+    for (const field of questionSpec.fields) {
+      if (field.kind !== 'string' && field.kind !== 'multiselect') continue
+      const value = fieldAnswer(field)
+      const present =
+        typeof value === 'string'
+          ? value.length > 0
+          : Array.isArray(value)
+            ? value.length > 0
+            : false
+      if (field.required && !present) {
+        errors[field.key] = `${fieldLabel(field)}为必填项。`
+        continue
+      }
+      if (present && value !== null) answer[field.key] = value
+    }
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors)
+      return
+    }
+    setFieldErrors({})
+    markActionFocus()
+    onSubmit({ decision: 'reply', answer })
+  }
+
+  function submitPermission(decision: 'once' | 'reject') {
+    if (!actionsAvailable || busy) return
+    markActionFocus()
+    if (decision === 'reject') {
+      const message = rejectMessage.trim()
+      onSubmit(message ? { decision: 'reject', message } : { decision: 'reject' })
+    } else {
+      onSubmit({ decision: 'once' })
+    }
+  }
+
+  function submitCancel() {
+    if (!questionCanCancel || busy) return
+    markActionFocus()
+    const message = cancelMessage.trim()
+    onSubmit(message ? { decision: 'cancel', message } : { decision: 'cancel' })
+  }
+
+  return (
+    <article
+      ref={cardRef}
+      tabIndex={-1}
+      className={styles.interactionCard}
+      data-tone={cardTone}
+      aria-labelledby={titleId}
+      aria-describedby={errorDescribedBy}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
+    >
+      <div className={styles.interactionHeader}>
+        <div className={styles.interactionBadges}>
+          {interaction.kind === 'permission' ? (
+            <ShieldAlert aria-hidden className={styles.warning} />
+          ) : (
+            <MessageSquare aria-hidden />
+          )}
+          <strong id={titleId} className={styles.interactionTitle}>
+            {interaction.kind === 'permission' ? '权限审批' : '提问'}
+          </strong>
+          <Badge tone={badgeTone}>{badgeLabel}</Badge>
+        </div>
+        {terminal && timeText && (
+          <time
+            className={styles.interactionTime}
+            dateTime={new Date(view.updatedAt * 1000).toISOString()}
+          >
+            {`处理时间：${timeText}`}
+          </time>
+        )}
+      </div>
+      <p role="status" aria-live="polite" className={styles.interactionStatus}>
+        {view.state === 'applied' && view.decision ? (
+          <>
+            已确认：<strong>{interactionDecisionLabel(view.decision)}</strong>
+            {view.answerSummary ? `（${view.answerSummary}）` : ''}。
+          </>
+        ) : (
+          statusText
+        )}
+      </p>
+      {view.notice && (
+        <p role="status" className={styles.notice}>
+          {view.notice}
+        </p>
+      )}
+      {view.error && view.state === 'pending' && (
+        <p id={errorId} role="alert" className={styles.error}>
+          {view.error}
+        </p>
+      )}
+      {permissionSpec && (
+        <>
+          <p className={styles.interactionMessage}>
+            <span>操作：</span>
+            <strong>{ACTION_LABEL[permissionSpec.action] ?? ACTION_LABEL.unknown}</strong>{' '}
+            <code>{permissionSpec.action}</code>
+          </p>
+          {permissionSpec.message && (
+            <p className={styles.interactionMessage}>{permissionSpec.message}</p>
+          )}
+          {permissionSpec.source_tool && (
+            <p className={styles.interactionMetaLine}>
+              来源工具：<code>{permissionSpec.source_tool}</code>
+            </p>
+          )}
+          <InteractionLocation
+            session={session}
+            workingDirectory={permissionSpec.working_directory}
+          />
+          <section className={styles.interactionSection} aria-label="作用范围">
+            <strong className={styles.interactionSectionTitle}>作用范围</strong>
+            {permissionSpec.resources.length > 0 ? (
+              <ul className={styles.resourceList}>
+                {permissionSpec.resources.map((resource, index) => (
+                  <li key={`${resource.raw}-${index}`} className={styles.resourceItem}>
+                    <div className={styles.resourcePaths}>
+                      <span>原始：</span>
+                      <code>{resource.raw}</code>
+                    </div>
+                    {resource.resolved && (
+                      <div className={styles.resourcePaths}>
+                        <span>解析：</span>
+                        <code>{resource.resolved}</code>
+                      </div>
+                    )}
+                    {resource.outsideWorkspace && (
+                      <span className={styles.outsideWarning}>超出工作目录</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className={styles.note}>未提供具体资源路径。</p>
+            )}
+          </section>
+        </>
+      )}
+      {questionSpec && (
+        <>
+          <p className={styles.questionTitle}>{questionSpec.title ?? '需要你的回答'}</p>
+          {questionSpec.description && (
+            <p className={styles.interactionMessage}>{questionSpec.description}</p>
+          )}
+          <InteractionLocation session={session} workingDirectory="" />
+          {questionSpec.unsupported && (
+            <p className={styles.notice}>
+              此提问包含当前版本不支持的字段，无法在此回答。
+            </p>
+          )}
+          <div className={styles.questionFields}>
+            {questionSpec.fields.map((field, index) => {
+              const label = fieldLabel(field)
+              const error = fieldErrors[field.key]
+              const descId = `${baseId}-field-${index}-desc`
+              const fieldErrorId = `${baseId}-field-${index}-error`
+              const describedBy =
+                [field.description ? descId : null, error ? fieldErrorId : null]
+                  .filter(Boolean)
+                  .join(' ') || undefined
+              if (field.kind === 'string' && field.options.length > 0) {
+                return (
+                  <fieldset
+                    key={field.key}
+                    className={styles.questionField}
+                    aria-describedby={describedBy}
+                    aria-invalid={error ? true : undefined}
+                    aria-required={field.required || undefined}
+                  >
+                    <legend>
+                      {label}
+                      {field.required && (
+                        <span className={styles.requiredMark} aria-hidden="true">
+                          （必填）
+                        </span>
+                      )}
+                    </legend>
+                    {field.description && (
+                      <p id={descId} className={styles.questionFieldDesc}>
+                        {field.description}
+                      </p>
+                    )}
+                    <div className={styles.optionChoices}>
+                      {field.options.map((option, optionIndex) => {
+                        const optionDescId = `${baseId}-field-${index}-option-${optionIndex}-desc`
+                        return (
+                          <div key={option.value} className={styles.optionChoice}>
+                            <label className={styles.optionRow}>
+                              <input
+                                type="radio"
+                                name={`${baseId}-field-${index}`}
+                                value={option.value}
+                                checked={singleChoice[field.key] === option.value}
+                                disabled={!questionInputsEnabled}
+                                aria-describedby={option.description ? optionDescId : undefined}
+                                onChange={() => setSingleValue(field, option.value)}
+                              />
+                              <span>{option.label}</span>
+                            </label>
+                            {option.description && (
+                              <small id={optionDescId} className={styles.optionDesc}>
+                                {option.description}
+                              </small>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                    {field.custom && (
+                      <Input
+                        label={`${label}（自定义回答）`}
+                        value={customText[field.key] ?? ''}
+                        disabled={!questionInputsEnabled}
+                        autoComplete="off"
+                        aria-describedby={describedBy}
+                        aria-invalid={error ? true : undefined}
+                        onChange={(event) => setCustomValue(field, event.target.value)}
+                      />
+                    )}
+                    {error && (
+                      <p id={fieldErrorId} role="alert" className={styles.error}>
+                        {error}
+                      </p>
+                    )}
+                  </fieldset>
+                )
+              }
+              if (field.kind === 'string' && field.custom) {
+                return (
+                  <div key={field.key} className={styles.questionField}>
+                    <Input
+                      label={label}
+                      value={customText[field.key] ?? ''}
+                      required={field.required}
+                      disabled={!questionInputsEnabled}
+                      autoComplete="off"
+                      aria-describedby={describedBy}
+                      aria-invalid={error ? true : undefined}
+                      onChange={(event) => setCustomValue(field, event.target.value)}
+                    />
+                    {field.description && (
+                      <p id={descId} className={styles.questionFieldDesc}>
+                        {field.description}
+                      </p>
+                    )}
+                    {field.required && (
+                      <span className={styles.requiredMark} aria-hidden="true">
+                        （必填）
+                      </span>
+                    )}
+                    {error && (
+                      <p id={fieldErrorId} role="alert" className={styles.error}>
+                        {error}
+                      </p>
+                    )}
+                  </div>
+                )
+              }
+              if (field.kind === 'multiselect' && field.options.length > 0) {
+                return (
+                  <fieldset
+                    key={field.key}
+                    className={styles.questionField}
+                    aria-describedby={describedBy}
+                    aria-invalid={error ? true : undefined}
+                    aria-required={field.required || undefined}
+                  >
+                    <legend>
+                      {label}
+                      {field.required && (
+                        <span className={styles.requiredMark} aria-hidden="true">
+                          （必填）
+                        </span>
+                      )}
+                    </legend>
+                    {field.description && (
+                      <p id={descId} className={styles.questionFieldDesc}>
+                        {field.description}
+                      </p>
+                    )}
+                    <div className={styles.optionChoices}>
+                      {field.options.map((option, optionIndex) => {
+                        const optionDescId = `${baseId}-field-${index}-option-${optionIndex}-desc`
+                        return (
+                          <div key={option.value} className={styles.optionChoice}>
+                            <label className={styles.optionRow}>
+                              <input
+                                type="checkbox"
+                                value={option.value}
+                                checked={(multiChoice[field.key] ?? []).includes(option.value)}
+                                disabled={!questionInputsEnabled}
+                                aria-describedby={option.description ? optionDescId : undefined}
+                                onChange={() => toggleMultiValue(field, option.value)}
+                              />
+                              <span>{option.label}</span>
+                            </label>
+                            {option.description && (
+                              <small id={optionDescId} className={styles.optionDesc}>
+                                {option.description}
+                              </small>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                    {error && (
+                      <p id={fieldErrorId} role="alert" className={styles.error}>
+                        {error}
+                      </p>
+                    )}
+                  </fieldset>
+                )
+              }
+              if (field.kind === 'string' || field.kind === 'multiselect') {
+                return (
+                  <div key={field.key} className={styles.questionField}>
+                    <strong>{label}</strong>
+                    {field.description && (
+                      <p id={descId} className={styles.questionFieldDesc}>
+                        {field.description}
+                      </p>
+                    )}
+                    <p className={styles.note}>未提供可选的回答项。</p>
+                    {error && (
+                      <p id={fieldErrorId} role="alert" className={styles.error}>
+                        {error}
+                      </p>
+                    )}
+                  </div>
+                )
+              }
+              return (
+                <div key={field.key} className={styles.questionField}>
+                  <strong>{label}</strong>
+                  {field.description && (
+                    <p id={descId} className={styles.questionFieldDesc}>
+                      {field.description}
+                    </p>
+                  )}
+                  <p className={styles.note}>{`不支持的字段类型：${field.kind}`}</p>
+                </div>
+              )
+            })}
+          </div>
+        </>
+      )}
+      {actionsAvailable && interaction.kind === 'permission' && permissionOptions.length > 0 && (
+        <div className={styles.interactionActions}>
+          {permissionOptions.includes('reject') && (
+            <div className={styles.interactionMessageField}>
+              <Input
+                label="拒绝说明（可选）"
+                value={rejectMessage}
+                disabled={controlsDisabled}
+                autoComplete="off"
+                aria-describedby={errorDescribedBy}
+                onChange={(event) => setRejectMessage(event.target.value)}
+              />
+            </div>
+          )}
+          <div className={styles.interactionActionGroup}>
+            {permissionOptions.includes('reject') && (
+              <Button
+                busy={busy && view.action === 'reject'}
+                disabled={controlsDisabled}
+                aria-describedby={errorDescribedBy}
+                onClick={() => submitPermission('reject')}
+              >
+                拒绝
+              </Button>
+            )}
+            {permissionOptions.includes('once') && (
+              <Button
+                variant="primary"
+                busy={busy && view.action === 'once'}
+                disabled={controlsDisabled}
+                aria-describedby={errorDescribedBy}
+                onClick={() => submitPermission('once')}
+              >
+                仅允许这一次
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      {actionsAvailable && questionSpec && (questionCanReply || questionCanCancel) && (
+        <div className={styles.interactionActions}>
+          {questionCanCancel && (
+            <div className={styles.interactionMessageField}>
+              <Input
+                label="取消说明（可选）"
+                value={cancelMessage}
+                disabled={controlsDisabled}
+                autoComplete="off"
+                aria-describedby={errorDescribedBy}
+                onChange={(event) => setCancelMessage(event.target.value)}
+              />
+            </div>
+          )}
+          <div className={styles.interactionActionGroup}>
+            {questionCanCancel && (
+              <Button
+                busy={busy && view.action === 'cancel'}
+                disabled={controlsDisabled}
+                aria-describedby={errorDescribedBy}
+                onClick={submitCancel}
+              >
+                取消提问
+              </Button>
+            )}
+            {questionCanReply && (
+              <Button
+                variant="primary"
+                busy={busy && view.action === 'reply'}
+                disabled={controlsDisabled}
+                aria-describedby={errorDescribedBy}
+                onClick={submitReply}
+              >
+                提交回答
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      {view.state === 'pending' && view.blocked && (
+        <div className={styles.interactionActions}>
+          <div className={styles.interactionActionGroup}>
+            <Button onClick={requestRefresh}>重新核对状态</Button>
+          </div>
+        </div>
+      )}
+      {view.state === 'pending' && !capabilityAllowed && (
+        <p className={styles.note}>
+          {capabilities === null
+            ? '未获取到运行环境能力，暂不能提交决定。'
+            : '当前运行环境未声明支持处理此待办，暂不能提交决定。'}
+        </p>
+      )}
+      {view.state === 'pending' && capabilityAllowed && !environmentOnline && (
+        <p className={styles.note}>
+          {environmentStatus === null
+            ? '未获取到运行环境状态，暂不能提交决定。'
+            : '运行环境当前离线、已撤销或不可用，暂不能提交决定。'}
+        </p>
+      )}
+      {actionsAvailable && !connectionReady && (
+        <p className={styles.note}>实时连接已断开，恢复后再处理该待办。</p>
+      )}
+    </article>
+  )
+}
+
 export function Chat({
   environments,
   csrfToken,
@@ -704,6 +2004,8 @@ export function Chat({
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({})
   const [sendingKeys, setSendingKeys] = useState<Record<string, boolean>>({})
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
+  const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
+  const interactionInFlight = useRef(new Set<string>())
   const pendingSubmissions = useRef(new Map<string, PendingSubmission>())
   const [notice, setNotice] = useState('')
   const composing = useRef(false)
@@ -750,6 +2052,13 @@ export function Chat({
         (environment) => environment.id === activeSession.environment_id,
       ) ?? null)
     : null
+  const sessionInteractions = useMemo(
+    () =>
+      visibleDetail
+        ? reconcileInteractions(visibleDetail.interactions, visibleDetail.events)
+        : [],
+    [visibleDetail],
+  )
 
   const previousBindingKey = useRef(bindingKey)
   useEffect(() => {
@@ -827,6 +2136,25 @@ export function Chat({
           setDetailError('会话历史格式无效，已停止使用该响应。')
           return
         }
+        // A refreshed snapshot is authoritative: transient blocks (for example
+        // a 409 without a final state) clear once the interaction is still pending.
+        setInteractionUi((current) => {
+          let changed = false
+          const next = { ...current }
+          const prefix = `${sessionId}::`
+          for (const [key, entry] of Object.entries(current)) {
+            if (!key.startsWith(prefix) || !entry.blocked || entry.blockedPermanent) continue
+            const interactionId = key.slice(prefix.length)
+            const fresh = parsed.interactions.find(
+              (item) => item.interaction_id === interactionId,
+            )
+            if (fresh && fresh.state === 'pending') {
+              next[key] = { ...entry, blocked: false, blockedReason: '' }
+              changed = true
+            }
+          }
+          return changed ? next : current
+        })
         for (const request of parsed.requests) {
           if (request.state === 'accepted' && request.session_id === sessionId) {
             confirmSubmission(request.request_id, sessionId, request.text)
@@ -839,6 +2167,10 @@ export function Chat({
               session: parsed.session,
               requests: mergeRequests(current.requests, parsed.requests),
               events: mergeEvents(current.events, parsed.events),
+              interactions: mergeInteractionLists(current.interactions, parsed.interactions),
+              latest_seq: Math.max(current.latest_seq, parsed.latest_seq),
+              pending_interaction_count: parsed.pending_interaction_count,
+              target_capabilities: parsed.target_capabilities,
             }
           }
           return parsed
@@ -924,6 +2256,7 @@ export function Chat({
     if (chatEvents.length === 0) return
     let progressed = false
     let activeId = activeSessionIdRef.current
+    let interactionResolvedForActive = false
     const activeBatches = new Map<string, ChatHistoryEvent[]>()
     for (const message of chatEvents) {
       if (message.nonce <= processedEventNonce.current) continue
@@ -969,8 +2302,16 @@ export function Chat({
         const batch = activeBatches.get(sessionId) ?? []
         if (!batch.some((item) => item.seq === seq)) batch.push(entry)
         activeBatches.set(sessionId, batch)
+        if (
+          isRecord(data.event) &&
+          data.event.kind === 'interaction_resolved' &&
+          detailRef.current?.session.id === sessionId
+        ) {
+          interactionResolvedForActive = true
+        }
       }
     }
+    if (interactionResolvedForActive) setDetailReload((value) => value + 1)
     if (activeId && activeBatches.has(activeId)) {
       const batch = activeBatches.get(activeId)!
       if (detailRef.current?.session.id !== activeId) {
@@ -1357,6 +2698,203 @@ export function Chat({
         ? '继续提交'
         : '发送'
 
+  async function submitInteraction(
+    sessionId: string,
+    interaction: ChatInteraction,
+    payload: InteractionReplyPayload,
+  ) {
+    const key = interactionUiKey(sessionId, interaction.interaction_id)
+    if (interactionInFlight.current.has(key)) return
+    interactionInFlight.current.add(key)
+    const activeAtStart = activeSessionIdRef.current === sessionId
+    function reloadIfActive() {
+      if (activeSessionIdRef.current === sessionId) setDetailReload((value) => value + 1)
+    }
+    if (activeAtStart) {
+      setInteractionUi((current) => ({
+        ...current,
+        [key]: {
+          ...current[key],
+          busy: true,
+          action: payload.decision,
+          error: '',
+          notice: '',
+        },
+      }))
+    }
+    function clearBusy() {
+      setInteractionUi((current) => {
+        if (!current[key]?.busy) return current
+        return {
+          ...current,
+          [key]: { ...current[key], busy: false, action: undefined },
+        }
+      })
+    }
+    try {
+      const response = await fetch(
+        `/api/sessions/${encodeURIComponent(sessionId)}/interactions/${encodeURIComponent(interaction.interaction_id)}/reply`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': csrfToken,
+          },
+          body: JSON.stringify(payload),
+        },
+      )
+      if (response.status === 401) {
+        clearBusy()
+        onSessionExpired()
+        return
+      }
+      if (response.ok) {
+        setInteractionUi((current) => {
+          const previous = current[key] ?? {}
+          const nextState =
+            interactionStateRank(previous.overrideState ?? 'pending') <
+            interactionStateRank('claimed')
+              ? 'claimed'
+              : previous.overrideState
+          return {
+            ...current,
+            [key]: {
+              ...previous,
+              busy: false,
+              action: undefined,
+              error: '',
+              notice: '',
+              blocked: false,
+              blockedPermanent: false,
+              blockedReason: '',
+              overrideState: nextState,
+              overrideDecision: payload.decision,
+            },
+          }
+        })
+        reloadIfActive()
+        return
+      }
+      const info = await readInteractionError(response)
+      if (response.status === 409) {
+        const currentState = interactionStateFromConflict(info.state)
+        const nextState = currentState && currentState !== 'pending' ? currentState : undefined
+        const generationConflict = info.code === 'target_generation_mismatch'
+        const permanentConflict =
+          generationConflict ||
+          info.code === 'environment_revoked' ||
+          info.code === 'environment_unavailable'
+        const blocked = !nextState || currentState === 'pending' || permanentConflict
+        const reason = interactionErrorReason(info.code || 'conflict')
+        const claimedByOther = currentState === 'claimed' && !blocked
+        setInteractionUi((current) => {
+          const previous = current[key] ?? {}
+          const next: InteractionUiState = {
+            ...previous,
+            busy: false,
+            action: undefined,
+            overrideState: nextState ?? previous.overrideState,
+            overrideDecision: null,
+            overrideOutcome: info.outcome ?? previous.overrideOutcome ?? null,
+            blocked,
+            blockedPermanent: blocked ? permanentConflict : false,
+            blockedReason: blocked ? reason : '',
+            error: blocked ? reason : '',
+            notice: blocked
+              ? ''
+              : claimedByOther
+                ? '该待办已被其他页面处理，正在等待最终结果。'
+                : '该待办已在其他页面处理或已过期，已同步服务端最新结果。',
+          }
+          return { ...current, [key]: next }
+        })
+        reloadIfActive()
+        return
+      }
+      if (response.status === 422) {
+        const reason = interactionErrorReason(info.code)
+        const permanent = [
+          'unsupported',
+          'not_cancellable',
+          'interaction_mismatch',
+          'invalid_interaction',
+        ].includes(info.code)
+        setInteractionUi((current) => {
+          const previous = current[key] ?? {}
+          return {
+            ...current,
+            [key]: {
+              ...previous,
+              busy: false,
+              action: undefined,
+              error: reason,
+              notice: '',
+              blocked: previous.blocked || permanent,
+              blockedPermanent: previous.blockedPermanent || permanent,
+              blockedReason: permanent ? reason : (previous.blockedReason ?? ''),
+            },
+          }
+        })
+        return
+      }
+      if (response.status === 404) {
+        const reason = '待办不存在、已被移除或不属于当前会话，已同步服务端状态。'
+        setInteractionUi((current) => {
+          const previous = current[key] ?? {}
+          return {
+            ...current,
+            [key]: {
+              ...previous,
+              busy: false,
+              action: undefined,
+              error: reason,
+              notice: '',
+              blocked: true,
+              blockedPermanent: true,
+              blockedReason: reason,
+            },
+          }
+        })
+        reloadIfActive()
+        return
+      }
+      const reason = '提交结果不确定，正在同步服务端最新状态，请稍后核对。'
+      setInteractionUi((current) => {
+        const previous = current[key] ?? {}
+        return {
+          ...current,
+          [key]: {
+            ...previous,
+            busy: false,
+            action: undefined,
+            error: reason,
+            notice: '',
+          },
+        }
+      })
+      reloadIfActive()
+    } catch {
+      const reason = '无法连接服务器，提交结果不确定，已请求同步服务端状态。'
+      setInteractionUi((current) => {
+        const previous = current[key] ?? {}
+        return {
+          ...current,
+          [key]: {
+            ...previous,
+            busy: false,
+            action: undefined,
+            error: reason,
+            notice: '',
+          },
+        }
+      })
+      reloadIfActive()
+    } finally {
+      interactionInFlight.current.delete(key)
+    }
+  }
+
   return (
     <section className={styles.chatGrid} aria-label="对话">
       <aside className={styles.sessionList} aria-label="会话导航">
@@ -1458,6 +2996,17 @@ export function Chat({
                   (item) => item.request_id === request.request_id,
                 )
                 const view = assistantView(events)
+                const requestInteractions = sessionInteractions.filter(
+                  (interaction) => interaction.request_id === request.request_id,
+                )
+                const interactionPermissionIds = new Set(
+                  requestInteractions
+                    .filter((interaction) => interaction.kind === 'permission')
+                    .map((interaction) => interaction.item_id),
+                )
+                const legacyPermissions = view.permissions.filter(
+                  (permission) => !interactionPermissionIds.has(permission.id),
+                )
                 const result = view.terminal
                   ? terminalLabel(view.terminal.status, view.terminal.error)
                   : null
@@ -1488,7 +3037,15 @@ export function Chat({
                               {result.label}
                             </span>
                           ) : request.state === 'accepted' ? (
-                            <span>{view.started ? '运行中' : '已提交，等待执行'}</span>
+                            <span>
+                              {requestInteractions.some((interaction) =>
+                                ['pending', 'claimed', 'uncertain'].includes(interaction.state),
+                              )
+                                ? '等待处理'
+                                : view.started
+                                  ? '运行中'
+                                  : '已提交，等待执行'}
+                            </span>
                           ) : null}
                         </span>
                       </div>
@@ -1531,11 +3088,40 @@ export function Chat({
                           ))}
                         </ul>
                       )}
-                      {view.permissions.length > 0 &&
+                      {requestInteractions.length > 0 && (
+                        <div className={styles.interactionList}>
+                          {requestInteractions.map((interaction) => {
+                            const uiKey = interactionUiKey(
+                              visibleDetail.session.id,
+                              interaction.interaction_id,
+                            )
+                            return (
+                              <InteractionCard
+                                key={interaction.interaction_id}
+                                interaction={interaction}
+                                session={visibleDetail.session}
+                                capabilities={visibleDetail.target_capabilities}
+                                environmentStatus={activeEnvironment?.status ?? null}
+                                connection={connection}
+                                ui={interactionUi[uiKey]}
+                                onSubmit={(payload) => {
+                                  void submitInteraction(
+                                    visibleDetail.session.id,
+                                    interaction,
+                                    payload,
+                                  )
+                                }}
+                                onRefresh={() => setDetailReload((value) => value + 1)}
+                              />
+                            )
+                          })}
+                        </div>
+                      )}
+                      {legacyPermissions.length > 0 &&
                         (view.terminal && view.terminal.status !== 'incomplete' ? (
                           <div className={styles.permissionBox} role="status">
                             <Badge tone="neutral">授权历史</Badge>
-                            {view.permissions.map((permission) => (
+                            {legacyPermissions.map((permission) => (
                               <span key={permission.id}>
                                 {`操作：${ACTION_LABEL[permission.action] ?? ACTION_LABEL.unknown}`}
                               </span>
@@ -1543,7 +3129,7 @@ export function Chat({
                             <small>本轮已有明确终态，不再显示等待授权提示。</small>
                           </div>
                         ) : (
-                          view.permissions.map((permission) => (
+                          legacyPermissions.map((permission) => (
                             <div key={permission.id} className={styles.permissionBox} role="status">
                               <strong className={styles.warning}>
                                 <ShieldAlert aria-hidden />
