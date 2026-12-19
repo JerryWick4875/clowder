@@ -2910,3 +2910,108 @@ async fn short_http_deadlines_do_not_interrupt_long_lived_sse_turn() {
     assert!(result.is_success(), "{:?}", result.status);
     assert_eq!(result.final_text(), Some("slow ok"));
 }
+
+#[tokio::test]
+async fn adapter_probe_directory_derives_real_capabilities_and_fails_closed_when_unconfirmable() {
+    let work = TempDir::new().unwrap();
+    let handle = start_fake().await;
+
+    // 1. Unconnected adapter must fail closed: cannot confirm capabilities.
+    let mut unconnected = OpenCodeAdapter::new(make_cfg(
+        &work.path().join("root-unconn"),
+        work.path(),
+        glm_model(),
+    ));
+    assert_eq!(unconnected.probed_capabilities(&[]), None);
+    assert!(matches!(
+        unconnected.probe_directory(work.path()).await,
+        Err(AdapterError::Unknown(_))
+    ));
+
+    // 2. Real OpenCode v2.5.1 `/api/info` shape (`capabilities.persistentPty`)
+    // + enabled/active `tools: true` model confirms permission/question + interrupt.
+    handle.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "hostname": "fake",
+        "urls": [],
+        "capabilities": {"persistentPty": true}
+    });
+    let mut adapter = trusted_adapter(&work, &handle).await;
+    let healthy = adapter.probe_directory(work.path()).await.unwrap();
+    let healthy_caps = healthy
+        .capabilities
+        .expect("healthy v2 capabilities confirmed");
+    assert_eq!(healthy_caps.interactions, vec!["permission", "question"]);
+    assert!(healthy_caps.supports_interrupt);
+
+    // 3. No enabled/active model with `tools: true` -> empty interactions.
+    handle.state.lock().unwrap().models = json!({"data": [
+        {"id": "no-tools", "providerID": "litellm", "name": "No Tools", "enabled": true, "status": "active", "variants": [], "capabilities": {"tools": false}},
+        {"id": "disabled", "providerID": "litellm", "name": "Disabled", "enabled": false, "status": "active", "variants": [], "capabilities": {"tools": true}},
+        {"id": "old", "providerID": "litellm", "name": "Old", "enabled": true, "status": "deprecated", "variants": [], "capabilities": {"tools": true}}
+    ]});
+    let no_tools = adapter.probe_directory(work.path()).await.unwrap();
+    let no_tools_caps = no_tools.capabilities.expect("v2 probe still confirmed");
+    assert!(no_tools_caps.interactions.is_empty());
+    assert!(no_tools_caps.supports_interrupt);
+
+    // 4. Empty catalog -> empty interactions.
+    handle.state.lock().unwrap().models = json!({"data": []});
+    let empty_models = adapter.probe_directory(work.path()).await.unwrap();
+    let empty_caps = empty_models.capabilities.expect("v2 probe still confirmed");
+    assert!(empty_caps.interactions.is_empty());
+    assert!(empty_caps.supports_interrupt);
+
+    // 5. Upstream `/api/info` explicitly declares non-interruptible and restricted
+    // interactions -> probe reflects exact declared capabilities.
+    handle.state.lock().unwrap().models = json!({"data": [{
+        "id": "glm--glm-5.4",
+        "providerID": "litellm",
+        "name": "GLM 5.4",
+        "enabled": true,
+        "status": "active",
+        "variants": [],
+        "capabilities": {"tools": true}
+    }]});
+    handle.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "capabilities": {"interrupt": false, "interactions": ["permission"]}
+    });
+    let restricted = adapter.probe_directory(work.path()).await.unwrap();
+    let restricted_caps = restricted
+        .capabilities
+        .expect("restricted capabilities confirmed");
+    assert_eq!(restricted_caps.interactions, vec!["permission"]);
+    assert!(!restricted_caps.supports_interrupt);
+
+    // 6. Malformed/unconfirmable `/api/info` capability shape -> `None` (fail-closed).
+    handle.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "capabilities": {"interrupt": "unknown"}
+    });
+    let malformed = adapter.probe_directory(work.path()).await.unwrap();
+    assert_eq!(malformed.capabilities, None);
+
+    handle.state.lock().unwrap().info = json!({
+        "version": "2.5.1",
+        "pid": 1234,
+        "capabilities": "corrupt"
+    });
+    let corrupt = adapter.probe_directory(work.path()).await.unwrap();
+    assert_eq!(corrupt.capabilities, None);
+
+    // 7. Unsupported version on re-probe fails and clears confirmed capabilities.
+    handle.state.lock().unwrap().info = json!({"version": "1.9.0", "pid": 1234});
+    assert!(matches!(
+        adapter.probe_directory(work.path()).await,
+        Err(AdapterError::VersionUnsupported { .. })
+    ));
+    assert_eq!(adapter.probed_capabilities(&healthy.models), None);
+
+    // 8. Stopped adapter fails closed.
+    adapter.stop().await;
+    assert_eq!(adapter.probed_capabilities(&healthy.models), None);
+}

@@ -14,6 +14,7 @@ struct Setup {
     cookie: String,
     csrf: String,
     env_id: String,
+    credential: String,
     session_id: String,
     request_id: String,
     daemon: WsStream,
@@ -155,6 +156,7 @@ async fn setup(capabilities: &[&str], supports_interrupt: bool) -> Setup {
         cookie,
         csrf,
         env_id,
+        credential,
         session_id: String::new(),
         request_id: "req_recovery_seed_0001".into(),
         daemon,
@@ -886,4 +888,1369 @@ async fn server_browser_disconnect_keeps_running_and_second_login_recovers_with_
         .unwrap();
     assert_eq!(final_list["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(final_list["sessions"][0]["id"], json!(setup.session_id));
+}
+
+#[tokio::test]
+async fn server_restart_converges_stale_submitting_requests_and_interactions_to_uncertain() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    // Seed a pending permission on request 1 and claim it (in-flight submitting
+    // approval), leaving the Daemon ACK unreceived before Server stops.
+    send_event(&mut setup, permission_event("per_restart_claimed")).await;
+    wait_latest(&setup, 1).await;
+    let reply = setup
+        .client
+        .post(setup.server.url(&format!(
+            "/api/sessions/{}/interactions/permission:per_restart_claimed/reply",
+            setup.session_id
+        )))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 202);
+    let _forwarded_reply = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+
+    // Seed a second request stuck in `submitting` (Daemon received chat_submit
+    // but never sent chat_ack before Server died).
+    let stale_request_id = "req_restart_stale_0001";
+    let pending_submit = tokio::spawn({
+        let client = setup.client.clone();
+        let url = setup.server.url("/api/sessions");
+        let origin = setup.server.origin();
+        let cookie = setup.cookie.clone();
+        let csrf = setup.csrf.clone();
+        let session_id = setup.session_id.clone();
+        let generation = setup.generation;
+        async move {
+            let _ = client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&json!({
+                    "request_id": stale_request_id,
+                    "session_id": session_id,
+                    "connection_generation": generation,
+                    "text": "重启前仍在提交中的请求"
+                }))
+                .send()
+                .await;
+        }
+    });
+    let _forwarded_submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+
+    // Hard-stop the Server while both the request and the interaction are in flight,
+    // simulating a crash/restart where Drop guards never run.
+    setup.server.stop();
+    let _ = pending_submit.await;
+
+    // Restart Server on the exact same SQLite database. Startup recovery must
+    // converge both stale submitting records atomically before serving traffic.
+    setup.server = setup.fixture.start();
+
+    let directory: Value = setup
+        .client
+        .get(setup.server.url("/api/environments"))
+        .header("Cookie", &setup.cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let envs = directory["environments"].as_array().unwrap();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0]["id"], json!(setup.env_id));
+    assert_eq!(envs[0]["status"], json!("offline"));
+    assert_eq!(envs[0]["schedulable"], json!(false));
+
+    let sessions: Value = setup
+        .client
+        .get(setup.server.url("/api/sessions"))
+        .header("Cookie", &setup.cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["id"], json!(setup.session_id));
+
+    let recovered = detail(&setup).await;
+    let requests = recovered["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["request_id"], json!(setup.request_id));
+    assert_eq!(requests[0]["state"], json!("accepted"));
+    assert_eq!(requests[1]["request_id"], json!(stale_request_id));
+    assert_eq!(requests[1]["state"], json!("uncertain"));
+    assert_eq!(requests[1]["error"], json!("server_restarted"));
+
+    let interactions = recovered["interactions"].as_array().unwrap();
+    assert_eq!(interactions.len(), 1);
+    assert_eq!(
+        interactions[0]["interaction_id"],
+        json!("permission:per_restart_claimed")
+    );
+    assert_eq!(interactions[0]["state"], json!("uncertain"));
+    assert_eq!(interactions[0]["outcome"], json!("server_restarted"));
+    let events = recovered["events"].as_array().unwrap();
+    assert!(events.iter().any(|event| {
+        event["kind"] == json!("interaction_resolved")
+            && event["event"]["state"] == json!("uncertain")
+            && event["event"]["outcome"] == json!("server_restarted")
+    }));
+
+    // Reconnect Daemon: Server must initiate sync, NEVER auto-resend chat_submit
+    // or chat_interaction_reply, and NEVER fake success.
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let ready = ws_receive_json(&mut setup.daemon).await;
+    assert_eq!(ready["type"], json!("daemon_ready"));
+    assert_eq!(ready["sync_required"], json!(true));
+    let sync_req = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    assert_eq!(sync_req["environment_id"], json!(setup.env_id));
+    assert_eq!(
+        sync_req["sessions"][0]["session_id"],
+        json!(setup.session_id)
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(200),
+            ws_receive_json(&mut setup.daemon)
+        )
+        .await
+        .is_err(),
+        "Server must never automatically re-dispatch uncertain requests or interactions"
+    );
+
+    // Explicit user retry with the SAME request_id claims the uncertain row once.
+    setup.generation = current_generation(&setup).await;
+    let retry_post = tokio::spawn({
+        let client = setup.client.clone();
+        let url = setup.server.url("/api/sessions");
+        let origin = setup.server.origin();
+        let cookie = setup.cookie.clone();
+        let csrf = setup.csrf.clone();
+        let session_id = setup.session_id.clone();
+        let generation = setup.generation;
+        async move {
+            client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&json!({
+                    "request_id": stale_request_id,
+                    "session_id": session_id,
+                    "connection_generation": generation,
+                    "text": "重启前仍在提交中的请求"
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let retried_submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+    assert_eq!(retried_submit["request_id"], json!(stale_request_id));
+    assert_eq!(retried_submit["allow_create_session"], json!(false));
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": stale_request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "ok": true,
+        }),
+    )
+    .await;
+    assert_eq!(retry_post.await.unwrap().status(), 202);
+}
+
+#[tokio::test]
+async fn reconnect_sync_replays_buffered_events_once_and_deduplicates_across_reconnects() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    let (mut browser, _) = ws_connect(
+        &setup.server,
+        &setup.fixture.ca.ca_der,
+        Some(&setup.cookie),
+        Some(&setup.server.origin()),
+        Some("same-origin"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_receive_json(&mut browser).await["type"], json!("ready"));
+    assert_eq!(
+        ws_receive_json(&mut browser).await["type"],
+        json!("directory")
+    );
+
+    // Live event #1 with daemon_seq=1 must be persisted, broadcast once, and ACKed.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_event",
+            "request_id": setup.request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "event_id": format!("{}:1", setup.request_id),
+            "daemon_seq": 1,
+            "event": {"kind": "status", "status": "running"},
+        }),
+    )
+    .await;
+    let ack1 = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(ack1["session_id"], json!(setup.session_id));
+    assert_eq!(ack1["through_daemon_seq"], json!(1));
+    let b1 = timeout(Duration::from_secs(3), ws_receive_json(&mut browser))
+        .await
+        .unwrap();
+    assert_eq!(b1["type"], json!("chat_event"));
+    assert_eq!(b1["seq"], json!(1));
+
+    // Reconnect #1 (generation 2): Server sends chat_sync_request with last_daemon_seq=1.
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let ready2 = ws_receive_json(&mut setup.daemon).await;
+    assert_eq!(ready2["type"], json!("daemon_ready"));
+    assert_eq!(ready2["sync_required"], json!(true));
+    let sync2 = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let gen2 = sync2["connection_generation"].as_u64().unwrap();
+    assert!(gen2 > setup.generation);
+    assert_eq!(sync2["sessions"][0]["last_daemon_seq"], json!(1));
+    assert_eq!(
+        sync2["sessions"][0]["active_request_id"],
+        json!(setup.request_id)
+    );
+
+    // Daemon replays overlapping seq=1 (duplicate!) plus missing 2, 3, 4(terminal).
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_batch",
+            "environment_id": setup.env_id,
+            "connection_generation": gen2,
+            "expected_system_account": "alice",
+            "events": [
+                {
+                    "request_id": setup.request_id,
+                    "session_id": setup.session_id,
+                    "event_id": format!("{}:1", setup.request_id),
+                    "daemon_seq": 1,
+                    "event": {"kind": "status", "status": "running"}
+                },
+                {
+                    "request_id": setup.request_id,
+                    "session_id": setup.session_id,
+                    "event_id": format!("{}:2", setup.request_id),
+                    "daemon_seq": 2,
+                    "event": {"kind": "delta", "message_id": "msg_sync", "delta": "重连补发"}
+                },
+                {
+                    "request_id": setup.request_id,
+                    "session_id": setup.session_id,
+                    "event_id": format!("{}:3", setup.request_id),
+                    "daemon_seq": 3,
+                    "event": {"kind": "text", "message_id": "msg_sync", "text": "重连补发完整正文"}
+                },
+                {
+                    "request_id": setup.request_id,
+                    "session_id": setup.session_id,
+                    "event_id": format!("{}:4", setup.request_id),
+                    "daemon_seq": 4,
+                    "event": {"kind": "terminal", "status": "succeeded", "error": null}
+                }
+            ]
+        }),
+    )
+    .await;
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": gen2,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+                "interactions": ["permission", "question"],
+                "supports_interrupt": true
+            }]
+        }),
+    )
+    .await;
+    let ack1 = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(ack1["through_daemon_seq"], json!(1));
+    for expected in [2, 3, 4] {
+        let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+        assert_eq!(ack["through_daemon_seq"], json!(expected));
+    }
+
+    // Browser receives ONLY the 3 newly persisted events (seq 2, 3, 4), never duplicate #1.
+    let mut received_seqs = Vec::new();
+    for _ in 0..3 {
+        let msg = timeout(Duration::from_secs(3), ws_receive_json(&mut browser))
+            .await
+            .unwrap();
+        if msg["type"] == json!("chat_event") {
+            received_seqs.push(msg["seq"].as_i64().unwrap());
+        } else {
+            // Skip directory updates caused by Daemon reconnect.
+            let next = timeout(Duration::from_secs(3), ws_receive_json(&mut browser))
+                .await
+                .unwrap();
+            if next["type"] == json!("chat_event") {
+                received_seqs.push(next["seq"].as_i64().unwrap());
+            }
+        }
+    }
+    while received_seqs.len() < 3 {
+        let msg = timeout(Duration::from_secs(3), ws_receive_json(&mut browser))
+            .await
+            .unwrap();
+        if msg["type"] == json!("chat_event") {
+            received_seqs.push(msg["seq"].as_i64().unwrap());
+        }
+    }
+    assert_eq!(received_seqs, vec![2, 3, 4]);
+
+    // Reconnect #2 (generation 3): Server reports last_daemon_seq=4 and active_request_id=null.
+    // Replaying [1..=4] again is strictly idempotent: no new rows, no new broadcasts, ACK=4.
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let _ready3 = ws_receive_json(&mut setup.daemon).await;
+    let sync3 = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let gen3 = sync3["connection_generation"].as_u64().unwrap();
+    assert_eq!(sync3["sessions"][0]["last_daemon_seq"], json!(4));
+    assert!(sync3["sessions"][0]["active_request_id"].is_null());
+
+    // Drain any directory broadcast from reconnect #2 before checking zero duplicate chat_events.
+    while let Ok(msg) = timeout(Duration::from_millis(120), ws_receive_json(&mut browser)).await {
+        assert_ne!(
+            msg["type"],
+            json!("chat_event"),
+            "unexpected duplicate chat_event before replay: {msg}"
+        );
+    }
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_batch",
+            "environment_id": setup.env_id,
+            "connection_generation": gen3,
+            "expected_system_account": "alice",
+            "events": [
+                {
+                    "request_id": setup.request_id,
+                    "session_id": setup.session_id,
+                    "event_id": format!("{}:1", setup.request_id),
+                    "daemon_seq": 1,
+                    "event": {"kind": "status", "status": "running"}
+                },
+                {
+                    "request_id": setup.request_id,
+                    "session_id": setup.session_id,
+                    "event_id": format!("{}:4", setup.request_id),
+                    "daemon_seq": 4,
+                    "event": {"kind": "terminal", "status": "succeeded", "error": null}
+                }
+            ]
+        }),
+    )
+    .await;
+    let dup_ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(dup_ack["through_daemon_seq"], json!(1));
+    assert!(
+        timeout(Duration::from_millis(200), ws_receive_json(&mut browser))
+            .await
+            .is_err(),
+        "duplicate replay must never broadcast chat_event again"
+    );
+    let snapshot = detail(&setup).await;
+    assert_eq!(snapshot["latest_seq"], json!(4));
+    assert_eq!(snapshot["events"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn server_sync_needs_verification_stale_generation_cross_env_legacy_and_v4_rejection() {
+    let mut setup = setup(&["permission"], true).await;
+    let old_gen = setup.generation;
+    let mut old_daemon = std::mem::replace(
+        &mut setup.daemon,
+        daemon_connect(&setup.server, &setup.fixture, &setup.credential).await,
+    );
+    let _ready = ws_receive_json(&mut setup.daemon).await;
+    let sync_req = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let current_gen = sync_req["connection_generation"].as_u64().unwrap();
+    assert!(current_gen > old_gen);
+
+    // 1. Stale generation sync frames must be rejected and cannot mutate state.
+    let _ = old_daemon
+        .send(Message::Text(
+            json!({
+                "type": "chat_sync_done",
+                "environment_id": setup.env_id,
+                "connection_generation": old_gen,
+                "expected_system_account": "alice",
+                "sessions": [{
+                    "session_id": setup.session_id,
+                    "state": "needs_verification",
+                    "reason": "buffer_truncated",
+                    "unverified_request_id": setup.request_id,
+                }]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    // Also send a wrong-generation frame on the current socket.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": old_gen,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "needs_verification",
+                "reason": "buffer_truncated",
+                "unverified_request_id": setup.request_id,
+            }]
+        }),
+    )
+    .await;
+    // Also send a forged server-authoritative event in a batch.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_batch",
+            "environment_id": setup.env_id,
+            "connection_generation": current_gen,
+            "expected_system_account": "alice",
+            "events": [{
+                "request_id": setup.request_id,
+                "session_id": setup.session_id,
+                "event_id": format!("{}:1", setup.request_id),
+                "daemon_seq": 1,
+                "event": {"kind": "stop_requested"}
+            }]
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let untouched = detail(&setup).await;
+    assert_eq!(untouched["needs_verification"], json!(false));
+    assert_eq!(untouched["latest_seq"], json!(0));
+
+    // 2. Legacy live event (without daemon_seq/event_id) remains accepted without ACK.
+    send_event(&mut setup, json!({"kind": "status", "status": "running"})).await;
+    wait_latest(&setup, 1).await;
+
+    // 3. Valid current-generation NeedsVerification conservatively persists
+    // needs_verification + terminal(incomplete, needs_verification) and exposes
+    // continuation_unavailable_reason when mapping is missing.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": current_gen,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "needs_verification",
+                "reason": "session_mapping_missing",
+                "unverified_request_id": setup.request_id,
+            }]
+        }),
+    )
+    .await;
+    let verified = wait_latest(&setup, 2).await;
+    assert_eq!(verified["needs_verification"], json!(false));
+    assert_eq!(verified["verification_reason"], Value::Null);
+    assert_eq!(verified["continuation_available"], json!(false));
+    assert_eq!(
+        verified["continuation_unavailable_reason"],
+        json!("session_mapping_missing")
+    );
+    assert_eq!(verified["events"][1]["kind"], json!("terminal"));
+    assert_eq!(
+        verified["events"][1]["event"]["status"],
+        json!("incomplete")
+    );
+    assert_eq!(
+        verified["events"][1]["event"]["error"],
+        json!("needs_verification")
+    );
+
+    // 4. Cross-account isolation on recovered/needs_verification session.
+    insert_account(&setup.fixture.db, "carol", "carol correct horse battery");
+    let (carol_cookie, _, _) = login_ok(
+        &setup.server,
+        &setup.client,
+        "carol",
+        "carol correct horse battery",
+    )
+    .await;
+    assert_eq!(
+        get_detail_with(
+            &setup.server,
+            &setup.client,
+            &carol_cookie,
+            &setup.session_id
+        )
+        .await
+        .status(),
+        404
+    );
+
+    // 5. Server schema v4 and tampered dedup index are rejected untouched.
+    let v4_fixture = Fixture::new();
+    {
+        let conn = rusqlite::Connection::open(&v4_fixture.db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE chat_session_recovery;
+             DROP INDEX idx_chat_events_session_daemon_seq;
+             DROP INDEX idx_chat_events_session_event_id;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    }
+    let v4_before = std::fs::read(&v4_fixture.db).unwrap();
+    assert!(matches!(
+        clowder_server::db::Store::open_initialized(&v4_fixture.db),
+        Err(clowder_server::db::StoreError::UnsupportedSchema(4))
+    ));
+    assert_eq!(std::fs::read(&v4_fixture.db).unwrap(), v4_before);
+
+    let tampered_fixture = Fixture::new();
+    {
+        let conn = rusqlite::Connection::open(&tampered_fixture.db).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_chat_events_session_daemon_seq;
+             CREATE INDEX idx_chat_events_session_daemon_seq
+                 ON chat_events(session_id, daemon_seq);",
+        )
+        .unwrap();
+    }
+    let tampered_before = std::fs::read(&tampered_fixture.db).unwrap();
+    assert!(matches!(
+        clowder_server::db::Store::open_initialized(&tampered_fixture.db),
+        Err(clowder_server::db::StoreError::InvalidSchema)
+    ));
+    assert_eq!(
+        std::fs::read(&tampered_fixture.db).unwrap(),
+        tampered_before
+    );
+}
+
+#[tokio::test]
+async fn synced_without_snapshot_keeps_recovery_until_request_is_verified() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    let generation = setup.generation;
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "needs_verification",
+                "reason": "history_incomplete",
+                "unverified_request_id": setup.request_id,
+            }]
+        }),
+    )
+    .await;
+    let verified = wait_latest(&setup, 1).await;
+    assert_eq!(verified["needs_verification"], json!(true));
+    assert_eq!(verified["verification_reason"], json!("history_incomplete"));
+    assert_eq!(verified["continuation_available"], json!(true));
+    assert_eq!(verified["continuation_unavailable_reason"], Value::Null);
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+            }]
+        }),
+    )
+    .await;
+    let retained = detail(&setup).await;
+    assert_eq!(retained["needs_verification"], json!(true));
+    assert_eq!(retained["verification_reason"], json!("history_incomplete"));
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_batch",
+            "environment_id": setup.env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "verified_request_id": setup.request_id,
+            "events": [{
+                "request_id": setup.request_id,
+                "session_id": setup.session_id,
+                "event_id": format!("{}:999", setup.request_id),
+                "daemon_seq": 999,
+                "event": {"kind": "terminal", "status": "succeeded"}
+            }]
+        }),
+    )
+    .await;
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+                "unverified_request_id": setup.request_id,
+            }]
+        }),
+    )
+    .await;
+    for _ in 0..100 {
+        let detail = detail(&setup).await;
+        if detail["needs_verification"] == json!(false) {
+            assert_eq!(detail["verification_reason"], Value::Null);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("verified recovery state was not cleared");
+}
+
+#[tokio::test]
+async fn server_self_eviction_frame_fixture_keeps_one_conservative_terminal_last() {
+    let mut setup = setup(&[], false).await;
+    let generation = setup.generation;
+    // This is the exact Daemon self-eviction output fixture: the request is
+    // identified, the conservative reason is buffer_truncated, and no partial
+    // snapshot chat_event is emitted after the terminal sync status.
+    let frame = json!({
+        "type": "chat_sync_done",
+        "environment_id": setup.env_id,
+        "connection_generation": generation,
+        "expected_system_account": "alice",
+        "sessions": [{
+            "session_id": setup.session_id,
+            "state": "needs_verification",
+            "reason": "buffer_truncated",
+            "unverified_request_id": setup.request_id
+        }]
+    });
+    let event_fixture = json!({
+        "type": "chat_event",
+        "environment_id": setup.env_id,
+        "connection_generation": generation,
+        "expected_system_account": "alice",
+        "request_id": setup.request_id,
+        "session_id": setup.session_id,
+        "event_id": format!("{}:1", setup.request_id),
+        "daemon_seq": 1,
+        "event": {"kind": "status", "status": "running"}
+    });
+    // Same ordered frame fixture recorded by the Daemon self-eviction regression.
+    assert_eq!(event_fixture["request_id"], setup.request_id);
+    assert_eq!(event_fixture["event_id"], format!("{}:1", setup.request_id));
+    assert_eq!(event_fixture["daemon_seq"], 1);
+    assert_eq!(
+        frame["sessions"][0]["unverified_request_id"],
+        setup.request_id
+    );
+    assert_eq!(frame["sessions"][0]["reason"], "buffer_truncated");
+    send_daemon(&mut setup.daemon, event_fixture).await;
+    let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(ack["event_id"], format!("{}:1", setup.request_id));
+    assert_eq!(ack["through_daemon_seq"], 1);
+    send_daemon(&mut setup.daemon, frame).await;
+    let recovered = wait_latest(&setup, 2).await;
+    assert_eq!(recovered["needs_verification"], json!(true));
+    assert_eq!(recovered["verification_reason"], "buffer_truncated");
+    let events = recovered["events"].as_array().unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "self-eviction must add one conservative terminal after the recorded event"
+    );
+    assert_eq!(events[0]["request_id"], setup.request_id);
+    assert_eq!(events[0]["kind"], "status");
+    let stored_identity: (String, i64) = rusqlite::Connection::open(&setup.fixture.db)
+        .unwrap()
+        .query_row(
+            "SELECT event_id, daemon_seq FROM chat_events WHERE request_id = ?1 AND kind = 'status'",
+            [&setup.request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_identity, (format!("{}:1", setup.request_id), 1));
+    assert_eq!(events[1]["request_id"], setup.request_id);
+    assert_eq!(events[1]["kind"], "terminal");
+    assert_eq!(events[1]["event"]["error"], "needs_verification");
+    assert_eq!(events.last().unwrap()["kind"], "terminal");
+    assert!(
+        timeout(
+            Duration::from_millis(200),
+            ws_receive_json(&mut setup.daemon)
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn successful_continuation_clears_recovery_state_after_rejection_preserves_reason() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": setup.generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "needs_verification",
+                "reason": "history_incomplete",
+                "unverified_request_id": setup.request_id,
+            }]
+        }),
+    )
+    .await;
+    wait_latest(&setup, 1).await;
+    let rejected_id = "req_recovery_reject_0001";
+    let rejected = tokio::spawn({
+        let client = setup.client.clone();
+        let url = setup.server.url("/api/sessions");
+        let origin = setup.server.origin();
+        let cookie = setup.cookie.clone();
+        let csrf = setup.csrf.clone();
+        let session_id = setup.session_id.clone();
+        let generation = setup.generation;
+        async move {
+            client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&json!({
+                    "request_id": rejected_id,
+                    "session_id": session_id,
+                    "connection_generation": generation,
+                    "text": "映射缺失续聊",
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+    assert_eq!(submit["request_id"], json!(rejected_id));
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": rejected_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "ok": false,
+            "error": "session_mapping_missing",
+        }),
+    )
+    .await;
+    let rejected_response = rejected.await.unwrap();
+    assert_eq!(rejected_response.status(), 409);
+    let rejected_body: Value = rejected_response.json().await.unwrap();
+    assert_eq!(rejected_body["error"], json!("session_mapping_missing"));
+    let rejected_detail = detail(&setup).await;
+    assert_eq!(rejected_detail["needs_verification"], json!(true));
+    assert_eq!(
+        rejected_detail["verification_reason"],
+        json!("history_incomplete")
+    );
+    assert_eq!(rejected_detail["continuation_available"], json!(false));
+    assert_eq!(
+        rejected_detail["continuation_unavailable_reason"],
+        json!("session_mapping_missing")
+    );
+
+    let accepted_id = "req_recovery_accept_0001";
+    let accepted = tokio::spawn({
+        let client = setup.client.clone();
+        let url = setup.server.url("/api/sessions");
+        let origin = setup.server.origin();
+        let cookie = setup.cookie.clone();
+        let csrf = setup.csrf.clone();
+        let session_id = setup.session_id.clone();
+        let generation = setup.generation;
+        async move {
+            client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&json!({
+                    "request_id": accepted_id,
+                    "session_id": session_id,
+                    "connection_generation": generation,
+                    "text": "恢复后续聊",
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+    assert_eq!(submit["request_id"], json!(accepted_id));
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": accepted_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "ok": true,
+        }),
+    )
+    .await;
+    let accepted_response = accepted.await.unwrap();
+    assert_eq!(accepted_response.status(), 202);
+    let accepted_detail = detail(&setup).await;
+    assert_eq!(accepted_detail["needs_verification"], json!(true));
+    assert_eq!(
+        accepted_detail["verification_reason"],
+        json!("history_incomplete")
+    );
+    assert_eq!(accepted_detail["continuation_available"], json!(true));
+    assert_eq!(
+        accepted_detail["continuation_unavailable_reason"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn server_sync_rebinds_pending_interaction_and_capabilities_without_reverting_settled() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    // Send two permissions on generation 1: per_rebind stays pending; per_done is applied.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_event",
+            "request_id": setup.request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "event_id": format!("{}:1", setup.request_id),
+            "daemon_seq": 1,
+            "event": permission_event("per_done"),
+        }),
+    )
+    .await;
+    let _ = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_event",
+            "request_id": setup.request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "event_id": format!("{}:2", setup.request_id),
+            "daemon_seq": 2,
+            "event": permission_event("per_rebind"),
+        }),
+    )
+    .await;
+    let _ = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    wait_latest(&setup, 2).await;
+
+    // Settle per_done on generation 1.
+    let settle_reply = setup
+        .client
+        .post(setup.server.url(&format!(
+            "/api/sessions/{}/interactions/permission:per_done/reply",
+            setup.session_id
+        )))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settle_reply.status(), 202);
+    let _ = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_interaction_ack",
+            "interaction_id": "permission:per_done",
+            "request_id": setup.request_id,
+            "session_id": setup.session_id,
+            "environment_id": setup.env_id,
+            "expected_system_account": "alice",
+            "kind": "permission",
+            "decision": "once",
+            "ok": true,
+            "outcome": "applied",
+        }),
+    )
+    .await;
+    wait_latest(&setup, 4).await;
+
+    // Restart Server so in-memory capabilities and connection generations reset.
+    setup.server.stop();
+    setup.server = setup.fixture.start();
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let ready = ws_receive_json(&mut setup.daemon).await;
+    assert_eq!(ready["sync_required"], json!(true));
+    let sync_req = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let new_gen = sync_req["connection_generation"].as_u64().unwrap();
+
+    // Daemon confirms both in active_interactions: Server MUST re-bind ONLY the
+    // still-pending per_rebind and NEVER revert the already-applied per_done.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": new_gen,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+                "active_interactions": ["permission:per_done", "permission:per_rebind"],
+                "interactions": ["permission", "question"],
+                "supports_interrupt": true
+            }]
+        }),
+    )
+    .await;
+
+    // Wait for capabilities & re-bind to take effect.
+    for _ in 0..100 {
+        let snap = detail(&setup).await;
+        if snap["target_capabilities"]["supports_interrupt"] == json!(true)
+            && snap["interactions"].as_array().unwrap().iter().any(|item| {
+                item["interaction_id"] == json!("permission:per_rebind")
+                    && item["connection_generation"] == json!(new_gen)
+            })
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // per_done remains applied and cannot be re-replied.
+    let replay_done = setup
+        .client
+        .post(setup.server.url(&format!(
+            "/api/sessions/{}/interactions/permission:per_done/reply",
+            setup.session_id
+        )))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_done.status(), 409);
+
+    // per_rebind succeeds on the new generation after Server restart!
+    let rebind_reply = setup
+        .client
+        .post(setup.server.url(&format!(
+            "/api/sessions/{}/interactions/permission:per_rebind/reply",
+            setup.session_id
+        )))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind_reply.status(), 202);
+    let dispatched = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+    assert_eq!(dispatched["interaction_id"], json!("permission:per_rebind"));
+}
+
+#[tokio::test]
+async fn server_sync_clears_cached_capabilities_when_reconnect_reports_empty_capabilities() {
+    // Start with full capabilities (permission + question + supports_interrupt=true)
+    // and an active pending permission so both stop and interaction reply are testable.
+    let mut setup = setup(&["permission", "question"], true).await;
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_event",
+            "request_id": setup.request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "event_id": format!("{}:1", setup.request_id),
+            "daemon_seq": 1,
+            "event": permission_event("per_clear_cap"),
+        }),
+    )
+    .await;
+    let _ = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    wait_latest(&setup, 1).await;
+
+    let initial = detail(&setup).await;
+    assert_eq!(
+        initial["target_capabilities"]["interactions"],
+        json!(["permission", "question"])
+    );
+    assert_eq!(
+        initial["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+
+    // 1. Even on the SAME generation where capabilities were previously cached
+    // as true, a chat_sync_done reporting empty capabilities + supports_interrupt=false
+    // MUST invoke set_capabilities and clear the cached values to empty/false.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": setup.generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+                "active_interactions": ["permission:per_clear_cap"],
+                "interactions": [],
+                "supports_interrupt": false
+            }]
+        }),
+    )
+    .await;
+    for _ in 0..100 {
+        let snap = detail(&setup).await;
+        if snap["target_capabilities"]["supports_interrupt"] == json!(false)
+            && snap["target_capabilities"]["interactions"] == json!([])
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cleared = detail(&setup).await;
+    assert_eq!(cleared["target_capabilities"]["interactions"], json!([]));
+    assert_eq!(
+        cleared["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+
+    // 2. Reconnect (gen 2), first report true capabilities, then report empty
+    // capabilities (e.g., non-interruptible or unconfirmed instance) -> cleared
+    // and Server enforces fail-closed on both /stop and /interactions/.../reply.
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let ready2 = ws_receive_json(&mut setup.daemon).await;
+    assert_eq!(ready2["type"], json!("daemon_ready"));
+    assert_eq!(ready2["sync_required"], json!(true));
+    let sync2 = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let gen2 = sync2["connection_generation"].as_u64().unwrap();
+    assert_eq!(ready2["connection_generation"], json!(gen2));
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": gen2,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+                "active_interactions": ["permission:per_clear_cap"],
+                "interactions": ["permission", "question"],
+                "supports_interrupt": true
+            }]
+        }),
+    )
+    .await;
+    for _ in 0..100 {
+        let snap = detail(&setup).await;
+        if snap["target_capabilities"]["supports_interrupt"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now sync reports empty capabilities / supports_interrupt=false (also
+    // simulating an older Daemon omitting those optional fields).
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": setup.env_id,
+            "connection_generation": gen2,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": setup.session_id,
+                "state": "synced",
+                "active_interactions": ["permission:per_clear_cap"]
+            }]
+        }),
+    )
+    .await;
+    for _ in 0..100 {
+        let snap = detail(&setup).await;
+        if snap["target_capabilities"]["supports_interrupt"] == json!(false)
+            && snap["target_capabilities"]["interactions"] == json!([])
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after_empty = detail(&setup).await;
+    assert_eq!(
+        after_empty["target_capabilities"]["interactions"],
+        json!([])
+    );
+    assert_eq!(
+        after_empty["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+
+    // Server MUST fail closed: reject /stop with 422 interrupt_unsupported and
+    // reject interaction reply with 422 without forwarding any frame to Daemon.
+    let stop_resp = setup
+        .client
+        .post(
+            setup
+                .server
+                .url(&format!("/api/sessions/{}/stop", setup.session_id)),
+        )
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"connection_generation": gen2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), 422);
+    let stop_body: Value = stop_resp.json().await.unwrap();
+    assert_eq!(stop_body["error"], json!("interrupt_unsupported"));
+
+    let reply_resp = setup
+        .client
+        .post(setup.server.url(&format!(
+            "/api/sessions/{}/interactions/permission:per_clear_cap/reply",
+            setup.session_id
+        )))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_resp.status(), 422);
+
+    assert!(
+        timeout(
+            Duration::from_millis(150),
+            ws_receive_json(&mut setup.daemon)
+        )
+        .await
+        .is_err(),
+        "fail-closed stop/interaction rejection must not forward frames to Daemon"
+    );
+}
+
+#[tokio::test]
+async fn server_duplicate_replay_ack_confirms_only_the_exact_event() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    let (mut browser, _) = ws_connect(
+        &setup.server,
+        &setup.fixture.ca.ca_der,
+        Some(&setup.cookie),
+        Some(&setup.server.origin()),
+        Some("same-origin"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_receive_json(&mut browser).await["type"], json!("ready"));
+    assert_eq!(
+        ws_receive_json(&mut browser).await["type"],
+        json!("directory")
+    );
+
+    // Persist daemon_seq = 1, 2, 3, 4 on generation 1.
+    for (seq, event) in [
+        (1u64, json!({"kind": "status", "status": "running"})),
+        (
+            2,
+            json!({"kind": "delta", "message_id": "msg_dup", "delta": "part1"}),
+        ),
+        (
+            3,
+            json!({"kind": "text", "message_id": "msg_dup", "text": "part1"}),
+        ),
+        (
+            4,
+            json!({"kind": "terminal", "status": "succeeded", "error": null}),
+        ),
+    ] {
+        send_daemon(
+            &mut setup.daemon,
+            json!({
+                "type": "chat_event",
+                "request_id": setup.request_id,
+                "environment_id": setup.env_id,
+                "session_id": setup.session_id,
+                "event_id": format!("{}:{seq}", setup.request_id),
+                "daemon_seq": seq,
+                "event": event,
+            }),
+        )
+        .await;
+        let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+        assert_eq!(ack["through_daemon_seq"], json!(seq));
+        let b = timeout(Duration::from_secs(3), ws_receive_json(&mut browser))
+            .await
+            .unwrap();
+        assert_eq!(b["type"], json!("chat_event"));
+        assert_eq!(b["seq"], json!(seq));
+    }
+
+    // Reconnect (gen 2) and replay ONLY old daemon_seq = 1 via chat_sync_batch:
+    // ACK confirms only the exact replayed event, not persisted MAX(daemon_seq).
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let _ready2 = ws_receive_json(&mut setup.daemon).await;
+    let sync2 = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let gen2 = sync2["connection_generation"].as_u64().unwrap();
+    assert_eq!(sync2["sessions"][0]["last_daemon_seq"], json!(4));
+
+    // Drain directory update from reconnect.
+    while let Ok(msg) = timeout(Duration::from_millis(120), ws_receive_json(&mut browser)).await {
+        assert_ne!(msg["type"], json!("chat_event"));
+    }
+
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_batch",
+            "environment_id": setup.env_id,
+            "connection_generation": gen2,
+            "expected_system_account": "alice",
+            "events": [{
+                "request_id": setup.request_id,
+                "session_id": setup.session_id,
+                "event_id": format!("{}:1", setup.request_id),
+                "daemon_seq": 1,
+                "event": {"kind": "status", "status": "running"}
+            }]
+        }),
+    )
+    .await;
+    let batch_ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(batch_ack["connection_generation"], json!(gen2));
+    assert_eq!(batch_ack["session_id"], json!(setup.session_id));
+    assert_eq!(batch_ack["through_daemon_seq"], json!(1));
+    assert_eq!(
+        batch_ack["event_id"],
+        json!(format!("{}:1", setup.request_id))
+    );
+
+    // Also replay ONLY old daemon_seq = 2 via live chat_event:
+    // ACK confirms only the exact replayed event.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_event",
+            "request_id": setup.request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "event_id": format!("{}:2", setup.request_id),
+            "daemon_seq": 2,
+            "event": {"kind": "delta", "message_id": "msg_dup", "delta": "part1"}
+        }),
+    )
+    .await;
+    let live_ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(live_ack["connection_generation"], json!(gen2));
+    assert_eq!(live_ack["through_daemon_seq"], json!(2));
+    assert_eq!(
+        live_ack["event_id"],
+        json!(format!("{}:2", setup.request_id))
+    );
+
+    assert!(
+        timeout(Duration::from_millis(200), ws_receive_json(&mut browser))
+            .await
+            .is_err(),
+        "replaying old duplicate seq must not broadcast to browser"
+    );
+    let snap = detail(&setup).await;
+    assert_eq!(snap["latest_seq"], json!(4));
+    assert_eq!(snap["events"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn server_out_of_order_insert_ack_does_not_clear_a_later_lower_event() {
+    let mut setup = setup(&["permission", "question"], true).await;
+    for (seq, event) in [
+        (9u64, json!({"kind": "status", "status": "running"})),
+        (
+            3u64,
+            json!({"kind": "delta", "message_id": "msg_ooo", "delta": "late"}),
+        ),
+    ] {
+        send_daemon(
+            &mut setup.daemon,
+            json!({
+                "type": "chat_event",
+                "request_id": setup.request_id,
+                "environment_id": setup.env_id,
+                "session_id": setup.session_id,
+                "event_id": format!("{}:{seq}", setup.request_id),
+                "daemon_seq": seq,
+                "event": event,
+            }),
+        )
+        .await;
+        if seq == 9 {
+            let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+            assert_eq!(ack["through_daemon_seq"], json!(9));
+            assert_eq!(ack["event_id"], json!(format!("{}:9", setup.request_id)));
+        } else {
+            let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+            assert_eq!(ack["through_daemon_seq"], json!(3));
+        }
+    }
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_event",
+            "request_id": setup.request_id,
+            "environment_id": setup.env_id,
+            "session_id": setup.session_id,
+            "event_id": format!("{}:9", setup.request_id),
+            "daemon_seq": 9,
+            "event": {"kind": "status", "status": "running"}
+        }),
+    )
+    .await;
+    let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+    assert_eq!(ack["through_daemon_seq"], json!(9));
 }

@@ -1025,6 +1025,7 @@ fn local_chat_state_rejects_wrong_index_uniqueness_partial_and_check_definition(
                     environment_id TEXT NOT NULL,
                     instance_id TEXT NOT NULL,
                     native_session_id TEXT,
+                    inbox_id TEXT,
                     directory TEXT NOT NULL,
                     provider_id TEXT NOT NULL,
                     model_id TEXT NOT NULL,
@@ -1037,7 +1038,7 @@ fn local_chat_state_rejects_wrong_index_uniqueness_partial_and_check_definition(
                  );
                  CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
                  {CURRENT_AUXILIARY_SCHEMA}
-                 PRAGMA user_version = 2;"
+                 PRAGMA user_version = 3;"
             );
             conn.execute_batch(&ddl).unwrap();
         }
@@ -1104,7 +1105,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
         let conn = rusqlite::Connection::open(&future_db).unwrap();
         conn.execute_batch(
             "CREATE TABLE keep_me (id INTEGER PRIMARY KEY);
-             PRAGMA user_version = 3;",
+             PRAGMA user_version = 4;",
         )
         .unwrap();
     }
@@ -1125,7 +1126,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
              CREATE TABLE chat_requests (id TEXT PRIMARY KEY);
              CREATE INDEX idx_chat_requests_session ON chat_requests(id);
              {CURRENT_AUXILIARY_SCHEMA}
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         ))
         .unwrap();
     }
@@ -1161,6 +1162,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
                 environment_id TEXT NOT NULL,
                 instance_id TEXT NOT NULL,
                 native_session_id TEXT,
+                inbox_id TEXT,
                 directory TEXT NOT NULL,
                 provider_id TEXT NOT NULL,
                 model_id TEXT NOT NULL,
@@ -1173,7 +1175,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
              );
              CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
              {CURRENT_AUXILIARY_SCHEMA}
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         ))
         .unwrap();
     }

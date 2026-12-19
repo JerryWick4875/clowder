@@ -2,8 +2,9 @@
 //! paired environment and live directory/model capability probing through the
 //! OpenCode adapter. No chat, file listing or execution happens here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use clowder_protocol::{
     TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_RESPONSE_TYPE,
@@ -133,6 +134,17 @@ pub fn load_instances(path: &Path) -> Result<Vec<InstanceDef>, String> {
     Ok(file.instances)
 }
 
+/// Confirmed per-instance interaction and interrupt capabilities populated by
+/// live target probing (`check_directory`). Absence in the cache always means
+/// fail-closed (no interactions, no interrupt support).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceCapabilities {
+    pub interactions: Vec<String>,
+    pub supports_interrupt: bool,
+}
+
+pub type InstanceCapabilitiesCache = Arc<Mutex<HashMap<String, InstanceCapabilities>>>;
+
 struct RuntimeInstance {
     def: InstanceDef,
     adapter: Option<OpenCodeAdapter>,
@@ -146,6 +158,7 @@ pub struct TargetRegistry {
     actual_account: Option<String>,
     account_error: Option<&'static str>,
     instances: Vec<RuntimeInstance>,
+    capabilities_cache: InstanceCapabilitiesCache,
 }
 
 impl TargetRegistry {
@@ -169,7 +182,51 @@ impl TargetRegistry {
                 .into_iter()
                 .map(|def| RuntimeInstance { def, adapter: None })
                 .collect(),
+            capabilities_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Share the probed instance capabilities cache with `ChatService` so
+    /// reconnect sync reports real probed capabilities and fails closed when
+    /// unconfirmed.
+    pub fn with_capabilities_cache(mut self, cache: InstanceCapabilitiesCache) -> Self {
+        self.capabilities_cache = cache;
+        self
+    }
+
+    pub fn probed_capabilities(&self, instance_id: &str) -> Option<InstanceCapabilities> {
+        self.capabilities_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(instance_id)
+            .cloned()
+    }
+
+    fn record_capabilities(
+        &self,
+        instance_id: &str,
+        interactions: &[String],
+        supports_interrupt: bool,
+    ) {
+        let mut cache = self
+            .capabilities_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(
+            instance_id.to_owned(),
+            InstanceCapabilities {
+                interactions: interactions.to_vec(),
+                supports_interrupt,
+            },
+        );
+    }
+
+    fn clear_capabilities(&self, instance_id: &str) {
+        let mut cache = self
+            .capabilities_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.remove(instance_id);
     }
 
     /// Redacted local identity diagnostic exposed to the connection loop.
@@ -179,6 +236,7 @@ impl TargetRegistry {
 
     /// Stop and drop a cached adapter for one instance after a timed-out probe.
     pub async fn clear_adapter(&mut self, instance_id: &str) {
+        self.clear_capabilities(instance_id);
         if let Some(index) = self
             .instances
             .iter()
@@ -339,6 +397,7 @@ impl TargetRegistry {
             .iter()
             .position(|item| item.def.id == instance_id)
         else {
+            self.clear_capabilities(&instance_id);
             return self.error_response(
                 request,
                 "instance_not_found",
@@ -353,6 +412,7 @@ impl TargetRegistry {
                     .as_deref()
                     .unwrap_or(&self.system_account)
         {
+            self.clear_capabilities(&instance_id);
             return self.error_response(
                 request,
                 "account_mismatch",
@@ -402,11 +462,13 @@ impl TargetRegistry {
             .is_some_and(|adapter| adapter.process_exited())
             && let Some(mut dead) = self.instances[index].adapter.take()
         {
+            self.clear_capabilities(&instance_id);
             dead.stop().await;
         }
 
         if self.instances[index].adapter.is_none() {
             if !executable_present(&self.instances[index].def.binary) {
+                self.clear_capabilities(&instance_id);
                 return self.error_response(
                     request,
                     "not_installed",
@@ -417,6 +479,7 @@ impl TargetRegistry {
             match OpenCodeAdapter::new(cfg).launch().await {
                 Ok(adapter) => self.instances[index].adapter = Some(adapter),
                 Err(AdapterError::NotInstalled) => {
+                    self.clear_capabilities(&instance_id);
                     return self.error_response(
                         request,
                         "not_installed",
@@ -425,6 +488,7 @@ impl TargetRegistry {
                     );
                 }
                 Err(AdapterError::LoginUnavailable(_)) => {
+                    self.clear_capabilities(&instance_id);
                     return self.error_response(
                         request,
                         "login_unavailable",
@@ -433,6 +497,7 @@ impl TargetRegistry {
                     );
                 }
                 Err(AdapterError::RateLimited) => {
+                    self.clear_capabilities(&instance_id);
                     return self.error_response(
                         request,
                         "rate_limited",
@@ -441,6 +506,7 @@ impl TargetRegistry {
                     );
                 }
                 Err(_) => {
+                    self.clear_capabilities(&instance_id);
                     return self.error_response(
                         request,
                         "tool_unavailable",
@@ -450,9 +516,10 @@ impl TargetRegistry {
                 }
             }
         }
-        let models_result = match self.instances[index].adapter.as_ref() {
-            Some(adapter) => adapter.list_models(&canonical).await,
+        let probe_result = match self.instances[index].adapter.as_mut() {
+            Some(adapter) => adapter.probe_directory(&canonical).await,
             None => {
+                self.clear_capabilities(&instance_id);
                 return self.error_response(
                     request,
                     "query_failed",
@@ -462,24 +529,20 @@ impl TargetRegistry {
             }
         };
 
-        let models = match models_result {
-            Ok(models) => models
-                .into_iter()
-                .filter(|model| model.enabled && model.status != "deprecated")
-                .map(|model| TargetModelView {
-                    provider_id: model.provider_id,
-                    id: model.id,
-                    name: model.name,
-                    variants: model.variants,
-                    tools: model.tools,
-                })
-                .collect(),
+        let probe = match probe_result {
+            Ok(probe) => probe,
             Err(error) => {
                 let exited = self.instances[index]
                     .adapter
                     .as_mut()
                     .is_some_and(|adapter| adapter.process_exited());
-                if (exited || matches!(error, AdapterError::Unknown(_) | AdapterError::Protocol(_)))
+                if (exited
+                    || matches!(
+                        error,
+                        AdapterError::Unknown(_)
+                            | AdapterError::Protocol(_)
+                            | AdapterError::VersionUnsupported { .. }
+                    ))
                     && let Some(mut dead) = self.instances[index].adapter.take()
                 {
                     dead.stop().await;
@@ -491,12 +554,39 @@ impl TargetRegistry {
                     AdapterError::NotInstalled => "not_installed",
                     _ => "query_failed",
                 };
+                if category != "invalid_directory" {
+                    self.clear_capabilities(&instance_id);
+                }
                 return self.error_response(
                     request,
                     category,
                     Some(instance_id),
                     Some(directory_text),
                 );
+            }
+        };
+
+        let models = probe
+            .models
+            .into_iter()
+            .filter(|model| model.enabled && model.status != "deprecated")
+            .map(|model| TargetModelView {
+                provider_id: model.provider_id,
+                id: model.id,
+                name: model.name,
+                variants: model.variants,
+                tools: model.tools,
+            })
+            .collect();
+
+        let (interactions, supports_interrupt) = match probe.capabilities {
+            Some(caps) => {
+                self.record_capabilities(&instance_id, &caps.interactions, caps.supports_interrupt);
+                (caps.interactions, caps.supports_interrupt)
+            }
+            None => {
+                self.clear_capabilities(&instance_id);
+                (Vec::new(), false)
             }
         };
 
@@ -511,8 +601,8 @@ impl TargetRegistry {
             directory: Some(directory_text),
             canonical_directory: Some(canonical_text),
             models,
-            interactions: vec!["permission".to_owned(), "question".to_owned()],
-            supports_interrupt: true,
+            interactions,
+            supports_interrupt,
             error: None,
         }
     }

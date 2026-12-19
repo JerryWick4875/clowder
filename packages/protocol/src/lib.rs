@@ -66,6 +66,19 @@ pub struct DaemonReady {
     pub message_type: String,
     pub protocol: u16,
     pub environment_id: String,
+    /// Optional Server-assigned connection generation for this WebSocket
+    /// session. New Servers populate a positive generation so the Daemon can
+    /// gate `chat_event_ack` and sync frames to the active Server generation
+    /// even when `sync_required` is false. Older Servers omit this field and
+    /// older Daemons ignore unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_generation: Option<u64>,
+    /// When true, the Server will immediately follow with one or more
+    /// `chat_sync_request` frames so the Daemon can pause live event emission
+    /// until buffered events are replayed in order. Older Daemons ignore this
+    /// field and older Servers omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_required: bool,
 }
 
 /// Shared instance identifier validation for Server and Daemon. Instance ids
@@ -813,6 +826,7 @@ pub fn validate_interaction_event(data: &ChatEventData) -> bool {
                         | "conflict"
                         | "failed"
                         | "timeout"
+                        | "server_restarted"
                 )
                 && decision.is_none_or(|value| valid_kind_decision(*interaction_kind, value))
                 && answer_summary.as_deref().is_none_or(|summary| {
@@ -831,7 +845,460 @@ pub struct ChatEventFrame {
     pub request_id: String,
     pub environment_id: String,
     pub session_id: String,
+    /// Stable Daemon deduplication key (`<request_id>:<daemon_seq>`). Older
+    /// Daemons omit both `event_id` and `daemon_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// Monotonic per-Daemon sequence number (`>= 1`) assigned when the event
+    /// was persisted in the local outbound buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_seq: Option<u64>,
     pub event: ChatEventData,
+}
+
+pub const CHAT_SYNC_REQUEST_TYPE: &str = "chat_sync_request";
+pub const CHAT_SYNC_BATCH_TYPE: &str = "chat_sync_batch";
+pub const CHAT_SYNC_DONE_TYPE: &str = "chat_sync_done";
+pub const CHAT_EVENT_ACK_TYPE: &str = "chat_event_ack";
+
+pub const MAX_CHAT_SYNC_SESSIONS: usize = 512;
+pub const MAX_CHAT_SYNC_BATCH_EVENTS: usize = 128;
+pub const MAX_CHAT_SYNC_ACTIVE_INTERACTIONS: usize = 128;
+
+/// Server -> Daemon per-session synchronization cursor sent after `daemon_ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSyncSessionCursor {
+    pub session_id: String,
+    /// Highest `daemon_seq` already persisted by Server for this session (`0` if none).
+    pub last_daemon_seq: u64,
+    /// Oldest accepted request on Server that has no terminal event yet, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_request_id: Option<String>,
+    /// A prior conservative verification that remains unresolved. This is
+    /// retained across reconnects until the same request is re-verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_request_id: Option<String>,
+    /// Whether Server has at least one accepted request persisted for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_accepted_request: bool,
+}
+
+/// Server -> Daemon reconnect sync request bound to the current connection generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSyncRequest {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub expected_system_account: String,
+    /// Optional round metadata. Older protocol-v1 peers omit all four fields
+    /// and retain the original single-request semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_round_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_chunk: Option<bool>,
+    pub sessions: Vec<ChatSyncSessionCursor>,
+}
+
+/// One buffered or snapshot-recovered whitelisted event inside `ChatSyncBatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSyncEvent {
+    pub request_id: String,
+    pub session_id: String,
+    pub event_id: String,
+    pub daemon_seq: u64,
+    pub event: ChatEventData,
+}
+
+/// Daemon -> Server replay batch for events missing after Server's `last_daemon_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSyncBatch {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub expected_system_account: String,
+    /// Present only for a snapshot-verified recovery replay. The Server uses
+    /// this proof together with the persisted conservative terminal to allow
+    /// the one recovery transition for the same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_request_id: Option<String>,
+    pub events: Vec<ChatSyncEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSyncSessionState {
+    Synced,
+    NeedsVerification,
+}
+
+/// Daemon -> Server per-session completion status after reconnect sync/snapshot check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSyncSessionStatus {
+    pub session_id: String,
+    pub state: ChatSyncSessionState,
+    /// Whitelisted safe reason when `state == NeedsVerification`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional open request id that could not be confirmed via replay or
+    /// conservative upstream history snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_request_id: Option<String>,
+    /// Interaction ids (`permission:<id>` / `question:<id>`) still pending in
+    /// this live Daemon process so Server can re-bind matching `pending` rows
+    /// to the current connection generation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_interactions: Vec<String>,
+    /// Interaction capabilities supported by this session's instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<String>,
+    /// Whether this session's instance supports active turn interruption.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_interrupt: bool,
+}
+
+/// Daemon -> Server reconnect sync completion frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSyncDone {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub expected_system_account: String,
+    pub sessions: Vec<ChatSyncSessionStatus>,
+}
+
+/// Server -> Daemon durable persistence acknowledgement for one exact local
+/// buffer row. The sequence is a non-destructive identity component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEventAck {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub session_id: String,
+    /// Exact buffered event identity. When present, only this one row may be
+    /// removed. The numeric field remains for protocol-v1 decoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    pub through_daemon_seq: u64,
+}
+
+pub fn is_valid_chat_request_id(value: &str) -> bool {
+    (16..=128).contains(&value.len())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
+pub fn is_valid_verification_reason(value: &str) -> bool {
+    matches!(
+        value,
+        "buffer_truncated"
+            | "daemon_restarted"
+            | "history_incomplete"
+            | "session_mapping_missing"
+            | "session_binding_changed"
+            | "snapshot_unavailable"
+    )
+}
+
+pub fn is_valid_daemon_event_identity(request_id: &str, event_id: &str, daemon_seq: u64) -> bool {
+    is_valid_chat_request_id(request_id)
+        && daemon_seq > 0
+        && daemon_seq <= i64::MAX as u64
+        && event_id == format!("{request_id}:{daemon_seq}")
+}
+
+fn valid_sync_header(
+    environment_id: &str,
+    connection_generation: u64,
+    expected_system_account: &str,
+) -> bool {
+    connection_generation > 0
+        && valid_interaction_id(environment_id)
+        && valid_interaction_id(expected_system_account)
+}
+
+fn valid_sync_capabilities(capabilities: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    capabilities.iter().all(|capability| {
+        matches!(capability.as_str(), "permission" | "question") && seen.insert(capability.as_str())
+    })
+}
+
+fn valid_daemon_chat_event_kind(data: &ChatEventData) -> bool {
+    match data {
+        ChatEventData::Status { status } => status == "running",
+        ChatEventData::Delta { message_id, delta }
+        | ChatEventData::Text {
+            message_id,
+            text: delta,
+        } => valid_interaction_id(message_id) && delta.len() <= MAX_CHAT_EVENT_TEXT_BYTES,
+        ChatEventData::Tool {
+            message_id,
+            tool_call_id,
+            name,
+            state,
+        } => {
+            valid_interaction_id(message_id)
+                && valid_interaction_id(tool_call_id)
+                && name.as_deref().is_none_or(valid_interaction_id)
+                && matches!(
+                    state.as_str(),
+                    "pending" | "called" | "succeeded" | "failed"
+                )
+        }
+        ChatEventData::Permission {
+            permission_id,
+            action,
+            resources,
+            message,
+            source_tool,
+            working_directory,
+            options,
+        } => {
+            let legacy = resources.is_empty()
+                && message.is_none()
+                && source_tool.is_none()
+                && working_directory.is_empty()
+                && options.is_empty();
+            valid_interaction_id(permission_id)
+                && matches!(
+                    action.as_str(),
+                    "read"
+                        | "write"
+                        | "edit"
+                        | "patch"
+                        | "delete"
+                        | "command"
+                        | "webfetch"
+                        | "unknown"
+                )
+                && (legacy || validate_interaction_event(data))
+        }
+        ChatEventData::Question { form_id, .. } => {
+            valid_interaction_id(form_id) && validate_interaction_event(data)
+        }
+        ChatEventData::Terminal { status, error } => match status.as_str() {
+            "succeeded" => error.is_none(),
+            "failed" | "interrupted" | "incomplete" => {
+                error.as_deref().is_none_or(valid_interaction_id)
+            }
+            _ => false,
+        },
+        // Server-authoritative events must never be sent by a Daemon.
+        ChatEventData::InteractionClaimed { .. }
+        | ChatEventData::InteractionResolved { .. }
+        | ChatEventData::StopRequested
+        | ChatEventData::StopFailed { .. } => false,
+    }
+}
+
+pub fn validate_chat_sync_request(request: &ChatSyncRequest) -> bool {
+    if request.message_type != CHAT_SYNC_REQUEST_TYPE
+        || !valid_sync_header(
+            &request.environment_id,
+            request.connection_generation,
+            &request.expected_system_account,
+        )
+        || request.sessions.len() > MAX_CHAT_SYNC_SESSIONS
+    {
+        return false;
+    }
+    let round_fields_present = request.sync_round_id.is_some()
+        || request.chunk_index.is_some()
+        || request.chunk_count.is_some()
+        || request.final_chunk.is_some();
+    if round_fields_present
+        && (!request
+            .sync_round_id
+            .as_deref()
+            .is_some_and(valid_interaction_id)
+            || request.chunk_index.is_none()
+            || request.chunk_count.is_none()
+            || request.final_chunk.is_none()
+            || request.chunk_count == Some(0)
+            || request.chunk_index >= request.chunk_count
+            || request.final_chunk
+                != Some(
+                    request.chunk_index.unwrap().checked_add(1)
+                        == Some(request.chunk_count.unwrap()),
+                ))
+    {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for session in &request.sessions {
+        if !valid_interaction_id(&session.session_id)
+            || !seen.insert(session.session_id.as_str())
+            || session.last_daemon_seq > i64::MAX as u64
+            || session
+                .active_request_id
+                .as_deref()
+                .is_some_and(|id| !is_valid_chat_request_id(id))
+            || session
+                .unverified_request_id
+                .as_deref()
+                .is_some_and(|id| !is_valid_chat_request_id(id))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+struct ByteLimitWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for ByteLimitWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(std::io::Error::other(
+                "serialized frame exceeds maximum wire size",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn validate_chat_sync_batch(batch: &ChatSyncBatch) -> bool {
+    if batch.message_type != CHAT_SYNC_BATCH_TYPE
+        || !valid_sync_header(
+            &batch.environment_id,
+            batch.connection_generation,
+            &batch.expected_system_account,
+        )
+        || batch.events.is_empty()
+        || batch.events.len() > MAX_CHAT_SYNC_BATCH_EVENTS
+    {
+        return false;
+    }
+    let mut last_seq_by_session: std::collections::HashMap<&str, u64> =
+        std::collections::HashMap::new();
+    if let Some(verified_request_id) = batch.verified_request_id.as_deref()
+        && !is_valid_chat_request_id(verified_request_id)
+    {
+        return false;
+    }
+    for item in &batch.events {
+        if !valid_interaction_id(&item.session_id)
+            || !is_valid_daemon_event_identity(&item.request_id, &item.event_id, item.daemon_seq)
+            || !valid_daemon_chat_event_kind(&item.event)
+        {
+            return false;
+        }
+        if batch
+            .verified_request_id
+            .as_deref()
+            .is_some_and(|request_id| item.request_id != request_id)
+        {
+            return false;
+        }
+        if let Some(previous) =
+            last_seq_by_session.insert(item.session_id.as_str(), item.daemon_seq)
+            && item.daemon_seq <= previous
+        {
+            return false;
+        }
+    }
+    let mut writer = ByteLimitWriter {
+        written: 0,
+        limit: DAEMON_WS_MAX_MESSAGE_BYTES,
+    };
+    serde_json::to_writer(&mut writer, batch).is_ok()
+}
+
+pub fn validate_chat_sync_done(done: &ChatSyncDone) -> bool {
+    if done.message_type != CHAT_SYNC_DONE_TYPE
+        || !valid_sync_header(
+            &done.environment_id,
+            done.connection_generation,
+            &done.expected_system_account,
+        )
+        || done.sessions.len() > MAX_CHAT_SYNC_SESSIONS
+    {
+        return false;
+    }
+    let mut seen_sessions = std::collections::HashSet::new();
+    for status in &done.sessions {
+        if !valid_interaction_id(&status.session_id)
+            || !seen_sessions.insert(status.session_id.as_str())
+            || !valid_sync_capabilities(&status.interactions)
+            || status.active_interactions.len() > MAX_CHAT_SYNC_ACTIVE_INTERACTIONS
+        {
+            return false;
+        }
+        match status.state {
+            ChatSyncSessionState::Synced => {
+                if status.reason.is_some() {
+                    return false;
+                }
+                if status
+                    .unverified_request_id
+                    .as_deref()
+                    .is_some_and(|id| !is_valid_chat_request_id(id))
+                {
+                    return false;
+                }
+            }
+            ChatSyncSessionState::NeedsVerification => {
+                if !status
+                    .reason
+                    .as_deref()
+                    .is_some_and(is_valid_verification_reason)
+                {
+                    return false;
+                }
+                if status
+                    .unverified_request_id
+                    .as_deref()
+                    .is_some_and(|id| !is_valid_chat_request_id(id))
+                {
+                    return false;
+                }
+            }
+        }
+        let mut seen_interactions = std::collections::HashSet::new();
+        for interaction_id in &status.active_interactions {
+            let valid_prefix = interaction_id
+                .strip_prefix("permission:")
+                .or_else(|| interaction_id.strip_prefix("question:"))
+                .is_some_and(|item| !item.is_empty());
+            if !valid_interaction_id(interaction_id)
+                || !valid_prefix
+                || !seen_interactions.insert(interaction_id.as_str())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn validate_chat_event_ack(ack: &ChatEventAck) -> bool {
+    ack.message_type == CHAT_EVENT_ACK_TYPE
+        && ack.connection_generation > 0
+        && valid_interaction_id(&ack.environment_id)
+        && valid_interaction_id(&ack.session_id)
+        && ack.through_daemon_seq > 0
+        && ack.through_daemon_seq <= i64::MAX as u64
+        && ack.event_id.as_deref().is_none_or(|event_id| {
+            event_id.ends_with(&format!(":{}", ack.through_daemon_seq))
+                && valid_interaction_id(event_id)
+        })
 }
 
 #[cfg(test)]
@@ -1127,5 +1594,271 @@ mod interaction_tests {
         }))
         .unwrap();
         assert!(!old_ack.supports_interrupt);
+    }
+
+    #[test]
+    fn protocol_sync_frames_enforce_bounds_dedup_keys_and_backward_compatibility() {
+        // Legacy DaemonReady and ChatEventFrame without optional sync fields remain valid.
+        let old_ready: DaemonReady = serde_json::from_value(serde_json::json!({
+            "type": "daemon_ready",
+            "protocol": 1,
+            "environment_id": "env_sync",
+        }))
+        .unwrap();
+        assert_eq!(old_ready.connection_generation, None);
+        assert!(!old_ready.sync_required);
+        let ready_json = serde_json::to_value(&old_ready).unwrap();
+        assert!(ready_json.get("connection_generation").is_none());
+        assert!(ready_json.get("sync_required").is_none());
+
+        let new_ready: DaemonReady = serde_json::from_value(serde_json::json!({
+            "type": "daemon_ready",
+            "protocol": 1,
+            "environment_id": "env_sync",
+            "connection_generation": 4,
+            "sync_required": true,
+        }))
+        .unwrap();
+        assert_eq!(new_ready.connection_generation, Some(4));
+        assert!(new_ready.sync_required);
+
+        let old_event: ChatEventFrame = serde_json::from_value(serde_json::json!({
+            "type": "chat_event",
+            "request_id": "req_legacy_event_0001",
+            "environment_id": "env_sync",
+            "session_id": "ses_sync",
+            "event": {"kind": "status", "status": "running"}
+        }))
+        .unwrap();
+        assert_eq!(old_event.event_id, None);
+        assert_eq!(old_event.daemon_seq, None);
+
+        let sync_req = ChatSyncRequest {
+            message_type: CHAT_SYNC_REQUEST_TYPE.into(),
+            environment_id: "env_sync".into(),
+            connection_generation: 2,
+            expected_system_account: "alice".into(),
+            sync_round_id: None,
+            chunk_index: None,
+            chunk_count: None,
+            final_chunk: None,
+            sessions: vec![ChatSyncSessionCursor {
+                session_id: "ses_sync".into(),
+                last_daemon_seq: 5,
+                active_request_id: Some("req_sync_active_0001".into()),
+                unverified_request_id: None,
+                has_accepted_request: true,
+            }],
+        };
+        assert!(validate_chat_sync_request(&sync_req));
+        let mut round_req = sync_req.clone();
+        round_req.sync_round_id = Some("sync-round".into());
+        round_req.chunk_index = Some(0);
+        round_req.chunk_count = Some(2);
+        round_req.final_chunk = Some(false);
+        assert!(validate_chat_sync_request(&round_req));
+        round_req.chunk_index = Some(2);
+        assert!(!validate_chat_sync_request(&round_req));
+        let mut early_final = sync_req.clone();
+        early_final.sync_round_id = Some("sync-round".into());
+        early_final.chunk_index = Some(0);
+        early_final.chunk_count = Some(2);
+        early_final.final_chunk = Some(true);
+        assert!(!validate_chat_sync_request(&early_final));
+        let mut non_final_last = early_final.clone();
+        non_final_last.chunk_index = Some(1);
+        non_final_last.final_chunk = Some(false);
+        assert!(!validate_chat_sync_request(&non_final_last));
+        let mut bad_req = sync_req.clone();
+        bad_req.connection_generation = 0;
+        assert!(!validate_chat_sync_request(&bad_req));
+        let mut dup_req = sync_req.clone();
+        dup_req.sessions.push(sync_req.sessions[0].clone());
+        assert!(!validate_chat_sync_request(&dup_req));
+        let mut bad_cursor_req = sync_req.clone();
+        bad_cursor_req.sessions[0].active_request_id = Some("short".into());
+        assert!(!validate_chat_sync_request(&bad_cursor_req));
+        bad_cursor_req.sessions[0].active_request_id = None;
+        bad_cursor_req.sessions[0].unverified_request_id = Some("short".into());
+        assert!(!validate_chat_sync_request(&bad_cursor_req));
+
+        let batch = ChatSyncBatch {
+            message_type: CHAT_SYNC_BATCH_TYPE.into(),
+            environment_id: "env_sync".into(),
+            connection_generation: 2,
+            expected_system_account: "alice".into(),
+            verified_request_id: None,
+            events: vec![
+                ChatSyncEvent {
+                    request_id: "req_sync_active_0001".into(),
+                    session_id: "ses_sync".into(),
+                    event_id: "req_sync_active_0001:6".into(),
+                    daemon_seq: 6,
+                    event: ChatEventData::Delta {
+                        message_id: "msg_1".into(),
+                        delta: "hello".into(),
+                    },
+                },
+                ChatSyncEvent {
+                    request_id: "req_sync_active_0001".into(),
+                    session_id: "ses_sync".into(),
+                    event_id: "req_sync_active_0001:7".into(),
+                    daemon_seq: 7,
+                    event: ChatEventData::Terminal {
+                        status: "succeeded".into(),
+                        error: None,
+                    },
+                },
+            ],
+        };
+        assert!(validate_chat_sync_batch(&batch));
+        let mut mismatch_id = batch.clone();
+        mismatch_id.events[0].event_id = "req_sync_active_0001:99".into();
+        assert!(!validate_chat_sync_batch(&mismatch_id));
+        let mut non_monotonic = batch.clone();
+        non_monotonic.events[1].daemon_seq = 6;
+        non_monotonic.events[1].event_id = "req_sync_active_0001:6".into();
+        assert!(!validate_chat_sync_batch(&non_monotonic));
+        let mut forged_server_event = batch.clone();
+        forged_server_event.events[0].event = ChatEventData::StopRequested;
+        assert!(!validate_chat_sync_batch(&forged_server_event));
+        let mut empty_batch = batch.clone();
+        empty_batch.events.clear();
+        assert!(!validate_chat_sync_batch(&empty_batch));
+
+        let done = ChatSyncDone {
+            message_type: CHAT_SYNC_DONE_TYPE.into(),
+            environment_id: "env_sync".into(),
+            connection_generation: 2,
+            expected_system_account: "alice".into(),
+            sessions: vec![
+                ChatSyncSessionStatus {
+                    session_id: "ses_sync".into(),
+                    state: ChatSyncSessionState::Synced,
+                    reason: None,
+                    unverified_request_id: None,
+                    active_interactions: vec!["permission:per_1".into()],
+                    interactions: vec!["permission".into(), "question".into()],
+                    supports_interrupt: true,
+                },
+                ChatSyncSessionStatus {
+                    session_id: "ses_verify".into(),
+                    state: ChatSyncSessionState::NeedsVerification,
+                    reason: Some("history_incomplete".into()),
+                    unverified_request_id: Some("req_sync_verify_0001".into()),
+                    active_interactions: Vec::new(),
+                    interactions: Vec::new(),
+                    supports_interrupt: false,
+                },
+            ],
+        };
+        assert!(validate_chat_sync_done(&done));
+        let mut synced_with_reason = done.clone();
+        synced_with_reason.sessions[0].reason = Some("buffer_truncated".into());
+        assert!(!validate_chat_sync_done(&synced_with_reason));
+        let mut bad_reason = done.clone();
+        bad_reason.sessions[1].reason = Some("raw upstream error".into());
+        assert!(!validate_chat_sync_done(&bad_reason));
+        let mut bad_interaction = done.clone();
+        bad_interaction.sessions[0].active_interactions = vec!["invalid:1".into()];
+        assert!(!validate_chat_sync_done(&bad_interaction));
+
+        let ack = ChatEventAck {
+            message_type: CHAT_EVENT_ACK_TYPE.into(),
+            environment_id: "env_sync".into(),
+            connection_generation: 2,
+            session_id: "ses_sync".into(),
+            event_id: None,
+            through_daemon_seq: 7,
+        };
+        assert!(validate_chat_event_ack(&ack));
+        let mut zero_ack = ack.clone();
+        zero_ack.through_daemon_seq = 0;
+        assert!(!validate_chat_event_ack(&zero_ack));
+
+        let resolved_restart = ChatEventData::InteractionResolved {
+            interaction_kind: InteractionKind::Permission,
+            item_id: "per_1".into(),
+            state: InteractionResolutionState::Uncertain,
+            outcome: "server_restarted".into(),
+            decision: Some(InteractionDecision::Once),
+            answer_summary: None,
+        };
+        assert!(validate_interaction_event(&resolved_restart));
+    }
+
+    #[test]
+    fn validate_chat_sync_batch_rejects_oversized_encoded_batches() {
+        let make_batch = |count: usize, ch: char| {
+            let chunk: String = std::iter::repeat_n(ch, MAX_CHAT_EVENT_TEXT_BYTES).collect();
+            ChatSyncBatch {
+                message_type: CHAT_SYNC_BATCH_TYPE.into(),
+                environment_id: "env_sync".into(),
+                connection_generation: 2,
+                expected_system_account: "alice".into(),
+                verified_request_id: None,
+                events: (1..=count)
+                    .map(|seq| ChatSyncEvent {
+                        request_id: "req_sync_size_000001".into(),
+                        session_id: "ses_sync".into(),
+                        event_id: format!("req_sync_size_000001:{seq}"),
+                        daemon_seq: seq as u64,
+                        event: ChatEventData::Text {
+                            message_id: format!("msg_{seq}"),
+                            text: chunk.clone(),
+                        },
+                    })
+                    .collect(),
+            }
+        };
+
+        // 6 * 512 KiB ASCII events + JSON overhead fit within 6 * 512 KiB + 4 KiB.
+        let fits = make_batch(6, 'a');
+        assert!(serde_json::to_vec(&fits).unwrap().len() <= DAEMON_WS_MAX_MESSAGE_BYTES);
+        assert!(validate_chat_sync_batch(&fits));
+
+        // 7 * 512 KiB ASCII events stay far below MAX_CHAT_SYNC_BATCH_EVENTS (128)
+        // and each event is individually valid, yet the encoded batch exceeds
+        // DAEMON_WS_MAX_MESSAGE_BYTES and must be rejected.
+        let oversized_ascii = make_batch(7, 'a');
+        assert!(serde_json::to_vec(&oversized_ascii).unwrap().len() > DAEMON_WS_MAX_MESSAGE_BYTES);
+        assert!(!validate_chat_sync_batch(&oversized_ascii));
+
+        // JSON escaping expansion (`"` -> `\"`, 2x size) also pushes a 4-event
+        // batch over DAEMON_WS_MAX_MESSAGE_BYTES and must be rejected.
+        let oversized_escaped = make_batch(4, '"');
+        assert!(
+            serde_json::to_vec(&oversized_escaped).unwrap().len() > DAEMON_WS_MAX_MESSAGE_BYTES
+        );
+        assert!(!validate_chat_sync_batch(&oversized_escaped));
+    }
+
+    #[test]
+    fn sync_round_metadata_covers_513_sessions_without_an_early_final_chunk() {
+        let sessions = (0..513)
+            .map(|index| ChatSyncSessionCursor {
+                session_id: format!("session-{index}"),
+                last_daemon_seq: 0,
+                active_request_id: None,
+                unverified_request_id: None,
+                has_accepted_request: false,
+            })
+            .collect::<Vec<_>>();
+        let chunks = sessions.chunks(MAX_CHAT_SYNC_SESSIONS).collect::<Vec<_>>();
+        assert_eq!(chunks.len(), 2);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let request = ChatSyncRequest {
+                message_type: CHAT_SYNC_REQUEST_TYPE.into(),
+                environment_id: "env_round".into(),
+                connection_generation: 1,
+                expected_system_account: "alice".into(),
+                sync_round_id: Some("round-513".into()),
+                chunk_index: Some(index as u32),
+                chunk_count: Some(2),
+                final_chunk: Some(index == 1),
+                sessions: (*chunk).to_vec(),
+            };
+            assert!(validate_chat_sync_request(&request));
+        }
     }
 }
