@@ -29,7 +29,10 @@ use tokio::sync::{Semaphore, broadcast};
 
 use crate::auth::{self, MAX_PASSWORD_BYTES, constant_time_eq, is_valid_username};
 use crate::config::{ConfigError, ServeConfig};
-use crate::db::{LoginSession, Store, StoreError};
+use crate::db::{
+    CHAT_EVENTS_DEFAULT_LIMIT, CHAT_EVENTS_MAX_LIMIT, ChatEventCursor, ChatEventPage, LoginSession,
+    Store, StoreError,
+};
 use crate::error::CliError;
 use crate::limiter::{LoginRateLimiter, RateLimitDecision};
 use crate::pairing;
@@ -149,6 +152,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
+        .route("/api/sessions/{id}/events", get(get_chat_session_events))
         .route(
             "/api/sessions/{id}/stop",
             post(stop_chat).layer(DefaultBodyLimit::max(4096)),
@@ -1046,6 +1050,123 @@ async fn list_chat_sessions(
     }
 }
 
+fn chat_events_json(events: Vec<crate::db::ChatEventRecord>) -> Vec<serde_json::Value> {
+    events
+        .into_iter()
+        .map(|event| {
+            json!({
+                "request_id": event.request_id,
+                "seq": event.seq,
+                "kind": event.kind,
+                "event": serde_json::from_str::<serde_json::Value>(&event.payload)
+                    .unwrap_or(serde_json::Value::Null),
+                "created_at": event.created_at,
+            })
+        })
+        .collect()
+}
+
+fn chat_event_page_json(session_id: &str, page: &ChatEventPage) -> serde_json::Value {
+    json!({
+        "session_id": session_id,
+        "events": chat_events_json(page.events.clone()),
+        "latest_seq": page.latest_seq,
+        "last_seq": page.last_seq,
+        "has_more": page.has_more,
+        "next_cursor": page.next_cursor,
+    })
+}
+
+struct ChatEventsQuery {
+    after_seq: Option<i64>,
+    before_seq: Option<i64>,
+    limit: usize,
+}
+
+/// Parse the cursor query without accepting ambiguous, duplicated or
+/// out-of-range values. Cursor errors and limit errors stay distinct.
+fn parse_chat_events_query(uri: &Uri) -> Result<ChatEventsQuery, &'static str> {
+    let mut after_seq = None;
+    let mut before_seq = None;
+    let mut limit = None;
+    if let Some(query) = uri.query()
+        && !query.is_empty()
+    {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "after_seq" => {
+                    if after_seq.is_some() {
+                        return Err("invalid_cursor");
+                    }
+                    let parsed: i64 = value.parse().map_err(|_| "invalid_cursor")?;
+                    if parsed < 0 {
+                        return Err("invalid_cursor");
+                    }
+                    after_seq = Some(parsed);
+                }
+                "before_seq" => {
+                    if before_seq.is_some() {
+                        return Err("invalid_cursor");
+                    }
+                    let parsed: i64 = value.parse().map_err(|_| "invalid_cursor")?;
+                    if parsed < 1 {
+                        return Err("invalid_cursor");
+                    }
+                    before_seq = Some(parsed);
+                }
+                "limit" => {
+                    if limit.is_some() {
+                        return Err("invalid_limit");
+                    }
+                    let parsed: i64 = value.parse().map_err(|_| "invalid_limit")?;
+                    if parsed < 1 || parsed > CHAT_EVENTS_MAX_LIMIT as i64 {
+                        return Err("invalid_limit");
+                    }
+                    limit = Some(parsed as usize);
+                }
+                _ => return Err("invalid_query"),
+            }
+        }
+    }
+    if after_seq.is_some() && before_seq.is_some() {
+        return Err("invalid_cursor");
+    }
+    Ok(ChatEventsQuery {
+        after_seq,
+        before_seq,
+        limit: limit.unwrap_or(CHAT_EVENTS_DEFAULT_LIMIT),
+    })
+}
+
+async fn get_chat_session_events(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    let query = match parse_chat_events_query(&uri) {
+        Ok(query) => query,
+        Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
+    };
+    let cursor = match (query.after_seq, query.before_seq) {
+        (Some(after_seq), None) => ChatEventCursor::After(after_seq),
+        (None, Some(before_seq)) => ChatEventCursor::Before(before_seq),
+        _ => ChatEventCursor::Latest,
+    };
+    match state
+        .store
+        .chat_session_event_page(&id, context.account_id, cursor, query.limit)
+    {
+        Ok(Some(page)) => Json(chat_event_page_json(&id, &page)).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!("chat session event page lookup failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
 async fn get_chat_session(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -1059,20 +1180,7 @@ async fn get_chat_session(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
-    let events = detail
-        .events
-        .into_iter()
-        .map(|event| {
-            json!({
-                "request_id": event.request_id,
-                "seq": event.seq,
-                "kind": event.kind,
-                "event": serde_json::from_str::<serde_json::Value>(&event.payload)
-                    .unwrap_or(serde_json::Value::Null),
-                "created_at": event.created_at,
-            })
-        })
-        .collect::<Vec<_>>();
+    let events = chat_events_json(detail.events);
     let (capabilities, supports_interrupt) = state
         .presence
         .current_generation(&detail.session.environment_id)
@@ -1097,6 +1205,9 @@ async fn get_chat_session(
         "events": events,
         "interactions": detail.interactions.iter().map(chat_interaction_json).collect::<Vec<_>>(),
         "latest_seq": detail.latest_seq,
+        "last_seq": detail.last_seq,
+        "has_more": detail.event_has_more,
+        "next_cursor": detail.next_cursor,
         "pending_interaction_count": detail.pending_interaction_count,
         "active_request_id": detail.active_request_id,
         "stop_pending": detail.stop_pending,
