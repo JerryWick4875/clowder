@@ -658,7 +658,22 @@ function mergeDetailEvents(
   }
 }
 
-function mergeDetailSnapshot(current: ChatDetail, fresh: ChatDetail): ChatDetail {
+function environmentCapabilitiesAvailable(
+  environment: TargetEnvironment | null | undefined,
+): boolean {
+  return Boolean(
+    environment &&
+      environment.status === 'online' &&
+      typeof environment.connection_generation === 'number' &&
+      environment.connection_generation > 0,
+  )
+}
+
+function mergeDetailSnapshot(
+  current: ChatDetail,
+  fresh: ChatDetail,
+  interruptCapabilityAuthoritative: boolean,
+): ChatDetail {
   const mergedEvents = mergeEvents(current.events, fresh.events)
   const mergedMax = mergedEvents.reduce((max, item) => Math.max(max, item.seq), 0)
   // Once the full older history was loaded, keep that coverage; a bounded
@@ -683,7 +698,12 @@ function mergeDetailSnapshot(current: ChatDetail, fresh: ChatDetail): ChatDetail
     history_complete: keepComplete ? true : current.history_complete,
     pending_interaction_count: fresh.pending_interaction_count,
     target_capabilities: fresh.target_capabilities,
-    supports_interrupt: fresh.supports_interrupt,
+    // Offline/no-current-generation details return false even when the
+    // instance supports interrupt; keep the last known capability rather than
+    // downgrading an explicit true into a hidden button.
+    supports_interrupt: interruptCapabilityAuthoritative
+      ? fresh.supports_interrupt
+      : fresh.supports_interrupt || current.supports_interrupt,
     active_request_id: fresh.active_request_id,
     stop_pending: fresh.stop_pending,
     needs_verification: fresh.needs_verification,
@@ -2569,6 +2589,9 @@ export function Chat({
   detailRef.current = detail
   const sessionsRef = useRef<ChatSession[] | null>(null)
   sessionsRef.current = sessions
+  const environmentsRef = useRef(environments)
+  environmentsRef.current = environments
+  const knownInterruptCapabilities = useRef(new Map<string, boolean>())
   const composerRef = useRef<HTMLDivElement>(null)
   const archiveBannerRef = useRef<HTMLElement>(null)
   const pendingArchiveFocus = useRef<string | null>(null)
@@ -2914,16 +2937,32 @@ export function Chat({
           setDetailError('会话历史格式无效，已停止使用该响应。')
           return
         }
-        if (parsed.continuation_known) {
+        const environmentId = parsed.session.environment_id
+        const sessionEnvironment = (environmentsRef.current ?? []).find(
+          (environment) => environment.id === environmentId,
+        )
+        const interruptCapabilityAuthoritative =
+          environmentCapabilitiesAvailable(sessionEnvironment)
+        if (interruptCapabilityAuthoritative) {
+          knownInterruptCapabilities.current.set(sessionId, parsed.supports_interrupt)
+        }
+        const snapshot =
+          !interruptCapabilityAuthoritative &&
+          knownInterruptCapabilities.current.get(sessionId) === true &&
+          !parsed.supports_interrupt
+            ? { ...parsed, supports_interrupt: true }
+            : parsed
+        if (snapshot.continuation_known) {
           setUnavailableReasons((current) => {
             const local = current[sessionId]
             if (!local) return current
             const resolvedPersisted =
-              parsed.continuation_available &&
-              !parsed.continuation_unavailable_reason &&
+              snapshot.continuation_available &&
+              !snapshot.continuation_unavailable_reason &&
               isContinuationUnavailableCode(local)
             const authoritativeFailure =
-              !parsed.continuation_available && parsed.continuation_unavailable_reason !== null
+              !snapshot.continuation_available &&
+              snapshot.continuation_unavailable_reason !== null
             if (!resolvedPersisted && !authoritativeFailure) return current
             const next = { ...current }
             delete next[sessionId]
@@ -2939,7 +2978,7 @@ export function Chat({
           for (const [key, entry] of Object.entries(current)) {
             if (!key.startsWith(prefix) || !entry.blocked || entry.blockedPermanent) continue
             const interactionId = key.slice(prefix.length)
-            const fresh = parsed.interactions.find(
+            const fresh = snapshot.interactions.find(
               (item) => item.interaction_id === interactionId,
             )
             if (fresh && fresh.state === 'pending') {
@@ -2949,14 +2988,16 @@ export function Chat({
           }
           return changed ? next : current
         })
-        for (const request of parsed.requests) {
+        for (const request of snapshot.requests) {
           if (request.state === 'accepted' && request.session_id === sessionId) {
             confirmSubmission(request.request_id, sessionId, request.text)
           }
         }
         const base =
           detailRef.current?.session.id === sessionId ? detailRef.current : existingAtStart
-        let nextDetail = base ? mergeDetailSnapshot(base, parsed) : parsed
+        let nextDetail = base
+          ? mergeDetailSnapshot(base, snapshot, interruptCapabilityAuthoritative)
+          : snapshot
         if (incremental) {
           nextDetail = {
             ...nextDetail,
@@ -3651,6 +3692,17 @@ export function Chat({
     ]
       .filter(Boolean)
       .join(' ') || undefined
+  function stopBlockedReason(): string {
+    if (continuationUnavailable) return '会话仅可只读查看，无法停止。'
+    if (!activeEnvironment || activeEnvironment.status !== 'online')
+      return '运行环境当前离线、已撤销或不可用，暂时无法停止。'
+    if (
+      typeof activeEnvironment.connection_generation !== 'number' ||
+      activeEnvironment.connection_generation <= 0
+    )
+      return '无法确认运行环境连接代次，暂时无法停止。'
+    return '实时连接未就绪，暂时无法停止。'
+  }
 
   async function requestStop(
     sessionId: string,
@@ -4031,11 +4083,7 @@ export function Chat({
               </Button>
               {!canStopRequest && !stopTargetBusy && (
                 <span id={stopReasonId} className={styles.note}>
-                  {continuationUnavailable
-                    ? '会话仅可只读查看，无法停止。'
-                    : activeEnvironment?.status === 'online'
-                      ? '实时连接未就绪，暂时无法停止。'
-                      : '运行环境当前离线、已撤销或不可用，暂时无法停止。'}
+                  {stopBlockedReason()}
                 </span>
               )}
             </div>

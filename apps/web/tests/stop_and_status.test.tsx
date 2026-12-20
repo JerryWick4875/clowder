@@ -637,6 +637,131 @@ test('web_chat_stop_server_error_and_offline_state_do_not_fake_interrupted', asy
   expect(disabledStop.getAttribute('aria-describedby')).toBe(disabledReason.id)
 })
 
+test('web_chat_offline_detail_refresh_keeps_known_stop_capability_disabled', async () => {
+  const session = makeSession('clw_ses_offline_refresh', '离线刷新能力会话')
+  const requestId = 'req_offline_refresh_01'
+  const request = makeRequest(requestId, session.id, '离线时刷新详情')
+  const runningEvents = [
+    { request_id: requestId, seq: 1, event: { kind: 'status', status: 'running' } },
+  ]
+  // The server reports supports_interrupt:false when no current generation is
+  // available; while offline that is "unknown", not an explicit unsupported instance.
+  let detail: unknown = makeDetail(session, [request], runningEvents, {
+    supportsInterrupt: true,
+    activeRequestId: requestId,
+  })
+  let detailReads = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [session] })
+    }
+    if (url.startsWith(`/api/sessions/${session.id}/events`) && (!init?.method || init.method === 'GET')) {
+      return json(200, {
+        session_id: session.id,
+        events: [],
+        latest_seq: 1,
+        last_seq: 1,
+        has_more: false,
+        next_cursor: null,
+      })
+    }
+    if (url === `/api/sessions/${session.id}` && (!init?.method || init.method === 'GET')) {
+      detailReads += 1
+      return json(200, detail)
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const view = render(<Chat {...baseProps} />)
+  await user.click(await screen.findByRole('button', { name: /离线刷新能力会话/ }))
+  expect(await screen.findByText('运行中')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false)
+
+  const offlineEnvironments = environments.map((item) => ({
+    ...item,
+    status: 'offline' as const,
+    connection_generation: null,
+  }))
+  detail = makeDetail(
+    session,
+    [request],
+    [
+      ...runningEvents,
+      {
+        request_id: requestId,
+        seq: 2,
+        event: { kind: 'text', message_id: 'msg_offline_applied', text: '离线刷新响应已应用' },
+      },
+    ],
+    { supportsInterrupt: false, activeRequestId: requestId },
+  )
+  view.rerender(<Chat {...baseProps} environments={offlineEnvironments} chatResync={1} />)
+  // Wait for an observable change from the stage-2 detail response so the
+  // disabled-button assertions cannot pass against stage-1 state.
+  expect(await screen.findByText('离线刷新响应已应用')).toBeTruthy()
+  expect(detailReads).toBe(2)
+  const disabledStop = screen.getByRole('button', { name: '停止' })
+  expect(disabledStop.hasAttribute('disabled')).toBe(true)
+  const reason = screen.getByText('运行环境当前离线、已撤销或不可用，暂时无法停止。')
+  expect(reason.id).toBeTruthy()
+  expect(disabledStop.getAttribute('aria-describedby')).toBe(reason.id)
+
+  // A later authoritative detail from an online current generation explicitly
+  // reports unsupported, so the button must disappear rather than stay disabled.
+  view.rerender(<Chat {...baseProps} chatResync={2} />)
+  await waitFor(() => expect(detailReads).toBe(3))
+  await waitFor(() => expect(screen.queryByRole('button', { name: '停止' })).toBeNull())
+})
+
+test('web_chat_stop_without_valid_connection_generation_disabled_with_reason', async () => {
+  const session = makeSession('clw_ses_no_generation', '无连接代次会话')
+  const requestId = 'req_no_generation_0001'
+  const request = makeRequest(requestId, session.id, '等待连接代次')
+  const detail = makeDetail(
+    session,
+    [request],
+    [{ request_id: requestId, seq: 1, event: { kind: 'status', status: 'running' } }],
+    { supportsInterrupt: true, activeRequestId: requestId },
+  )
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [session] })
+    }
+    if (url === `/api/sessions/${session.id}` && (!init?.method || init.method === 'GET')) {
+      return json(200, detail)
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const view = render(
+    <Chat
+      {...baseProps}
+      environments={[{ ...environments[0]!, connection_generation: null }]}
+    />,
+  )
+  await user.click(await screen.findByRole('button', { name: /无连接代次会话/ }))
+  expect(await screen.findByText('运行中')).toBeTruthy()
+  const disabledStop = screen.getByRole('button', { name: '停止' })
+  expect(disabledStop.hasAttribute('disabled')).toBe(true)
+  const reason = screen.getByText('无法确认运行环境连接代次，暂时无法停止。')
+  expect(reason.id).toBeTruthy()
+  expect(disabledStop.getAttribute('aria-describedby')).toBe(reason.id)
+
+  view.rerender(
+    <Chat
+      {...baseProps}
+      environments={[{ ...environments[0]!, connection_generation: 0 }]}
+    />,
+  )
+  const zeroGenerationStop = screen.getByRole('button', { name: '停止' })
+  expect(zeroGenerationStop.hasAttribute('disabled')).toBe(true)
+  expect(zeroGenerationStop.getAttribute('aria-describedby')).toBe(reason.id)
+})
+
 test('web_chat_wss_stop_failed_clears_local_pending_and_restores_stop_button', async () => {
   const session = makeSession('clw_ses_wss_failed', '多浏览器停止失败会话')
   const requestId = 'req_wss_stop_failed_01'
