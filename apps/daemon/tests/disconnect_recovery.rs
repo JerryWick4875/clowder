@@ -1831,6 +1831,7 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
             start_turn_configured(&fake, &work, request_id, Some((3, 16 * 1024))).await;
         let status_evt = recv_event_kind(&mut running.rx, "status").await;
         let last_server_seq = status_evt["daemon_seq"].as_u64().unwrap();
+        let native_id = running.native_session_id.clone();
         let inbox_id = fake.state.lock().unwrap().session_prompts[0].1.clone();
         let generation = running.chat.attach_outbound(running.tx.clone());
         running.chat.detach_outbound(generation);
@@ -1904,7 +1905,7 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
             .await;
         let batch = recv_type(&mut sync_rx, "chat_sync_batch").await;
         let batch_text = batch.to_string();
-        assert!(!batch_text.contains(&running.native_session_id));
+        assert!(!batch_text.contains(&native_id));
         assert!(!batch_text.contains("UPSTREAM_RAW_TOOL_SECRET"));
         let events = batch["events"].as_array().unwrap();
         assert!(events.iter().any(|e| e["event"]["kind"] == "tool"));
@@ -1923,9 +1924,9 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
             .map(|event| event["event_id"].as_str().unwrap().to_owned())
             .collect();
         assert!(
-            events
-                .iter()
-                .all(|event| event["daemon_seq"].as_i64().unwrap() > high_water_before_snapshot)
+            events.iter().all(|event| {
+                event["daemon_seq"].as_i64().unwrap() > high_water_before_snapshot
+            })
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(100), sync_rx.recv())
@@ -2052,6 +2053,7 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
         let mut running = start_turn(&fake, &work, request_id).await;
         let status_evt = recv_event_kind(&mut running.rx, "status").await;
         let last_server_seq = status_evt["daemon_seq"].as_u64().unwrap();
+        let native_id = running.native_session_id.clone();
         let inbox_id = fake.state.lock().unwrap().session_prompts[0].1.clone();
         let state_path = running.state.clone();
         running.chat.shutdown().await;
@@ -2113,7 +2115,7 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
             request_id
         );
 
-        // C1: upstream history now has clean idle(succeeded) -> recovers via snapshot.
+        // C1: clean upstream history is recovered through the verified snapshot.
         fake.state.lock().unwrap().history = json!({
             "data": [
                 {"id": inbox_id, "type": "user", "text": "in progress"},
@@ -2146,6 +2148,9 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
             )
             .await;
         let batch = recv_type(&mut rx_recovered, "chat_sync_batch").await;
+        let batch_text = batch.to_string();
+        assert!(!batch_text.contains(&native_id));
+        assert!(!batch_text.contains("UPSTREAM_RAW_TOOL_SECRET"));
         let events = batch["events"].as_array().unwrap();
         assert!(events.iter().any(|e| {
             e["event"]["kind"] == "text" && e["event"]["text"] == "recovered after restart"
@@ -2349,8 +2354,13 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
             .is_none_or(|v| v == &json!(false))
     );
 
-    // 2. Run normal target probing via TargetRegistry sharing ChatService's
-    // capabilities cache: reconnect sync now reports the probed real capabilities.
+    // 2. Attach generation 3 and run normal target probing via TargetRegistry
+    // sharing ChatService's capabilities cache: reconnect sync on generation 3
+    // reports the probed real capabilities.
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    running
+        .chat
+        .attach_outbound_with_server_generation(tx2.clone(), Some(3));
     let mut registry = TargetRegistry::new("env_pair", account(), definitions.clone())
         .with_capabilities_cache(running.chat.capabilities_cache());
     let probe_ok = registry
@@ -2368,10 +2378,6 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
     assert_eq!(probe_ok.interactions, vec!["permission", "question"]);
     assert!(probe_ok.supports_interrupt);
 
-    let (tx2, mut rx2) = mpsc::unbounded_channel();
-    running
-        .chat
-        .attach_outbound_with_server_generation(tx2.clone(), Some(3));
     running
         .chat
         .handle_sync_request(
@@ -2405,15 +2411,20 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         json!(true)
     );
 
-    // 3. When an instance's cached capabilities do not support interrupt (or
-    // have empty interactions), reconnect sync reports the exact real values.
-    running
-        .chat
-        .set_instance_capabilities("opencode-work", Vec::new(), false);
+    // 3. Switching to a new connection generation clears prior cached
+    // capabilities; setting explicit non-interruptible capabilities in
+    // generation 4 reports those exact values.
     let (tx3, mut rx3) = mpsc::unbounded_channel();
     running
         .chat
         .attach_outbound_with_server_generation(tx3.clone(), Some(4));
+    assert!(
+        registry.probed_capabilities("opencode-work").is_none(),
+        "switching connection generation must clear prior cached capabilities"
+    );
+    running
+        .chat
+        .set_instance_capabilities("opencode-work", Vec::new(), false);
     running
         .chat
         .handle_sync_request(
@@ -2449,8 +2460,12 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
             .is_none_or(|v| v == &json!(false))
     );
 
-    // 4. After a subsequent probe failure (tool not installed), cache is
-    // cleared and reconnect sync stays fail-closed.
+    // 4. After a subsequent probe failure (tool not installed) within the
+    // active generation, cache is cleared and reconnect sync stays fail-closed.
+    let (tx4, mut rx4) = mpsc::unbounded_channel();
+    running
+        .chat
+        .attach_outbound_with_server_generation(tx4.clone(), Some(5));
     running
         .chat
         .set_instance_capabilities("opencode-work", vec!["permission".into()], true);
@@ -2479,10 +2494,6 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
     assert!(!probe_failed.ok);
     assert_eq!(probe_failed.error.as_deref(), Some("not_installed"));
 
-    let (tx4, mut rx4) = mpsc::unbounded_channel();
-    running
-        .chat
-        .attach_outbound_with_server_generation(tx4.clone(), Some(5));
     running
         .chat
         .handle_sync_request(
@@ -2673,16 +2684,21 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
     let mut registry = TargetRegistry::new("env_pair", account(), definitions)
         .with_capabilities_cache(chat.capabilities_cache());
 
-    let submit_and_finish = |chat: Arc<ChatService>,
-                             fake: FakeHandle,
-                             canonical: PathBuf,
-                             session_id: String,
-                             request_id: String,
-                             allow_create: bool,
-                             expected_prompts: usize,
-                             generation: u64| async move {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        chat.attach_outbound_with_server_generation(tx.clone(), Some(generation));
+    let (tx_active, mut rx_active) = mpsc::unbounded_channel();
+    chat.attach_outbound_with_server_generation(tx_active.clone(), Some(1));
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_and_finish(
+        chat: Arc<ChatService>,
+        fake: FakeHandle,
+        canonical: PathBuf,
+        session_id: String,
+        request_id: String,
+        allow_create: bool,
+        expected_prompts: usize,
+        tx: mpsc::UnboundedSender<Message>,
+        rx: &mut mpsc::UnboundedReceiver<Message>,
+    ) -> (Value, u64) {
         let submit_frame = ChatSubmit {
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: request_id.clone(),
@@ -2702,7 +2718,7 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
             let replies = tx.clone();
             async move { chat.handle_submit(submit_frame, replies).await }
         });
-        let ack = recv_type(&mut rx, "chat_ack").await;
+        let ack = recv_type(rx, "chat_ack").await;
         assert_eq!(ack["ok"], true, "{ack}");
         assert!(
             fake.wait_for(|st| st.session_prompts.len() >= expected_prompts)
@@ -2715,24 +2731,28 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
             "id": format!("evt_del_{request_id}"),
             "data": {"sessionID": native_id, "inboxID": inbox_id}
         }));
-        let status_evt = recv_event_kind(&mut rx, "status").await;
+        let status_evt = recv_event_kind(rx, "status").await;
         fake.send_event(json!({
             "type": "session.execution.succeeded",
             "id": format!("evt_done_{request_id}"),
             "data": {"sessionID": native_id}
         }));
-        let term_evt = recv_event_kind(&mut rx, "terminal").await;
+        let term_evt = recv_event_kind(rx, "terminal").await;
         task.await.unwrap();
         let last_seq = term_evt["daemon_seq"]
             .as_u64()
             .or_else(|| status_evt["daemon_seq"].as_u64())
             .unwrap();
         (ack, last_seq)
-    };
+    }
 
-    let sync_session = |chat: Arc<ChatService>, generation: u64, last_seq: u64| async move {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        chat.attach_outbound_with_server_generation(tx.clone(), Some(generation));
+    async fn sync_session(
+        chat: Arc<ChatService>,
+        generation: u64,
+        last_seq: u64,
+        tx: mpsc::UnboundedSender<Message>,
+        rx: &mut mpsc::UnboundedReceiver<Message>,
+    ) -> Value {
         chat.handle_sync_request(
             ChatSyncRequest {
                 message_type: CHAT_SYNC_REQUEST_TYPE.into(),
@@ -2754,8 +2774,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
             tx,
         )
         .await;
-        recv_type(&mut rx, "chat_sync_done").await
-    };
+        recv_type(rx, "chat_sync_done").await
+    }
 
     // 1. Unprobed instance: `chat_ack` MUST fail closed (interactions=[], supports_interrupt=false).
     let (ack_unprobed, seq1) = submit_and_finish(
@@ -2766,7 +2786,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         "req_ack_cap_0001".into(),
         true,
         1,
-        1,
+        tx_active.clone(),
+        &mut rx_active,
     )
     .await;
     assert!(
@@ -2783,7 +2804,7 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
     );
 
     // 2. Real probe with healthy OpenCode v2 (`tools: true`, interrupt supported):
-    // `chat_ack` now reflects the probed capabilities.
+    // `chat_ack` within the same connection generation reflects the probed capabilities.
     let probe_ok = registry
         .handle(TargetRequest {
             message_type: TARGET_REQUEST_TYPE.into(),
@@ -2807,7 +2828,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         "req_ack_cap_0002".into(),
         false,
         2,
-        2,
+        tx_active.clone(),
+        &mut rx_active,
     )
     .await;
     assert_eq!(
@@ -2851,7 +2873,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         "req_ack_cap_0003".into(),
         false,
         3,
-        3,
+        tx_active.clone(),
+        &mut rx_active,
     )
     .await;
     assert!(
@@ -2860,7 +2883,14 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
             .is_none_or(|v| v == &json!([]))
     );
     assert_eq!(ack_no_tools["supports_interrupt"], json!(true));
-    let sync_no_tools = sync_session(Arc::clone(&chat), 4, seq3).await;
+    let sync_no_tools = sync_session(
+        Arc::clone(&chat),
+        1,
+        seq3,
+        tx_active.clone(),
+        &mut rx_active,
+    )
+    .await;
     assert!(
         sync_no_tools["sessions"][0]
             .get("interactions")
@@ -2914,7 +2944,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         "req_ack_cap_0004".into(),
         false,
         4,
-        5,
+        tx_active.clone(),
+        &mut rx_active,
     )
     .await;
     assert_eq!(
@@ -2926,7 +2957,14 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
             .get("supports_interrupt")
             .is_none_or(|v| v == &json!(false))
     );
-    let sync_no_interrupt = sync_session(Arc::clone(&chat), 6, seq4).await;
+    let sync_no_interrupt = sync_session(
+        Arc::clone(&chat),
+        1,
+        seq4,
+        tx_active.clone(),
+        &mut rx_active,
+    )
+    .await;
     assert_eq!(
         sync_no_interrupt["sessions"][0]["interactions"],
         json!(["permission", "question"])
@@ -2956,7 +2994,14 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
     assert!(!probe_failed.supports_interrupt);
     assert!(registry.probed_capabilities("opencode-work").is_none());
 
-    let sync_after_fail = sync_session(Arc::clone(&chat), 7, seq4).await;
+    let sync_after_fail = sync_session(
+        Arc::clone(&chat),
+        1,
+        seq4,
+        tx_active.clone(),
+        &mut rx_active,
+    )
+    .await;
     assert!(
         sync_after_fail["sessions"][0]
             .get("interactions")
@@ -2980,7 +3025,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         "req_ack_cap_0005".into(),
         false,
         5,
-        8,
+        tx_active.clone(),
+        &mut rx_active,
     )
     .await;
     assert!(

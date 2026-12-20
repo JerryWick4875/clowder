@@ -1,10 +1,11 @@
 //! Daemon-side target selection: actual configured Agent instances for this
 //! paired environment and live directory/model capability probing through the
-//! OpenCode adapter. No chat, file listing or execution happens here.
+//! unified `AdapterRegistry` / `AgentAdapter` seam. No chat, file listing or
+//! execution happens here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use clowder_protocol::{
     TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_RESPONSE_TYPE,
@@ -12,11 +13,20 @@ use clowder_protocol::{
 };
 use serde::Deserialize;
 
-use crate::opencode::{AdapterError, InstanceConfig, ModelSelection, OpenCodeAdapter};
+use crate::adapter::{
+    AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
+    AdapterRegistry, AgentAdapter, CapabilitiesCache,
+};
+use crate::opencode::{AdapterError, TOOL_OPENCODE};
 
 const MAX_DIRECTORY_CHARS: usize = 4096;
-const TOOL_OPENCODE: &str = "opencode";
-const TOOL_LABEL_OPENCODE: &str = "OpenCode";
+
+/// Confirmed per-instance capability matrix populated by live target probing
+/// (`check_directory`). Absence in the cache always means fail-closed.
+pub type InstanceCapabilities = AdapterCapabilities;
+
+/// Generation-scoped capability cache shared with `ChatService`.
+pub type InstanceCapabilitiesCache = CapabilitiesCache;
 
 /// Resolve the operating-system account name for the current effective UID
 /// through `getpwuid_r`. Errors are intentionally generic and contain no raw
@@ -141,31 +151,26 @@ pub fn load_instances(path: &Path) -> Result<Vec<InstanceDef>, String> {
     Ok(file.instances)
 }
 
-/// Confirmed per-instance interaction and interrupt capabilities populated by
-/// live target probing (`check_directory`). Absence in the cache always means
-/// fail-closed (no interactions, no interrupt support).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InstanceCapabilities {
-    pub interactions: Vec<String>,
-    pub supports_interrupt: bool,
-}
-
-pub type InstanceCapabilitiesCache = Arc<Mutex<HashMap<String, InstanceCapabilities>>>;
-
 struct RuntimeInstance {
     def: InstanceDef,
-    adapter: Option<OpenCodeAdapter>,
+    adapter: Option<Arc<dyn AgentAdapter>>,
 }
 
 /// Actual instances belonging to this paired environment identity, keyed by
 /// the environment and system account from the pairing announcement.
+///
+/// Connection-scoped: probes and cached probe adapters belong to a single WSS
+/// connection and are dropped/stopped on reconnect without disturbing running
+/// `ChatService` turns.
 pub struct TargetRegistry {
     environment_id: String,
     system_account: String,
     actual_account: Option<String>,
     account_error: Option<&'static str>,
     instances: Vec<RuntimeInstance>,
+    adapter_registry: Arc<AdapterRegistry>,
     capabilities_cache: InstanceCapabilitiesCache,
+    connection_generation: Option<u64>,
 }
 
 impl TargetRegistry {
@@ -189,51 +194,63 @@ impl TargetRegistry {
                 .into_iter()
                 .map(|def| RuntimeInstance { def, adapter: None })
                 .collect(),
-            capabilities_cache: Arc::new(Mutex::new(HashMap::new())),
+            adapter_registry: Arc::new(AdapterRegistry::with_default_opencode()),
+            capabilities_cache: CapabilitiesCache::new(),
+            connection_generation: None,
         }
     }
 
-    /// Share the probed instance capabilities cache with `ChatService` so
-    /// reconnect sync reports real probed capabilities and fails closed when
-    /// unconfirmed.
+    /// Inject a custom `AdapterRegistry` (for fake adapters in tests or
+    /// additional tool factories).
+    pub fn with_adapter_registry(mut self, registry: Arc<AdapterRegistry>) -> Self {
+        self.adapter_registry = registry;
+        self
+    }
+
+    /// Share the generation-scoped capabilities cache with `ChatService` so
+    /// probes and chat acknowledgements/sync stay consistent and fail closed
+    /// across generation switches.
     pub fn with_capabilities_cache(mut self, cache: InstanceCapabilitiesCache) -> Self {
         self.capabilities_cache = cache;
         self
     }
 
+    /// Pin this connection-scoped registry to a specific connection generation
+    /// so stale probes can never overwrite a newer connection's capabilities.
+    pub fn with_connection_generation(mut self, generation: u64) -> Self {
+        self.connection_generation = Some(generation);
+        self
+    }
+
+    /// Update the pinned connection generation after handshake completes.
+    pub fn set_connection_generation(&mut self, generation: u64) {
+        self.connection_generation = Some(generation);
+    }
+
+    fn effective_generation(&self) -> u64 {
+        self.connection_generation
+            .unwrap_or_else(|| self.capabilities_cache.current_generation())
+    }
+
     pub fn probed_capabilities(&self, instance_id: &str) -> Option<InstanceCapabilities> {
+        let generation = self.effective_generation();
         self.capabilities_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(instance_id)
-            .cloned()
+            .get_instance(generation, instance_id)
     }
 
     fn record_capabilities(
         &self,
+        generation: u64,
         instance_id: &str,
-        interactions: &[String],
-        supports_interrupt: bool,
+        capabilities: AdapterCapabilities,
     ) {
-        let mut cache = self
-            .capabilities_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.insert(
-            instance_id.to_owned(),
-            InstanceCapabilities {
-                interactions: interactions.to_vec(),
-                supports_interrupt,
-            },
-        );
+        self.capabilities_cache
+            .set_instance(generation, instance_id, capabilities);
     }
 
-    fn clear_capabilities(&self, instance_id: &str) {
-        let mut cache = self
-            .capabilities_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.remove(instance_id);
+    fn clear_capabilities(&self, generation: u64, instance_id: &str) {
+        self.capabilities_cache
+            .clear_instance(generation, instance_id);
     }
 
     /// Redacted local identity diagnostic exposed to the connection loop.
@@ -241,16 +258,27 @@ impl TargetRegistry {
         self.account_error
     }
 
-    /// Stop and drop a cached adapter for one instance after a timed-out probe.
+    /// Stop and drop a cached probe adapter for one instance after a timed-out probe.
     pub async fn clear_adapter(&mut self, instance_id: &str) {
-        self.clear_capabilities(instance_id);
+        let generation = self.effective_generation();
+        self.clear_capabilities(generation, instance_id);
         if let Some(index) = self
             .instances
             .iter()
             .position(|item| item.def.id == instance_id)
-            && let Some(mut adapter) = self.instances[index].adapter.take()
+            && let Some(adapter) = self.instances[index].adapter.take()
         {
-            adapter.stop().await;
+            adapter.shutdown().await;
+        }
+    }
+
+    /// Bounded shutdown of all probe adapters owned by this connection-scoped
+    /// registry. Never stops `ChatService`-owned execution adapters.
+    pub async fn shutdown(&mut self) {
+        for item in &mut self.instances {
+            if let Some(adapter) = item.adapter.take() {
+                adapter.shutdown().await;
+            }
         }
     }
 
@@ -343,23 +371,25 @@ impl TargetRegistry {
                     .as_deref()
                     .is_none_or(|account| account == actual)
             })
-            .map(|item| TargetInstanceView {
-                id: item.def.id.clone(),
-                tool: item.def.tool.clone(),
-                tool_label: if item.def.tool == TOOL_OPENCODE {
-                    TOOL_LABEL_OPENCODE.to_owned()
-                } else {
-                    item.def.tool.clone()
-                },
-                system_account: self
-                    .actual_account
-                    .clone()
-                    .unwrap_or_else(|| self.system_account.clone()),
-                status: if executable_present(&item.def.binary) {
-                    "available".to_owned()
-                } else {
-                    "not_installed".to_owned()
-                },
+            .map(|item| {
+                let available = self
+                    .adapter_registry
+                    .get(&item.def.tool)
+                    .is_some_and(|factory| factory.is_available(&item.def));
+                TargetInstanceView {
+                    id: item.def.id.clone(),
+                    tool: item.def.tool.clone(),
+                    tool_label: self.adapter_registry.tool_label(&item.def.tool),
+                    system_account: self
+                        .actual_account
+                        .clone()
+                        .unwrap_or_else(|| self.system_account.clone()),
+                    status: if available {
+                        "available".to_owned()
+                    } else {
+                        "not_installed".to_owned()
+                    },
+                }
             })
             .collect();
         TargetResponse {
@@ -380,6 +410,7 @@ impl TargetRegistry {
     }
 
     async fn check_directory(&mut self, request: &TargetRequest) -> TargetResponse {
+        let probe_generation = self.effective_generation();
         let Some(instance_id) = request.instance_id.clone() else {
             return self.error_response(
                 request,
@@ -404,7 +435,7 @@ impl TargetRegistry {
             .iter()
             .position(|item| item.def.id == instance_id)
         else {
-            self.clear_capabilities(&instance_id);
+            self.clear_capabilities(probe_generation, &instance_id);
             return self.error_response(
                 request,
                 "instance_not_found",
@@ -419,7 +450,7 @@ impl TargetRegistry {
                     .as_deref()
                     .unwrap_or(&self.system_account)
         {
-            self.clear_capabilities(&instance_id);
+            self.clear_capabilities(probe_generation, &instance_id);
             return self.error_response(
                 request,
                 "account_mismatch",
@@ -428,11 +459,20 @@ impl TargetRegistry {
             );
         }
 
+        let Some(factory) = self.adapter_registry.get(&self.instances[index].def.tool) else {
+            self.clear_capabilities(probe_generation, &instance_id);
+            return self.error_response(
+                request,
+                "tool_unavailable",
+                Some(instance_id),
+                Some(directory_text),
+            );
+        };
+
         let directory = Path::new(&directory_text);
-        let cfg = self.instance_config(&self.instances[index].def, &instance_id);
         // Validate directory against this exact instance's allowed roots before
         // starting or reusing any tool process.
-        let canonical = match OpenCodeAdapter::new(cfg.clone()).validate_directory(directory) {
+        let canonical = match factory.validate_directory(&self.instances[index].def, directory) {
             Ok(path) => path,
             Err(AdapterError::InvalidDirectory(_)) => {
                 return self.error_response(
@@ -465,17 +505,17 @@ impl TargetRegistry {
         // Recover from a previously launched process that exited unexpectedly.
         if self.instances[index]
             .adapter
-            .as_mut()
+            .as_ref()
             .is_some_and(|adapter| adapter.process_exited())
-            && let Some(mut dead) = self.instances[index].adapter.take()
+            && let Some(dead) = self.instances[index].adapter.take()
         {
-            self.clear_capabilities(&instance_id);
-            dead.stop().await;
+            self.clear_capabilities(probe_generation, &instance_id);
+            dead.shutdown().await;
         }
 
         if self.instances[index].adapter.is_none() {
-            if !executable_present(&self.instances[index].def.binary) {
-                self.clear_capabilities(&instance_id);
+            if !factory.is_available(&self.instances[index].def) {
+                self.clear_capabilities(probe_generation, &instance_id);
                 return self.error_response(
                     request,
                     "not_installed",
@@ -483,10 +523,18 @@ impl TargetRegistry {
                     Some(directory_text),
                 );
             }
-            match OpenCodeAdapter::new(cfg).launch().await {
+            let launch_options = AdapterLaunchOptions::default();
+            let launch_request = AdapterLaunchRequest {
+                def: &self.instances[index].def,
+                purpose: AdapterPurpose::Probe,
+                model: None,
+                session_id: None,
+                launch_options: &launch_options,
+            };
+            match factory.launch(launch_request).await {
                 Ok(adapter) => self.instances[index].adapter = Some(adapter),
                 Err(AdapterError::NotInstalled) => {
-                    self.clear_capabilities(&instance_id);
+                    self.clear_capabilities(probe_generation, &instance_id);
                     return self.error_response(
                         request,
                         "not_installed",
@@ -495,7 +543,7 @@ impl TargetRegistry {
                     );
                 }
                 Err(AdapterError::LoginUnavailable(_)) => {
-                    self.clear_capabilities(&instance_id);
+                    self.clear_capabilities(probe_generation, &instance_id);
                     return self.error_response(
                         request,
                         "login_unavailable",
@@ -504,7 +552,7 @@ impl TargetRegistry {
                     );
                 }
                 Err(AdapterError::RateLimited) => {
-                    self.clear_capabilities(&instance_id);
+                    self.clear_capabilities(probe_generation, &instance_id);
                     return self.error_response(
                         request,
                         "rate_limited",
@@ -513,7 +561,7 @@ impl TargetRegistry {
                     );
                 }
                 Err(_) => {
-                    self.clear_capabilities(&instance_id);
+                    self.clear_capabilities(probe_generation, &instance_id);
                     return self.error_response(
                         request,
                         "tool_unavailable",
@@ -523,10 +571,10 @@ impl TargetRegistry {
                 }
             }
         }
-        let probe_result = match self.instances[index].adapter.as_mut() {
+        let probe_result = match self.instances[index].adapter.as_ref() {
             Some(adapter) => adapter.probe_directory(&canonical).await,
             None => {
-                self.clear_capabilities(&instance_id);
+                self.clear_capabilities(probe_generation, &instance_id);
                 return self.error_response(
                     request,
                     "query_failed",
@@ -541,7 +589,7 @@ impl TargetRegistry {
             Err(error) => {
                 let exited = self.instances[index]
                     .adapter
-                    .as_mut()
+                    .as_ref()
                     .is_some_and(|adapter| adapter.process_exited());
                 if (exited
                     || matches!(
@@ -550,9 +598,9 @@ impl TargetRegistry {
                             | AdapterError::Protocol(_)
                             | AdapterError::VersionUnsupported { .. }
                     ))
-                    && let Some(mut dead) = self.instances[index].adapter.take()
+                    && let Some(dead) = self.instances[index].adapter.take()
                 {
-                    dead.stop().await;
+                    dead.shutdown().await;
                 }
                 let category = match error {
                     AdapterError::InvalidDirectory(_) => "invalid_directory",
@@ -562,7 +610,7 @@ impl TargetRegistry {
                     _ => "query_failed",
                 };
                 if category != "invalid_directory" {
-                    self.clear_capabilities(&instance_id);
+                    self.clear_capabilities(probe_generation, &instance_id);
                 }
                 return self.error_response(
                     request,
@@ -588,11 +636,14 @@ impl TargetRegistry {
 
         let (interactions, supports_interrupt) = match probe.capabilities {
             Some(caps) => {
-                self.record_capabilities(&instance_id, &caps.interactions, caps.supports_interrupt);
-                (caps.interactions, caps.supports_interrupt)
+                let sanitized = caps.sanitized();
+                let interactions = sanitized.interactions.clone();
+                let supports_interrupt = sanitized.supports_interrupt;
+                self.record_capabilities(probe_generation, &instance_id, sanitized);
+                (interactions, supports_interrupt)
             }
             None => {
-                self.clear_capabilities(&instance_id);
+                self.clear_capabilities(probe_generation, &instance_id);
                 (Vec::new(), false)
             }
         };
@@ -613,48 +664,10 @@ impl TargetRegistry {
             error: None,
         }
     }
-
-    fn instance_config(&self, def: &InstanceDef, instance_id: &str) -> InstanceConfig {
-        // The configured model is only used by create_session/discover_model;
-        // target selection calls list_models directly and never dispatches work.
-        let placeholder = ModelSelection::new("selection-only", "selection-only", "default");
-        let root = def.root.join(instance_id);
-        InstanceConfig::new(
-            instance_id,
-            def.binary.clone(),
-            root,
-            def.allowed_directories.clone(),
-            placeholder,
-        )
-    }
 }
 
 fn valid_directory_text(value: &str) -> bool {
     !value.trim().is_empty()
         && value.chars().count() <= MAX_DIRECTORY_CHARS
         && !value.chars().any(char::is_control)
-}
-
-fn executable_present(binary: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(binary) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(path) = CString::new(binary.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // Check execute permission for the effective identity (including ACLs/groups),
-        // not merely whether any execute bit is set on the file.
-        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }

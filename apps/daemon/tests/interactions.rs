@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod support;
 
+use clowder_daemon::adapter::AdapterCapabilities;
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::targets::{InstanceDef, current_system_account};
 use clowder_protocol::{
@@ -57,6 +58,14 @@ async fn start_turn(fake: &FakeHandle, work: &TempDir) -> Running {
         system_account: Some(account()),
     }];
     let chat = Arc::new(ChatService::new("env_pair", account(), definitions, &state).unwrap());
+    chat.set_instance_adapter_capabilities(
+        "opencode-work",
+        AdapterCapabilities {
+            interactions: vec!["permission".into(), "question".into()],
+            supports_permission_reject_message: true,
+            ..AdapterCapabilities::default()
+        },
+    );
     let canonical = std::fs::canonicalize(project).unwrap();
     let submit = ChatSubmit {
         message_type: "chat_submit".into(),
