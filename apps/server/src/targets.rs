@@ -205,7 +205,7 @@ pub struct TargetConnection {
 #[derive(Clone, Default)]
 struct InstanceCapabilities {
     interactions: Vec<String>,
-    supports_interrupt: bool,
+    supports_interrupt: Option<bool>,
 }
 
 struct ConnectionEntry {
@@ -581,7 +581,7 @@ impl TargetBroker {
                 instance_id.to_owned(),
                 InstanceCapabilities {
                     interactions,
-                    supports_interrupt,
+                    supports_interrupt: Some(supports_interrupt),
                 },
             );
         }
@@ -605,8 +605,7 @@ impl TargetBroker {
             let existing = entry
                 .capabilities
                 .get(instance_id)
-                .map(|item| item.supports_interrupt)
-                .unwrap_or(false);
+                .and_then(|item| item.supports_interrupt);
             entry.capabilities.insert(
                 instance_id.to_owned(),
                 InstanceCapabilities {
@@ -636,7 +635,7 @@ impl TargetBroker {
                 .capabilities
                 .entry(instance_id.to_owned())
                 .or_default()
-                .supports_interrupt = supports_interrupt;
+                .supports_interrupt = Some(supports_interrupt);
         }
     }
 
@@ -659,12 +658,14 @@ impl TargetBroker {
             .unwrap_or_default()
     }
 
-    pub fn supports_interrupt(
+    /// Return the interrupt declaration for this exact connection generation.
+    /// `None` means no authoritative capability has been received yet.
+    pub fn interrupt_capability(
         &self,
         environment_id: &str,
         generation: u64,
         instance_id: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let _gate = self.lock_gate();
         let connections = self
             .connections
@@ -674,7 +675,18 @@ impl TargetBroker {
             .get(environment_id)
             .filter(|entry| entry.generation == generation)
             .and_then(|entry| entry.capabilities.get(instance_id))
-            .is_some_and(|capabilities| capabilities.supports_interrupt)
+            .and_then(|capabilities| capabilities.supports_interrupt)
+    }
+
+    /// Fail closed for both an explicit unsupported declaration and a new
+    /// generation whose interrupt capability has not been confirmed.
+    pub fn supports_interrupt(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> bool {
+        self.interrupt_capability(environment_id, generation, instance_id) == Some(true)
     }
 
     pub fn supports_interaction(
@@ -1561,6 +1573,10 @@ mod chat_waiter_tests {
             vec!["permission", "question"]
         );
         assert!(broker.supports_interrupt("env_waiter", generation, "opencode-work"));
+        assert_eq!(
+            broker.interrupt_capability("env_waiter", generation, "opencode-work"),
+            Some(true)
+        );
     }
 
     #[tokio::test]
@@ -1611,6 +1627,10 @@ mod chat_waiter_tests {
         ));
         first.await.unwrap().expect("first waiter completes");
         assert!(broker.supports_interrupt("env_waiter_downgrade", generation, "opencode-work"));
+        assert_eq!(
+            broker.interrupt_capability("env_waiter_downgrade", generation, "opencode-work"),
+            Some(true)
+        );
 
         let second_submit = ChatSubmit {
             request_id: "req_downgrade_waiter_02".into(),
@@ -1642,6 +1662,111 @@ mod chat_waiter_tests {
         let second_result = second.await.unwrap().expect("second waiter completes");
         assert!(second_result.1.ok);
         assert!(!broker.supports_interrupt("env_waiter_downgrade", generation, "opencode-work"));
+        assert_eq!(
+            broker.interrupt_capability("env_waiter_downgrade", generation, "opencode-work"),
+            Some(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod interrupt_capability_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use std::sync::Arc;
+
+    #[test]
+    fn new_generation_and_interaction_only_update_leave_interrupt_capability_unknown() {
+        let presence = Arc::new(Presence::new());
+        let broker = TargetBroker::new(presence);
+        let first = broker.connect("env_capability_unknown").unwrap();
+        broker.set_capabilities(
+            "env_capability_unknown",
+            first.generation,
+            "opencode-work",
+            vec!["permission".into()],
+            true,
+        );
+        assert_eq!(
+            broker.interrupt_capability(
+                "env_capability_unknown",
+                first.generation,
+                "opencode-work"
+            ),
+            Some(true)
+        );
+
+        let second = broker.connect("env_capability_unknown").unwrap();
+        assert!(second.generation > first.generation);
+        assert_eq!(
+            broker.interrupt_capability(
+                "env_capability_unknown",
+                second.generation,
+                "opencode-work"
+            ),
+            None
+        );
+        assert!(!broker.supports_interrupt(
+            "env_capability_unknown",
+            second.generation,
+            "opencode-work"
+        ));
+
+        broker.set_interaction_capabilities(
+            "env_capability_unknown",
+            second.generation,
+            "opencode-work",
+            vec!["question".into()],
+        );
+        assert_eq!(
+            broker.interrupt_capability(
+                "env_capability_unknown",
+                second.generation,
+                "opencode-work"
+            ),
+            None
+        );
+        assert_eq!(
+            broker.interaction_capabilities(
+                "env_capability_unknown",
+                second.generation,
+                "opencode-work"
+            ),
+            vec!["question"]
+        );
+    }
+
+    #[test]
+    fn explicit_false_is_known_and_interaction_update_preserves_known_interrupt_state() {
+        let presence = Arc::new(Presence::new());
+        let broker = TargetBroker::new(presence);
+        let connection = broker.connect("env_capability_known").unwrap();
+        let generation = connection.generation;
+        broker.set_capabilities(
+            "env_capability_known",
+            generation,
+            "opencode-work",
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            broker.interrupt_capability("env_capability_known", generation, "opencode-work"),
+            Some(false)
+        );
+        assert!(!broker.supports_interrupt("env_capability_known", generation, "opencode-work"));
+
+        broker.set_interrupt_capability("env_capability_known", generation, "opencode-work", true);
+        broker.set_interaction_capabilities(
+            "env_capability_known",
+            generation,
+            "opencode-work",
+            vec!["permission".into()],
+        );
+        assert_eq!(
+            broker.interrupt_capability("env_capability_known", generation, "opencode-work"),
+            Some(true)
+        );
+        assert!(broker.supports_interrupt("env_capability_known", generation, "opencode-work"));
     }
 }
 
