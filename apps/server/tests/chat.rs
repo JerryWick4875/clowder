@@ -29,6 +29,28 @@ async fn create_invitation(
     )
 }
 
+async fn create_write_sessions_token(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+) -> String {
+    let response = client
+        .post(server.url("/api/tokens"))
+        .header("Cookie", cookie)
+        .header("X-CSRF-Token", csrf)
+        .header("Origin", server.origin())
+        .json(&json!({"name":"chat test","scopes":["write_sessions", "read_targets"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    response.json::<Value>().await.unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 async fn pair_with_daemon(
     server: &TestServer,
     client: &reqwest::Client,
@@ -171,6 +193,34 @@ fn spawn_post_chat(
             .header("Cookie", cookie)
             .header("X-CSRF-Token", csrf)
             .header("Origin", origin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    })
+}
+
+fn spawn_post_chat_with_key(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    key: &str,
+    body: Value,
+) -> tokio::task::JoinHandle<reqwest::Response> {
+    let url = server.url("/api/sessions");
+    let origin = server.origin();
+    let client = client.clone();
+    let cookie = cookie.to_owned();
+    let csrf = csrf.to_owned();
+    let key = key.to_owned();
+    tokio::spawn(async move {
+        client
+            .post(url)
+            .header("Cookie", cookie)
+            .header("X-CSRF-Token", csrf)
+            .header("Origin", origin)
+            .header("Idempotency-Key", key)
             .json(&body)
             .send()
             .await
@@ -1289,6 +1339,434 @@ async fn setup_chat_session() -> (
     (
         fixture, server, client, cookie, csrf, env_id, session_id, daemon, credential, generation,
     )
+}
+
+#[tokio::test]
+async fn bearer_client_key_repeats_original_and_conflicts_on_fingerprint_change() {
+    let (
+        fixture,
+        server,
+        client,
+        cookie,
+        csrf,
+        env_id,
+        session_id,
+        mut daemon,
+        _credential,
+        generation,
+    ) = setup_chat_session().await;
+    let bearer = create_write_sessions_token(&server, &client, &cookie, &csrf).await;
+    let request_id = "req_key_submit_000001";
+    let body = json!({
+        "request_id": request_id,
+        "session_id": session_id,
+        "environment_id": env_id,
+        "instance_id": "opencode-work",
+        "directory": "/tmp/chat-work",
+        "canonical_directory": "/tmp/chat-work",
+        "connection_generation": generation,
+        "model": {"provider_id": "litellm", "id": "glm--glm-5.4", "variant": "default"},
+        "text": "idempotent turn",
+    });
+    let first = tokio::spawn(
+        client
+            .post(server.url("/api/sessions"))
+            .bearer_auth(&bearer)
+            .header("Idempotency-Key", "owner-key-1")
+            .json(&body)
+            .send(),
+    );
+    let submit = next_daemon_submit(&mut daemon).await;
+    let daemon_session = submit["session_id"].as_str().unwrap();
+    send_daemon_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_ack", "request_id": request_id, "environment_id": env_id,
+            "session_id": daemon_session, "ok": true,
+        }),
+    )
+    .await;
+    assert_eq!(first.await.unwrap().unwrap().status(), 202);
+    let state = client
+        .get(server.url(&format!("/api/requests/{request_id}")))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state.status(), 200);
+    let state = state.json::<Value>().await.unwrap();
+    assert_eq!(state["request"]["request_id"], request_id);
+    assert_eq!(state["request"]["state"], "accepted");
+    assert!(state.get("session_id").is_some());
+    assert!(state.get("connection_generation").is_some());
+    assert!(state.get("continuation_available").is_some());
+    insert_account(&fixture.db, "bob_request_state", "BobRequestState!password");
+    let (bob_cookie, _bob_csrf, _) = login_ok(
+        &server,
+        &client,
+        "bob_request_state",
+        "BobRequestState!password",
+    )
+    .await;
+    let foreign = client
+        .get(server.url(&format!("/api/requests/{request_id}")))
+        .header("Cookie", bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 404);
+    assert_eq!(foreign.json::<Value>().await.unwrap()["error"], "not_found");
+    {
+        let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_session_recovery
+                (session_id, needs_verification, verification_reason,
+                 continuation_unavailable_reason, updated_at)
+             VALUES (?1, 1, 'server_restarted', 'session_mapping_missing', 99)
+             ON CONFLICT(session_id) DO UPDATE SET
+                needs_verification=1, verification_reason='server_restarted',
+                continuation_unavailable_reason='session_mapping_missing', updated_at=99",
+            rusqlite::params![session_id],
+        )
+        .unwrap();
+    }
+    let recovery = client
+        .get(server.url(&format!("/api/requests/{request_id}")))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovery.status(), 200);
+    let recovery = recovery.json::<Value>().await.unwrap();
+    assert_eq!(recovery["needs_verification"], true);
+    assert_eq!(recovery["continuation_available"], false);
+    assert_eq!(
+        recovery["continuation_unavailable_reason"],
+        "session_mapping_missing"
+    );
+
+    let mut repeated_body = body.clone();
+    repeated_body["request_id"] = json!("req_key_other_000001");
+    let repeated = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&bearer)
+        .header("Idempotency-Key", "owner-key-1")
+        .json(&repeated_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeated.status(), 202);
+    assert_eq!(
+        repeated.json::<Value>().await.unwrap()["request"]["request_id"],
+        request_id
+    );
+
+    let mut conflict_body = body.clone();
+    conflict_body["text"] = json!("changed");
+    let conflict = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&bearer)
+        .header("Idempotency-Key", "owner-key-1")
+        .json(&conflict_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap(),
+        json!({"error":"idempotency_conflict","state":"failed"})
+    );
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+            .await
+            .is_none()
+    );
+    drop(daemon);
+    let mut offline_state = None;
+    for _ in 0..20 {
+        let response = client
+            .get(server.url(&format!("/api/requests/{request_id}")))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let value = response.json::<Value>().await.unwrap();
+        if value["connection_generation"].is_null() {
+            offline_state = Some(value);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        offline_state.is_some(),
+        "request-state did not converge offline"
+    );
+    drop(server);
+    let restarted_server = fixture.start();
+    let restarted = client
+        .get(restarted_server.url(&format!("/api/requests/{request_id}")))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restarted.status(), 200);
+    let restarted = restarted.json::<Value>().await.unwrap();
+    assert_eq!(restarted["request"]["request_id"], request_id);
+    assert_eq!(restarted["needs_verification"], true);
+    assert_eq!(restarted["continuation_available"], false);
+}
+
+#[tokio::test]
+async fn concurrent_same_idempotency_key_dispatches_once_and_returns_original_request() {
+    let (
+        _fixture,
+        server,
+        client,
+        cookie,
+        csrf,
+        env_id,
+        session_id,
+        mut daemon,
+        _credential,
+        generation,
+    ) = setup_chat_session().await;
+    let bearer = create_write_sessions_token(&server, &client, &cookie, &csrf).await;
+    let body = json!({
+        "request_id": "req_concurrent_key_0001",
+        "session_id": session_id,
+        "environment_id": env_id,
+        "instance_id": "opencode-work",
+        "directory": "/tmp/chat-work",
+        "canonical_directory": "/tmp/chat-work",
+        "connection_generation": generation,
+        "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"},
+        "text": "concurrent idempotency",
+    });
+    let mut second_body = body.clone();
+    second_body["request_id"] = json!("req_concurrent_key_0002");
+    let url = server.url("/api/sessions");
+    let first = tokio::spawn(
+        client
+            .clone()
+            .post(&url)
+            .bearer_auth(&bearer)
+            .header("Idempotency-Key", "concurrent-key")
+            .json(&body)
+            .send(),
+    );
+    let submit = next_daemon_submit(&mut daemon).await;
+    let second = tokio::spawn(
+        client
+            .clone()
+            .post(&url)
+            .bearer_auth(&bearer)
+            .header("Idempotency-Key", "concurrent-key")
+            .json(&second_body)
+            .send(),
+    );
+    send_daemon_frame(
+        &mut daemon,
+        json!({
+            "type":"chat_ack", "request_id":"req_concurrent_key_0001",
+            "environment_id":env_id, "session_id":submit["session_id"], "ok":true,
+        }),
+    )
+    .await;
+    let first = first.await.unwrap().unwrap();
+    let second = second.await.unwrap().unwrap();
+    assert!(first.status().is_success() || first.status() == 409);
+    let second_status = second.status();
+    let second_body = second.json::<Value>().await.unwrap();
+    assert!(
+        second_status.is_success() || second_status == 409,
+        "unexpected concurrent second response: {second_status} {second_body}"
+    );
+    let first_body = first.json::<Value>().await.unwrap();
+    assert_eq!(
+        first_body["request"]["request_id"],
+        "req_concurrent_key_0001"
+    );
+    assert_eq!(
+        second_body["request"]["request_id"],
+        "req_concurrent_key_0001"
+    );
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn invalid_or_duplicate_idempotency_headers_are_rejected_before_dispatch() {
+    let (
+        _fixture,
+        server,
+        client,
+        cookie,
+        csrf,
+        env_id,
+        session_id,
+        mut daemon,
+        _credential,
+        generation,
+    ) = setup_chat_session().await;
+    let body = json!({"request_id":"req_invalid_key_0001","session_id":session_id,"environment_id":env_id,"connection_generation":generation,"text":"invalid key"});
+    for header in ["", "   ", &"x".repeat(201)] {
+        let response = client
+            .post(server.url("/api/sessions"))
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .header("Origin", server.origin())
+            .header("Idempotency-Key", header)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "invalid_idempotency_key"
+        );
+    }
+    let response = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .header("Idempotency-Key", "one")
+        .header("Idempotency-Key", "two")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn idempotency_reuses_submitting_uncertain_and_failed_without_dispatching_again() {
+    let (
+        _fixture,
+        server,
+        client,
+        cookie,
+        csrf,
+        env_id,
+        session_id,
+        mut daemon,
+        _credential,
+        generation,
+    ) = setup_chat_session().await;
+    let body = |request_id: &str, text: &str| {
+        json!({
+            "request_id": request_id, "session_id": session_id, "environment_id": env_id,
+            "instance_id": "opencode-work", "directory": "/tmp/chat-work",
+            "canonical_directory": "/tmp/chat-work", "connection_generation": generation,
+            "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"},
+            "text": text,
+        })
+    };
+    let first_body = body("req_key_submitting_0001", "submitting");
+    let first = spawn_post_chat_with_key(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "key-submitting",
+        first_body,
+    );
+    let submit = next_daemon_submit(&mut daemon).await;
+    let second = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .header("Idempotency-Key", "key-submitting")
+        .json(&body("req_key_submitting_0002", "submitting"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 409);
+    assert_eq!(
+        second.json::<Value>().await.unwrap()["request"]["request_id"],
+        "req_key_submitting_0001"
+    );
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+            .await
+            .is_none()
+    );
+    send_daemon_frame(&mut daemon, json!({"type":"chat_ack","request_id":"req_key_submitting_0001","environment_id":env_id,"session_id":submit["session_id"],"ok":true})).await;
+    assert_eq!(first.await.unwrap().status(), 202);
+
+    for (
+        request_id,
+        key,
+        error,
+        expected_status,
+        expected_error,
+        repeated_status,
+        repeated_error,
+    ) in [
+        (
+            "req_key_uncertain_0001",
+            "key-uncertain",
+            "request_in_progress",
+            503,
+            "request_in_progress",
+            409,
+            "request_uncertain",
+        ),
+        (
+            "req_key_failed_0001",
+            "key-failed",
+            "invalid_directory",
+            422,
+            "invalid_directory",
+            422,
+            "invalid_directory",
+        ),
+    ] {
+        let first = spawn_post_chat_with_key(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            key,
+            body(request_id, error),
+        );
+        let submit = next_daemon_submit(&mut daemon).await;
+        send_daemon_frame(&mut daemon, json!({"type":"chat_ack","request_id":request_id,"environment_id":env_id,"session_id":submit["session_id"],"ok":false,"error":error})).await;
+        let response = first.await.unwrap();
+        assert_eq!(response.status(), expected_status);
+        let response_body = response.json::<Value>().await.unwrap();
+        assert_eq!(response_body["error"], expected_error);
+        let repeated = client
+            .post(server.url("/api/sessions"))
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .header("Origin", server.origin())
+            .header("Idempotency-Key", key)
+            .json(&body("req_repeated_other_0001", error))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), repeated_status);
+        let repeated_body = repeated.json::<Value>().await.unwrap();
+        assert_eq!(repeated_body["request"]["request_id"], request_id);
+        assert_eq!(repeated_body["error"], repeated_error);
+        assert!(
+            next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+                .await
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]

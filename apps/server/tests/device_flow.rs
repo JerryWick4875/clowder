@@ -563,3 +563,32 @@ fn old_v6_database_without_device_codes_is_rejected_untouched() {
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&fixture.db).unwrap(), before);
 }
+
+#[test]
+fn old_v6_database_without_chat_idempotency_is_rejected_untouched() {
+    let fixture = Fixture::new();
+    let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+    conn.execute_batch("DROP TABLE chat_idempotency").unwrap();
+    drop(conn);
+    let before = std::fs::read(&fixture.db).unwrap();
+    let mut command = Command::new(BIN);
+    clean_env(&mut command);
+    let output = command
+        .args([
+            "serve",
+            "--database",
+            fixture.db.to_str().unwrap(),
+            "--cert",
+            fixture.cert.to_str().unwrap(),
+            "--key",
+            fixture.key.to_str().unwrap(),
+            "--web-dir",
+            fixture.web.to_str().unwrap(),
+            "--port",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(&fixture.db).unwrap(), before);
+}

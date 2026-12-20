@@ -185,6 +185,13 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
             return Some(Capability::ControlInteractions);
         }
     }
+    if method == "GET"
+        && path
+            .strip_prefix("/api/requests/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return Some(Capability::ReadTargets);
+    }
     None
 }
 
@@ -237,6 +244,11 @@ mod tests {
             (
                 "GET",
                 "/api/sessions/ses_example",
+                Some(Capability::ReadTargets),
+            ),
+            (
+                "GET",
+                "/api/requests/req_example",
                 Some(Capability::ReadTargets),
             ),
             (
@@ -304,6 +316,9 @@ mod tests {
             ("GET", "/api/sessions/ses_example/git/unknown"),
             ("GET", "/api/sessions//git/status"),
             ("GET", "/api/sessions//git/diff"),
+            ("POST", "/api/requests/req_example"),
+            ("GET", "/api/requests/"),
+            ("GET", "/api/requests/req_example/extra"),
             (
                 "POST",
                 "/api/sessions/ses_example/interactions/item/reply/extra",

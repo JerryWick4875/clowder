@@ -191,6 +191,18 @@ const V6_SCHEMA_SQL: &str = "
         confirmed_at INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_device_codes_expires ON device_codes(expires_at);
+    CREATE TABLE IF NOT EXISTS chat_idempotency (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        client_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        request_id TEXT NOT NULL REFERENCES chat_requests(request_id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, client_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_idempotency_account
+        ON chat_idempotency(account_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_idempotency_request
+        ON chat_idempotency(request_id);
 ";
 
 const CHAT_SESSIONS_TABLE_DEF: &str = "CREATE TABLE chat_sessions (
@@ -264,6 +276,21 @@ const CHAT_SESSION_RECOVERY_TABLE_DEF: &str = "CREATE TABLE chat_session_recover
     continuation_unavailable_reason TEXT,
     updated_at INTEGER NOT NULL
 )";
+const CHAT_IDEMPOTENCY_TABLE_DEF: &str = "CREATE TABLE chat_idempotency (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    client_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    request_id TEXT NOT NULL REFERENCES chat_requests(request_id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, client_key)
+)";
+
+#[derive(Debug)]
+pub enum StartChatRequestResult {
+    Created(ChatRequestRecord),
+    IdempotencyHit(ChatRequestRecord),
+    RequestIdHit(ChatRequestRecord),
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -286,6 +313,7 @@ pub enum StoreError {
     TokenInvalidScope,
     TokenNotFound,
     TokenAlreadyRevoked,
+    IdempotencyConflict,
     DeviceCodeLimitReached,
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
@@ -320,6 +348,9 @@ impl std::fmt::Display for StoreError {
             Self::TokenInvalidScope => f.write_str("external token scope is invalid"),
             Self::TokenNotFound => f.write_str("external token not found"),
             Self::TokenAlreadyRevoked => f.write_str("external token is already revoked"),
+            Self::IdempotencyConflict => {
+                f.write_str("client idempotency key fingerprint conflicts")
+            }
             Self::DeviceCodeLimitReached => f.write_str("pending device code limit reached"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
@@ -977,6 +1008,9 @@ impl Store {
                 "chat_interactions",
                 "idx_chat_interactions_session_state",
                 "chat_session_recovery",
+                "chat_idempotency",
+                "idx_chat_idempotency_account",
+                "idx_chat_idempotency_request",
                 "external_tokens",
                 "idx_external_tokens_account",
                 "device_codes",
@@ -1167,11 +1201,19 @@ impl Store {
             ("continuation_unavailable_reason", "TEXT", false, false, 0),
             ("updated_at", "INTEGER", true, false, 0),
         ];
+        let chat_idempotency = [
+            ("account_id", "INTEGER", true, false, 1),
+            ("client_key", "TEXT", true, false, 2),
+            ("fingerprint", "TEXT", true, false, 0),
+            ("request_id", "TEXT", true, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+        ];
         Self::check_table(conn, "chat_sessions", &chat_sessions)?;
         Self::check_table(conn, "chat_requests", &chat_requests)?;
         Self::check_table(conn, "chat_events", &chat_events)?;
         Self::check_table(conn, "chat_interactions", &chat_interactions)?;
         Self::check_table(conn, "chat_session_recovery", &chat_session_recovery)?;
+        Self::check_table(conn, "chat_idempotency", &chat_idempotency)?;
         Self::check_foreign_keys(
             conn,
             "chat_sessions",
@@ -1202,6 +1244,14 @@ impl Store {
             conn,
             "chat_session_recovery",
             &[("chat_sessions", "session_id", "id", "CASCADE")],
+        )?;
+        Self::check_foreign_keys(
+            conn,
+            "chat_idempotency",
+            &[
+                ("accounts", "account_id", "id", "CASCADE"),
+                ("chat_requests", "request_id", "request_id", "CASCADE"),
+            ],
         )?;
         Self::validate_chat_definitions(conn)?;
         Ok(())
@@ -1238,6 +1288,7 @@ impl Store {
             ("chat_events", CHAT_EVENTS_TABLE_DEF),
             ("chat_interactions", CHAT_INTERACTIONS_TABLE_DEF),
             ("chat_session_recovery", CHAT_SESSION_RECOVERY_TABLE_DEF),
+            ("chat_idempotency", CHAT_IDEMPOTENCY_TABLE_DEF),
         ] {
             let actual: String = conn.query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
@@ -1320,6 +1371,20 @@ impl Store {
             )],
         )?;
         Self::validate_chat_indexes(conn, "chat_session_recovery", &["session_id"], &[])?;
+        Self::validate_chat_indexes(
+            conn,
+            "chat_idempotency",
+            &["account_id", "client_key"],
+            &[
+                (
+                    "idx_chat_idempotency_account",
+                    &["account_id", "created_at"],
+                    false,
+                    false,
+                ),
+                ("idx_chat_idempotency_request", &["request_id"], true, false),
+            ],
+        )?;
         Ok(())
     }
 
@@ -2990,6 +3055,79 @@ impl Store {
         Self::read_chat_request(&conn, request_id, Some(account_id))
     }
 
+    pub fn find_chat_idempotency_for_account(
+        &self,
+        account_id: i64,
+        client_key: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT fingerprint, request_id FROM chat_idempotency
+                 WHERE account_id = ?1 AND client_key = ?2",
+                params![account_id, client_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Bind a new client key to an already persisted request without changing
+    /// request state or dispatching another turn.
+    pub fn bind_chat_idempotency(
+        &self,
+        account_id: i64,
+        client_key: &str,
+        fingerprint: &str,
+        request_id: &str,
+        now: i64,
+        authorization: Option<BearerControlAuth<'_>>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
+        let existing = Self::read_chat_request(&tx, request_id, Some(account_id))?
+            .ok_or(StoreError::RequestConflict)?;
+        let mapped = tx
+            .query_row(
+                "SELECT fingerprint, request_id FROM chat_idempotency
+                 WHERE account_id = ?1 AND client_key = ?2",
+                params![account_id, client_key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((stored, mapped_request)) = mapped {
+            if stored != fingerprint || mapped_request != request_id {
+                return Err(StoreError::IdempotencyConflict);
+            }
+        } else {
+            let already_bound: Option<String> = tx
+                .query_row(
+                    "SELECT client_key FROM chat_idempotency
+                     WHERE account_id = ?1 AND request_id = ?2",
+                    params![account_id, request_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if already_bound.is_some() {
+                return Err(StoreError::RequestConflict);
+            }
+            tx.execute(
+                "INSERT INTO chat_idempotency
+                    (account_id, client_key, fingerprint, request_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    account_id,
+                    client_key,
+                    fingerprint,
+                    existing.request_id,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Find the oldest accepted request of a session that has no terminal event.
     /// Stop requests target this active turn only; completed or rejected
     /// requests are never treated as stoppable.
@@ -3156,15 +3294,16 @@ impl Store {
     }
 
     /// Persist the request (and, for a first message, its single session row)
-    /// atomically. A retransmit of an existing request id returns the stored
-    /// row without creating a second session or request; `created` is false.
+    /// atomically. Idempotency hits are distinct from request-id retransmits so
+    /// callers can return the original request without dispatching again.
     pub fn start_chat_request(
         &self,
         session: &ChatSessionRecord,
         request: &ChatRequestRecord,
         create_session: bool,
         authorization: Option<BearerControlAuth<'_>>,
-    ) -> Result<(bool, ChatRequestRecord), StoreError> {
+        idempotency: Option<(&str, &str)>,
+    ) -> Result<StartChatRequestResult, StoreError> {
         #[cfg(test)]
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
@@ -3175,12 +3314,32 @@ impl Store {
             authorization,
             request.updated_at,
         )?;
+        if let Some((client_key, fingerprint)) = idempotency {
+            let mapped = tx
+                .query_row(
+                    "SELECT fingerprint, request_id FROM chat_idempotency
+                     WHERE account_id = ?1 AND client_key = ?2",
+                    params![request.account_id, client_key],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((stored_fingerprint, mapped_request_id)) = mapped {
+                if stored_fingerprint != fingerprint {
+                    return Err(StoreError::IdempotencyConflict);
+                }
+                let existing =
+                    Self::read_chat_request(&tx, &mapped_request_id, Some(request.account_id))?
+                        .ok_or(StoreError::RequestConflict)?;
+                tx.commit()?;
+                return Ok(StartChatRequestResult::IdempotencyHit(existing));
+            }
+        }
         if let Some(existing) = Self::read_chat_request(&tx, &request.request_id, None)? {
             if existing.account_id != request.account_id {
                 return Err(StoreError::RequestConflict);
             }
             tx.commit()?;
-            return Ok((false, existing));
+            return Ok(StartChatRequestResult::RequestIdHit(existing));
         }
         if create_session {
             tx.execute(
@@ -3248,8 +3407,22 @@ impl Store {
                 request.updated_at
             ],
         )?;
+        if let Some((client_key, fingerprint)) = idempotency {
+            tx.execute(
+                "INSERT INTO chat_idempotency
+                    (account_id, client_key, fingerprint, request_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    request.account_id,
+                    client_key,
+                    fingerprint,
+                    request.request_id,
+                    request.created_at
+                ],
+            )?;
+        }
         tx.commit()?;
-        Ok((true, request.clone()))
+        Ok(StartChatRequestResult::Created(request.clone()))
     }
 
     /// Conditional state transition bound to the current dispatch attempt;
@@ -3475,6 +3648,24 @@ impl Store {
     ) -> Result<Option<ChatSessionRecord>, StoreError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         Self::read_chat_session(&conn, session_id, account_id)
+    }
+
+    /// Read a request and its owning session from one SQLite snapshot.
+    pub fn chat_request_state_for_account(
+        &self,
+        request_id: &str,
+        account_id: i64,
+    ) -> Result<Option<(ChatRequestRecord, ChatSessionRecord)>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(request) = Self::read_chat_request(&tx, request_id, Some(account_id))? else {
+            return Ok(None);
+        };
+        let Some(session) = Self::read_chat_session(&tx, &request.session_id, account_id)? else {
+            return Ok(None);
+        };
+        tx.commit()?;
+        Ok(Some((request, session)))
     }
 
     /// Read ownership, request states, interactions and the latest bounded
@@ -4745,10 +4936,13 @@ mod chat_state_tests {
             created_at: now,
             updated_at: now,
         };
-        let (created, row) = store
-            .start_chat_request(&session, &request, true, None)
+        let result = store
+            .start_chat_request(&session, &request, true, None, None)
             .unwrap();
-        assert!(created);
+        let row = match result {
+            StartChatRequestResult::Created(row) => row,
+            _ => panic!("expected a newly created request"),
+        };
         assert_eq!(row.state, "submitting");
         (dir, store, row)
     }
@@ -4804,7 +4998,7 @@ mod chat_state_tests {
             updated_at: row.updated_at,
         };
         let err = store
-            .start_chat_request(&bob_session, &bob_request, true, None)
+            .start_chat_request(&bob_session, &bob_request, true, None, None)
             .unwrap_err();
         assert!(matches!(err, StoreError::RequestConflict));
         assert!(
@@ -4831,6 +5025,81 @@ mod chat_state_tests {
             )
             .unwrap();
         assert_eq!(bob_sessions, 0);
+    }
+
+    #[test]
+    fn idempotency_key_is_scoped_to_account() {
+        let (_dir, store, alice) = store_with_outdated_session();
+        let bob_id: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("INSERT INTO accounts (username, password_hash, created_at) VALUES ('bob_key', 'hash', 1)", []).unwrap();
+            conn.last_insert_rowid()
+        };
+        let session = ChatSessionRecord {
+            id: "clw_ses_bob_key".into(),
+            account_id: bob_id,
+            environment_id: alice.environment_id.clone(),
+            instance_id: alice.instance_id.clone(),
+            directory: alice.directory.clone(),
+            canonical_directory: alice.canonical_directory.clone(),
+            provider_id: alice.provider_id.clone(),
+            model_id: alice.model_id.clone(),
+            variant: alice.variant.clone(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "desktop".into(),
+            system_account: "bob".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+        };
+        let bob = ChatRequestRecord {
+            request_id: "req_bob_key_0000001".into(),
+            session_id: session.id.clone(),
+            account_id: bob_id,
+            text: "bob".into(),
+            attempt_id: "att_bob_key".into(),
+            created_at: 2,
+            updated_at: 2,
+            ..alice.clone()
+        };
+        store
+            .bind_chat_idempotency(1, "same-key", "fp-a", &alice.request_id, 3, None)
+            .unwrap();
+        store
+            .bind_chat_idempotency(1, "same-key", "fp-a", &alice.request_id, 4, None)
+            .unwrap();
+        assert!(matches!(
+            store.bind_chat_idempotency(1, "same-key", "fp-b", &alice.request_id, 5, None),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(1, "other-key", "fp-a", &alice.request_id, 6, None),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            store
+                .start_chat_request(&session, &bob, true, None, Some(("same-key", "fp-b")))
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+        assert_eq!(
+            store
+                .find_chat_idempotency_for_account(1, "same-key")
+                .unwrap()
+                .unwrap()
+                .1,
+            alice.request_id
+        );
+        assert_eq!(
+            store
+                .find_chat_idempotency_for_account(bob_id, "same-key")
+                .unwrap()
+                .unwrap()
+                .1,
+            bob.request_id
+        );
     }
 
     #[test]
@@ -5098,12 +5367,12 @@ mod chat_state_tests {
             verification_reason: None,
             continuation_unavailable_reason: None,
         };
-        assert!(
+        assert!(matches!(
             store
-                .start_chat_request(&session, &second_request, false, None)
-                .unwrap()
-                .0
-        );
+                .start_chat_request(&session, &second_request, false, None, None)
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
 
         // Fail the second half of startup recovery (updating chat_interactions)
         // via a real SQLite trigger and prove chat_requests rolled back too.
