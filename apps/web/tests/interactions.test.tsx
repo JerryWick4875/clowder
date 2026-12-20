@@ -291,6 +291,63 @@ test('web_interaction_renders_permission_and_form_origin_scope_location_and_supp
   expect(screen.getByText('等待处理')).toBeTruthy()
 })
 
+test('web_interaction_renders_command_permission_action_as_execute_command', async () => {
+  const commandPermission = permissionInteraction({
+    interaction_id: 'permission:per_command',
+    item_id: 'per_command',
+    spec: {
+      kind: 'permission',
+      permission_id: 'per_command',
+      action: 'command',
+      resources: [{ raw: 'uname -a' }],
+      message: '运行 shell 命令',
+      source_tool: 'shell',
+      working_directory: '/work/project',
+      options: ['once', 'reject'],
+    },
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      return json(
+        200,
+        detailA([commandPermission], {
+          events: [
+            {
+              request_id: requestA.request_id,
+              seq: 1,
+              event: {
+                kind: 'permission',
+                permission_id: 'per_command',
+                action: 'command',
+                resources: [{ raw: 'uname -a' }],
+                message: '运行 shell 命令',
+                source_tool: 'shell',
+                working_directory: '/work/project',
+                options: ['once', 'reject'],
+              },
+              created_at: 100,
+            },
+          ],
+        }),
+      )
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /需要审批与回答/ }))
+
+  const permissionCard = await screen.findByRole('article', { name: '权限审批' })
+  expect(within(permissionCard).getByText('执行命令')).toBeTruthy()
+  expect(within(permissionCard).getByText('command')).toBeTruthy()
+  expect(within(permissionCard).getByText('shell')).toBeTruthy()
+  expect(within(permissionCard).queryByText('未分类操作')).toBeNull()
+  expect(within(permissionCard).queryByText('unknown')).toBeNull()
+})
+
 test('web_interaction_submits_allow_deny_and_form_answer_and_disables_duplicate_clicks', async () => {
   const posts: {
     url: string
