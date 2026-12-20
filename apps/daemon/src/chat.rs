@@ -45,6 +45,17 @@ const DEFAULT_PENDING_WAIT: Duration = Duration::from_secs(15);
 const DEFAULT_EVENT_BUFFER_MAX_EVENTS: usize = 2048;
 const DEFAULT_EVENT_BUFFER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// Read-only persisted session workspace binding shared with `FileService`.
+/// Intentionally omits `native_session_id` so file operations never see native
+/// Agent identifiers or touch any adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFileBinding {
+    pub clowder_session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+}
+
 /// Independent, safe local-state failure categories for connection logs/stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatStoreError {
@@ -1666,6 +1677,24 @@ impl ChatService {
     /// probing (`TargetRegistry::check_directory`).
     pub fn capabilities_cache(&self) -> InstanceCapabilitiesCache {
         std::sync::Arc::clone(&self.instance_capabilities)
+    }
+
+    /// Read-only projection of a persisted session's workspace binding for
+    /// `FileService`. Intentionally excludes `native_session_id` and never
+    /// touches or starts any Agent adapter.
+    pub fn session_file_binding(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionFileBinding>, ChatStoreError> {
+        Ok(self
+            .store
+            .find_session(session_id)?
+            .map(|row| SessionFileBinding {
+                clowder_session_id: row.clowder_session_id,
+                environment_id: row.environment_id,
+                instance_id: row.instance_id,
+                directory: row.directory,
+            }))
     }
 
     /// Record probed capabilities for an instance (sanitized to protocol

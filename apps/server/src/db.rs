@@ -18,7 +18,7 @@ const V1_SCHEMA_SQL: &str = "
         username TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\"]'
+        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\",\"files\"]'
     );
     CREATE TABLE IF NOT EXISTS login_sessions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

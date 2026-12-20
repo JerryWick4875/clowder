@@ -302,6 +302,7 @@ async fn capability_catalog_registers_reserved_names_without_granting_them() {
         "control_interactions",
         "control_stop",
         "manage_tokens",
+        "files",
     ] {
         assert!(
             entries
@@ -309,7 +310,7 @@ async fn capability_catalog_registers_reserved_names_without_granting_them() {
                 .any(|entry| { entry["name"] == name && entry["implemented"] == true })
         );
     }
-    for name in ["bot", "files", "delegation"] {
+    for name in ["bot", "delegation"] {
         assert!(
             entries
                 .iter()

@@ -81,6 +81,14 @@ Daemon 按 `(session_id, request_id)` 登记活跃请求，按 `(session_id, req
 
 Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-status.md)）：在启动/解析适配器前先登记活跃请求，并通过内部 readiness 通道在适配器解析失败、`adopt_session` 核对失败或 `open_turn` 调用失败时发布不可中断的 readiness 结果，仅在 `adopt_session` 核对通过且 `open_turn` 成功后发布可中断能力（避免排队停止先于 prompt 到达上游而误得 `not_active`），冷启动窗口内的停止请求等待结果而不会误报 `not_active`；随后按 `request_id + session_id` 查活跃请求，并核对协议白名单、环境、Server 预期账号、本地配对账号、实际有效 UID 与当前活跃轮次；`chat_stop_ack` 原样回显 `request_id`/`session_id`/`environment_id`/`connection_generation`/`expected_system_account`、`ok` 与白名单 `outcome`（`accepted/not_active/unauthorized/conflict/failed`）。核对通过后调用 OpenCode 适配器真实 `interrupt`（`POST /api/session/{native}/interrupt`）：`interrupted:true` 只返回 `accepted` 并清理该请求本地 pending 审批/提问，绝不自行伪造 `terminal(interrupted)`；只有上游 `session.execution.interrupted`（白名单原因 `user`/`shutdown`/`superseded`/`inactivity`）到达才上报终态。重复停止按活跃轮次幂等，`interrupted:false` 返回 `not_active`，上游错误只归为安全 `conflict`/`failed` 且不泄漏错误体；停止后自然完成先到仍以单一终态 `succeeded` 收敛，不会被迟到的中断覆盖。429/`RateLimited` 映射为 `terminal(failed, error=rate_limited)`，明确的额度/计费错误类别映射为 `quota_exhausted`，不重试、不创建新会话、不切换账号或模型。
 
+### 安全工作区文件树与只读文件读取
+
+`connect` 通过 `FileService`（`src/files.rs`，详见 [ADR-0022](../../docs/adr/0022-safe-workspace-file-access.md)）处理 Server 的 `file_request`（`tree`/`read`）：
+
+- **双端绑定校验且不启动 Agent**：接触文件系统前先校验 Linux 平台（非 Linux 返回 `unsupported_platform` fail-closed）、环境标识、三方系统账号（Server `expected_system_account` / 本地配对账号 / 实际有效 UID）、`expected_generation` 与当前连接 `daemon_ready.connection_generation` 一致、实例配置存在且账号匹配，以及本地 `chat.sqlite` 的持久化 `chat_sessions` 记录（`environment_id`/`instance_id`/`directory == root`，不读取 `native_session_id`，绝不触碰或启动任何 Agent 适配器进程）。
+- **Linux Descriptor-Relative FD 与防 TOCTOU**：`FileService` 启动时即把每个实例的 `allowed_directories` 从 `/` 逐段以 `fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat` 固定为 `PinnedAllowedRoot`（持有 `allow_fd` 与 `(st_dev, st_ino)`）；每次请求先核验该 allow-root 路径在磁盘上仍指向同一 `(st_dev, st_ino)`（防祖先非符号链接真实目录替换），再**严格相对 `allow_fd`** 逐段打开工作区 `root_fd`。文件读取逐段打开子目录并对目标文件先 `fstatat(AT_SYMLINK_NOFOLLOW)` 再以 `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` 打开并立即对**同一 FD**执行 `fstat` 确认 `S_ISREG`（所有读取结果 `size_bytes` 统一取该 `fstat` 大小）后仅从该 FD 读取，FIFO/socket/设备/目录/符号链接均不阻塞直接拒绝。目录遍历在同一打开目录 FD 上执行 `fdopendir` + `readdir` + `fstatat(AT_SYMLINK_NOFOLLOW)`，常规文件实测可读性（`000` 标 `readable: false, error: "permission_denied"`），非 `ENOENT` 的 `fstatat` 错误绝不静默丢弃且含不可读子目录的树恒标 `complete: false`。
+- **`.git`、非 UTF-8、超时取消与生命周期并发上限**：任何含 `.git` 组件的请求返回 `git_path_forbidden`，目录树完全隐藏 `.git`；非 UTF-8 文件名与内容返回稳定 `invalid_utf8` 状态（绝不做 lossy 解码）；含 NUL 字节文件归 `binary`。硬上限为深度 8、节点 1000、单文件 512 KiB（超限返回截断前缀且无 `digest`）、完整 UTF-8 文本计算 SHA-256（复用工作区既有 `sha2`）、序列化响应不超过 `DAEMON_WS_MAX_MESSAGE_BYTES`（超限返回紧凑 `response_too_large`）、单请求 5 秒、单会话最多 4 并发且全进程最多 16 个活动阻塞工作槽；工作 permit 移入阻塞闭包直至线程真正退出才释放，超时置位协作取消标志并立即返回 `timeout` 而不提前释放活动槽位。
+
 ## 命令与退出码
 
 ```bash

@@ -13,7 +13,10 @@
 | Built-in Account | 内置账号，用户通过 `clowder-server init` 在本机创建、用账号密码登录 Server 的身份；当前为单账号持久保存 |
 | Login Session | 登录会话，内置账号登录 Server 后得到的有限期访问状态；退出、过期或撤销后失效，同一登录会话的 WebSocket 同时关闭 |
 | External Token | 外部 token，owner 为 CLI 或脚本创建的有限期、可撤销身份；完整 secret 只在创建成功响应出现一次，Server 只保存 SHA-256 摘要，通过 HTTPS Bearer 请求头使用 |
-| Capability Scope | 能力范围，外部 token 可调用的权限名称；当前已实现 `read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`，`bot`、`files`、`delegation` 仅保留注册名 |
+| Capability Scope | 能力范围，外部 token 可调用的权限名称；当前已实现 `read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`、`files`，`bot`、`delegation` 仅保留注册名 |
+| Common File Envelope | 公共文件信封，S3-1 定义并由后续文件/Git/Web 面板共用的统一 REST 响应结构，包含 `request_id`、`action`、`ok`、`binding`、`path`、`complete`/`truncated`/`truncation_reason`、`content_kind`、`nodes`/`content`/`size_bytes`、`digest` 与稳定 `error` |
+| Session File Binding | 会话文件绑定，由 Server 持久化会话与配对记录派生并在 Daemon 本地 `chat.sqlite` 双重核验的七维工作区上下文（`account`/`session_id`/`environment_id`/`instance_id`/`system_account`/`connection_generation`/`root`） |
+| Descriptor-Relative Read | 描述符相对读取，Daemon 在 Linux 上以逐段 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 固定工作区 root FD 后，所有目录枚举与文件打开均相对父 FD 执行并在同一打开 FD 上完成 `fstat` 与 `read` 的防 TOCTOU 读取原语 |
 | Creation Scope | 创建快照，token 创建时显式保存的 capability scope 集合；全权 token 也是当时允许集合的快照，不自动获得未来新增能力 |
 | Effective Scope | 有效权限，每次授权时计算的 `Creation Scope ∩ owner 当前有效能力`；带 `manage_tokens` 的 token 铸造新 token 时还不能超过调用 token 的 Effective Scope |
 | One-way door | 难回滚的改动（数据迁移、对外契约、权限/安全模型、删除公开能力），需维护者审批合并 |
