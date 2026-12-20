@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -2643,6 +2643,37 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
             break value;
         }
     };
+    // Keep daemon 2 protocol-compliant while its target response is held and
+    // while the target check is finalized. A dedicated heartbeat task keeps the
+    // connection alive independently of pressure-loop backpressure or parallel
+    // CPU load.
+    let (daemon2_sink, _daemon2_stream) = daemon2.split();
+    let (daemon2_tx, mut daemon2_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let daemon2_heartbeat = tokio::spawn(async move {
+        let mut daemon2_sink = daemon2_sink;
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(250),
+            Duration::from_millis(250),
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                message = daemon2_rx.recv() => {
+                    let Some(message) = message else {
+                        break;
+                    };
+                    if daemon2_sink.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if daemon2_sink.send(Message::Text("ping".into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let started = std::time::Instant::now();
     for seq in 1..=1000 {
         send_event(
@@ -2654,23 +2685,36 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
         )
         .await;
     }
-    send_daemon_frame(
-        &mut daemon2,
-        json!({
-            "type": "target_response",
-            "request_id": target_request["request_id"],
-            "environment_id": env2,
-            "action": "check_directory",
-            "ok": true,
-            "instance_id": "opencode-work",
-            "directory": "/tmp/second-env",
-            "canonical_directory": "/tmp/second-env",
-            "models": [],
-        }),
-    )
-    .await;
+    daemon2_tx
+        .send(Message::Text(
+            json!({
+                "type": "target_response",
+                "request_id": target_request["request_id"],
+                "environment_id": env2,
+                "action": "check_directory",
+                "ok": true,
+                "instance_id": "opencode-work",
+                "directory": "/tmp/second-env",
+                "canonical_directory": "/tmp/second-env",
+                "models": [],
+            })
+            .to_string()
+            .into(),
+        ))
+        .unwrap();
     let check_response = check_task.await.unwrap();
+    drop(daemon2_tx);
+    let _ = daemon2_heartbeat.await;
     assert_eq!(check_response.status(), 200);
+    let check_body: Value = check_response.json().await.unwrap();
+    assert_eq!(check_body["target"]["environment_id"], json!(env2.as_str()));
+    assert_eq!(check_body["target"]["instance_id"], json!("opencode-work"));
+    assert_eq!(check_body["target"]["directory"], json!("/tmp/second-env"));
+    assert_eq!(
+        check_body["target"]["canonical_directory"],
+        json!("/tmp/second-env")
+    );
+    assert_eq!(check_body["target"]["connection_generation"], json!(gen2));
     for _ in 0..200 {
         let detail = session_detail(&server, &client, &cookie, &session_id).await;
         if detail["latest_seq"] == json!(1000) {

@@ -3728,6 +3728,9 @@ async fn run_daemon_reader<St>(
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
         tokio::pin!(idle);
         tokio::select! {
+            // A delayed reader must drain frames that are already ready before
+            // treating the idle deadline as a liveness failure.
+            biased;
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
