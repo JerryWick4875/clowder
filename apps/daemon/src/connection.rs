@@ -4,8 +4,8 @@ use std::time::Duration;
 use clowder_protocol::{
     CHAT_EVENT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
     CHAT_SYNC_REQUEST_TYPE, ChatEventAck, ChatInteractionReply, ChatStop, ChatSubmit,
-    ChatSyncRequest, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, PROTOCOL_VERSION,
-    TARGET_REQUEST_TYPE, TargetRequest,
+    ChatSyncRequest, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, FILE_REQUEST_TYPE,
+    FileRequest, PROTOCOL_VERSION, TARGET_REQUEST_TYPE, TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -21,6 +21,7 @@ use crate::error::DaemonError;
 use crate::state;
 use crate::tls;
 use clowder_daemon::chat::ChatService;
+use clowder_daemon::files::FileService;
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
@@ -115,9 +116,15 @@ async fn connect_once(
         TargetRegistry::new(
             identity_environment_id,
             identity_system_account,
-            definitions,
+            definitions.clone(),
         )
         .with_capabilities_cache(chat.capabilities_cache()),
+    ));
+    let files = Arc::new(FileService::new(
+        identity_environment_id,
+        identity_system_account,
+        definitions,
+        Arc::clone(&chat),
     ));
     let mut request = url
         .into_client_request()
@@ -179,8 +186,10 @@ async fn connect_once(
             ready.connection_generation,
         )
     };
+    let server_generation = ready.connection_generation;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
+    let mut file_tasks: JoinSet<()> = JoinSet::new();
 
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -326,6 +335,29 @@ async fn connect_once(
                             && ack.message_type == CHAT_EVENT_ACK_TYPE
                         {
                             chat.handle_event_ack(ack);
+                        } else if let Ok(file_request) =
+                            serde_json::from_str::<FileRequest>(text.as_str())
+                            && file_request.message_type == FILE_REQUEST_TYPE
+                        {
+                            let files = Arc::clone(&files);
+                            let replies = out_tx.clone();
+                            let mut cancelled = cancel_rx.clone();
+                            file_tasks.spawn(async move {
+                                if *cancelled.borrow() {
+                                    return;
+                                }
+                                let response = tokio::select! {
+                                    biased;
+                                    _ = cancelled.changed() => return,
+                                    response = files.handle(file_request, server_generation) => response,
+                                };
+                                if *cancelled.borrow() {
+                                    return;
+                                }
+                                if let Ok(serialized) = serde_json::to_string(&response) {
+                                    let _ = replies.send(Message::Text(serialized.into()));
+                                }
+                            });
                         }
                     }
                     Some(Ok(Message::Binary(_)))
@@ -339,6 +371,7 @@ async fn connect_once(
                 }
             }
             Some(_) = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
+            Some(_) = file_tasks.join_next(), if !file_tasks.is_empty() => {}
         }
     }
     }.await;
@@ -346,6 +379,8 @@ async fn connect_once(
     let _ = cancel_tx.send(true);
     probe_tasks.abort_all();
     while probe_tasks.join_next().await.is_some() {}
+    file_tasks.abort_all();
+    while file_tasks.join_next().await.is_some() {}
     outcome
 }
 

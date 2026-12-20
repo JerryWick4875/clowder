@@ -7,7 +7,7 @@ use crate::auth;
 pub const TOKEN_TTL_SECS: i64 = 300;
 pub const MAX_ACTIVE_TOKENS_PER_OWNER: i64 = 8;
 pub const MAX_TOKEN_NAME_CHARS: usize = 64;
-pub const MAX_TOKEN_SCOPES: usize = 5;
+pub const MAX_TOKEN_SCOPES: usize = 6;
 pub const TOKEN_CREATE_LIMIT: u32 = 16;
 pub const TOKEN_REVOKE_LIMIT: u32 = 32;
 pub const TOKEN_VALIDATION_LIMIT: u32 = 120;
@@ -22,17 +22,19 @@ pub enum Capability {
     ControlInteractions,
     ControlStop,
     ManageTokens,
+    Files,
 }
 
 impl Capability {
-    pub const IMPLEMENTED: [Self; 5] = [
+    pub const IMPLEMENTED: [Self; 6] = [
         Self::ReadTargets,
         Self::WriteSessions,
         Self::ControlInteractions,
         Self::ControlStop,
         Self::ManageTokens,
+        Self::Files,
     ];
-    pub const RESERVED: [&'static str; 3] = ["bot", "files", "delegation"];
+    pub const RESERVED: [&'static str; 2] = ["bot", "delegation"];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -41,6 +43,7 @@ impl Capability {
             Self::ControlInteractions => "control_interactions",
             Self::ControlStop => "control_stop",
             Self::ManageTokens => "manage_tokens",
+            Self::Files => "files",
         }
     }
 
@@ -133,6 +136,20 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         {
             return Some(Capability::ReadTargets);
         }
+        if method == "GET"
+            && rest
+                .strip_suffix("/files/tree")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Files);
+        }
+        if method == "GET"
+            && rest
+                .strip_suffix("/files/read")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Files);
+        }
         if method == "POST"
             && rest
                 .strip_suffix("/stop")
@@ -209,6 +226,16 @@ mod tests {
                 Some(Capability::ReadTargets),
             ),
             (
+                "GET",
+                "/api/sessions/ses_example/files/tree",
+                Some(Capability::Files),
+            ),
+            (
+                "GET",
+                "/api/sessions/ses_example/files/read",
+                Some(Capability::Files),
+            ),
+            (
                 "POST",
                 "/api/sessions/ses_example/stop",
                 Some(Capability::ControlStop),
@@ -239,6 +266,10 @@ mod tests {
             ("POST", "/api/tokens/tok_example/extra/revoke"),
             ("GET", "/api/environments/env_example/unknown"),
             ("GET", "/api/sessions/ses_example/unknown"),
+            ("POST", "/api/sessions/ses_example/files/read"),
+            ("POST", "/api/sessions/ses_example/files/tree"),
+            ("GET", "/api/sessions/ses_example/files/unknown"),
+            ("GET", "/api/sessions//files/read"),
             (
                 "POST",
                 "/api/sessions/ses_example/interactions/item/reply/extra",
