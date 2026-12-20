@@ -1,6 +1,6 @@
 # Daemon 守护进程
 
-每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。此外提供 OpenCode v2.5.1 原生适配器（见下文）；尚未读取其他 Agent 配置、发现工具或执行命令。
+每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。工具接入通过统一 Adapter seam（`src/adapter.rs`）解耦，内置 OpenCode v2.5.1 原生适配器工厂（`src/opencode.rs`）；CLI `--instances` 配置当前仍只接受 `opencode`（后续工具白名单与受控启动由 S6-1b 接管）。
 
 ## 配对与接入
 
@@ -79,7 +79,7 @@ Daemon 按 `(session_id, request_id)` 登记活跃请求，按 `(session_id, req
 
 ### 主动停止与五态终态
 
-Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-status.md)）：在启动/解析适配器前先登记活跃请求，并通过内部 readiness 通道在适配器解析失败、`adopt_session` 核对失败或 `open_turn` 调用失败时发布不可中断的 readiness 结果，仅在 `adopt_session` 核对通过且 `open_turn` 成功后发布可中断能力（避免排队停止先于 prompt 到达上游而误得 `not_active`），冷启动窗口内的停止请求等待结果而不会误报 `not_active`；随后按 `request_id + session_id` 查活跃请求，并核对协议白名单、环境、Server 预期账号、本地配对账号、实际有效 UID 与当前活跃轮次；`chat_stop_ack` 原样回显 `request_id`/`session_id`/`environment_id`/`connection_generation`/`expected_system_account`、`ok` 与白名单 `outcome`（`accepted/not_active/unauthorized/conflict/failed`）。核对通过后调用 OpenCode 适配器真实 `interrupt`（`POST /api/session/{native}/interrupt`）：`interrupted:true` 只返回 `accepted` 并清理该请求本地 pending 审批/提问，绝不自行伪造 `terminal(interrupted)`；只有上游 `session.execution.interrupted`（白名单原因 `user`/`shutdown`/`superseded`/`inactivity`）到达才上报终态。重复停止按活跃轮次幂等，`interrupted:false` 返回 `not_active`，上游错误只归为安全 `conflict`/`failed` 且不泄漏错误体；停止后自然完成先到仍以单一终态 `succeeded` 收敛，不会被迟到的中断覆盖。429/`RateLimited` 映射为 `terminal(failed, error=rate_limited)`，明确的额度/计费错误类别映射为 `quota_exhausted`，不重试、不创建新会话、不切换账号或模型。
+Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-status.md)）：在启动/解析适配器前先登记活跃请求，并通过内部 readiness 通道在适配器解析失败、`adopt_session` 核对失败或 `open_turn` 调用失败时发布不可中断的 readiness 结果，仅在 `adopt_session` 核对通过且 `open_turn` 成功后发布可中断能力（避免排队停止先于 prompt 到达上游而误得 `not_active`），冷启动窗口内的停止请求等待结果而不会误报 `not_active`；随后按 `request_id + session_id` 查活跃请求，并核对协议白名单、环境、Server 预期账号、本地配对账号、实际有效 UID、当前活跃轮次和当前代次能力缓存。能力未知或明确不支持中断时返回 `failed`，不调用适配器；能力确认后才允许调用真实 `interrupt`（`POST /api/session/{native}/interrupt`）。`interrupted:true` 只返回 `accepted` 并清理该请求本地 pending 审批/提问，绝不自行伪造 `terminal(interrupted)`；只有上游 `session.execution.interrupted`（白名单原因 `user`/`shutdown`/`superseded`/`inactivity`）到达才上报终态。重复停止按活跃轮次幂等，`interrupted:false` 返回 `not_active`，上游错误只归为安全 `conflict`/`failed` 且不泄漏错误体；停止后自然完成先到仍以单一终态 `succeeded` 收敛，不会被迟到的中断覆盖。429/`RateLimited` 映射为 `terminal(failed, error=rate_limited)`，明确的额度/计费错误类别映射为 `quota_exhausted`，不重试、不创建新会话、不切换账号或模型。
 
 ### 安全工作区文件树与只读文件读取
 
@@ -117,9 +117,19 @@ cargo test --locked -p clowder-daemon
 
 集成测试启动真实的 `clowder-daemon` 子进程和带临时 TLS 证书的测试服务，覆盖错误 CA/主机名（HTTPS 与 WSS 两条栈）、认领凭证隔离与失败路径、等待批准、拒绝/过期、默认受限状态目录与文件权限、既有不安全目录/符号链接拒绝且不改权限、两进程并发配对只发布一个身份、秘密不出现在输出和请求 URL、正常 pong、静默断网重连、普通断线重连、真实 401/错误 CA/错误主机名请求计数、撤销停止以及无效/权限过宽身份文件拒绝。
 
+## Adapter Seam 与进程生命周期
+
+`src/adapter.rs`（由 `src/lib.rs` 导出，详见 [ADR-0024](../../docs/adr/0024-daemon-adapter-seam-and-process-lifecycle.md)）为 `TargetRegistry` 与 `ChatService` 提供可替换的统一适配器接缝：
+
+- **工厂与适配器契约**：`AdapterRegistry` 按稳定工具 ID 维护 `AdapterFactory`（生产默认注册 `OpenCodeAdapterFactory`）。`TargetRegistry` 与 `ChatService` 只消费 `AdapterRegistry`、`AgentAdapter` 与 `AdapterTurn`，不再直接构造或持有 `OpenCodeAdapter`。
+- **进程策略下沉与生命周期隔离**：`AdapterFactory::process_policy()` 声明 `LongLivedShared`、`PerSession` 或 `PerTurn` 复用策略；`TargetRegistry` 归属单次 WSS 连接并在断线时仅清理探测子进程，`ChatService` 跨重连常驻且绝不因重连误杀活跃轮次，仅在致命退出/信号时通过 `ChatService::shutdown()` 对所有适配器执行有界异步停机。
+- **有界 Stdio 子进程管理（`BoundedStdioProcess`）**：面向非 OpenCode stdio 适配器，Unix 启动时以 `setpgid(0, 0)` 隔离进程组，固定 4 KiB 后台线程排空并丢弃 `stderr`（绝不进入日志、错误或事件），进程对象独占 `stdin`，调用方通过受控的 `write_stdin` 与 `close_stdin` 使用它，`shutdown()` 按“关闭 `stdin`（EOF）→ 进程组 `SIGTERM` → 进程组 `SIGKILL` + `wait` 回收”在有界窗口内收敛；取消或 `Drop` 立即强杀进程组并回收。
+- **不透明 `NativeTurnHandle` 与逐轮选项**：`AdapterTurn::turn_handle()` 返回脱敏 `NativeTurnHandle`，复用于本地 `chat.sqlite` v3 `chat_requests.inbox_id` 列（无迁移、不入公共协议），并在能力明确支持时于 `chat_stop` 与历史恢复时原样传给 `AgentAdapter::interrupt` / `recover_turn`；恢复前若当前代次没有实例能力缓存，会先用活体 `probe_directory` 确认能力，只在探测成功时写入该代次，随后仍要求实例与会话能力确认且 `adopt_session` 返回能力，失败时进入 `NeedsVerification`。`ChatTurnOptions` / `TurnRequest` / `AdapterLaunchOptions` 透传逐轮 `model`、`effort`、`config_options` 与不透明 `McpInjection` 槽（`Debug` 脱敏），OpenCode 对不支持的逐轮 model、effort、config_options 明确拒绝。
+- **显式能力矩阵与按代次清空缓存**：`AdapterCapabilities` 明确声明 `interactions`、`supports_interrupt`、`supports_permission_reject_message`、`supports_history_replay`、`supports_steer`（默认 `false`，本阶段不实现外部 steer 协议）、`supports_tool_injection`、`supports_config_options` 与 `config_options`。`CapabilitiesCache` 按 `(connection_generation, instance_id)` 与 `(connection_generation, instance_id, session_id)` 缓存，会话级能力只在实例能力已确认后保守收窄实例能力，已确认空 `config_options` 不继承实例列表；切换连接代次、断连、未知/未探测或探测失败立即清空并 fail-closed。
+
 ## OpenCode v2 适配器
 
-`src/opencode.rs`（由 `src/lib.rs` 导出）提供 OpenCode v2.5.1 原生 HTTP/SSE 适配器：`opencode serve`
+`src/opencode.rs`（由 `src/lib.rs` 导出）通过 `OpenCodeAdapterFactory` 接入上述 Adapter seam，提供 OpenCode v2.5.1 原生 HTTP/SSE 适配器：`opencode serve`
 隔离实例启动（独立 XDG 根目录、只绑定 `127.0.0.1`、临时 Basic auth、只透传
 `LITELLM_API_KEY`/`LITELLM_BASE_URL`，凭据不进日志）、显式模型与 variant 核对（不自动降级）、
 允许目录校验并绑定会话、SSE 事件与最终状态关联（未知事件不算成功、断线/历史恢复必须对应当前轮）、
@@ -131,7 +141,7 @@ HTTP 重定向和代理；SSE 按字节切帧后严格解码 UTF-8（支持 LF/C
 处理且不换账号；会话绑定 canonical 目录与明确模型/variant，续聊和审批前重查绑定，漂移拒绝且
 不发操作，stop/重复启动清除归属并停止旧子进程；普通 HTTP、模型发现、prompt、SSE ready 握手
 分别有明确截止时间，长期 SSE 流不设短全局超时。过程边界、历史保守范围与共享中心契约范围见
-[ADR-0014](../../docs/adr/0014-opencode-native-adapter.md)；真实表单 wire 证据见
+[ADR-0014](../../docs/adr/0014-opencode-native-adapter.md) 与 [ADR-0024](../../docs/adr/0024-daemon-adapter-seam-and-process-lifecycle.md)；真实表单 wire 证据见
 `docs/research/opencode-v2/fixtures/native-form-created-wire.json`（来自 #9 隔离探针
 `events-raw.json`，并与 #9 第二份自建隔离记录及本机 v2.5.1 `packages/schema/src/form.ts`
 核对一致）。
@@ -139,7 +149,8 @@ HTTP 重定向和代理；SSE 按字节切帧后严格解码 UTF-8（支持 LF/C
 测试与验收入口（只使用隔离临时目录，不读取用户现有会话或全局登录文件）：
 
 ```bash
-cargo test -p clowder-daemon --test opencode_adapter
+cargo test --locked -p clowder-daemon --test adapter_seam
+cargo test --locked -p clowder-daemon --test opencode_adapter
 # 真实双轮（需要已授权的本机 OpenCode v2.5.1 与 LiteLLM GLM 5.4 环境变量）
 LITELLM_API_KEY=... LITELLM_BASE_URL=... cargo test -p clowder-daemon --test opencode_real -- --ignored --nocapture
 # 可用 OPENCODE_BIN 指定已安装的 OpenCode v2.5.1 可执行文件（默认从 PATH 查找 opencode）

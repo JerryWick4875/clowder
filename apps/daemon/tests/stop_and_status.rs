@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod support;
 
+use clowder_daemon::adapter::AdapterCapabilities;
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::targets::{InstanceDef, current_system_account};
 use clowder_protocol::{
@@ -84,6 +85,13 @@ async fn start_service(fake: &FakeHandle, work: &TempDir) -> (Arc<ChatService>, 
         system_account: Some(account()),
     }];
     let chat = Arc::new(ChatService::new("env_pair", account(), definitions, &state).unwrap());
+    chat.set_instance_adapter_capabilities(
+        "opencode-work",
+        AdapterCapabilities {
+            supports_interrupt: true,
+            ..AdapterCapabilities::default()
+        },
+    );
     let canonical = std::fs::canonicalize(project).unwrap();
     (chat, canonical)
 }
@@ -370,6 +378,13 @@ async fn daemon_stop_during_cold_continuation_waits_for_adapter_and_forwards() {
     // Real OpenCode reports interrupted:false for a session with no active prompt.
     fake.state.lock().unwrap().interrupt_requires_prompt = true;
     let chat = Arc::new(ChatService::new("env_pair", account(), definitions, &state_dir).unwrap());
+    chat.set_instance_adapter_capabilities(
+        "opencode-work",
+        AdapterCapabilities {
+            supports_interrupt: true,
+            ..AdapterCapabilities::default()
+        },
+    );
     let (tx, mut rx) = mpsc::unbounded_channel();
     let continuation_id = "req_daemon_stop_00002";
     let continuation = ChatSubmit {

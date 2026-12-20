@@ -120,6 +120,7 @@ async fn connect_once(
             identity_system_account,
             definitions.clone(),
         )
+        .with_adapter_registry(chat.adapter_registry())
         .with_capabilities_cache(chat.capabilities_cache()),
     ));
     let files = Arc::new(FileService::new(
@@ -194,6 +195,10 @@ async fn connect_once(
             ready.connection_generation,
         )
     };
+    registry
+        .lock()
+        .await
+        .set_connection_generation(chat_generation);
     let server_generation = ready.connection_generation;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
@@ -416,6 +421,9 @@ async fn connect_once(
     while file_tasks.join_next().await.is_some() {}
     git_tasks.abort_all();
     while git_tasks.join_next().await.is_some() {}
+    // Bounded cleanup of connection-scoped probe adapters; ChatService-owned
+    // execution adapters and active turns stay alive across reconnects.
+    registry.lock().await.shutdown().await;
     outcome
 }
 

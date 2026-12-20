@@ -1,12 +1,19 @@
 mod support;
 
+use clowder_daemon::adapter::{AgentAdapter, ConfigOptionOverride, TurnRequest};
+use clowder_daemon::chat::ChatService;
 use clowder_daemon::opencode::*;
+use clowder_daemon::targets::{InstanceDef, current_system_account};
+use clowder_protocol::{CHAT_SUBMIT_TYPE, ChatSubmit};
 use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{FakeHandle, FakeState, start_fake};
 use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 
 fn fixture(name: &str) -> Value {
     let raw = match name {
@@ -49,6 +56,158 @@ fn make_cfg(root: &Path, work: &Path, model: ModelSelection) -> InstanceConfig {
     cfg.sse_ready_timeout = Duration::from_secs(1);
     cfg.launch_timeout = Duration::from_secs(2);
     cfg
+}
+
+#[tokio::test]
+async fn opencode_rejects_unsupported_per_turn_parameters() {
+    let work = TempDir::new().unwrap();
+    let adapter = OpenCodeAdapter::new(make_cfg(
+        &work.path().join("root"),
+        work.path(),
+        glm_model(),
+    ));
+
+    let model_result = AgentAdapter::open_turn(
+        &adapter,
+        "session",
+        TurnRequest {
+            text: "hello".into(),
+            model: ModelSelection::new("other", "model", "default"),
+            effort: None,
+            config_options: Vec::new(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        model_result,
+        Err(AdapterError::InvalidModelSelection { .. })
+    ));
+
+    let effort_result = AgentAdapter::open_turn(
+        &adapter,
+        "session",
+        TurnRequest {
+            text: "hello".into(),
+            model: glm_model(),
+            effort: Some("high".into()),
+            config_options: Vec::new(),
+        },
+    )
+    .await;
+    assert!(matches!(effort_result, Err(AdapterError::Unsupported(_))));
+
+    let config_result = AgentAdapter::open_turn(
+        &adapter,
+        "session",
+        TurnRequest {
+            text: "hello".into(),
+            model: glm_model(),
+            effort: None,
+            config_options: vec![ConfigOptionOverride {
+                id: "mode".into(),
+                value: "safe".into(),
+            }],
+        },
+    )
+    .await;
+    assert!(matches!(config_result, Err(AdapterError::Unsupported(_))));
+}
+
+#[tokio::test]
+async fn chat_service_opencode_non_default_variant_completes_a_turn() {
+    let work = TempDir::new().unwrap();
+    let handle = start_fake().await;
+    handle.state.lock().unwrap().models["data"][0]["variants"] = json!(["high"]);
+
+    let binary = work.path().join("fake-opencode-chat.sh");
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            handle.base_url()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let state_dir = work.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = work.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let account = current_system_account().unwrap();
+    let def = InstanceDef {
+        id: "opencode-work".into(),
+        tool: "opencode".into(),
+        binary,
+        root: work.path().join("instance-root"),
+        allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(account.clone()),
+    };
+    let chat = std::sync::Arc::new(
+        ChatService::new(
+            "env_opencode_variant",
+            account.clone(),
+            vec![def],
+            &state_dir,
+        )
+        .unwrap(),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
+    let submit = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.into(),
+        request_id: "req_opencode_variant_0001".into(),
+        session_id: "clw_opencode_variant".into(),
+        environment_id: "env_opencode_variant".into(),
+        instance_id: "opencode-work".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(account),
+        allow_create_session: true,
+        provider_id: "litellm".into(),
+        model_id: "glm--glm-5.4".into(),
+        variant: "high".into(),
+        text: "non-default variant turn".into(),
+    };
+    tokio::spawn(std::sync::Arc::clone(&chat).handle_submit(submit, tx.clone()));
+
+    let ack = loop {
+        let Some(Message::Text(text)) = rx.recv().await else {
+            panic!("chat output closed before ack")
+        };
+        let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+        if frame["type"] == json!("chat_ack") {
+            break frame;
+        }
+    };
+    assert_eq!(ack["ok"], json!(true));
+    assert!(
+        handle
+            .wait_for(|state| !state.session_prompts.is_empty())
+            .await
+    );
+    let (native_session_id, inbox_id) = handle.state.lock().unwrap().session_prompts[0].clone();
+    handle.send_event(envelope(
+        "session.inbox.delivered",
+        Some("evt_variant_delivered"),
+        json!({"sessionID": native_session_id, "inboxID": inbox_id}),
+    ));
+    handle.send_event(envelope(
+        "session.execution.succeeded",
+        Some("evt_variant_done"),
+        json!({"sessionID": native_session_id}),
+    ));
+    let terminal = loop {
+        let Some(Message::Text(text)) = rx.recv().await else {
+            panic!("chat output closed before terminal")
+        };
+        let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+        if frame["type"] == json!("chat_event") && frame["event"]["kind"] == json!("terminal") {
+            break frame;
+        }
+    };
+    assert_eq!(terminal["event"]["status"], json!("succeeded"));
+    chat.shutdown().await;
 }
 
 async fn trusted_adapter(work: &TempDir, handle: &FakeHandle) -> OpenCodeAdapter {
@@ -2917,7 +3076,7 @@ async fn adapter_probe_directory_derives_real_capabilities_and_fails_closed_when
     let handle = start_fake().await;
 
     // 1. Unconnected adapter must fail closed: cannot confirm capabilities.
-    let mut unconnected = OpenCodeAdapter::new(make_cfg(
+    let unconnected = OpenCodeAdapter::new(make_cfg(
         &work.path().join("root-unconn"),
         work.path(),
         glm_model(),

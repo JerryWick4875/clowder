@@ -16,6 +16,17 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::adapter::{
+    AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, NativeTurnHandle,
+    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
+    TurnRequest, configure_isolated_process_group, spawn_bounded_stderr_drain, stop_managed_child,
+    validate_allowed_directory,
+};
+
+pub const TOOL_OPENCODE: &str = "opencode";
+pub const TOOL_LABEL_OPENCODE: &str = "OpenCode";
+
 /// Adapter failures, classified so callers can distinguish missing installs from startup,
 /// version, login and transient/unverifiable conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +42,7 @@ pub enum AdapterError {
     SessionNotOwned(String),
     SessionBindingChanged(String),
     InteractionNotPending,
+    Unsupported(String),
     Protocol(String),
     Unknown(String),
 }
@@ -57,6 +69,7 @@ impl std::fmt::Display for AdapterError {
                 write!(f, "session {id} binding changed upstream")
             }
             Self::InteractionNotPending => write!(f, "interaction is no longer pending"),
+            Self::Unsupported(d) => write!(f, "adapter capability unsupported: {d}"),
             Self::Protocol(d) => write!(f, "upstream protocol error: {d}"),
             Self::Unknown(d) => write!(f, "opencode state could not be verified: {d}"),
         }
@@ -165,20 +178,12 @@ pub struct InstanceReport {
 
 /// Confirmed instance capabilities derived from a live OpenCode v2 `/api/info`
 /// probe combined with the directory's live model catalog.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProbedCapabilities {
-    pub interactions: Vec<String>,
-    pub supports_interrupt: bool,
-}
+pub type ProbedCapabilities = AdapterCapabilities;
 
 /// Result of a live directory probe (`GET /api/info` + `GET /api/model`).
 /// `capabilities` is `None` when the adapter cannot confirm capabilities
 /// (unconnected, unsupported version, or unconfirmable `/api/info` capability shape).
-#[derive(Debug, Clone, PartialEq)]
-pub struct DirectoryProbe {
-    pub models: Vec<ModelOption>,
-    pub capabilities: Option<ProbedCapabilities>,
-}
+pub type DirectoryProbe = AdapterDirectoryProbe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ServerInfoCapabilities {
@@ -585,15 +590,25 @@ struct SessionBinding {
     model: ModelRef,
 }
 
+#[derive(Default)]
+struct OpenCodeRuntime {
+    endpoint: Option<EndpointState>,
+    version: String,
+    server_capabilities: Option<ServerInfoCapabilities>,
+}
+
+struct ManagedOpenCodeChild {
+    child: Child,
+    process_group: bool,
+}
+
 pub struct OpenCodeAdapter {
     cfg: InstanceConfig,
-    endpoint: Option<EndpointState>,
-    child: Option<Child>,
+    runtime: Mutex<OpenCodeRuntime>,
+    child: Mutex<Option<ManagedOpenCodeChild>>,
     client: reqwest::Client,
     owned_sessions: Mutex<BTreeMap<String, SessionBinding>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
-    version: String,
-    server_capabilities: Option<ServerInfoCapabilities>,
 }
 
 impl OpenCodeAdapter {
@@ -607,13 +622,11 @@ impl OpenCodeAdapter {
             .expect("reqwest client");
         Self {
             cfg,
-            endpoint: None,
-            child: None,
+            runtime: Mutex::new(OpenCodeRuntime::default()),
+            child: Mutex::new(None),
             client,
             owned_sessions: Mutex::new(BTreeMap::new()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
-            version: String::new(),
-            server_capabilities: None,
         }
     }
 
@@ -624,11 +637,21 @@ impl OpenCodeAdapter {
     ) -> Result<Self, AdapterError> {
         let base_url = validate_loopback_url(&trusted.base_url)?;
         let auth = basic_auth(&trusted.password);
-        let mut adapter = Self::new(cfg);
-        adapter.endpoint = Some(EndpointState { base_url, auth });
+        let adapter = Self::new(cfg);
+        {
+            let mut runtime = adapter
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.endpoint = Some(EndpointState { base_url, auth });
+        }
         let report = adapter.verify_instance().await?;
         if !is_supported_v2_version(&report.version) {
-            adapter.server_capabilities = None;
+            adapter
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .server_capabilities = None;
             return Err(AdapterError::VersionUnsupported {
                 found: report.version,
             });
@@ -638,10 +661,21 @@ impl OpenCodeAdapter {
 
     /// Launch an isolated `opencode serve` child bound to loopback with isolated XDG roots,
     /// a temporary password and only the authorized model environment passed through.
-    pub async fn launch(mut self) -> Result<Self, AdapterError> {
+    pub async fn launch(self) -> Result<Self, AdapterError> {
         // Re-launching or replacing an instance must stop any prior child and clear old ownership.
-        if self.child.is_some() || self.endpoint.is_some() {
-            self.stop().await;
+        let has_prior = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+            || self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .endpoint
+                .is_some();
+        if has_prior {
+            self.stop_shared().await;
         }
         let root = &self.cfg.instance_root;
         if !root.is_absolute() {
@@ -675,6 +709,7 @@ impl OpenCodeAdapter {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let process_group = configure_isolated_process_group(&mut cmd);
         // Only the authorized model variables are passed through; never copy user OpenCode config.
         for key in ["LITELLM_API_KEY", "LITELLM_BASE_URL"] {
             if let Some(value) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
@@ -695,21 +730,13 @@ impl OpenCodeAdapter {
         };
         // The guard owns the child before any await so cancellation or early return
         // always terminates and reaps it.
-        let mut child = ChildGuard::new(spawned);
+        let mut child = ChildGuard::new(spawned, process_group);
         let stdout = child.child_mut().stdout.take();
         let stderr = child.child_mut().stderr.take();
         // Upstream stderr is drained with bounded memory and discarded: it must never reach errors
         // or logs because it can contain environment-derived data.
-        if let Some(mut stderr) = stderr {
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                }
-            });
+        if let Some(stderr) = stderr {
+            spawn_bounded_stderr_drain(stderr);
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         if let Some(mut stdout) = stdout {
@@ -785,10 +812,16 @@ impl OpenCodeAdapter {
                 return Err(e);
             }
         };
-        self.endpoint = Some(EndpointState {
-            base_url,
-            auth: basic_auth(&password),
-        });
+        {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.endpoint = Some(EndpointState {
+                base_url,
+                auth: basic_auth(&password),
+            });
+        }
         let report = match self.verify_instance().await {
             Ok(report) => report,
             Err(e) => {
@@ -797,81 +830,155 @@ impl OpenCodeAdapter {
             }
         };
         if !is_supported_v2_version(&report.version) {
-            self.server_capabilities = None;
+            self.runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .server_capabilities = None;
             child.terminate().await;
             return Err(AdapterError::VersionUnsupported {
                 found: report.version,
             });
         }
-        self.child = Some(child.into_child());
+        *self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ManagedOpenCodeChild {
+            child: child.into_child(),
+            process_group,
+        });
         Ok(self)
     }
 
     /// Stop only the child process this adapter launched (SIGTERM, then SIGKILL after grace).
     pub async fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = tokio::task::spawn_blocking(move || stop_child(&mut child)).await;
+        self.stop_shared().await;
+    }
+
+    async fn stop_shared(&self) {
+        let managed = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut managed) = managed {
+            let _ = tokio::task::spawn_blocking(move || {
+                stop_managed_child(
+                    &mut managed.child,
+                    managed.process_group,
+                    Duration::from_secs(5),
+                )
+            })
+            .await;
         }
-        self.endpoint = None;
+        {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.endpoint = None;
+            runtime.version.clear();
+            runtime.server_capabilities = None;
+        }
         self.owned_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.version.clear();
-        self.server_capabilities = None;
     }
 
     /// True when this adapter launched a child process that has already exited.
     /// Used by the daemon target registry to drop stale adapters before reuse.
     pub fn process_exited(&mut self) -> bool {
-        match self.child.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+        self.process_exited_shared()
+    }
+
+    fn process_exited_shared(&self) -> bool {
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match child.as_mut() {
+            Some(managed) => matches!(managed.child.try_wait(), Ok(Some(_))),
             None => false,
         }
     }
 
     pub fn report(&self) -> InstanceReport {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pid = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|c| c.child.id());
         InstanceReport {
             instance_id: self.cfg.instance_id.clone(),
-            version: self.version.clone(),
-            base_url: self
+            version: runtime.version.clone(),
+            base_url: runtime
                 .endpoint
                 .as_ref()
                 .map(|e| e.base_url.clone())
                 .unwrap_or_default(),
-            pid: self.child.as_ref().map(|c| c.id()),
+            pid,
         }
     }
 
-    async fn verify_instance(&mut self) -> Result<InstanceReport, AdapterError> {
-        self.server_capabilities = None;
+    async fn verify_instance(&self) -> Result<InstanceReport, AdapterError> {
+        {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.server_capabilities = None;
+        }
         let (status, text) = self
             .send_raw(reqwest::Method::GET, "/api/info", None)
             .await?;
         if status != 200 {
-            self.version.clear();
+            self.runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .version
+                .clear();
             return Err(classify_http_failure(status, "GET /api/info", &text));
         }
         let info: Value = serde_json::from_str(&text).map_err(|_| {
-            self.version.clear();
+            self.runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .version
+                .clear();
             AdapterError::Unknown("server info was not valid JSON".into())
         })?;
         let version = info
             .get("version")
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                self.version.clear();
+                self.runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .version
+                    .clear();
                 AdapterError::Unknown("server info did not report a version".into())
             })?
             .to_string();
-        self.version = version.clone();
-        self.server_capabilities = parse_server_info_capabilities(&info, &version);
+        let server_capabilities = parse_server_info_capabilities(&info, &version);
+        let base_url = {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            runtime.version = version.clone();
+            runtime.server_capabilities = server_capabilities;
+            runtime
+                .endpoint
+                .as_ref()
+                .map(|e| e.base_url.clone())
+                .unwrap_or_default()
+        };
         let pid = info.get("pid").and_then(Value::as_u64).map(|v| v as u32);
-        let base_url = self
-            .endpoint
-            .as_ref()
-            .map(|e| e.base_url.clone())
-            .unwrap_or_default();
         Ok(InstanceReport {
             instance_id: self.cfg.instance_id.clone(),
             version,
@@ -898,11 +1005,14 @@ impl OpenCodeAdapter {
         timeout: Duration,
     ) -> Result<(u16, String), AdapterError> {
         let endpoint = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .endpoint
-            .as_ref()
+            .clone()
             .ok_or_else(|| AdapterError::Unknown("instance not started".into()))?;
         let url = format!("{}{}", endpoint.base_url, path);
-        let auth = endpoint.auth.clone();
+        let auth = endpoint.auth;
         let request = async move {
             let mut req = self
                 .client
@@ -1011,33 +1121,7 @@ impl OpenCodeAdapter {
 
     /// Resolve and validate a working directory against the instance's allowed roots.
     pub fn validate_directory(&self, path: &Path) -> Result<PathBuf, AdapterError> {
-        if !path.is_absolute() {
-            return Err(AdapterError::InvalidDirectory(
-                "path must be absolute".into(),
-            ));
-        }
-        let canonical = std::fs::canonicalize(path).map_err(|_| {
-            AdapterError::InvalidDirectory("path does not exist or is unreadable".into())
-        })?;
-        if !canonical.is_dir() {
-            return Err(AdapterError::InvalidDirectory(
-                "path is not a directory".into(),
-            ));
-        }
-        let mut roots = Vec::new();
-        for allowed in &self.cfg.allowed_directories {
-            let root = std::fs::canonicalize(allowed).map_err(|_| {
-                AdapterError::InvalidDirectory("allowed directory is not configured".into())
-            })?;
-            roots.push(root);
-        }
-        if roots.iter().any(|root| canonical.starts_with(root)) {
-            Ok(canonical)
-        } else {
-            Err(AdapterError::InvalidDirectory(
-                "path is outside the allowed directories".into(),
-            ))
-        }
+        validate_allowed_directory(&self.cfg.allowed_directories, path)
     }
 
     /// Fetch the live model catalog for a validated directory.
@@ -1051,10 +1135,21 @@ impl OpenCodeAdapter {
     /// adapter is not connected, not a verified v2 server, or upstream
     /// capabilities could not be confirmed (callers must fail closed).
     pub fn probed_capabilities(&self, models: &[ModelOption]) -> Option<ProbedCapabilities> {
-        if self.endpoint.is_none() || !is_supported_v2_version(&self.version) {
+        let (connected, version, info_caps) = {
+            let runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                runtime.endpoint.is_some(),
+                runtime.version.clone(),
+                runtime.server_capabilities,
+            )
+        };
+        if !connected || !is_supported_v2_version(&version) {
             return None;
         }
-        let info_caps = self.server_capabilities?;
+        let info_caps = info_caps?;
         let has_tool_capable_model = models
             .iter()
             .any(|model| model.enabled && model.status != "deprecated" && model.tools);
@@ -1067,9 +1162,17 @@ impl OpenCodeAdapter {
                 interactions.push("question".to_owned());
             }
         }
+        let supports_permission_reject_message =
+            has_tool_capable_model && info_caps.supports_permission;
         Some(ProbedCapabilities {
             interactions,
             supports_interrupt: info_caps.supports_interrupt,
+            supports_permission_reject_message,
+            supports_history_replay: true,
+            supports_steer: false,
+            supports_tool_injection: false,
+            supports_config_options: false,
+            config_options: Vec::new(),
         })
     }
 
@@ -1080,14 +1183,33 @@ impl OpenCodeAdapter {
         &mut self,
         directory: &Path,
     ) -> Result<DirectoryProbe, AdapterError> {
+        self.probe_directory_shared(directory).await
+    }
+
+    async fn probe_directory_shared(
+        &self,
+        directory: &Path,
+    ) -> Result<DirectoryProbe, AdapterError> {
         let dir = self.validate_directory(directory)?;
-        if self.endpoint.is_none() {
-            self.server_capabilities = None;
+        let connected = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .endpoint
+            .is_some();
+        if !connected {
+            self.runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .server_capabilities = None;
             return Err(AdapterError::Unknown("instance not started".into()));
         }
         let report = self.verify_instance().await?;
         if !is_supported_v2_version(&report.version) {
-            self.server_capabilities = None;
+            self.runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .server_capabilities = None;
             return Err(AdapterError::VersionUnsupported {
                 found: report.version,
             });
@@ -1095,7 +1217,10 @@ impl OpenCodeAdapter {
         let models = match self.list_models_in(&dir, self.cfg.http_timeout).await {
             Ok(models) => models,
             Err(error) => {
-                self.server_capabilities = None;
+                self.runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .server_capabilities = None;
                 return Err(error);
             }
         };
@@ -1477,8 +1602,11 @@ impl OpenCodeAdapter {
 
     async fn open_event_stream_inner(&self) -> Result<EventStream, AdapterError> {
         let endpoint = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .endpoint
-            .as_ref()
+            .clone()
             .ok_or_else(|| AdapterError::Unknown("instance not started".into()))?;
         let url = format!("{}/api/event", endpoint.base_url);
         let response = self
@@ -1566,7 +1694,7 @@ impl OpenCodeAdapter {
         let inbox_id = self.send_prompt(session_id, text).await?;
         Ok(ActiveTurn {
             session_id: session_id.to_string(),
-            inbox_id,
+            turn_handle: NativeTurnHandle::new(inbox_id),
             stream,
             accumulator: TurnAccumulator::default(),
             _session_guard: guard,
@@ -1817,10 +1945,15 @@ impl OpenCodeAdapter {
 
 impl std::fmt::Debug for OpenCodeAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (version, running) = self
+            .runtime
+            .lock()
+            .map(|r| (r.version.clone(), r.endpoint.is_some()))
+            .unwrap_or_default();
         f.debug_struct("OpenCodeAdapter")
             .field("instance_id", &self.cfg.instance_id)
-            .field("version", &self.version)
-            .field("running", &self.endpoint.is_some())
+            .field("version", &version)
+            .field("running", &running)
             .field(
                 "owned_sessions",
                 &self
@@ -1835,10 +1968,300 @@ impl std::fmt::Debug for OpenCodeAdapter {
 
 impl Drop for OpenCodeAdapter {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = stop_child(&mut child);
+        if let Some(mut managed) = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = stop_managed_child(
+                &mut managed.child,
+                managed.process_group,
+                Duration::from_secs(5),
+            );
         }
     }
+}
+
+impl AdapterTurn for ActiveTurn {
+    fn native_session_id(&self) -> &str {
+        self.session_id()
+    }
+
+    fn turn_handle(&self) -> &NativeTurnHandle {
+        &self.turn_handle
+    }
+
+    fn next_event(&mut self) -> AdapterFuture<'_, Result<Option<AdapterEvent>, AdapterError>> {
+        Box::pin(ActiveTurn::next_event(self))
+    }
+
+    fn terminal(&self) -> Option<&TurnStatus> {
+        ActiveTurn::terminal(self)
+    }
+
+    fn finish(self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
+        (*self).finish(incomplete_reason)
+    }
+}
+
+impl AgentAdapter for OpenCodeAdapter {
+    fn process_exited(&self) -> bool {
+        self.process_exited_shared()
+    }
+
+    fn probe_directory<'a>(
+        &'a self,
+        directory: &'a Path,
+    ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
+        Box::pin(self.probe_directory_shared(directory))
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        request: SessionCreateRequest,
+    ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
+        Box::pin(async move {
+            let info = OpenCodeAdapter::create_session(self, &request.directory).await?;
+            Ok(SessionCreateOutcome {
+                info,
+                capabilities: None,
+            })
+        })
+    }
+
+    fn adopt_session<'a>(
+        &'a self,
+        request: SessionAdoptRequest,
+    ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
+        Box::pin(async move {
+            OpenCodeAdapter::adopt_session(
+                self,
+                &request.native_session_id,
+                &request.directory,
+                &request.model,
+            )
+            .await?;
+            // Re-confirm the live v2 instance and model catalog before
+            // advertising session capabilities. An unverified or unsupported
+            // instance remains fail-closed as `None`.
+            Ok(self
+                .probe_directory_shared(&request.directory)
+                .await
+                .ok()
+                .and_then(|probe| probe.capabilities))
+        })
+    }
+
+    fn open_turn<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        request: TurnRequest,
+    ) -> AdapterFuture<'a, Result<Box<dyn AdapterTurn>, AdapterError>> {
+        Box::pin(async move {
+            if request.model != self.cfg.model {
+                return Err(AdapterError::InvalidModelSelection {
+                    model: request.model.display(),
+                    detail: "OpenCode does not support changing model per turn".into(),
+                });
+            }
+            if let Some(effort) = request.effort.as_deref()
+                && (self.cfg.model.variant == "default" || effort != self.cfg.model.variant)
+            {
+                return Err(AdapterError::Unsupported(
+                    "OpenCode does not support this per-turn effort".into(),
+                ));
+            }
+            if !request.config_options.is_empty() {
+                return Err(AdapterError::Unsupported(
+                    "OpenCode does not support per-turn config_options".into(),
+                ));
+            }
+            let turn = OpenCodeAdapter::open_turn(self, native_session_id, &request.text).await?;
+            Ok(Box::new(turn) as Box<dyn AdapterTurn>)
+        })
+    }
+
+    fn interrupt<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        _turn_handle: &'a NativeTurnHandle,
+    ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
+        Box::pin(OpenCodeAdapter::interrupt(self, native_session_id))
+    }
+
+    fn get_permission<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        request_id: &'a str,
+    ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
+        Box::pin(OpenCodeAdapter::get_permission(
+            self,
+            native_session_id,
+            request_id,
+        ))
+    }
+
+    fn reply_permission<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        request_id: &'a str,
+        decision: PermissionDecision,
+        message: Option<&'a str>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(OpenCodeAdapter::reply_permission(
+            self,
+            native_session_id,
+            request_id,
+            decision,
+            message,
+        ))
+    }
+
+    fn get_form<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        form_id: &'a str,
+    ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
+        Box::pin(OpenCodeAdapter::get_form(self, native_session_id, form_id))
+    }
+
+    fn reply_form<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        form_id: &'a str,
+        answer: Map<String, Value>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(OpenCodeAdapter::reply_form(
+            self,
+            native_session_id,
+            form_id,
+            answer,
+        ))
+    }
+
+    fn cancel_form<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        form_id: &'a str,
+        message: Option<&'a str>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(OpenCodeAdapter::cancel_form(
+            self,
+            native_session_id,
+            form_id,
+            message,
+        ))
+    }
+
+    fn recover_turn<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        turn_handle: &'a NativeTurnHandle,
+    ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
+        Box::pin(OpenCodeAdapter::recover_turn(
+            self,
+            native_session_id,
+            turn_handle.as_str(),
+        ))
+    }
+
+    fn shutdown(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(self.stop_shared())
+    }
+}
+
+/// Built-in factory owning OpenCode v2 process strategy, isolated XDG root
+/// derivation, and `opencode serve` launch.
+pub struct OpenCodeAdapterFactory;
+
+impl OpenCodeAdapterFactory {
+    fn build_config(request: &AdapterLaunchRequest<'_>) -> InstanceConfig {
+        let def = request.def;
+        match request.purpose {
+            AdapterPurpose::Probe => {
+                // Target selection probes live models and capabilities without dispatching work.
+                let placeholder =
+                    ModelSelection::new("selection-only", "selection-only", "default");
+                let root = def.root.join(&def.id);
+                InstanceConfig::new(
+                    &def.id,
+                    def.binary.clone(),
+                    root,
+                    def.allowed_directories.clone(),
+                    placeholder,
+                )
+            }
+            AdapterPurpose::Chat => {
+                let model = request
+                    .model
+                    .cloned()
+                    .unwrap_or_else(|| ModelSelection::new("default", "default", "default"));
+                let root =
+                    def.root
+                        .join(format!("chat-{}-{}", def.id, stable_tag(&model.display())));
+                InstanceConfig::new(
+                    &def.id,
+                    def.binary.clone(),
+                    root,
+                    def.allowed_directories.clone(),
+                    model,
+                )
+            }
+        }
+    }
+}
+
+impl AdapterFactory for OpenCodeAdapterFactory {
+    fn tool_id(&self) -> &str {
+        TOOL_OPENCODE
+    }
+
+    fn tool_label(&self) -> &str {
+        TOOL_LABEL_OPENCODE
+    }
+
+    fn process_policy(&self) -> ProcessLifecyclePolicy {
+        ProcessLifecyclePolicy::LongLivedShared
+    }
+
+    fn adapter_cache_key(
+        &self,
+        def: &crate::targets::InstanceDef,
+        purpose: AdapterPurpose,
+        model: Option<&ModelSelection>,
+        _session_id: Option<&str>,
+    ) -> String {
+        match purpose {
+            AdapterPurpose::Probe => format!("probe:{}", def.id),
+            AdapterPurpose::Chat => match model {
+                Some(model) => format!("{}\0{}", def.id, model.display()),
+                None => def.id.clone(),
+            },
+        }
+    }
+
+    fn launch<'a>(
+        &'a self,
+        request: AdapterLaunchRequest<'a>,
+    ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
+        let cfg = Self::build_config(&request);
+        Box::pin(async move {
+            let launched = OpenCodeAdapter::new(cfg).launch().await?;
+            Ok(Arc::new(launched) as Arc<dyn AgentAdapter>)
+        })
+    }
+}
+
+/// FNV-1a is a fixed, cross-version stable tag for deriving an isolated
+/// OpenCode instance root from the model selection; Rust's DefaultHasher is not stable.
+fn stable_tag(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Releases the per-session active-turn reservation on drop.
@@ -1860,7 +2283,7 @@ pub struct ActiveTurn {
     // Bound for the lifetime of the turn so filtering, reservation cleanup and result
     // attribution all use the original session and inbox ids.
     session_id: String,
-    inbox_id: String,
+    turn_handle: NativeTurnHandle,
     stream: EventStream,
     accumulator: TurnAccumulator,
     _session_guard: ActiveSessionGuard,
@@ -1872,7 +2295,7 @@ impl ActiveTurn {
     }
 
     pub fn inbox_id(&self) -> &str {
-        &self.inbox_id
+        self.turn_handle.as_str()
     }
 
     /// Read the next event belonging to this session and turn, applying it to the accumulator.
@@ -1897,7 +2320,7 @@ impl ActiveTurn {
             };
             let had_terminal = self.accumulator.terminal.is_some();
             self.accumulator
-                .apply(&self.session_id, &self.inbox_id, &event);
+                .apply(&self.session_id, self.turn_handle.as_str(), &event);
             if !event_matches_session(&event, &self.session_id) {
                 continue;
             }
@@ -1915,7 +2338,7 @@ impl ActiveTurn {
     pub fn finish(self, incomplete_reason: Option<String>) -> TurnResult {
         turn_result_from(
             self.session_id,
-            self.inbox_id,
+            self.turn_handle.into_inner(),
             self.accumulator,
             incomplete_reason,
         )
@@ -3467,11 +3890,15 @@ pub fn sanitize_interrupt_reason(reason: &str) -> String {
 /// Ownership moves into the adapter only after startup verification succeeds.
 struct ChildGuard {
     child: Option<Child>,
+    process_group: bool,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+    fn new(child: Child, process_group: bool) -> Self {
+        Self {
+            child: Some(child),
+            process_group,
+        }
     }
 
     fn child_mut(&mut self) -> &mut Child {
@@ -3486,7 +3913,11 @@ impl ChildGuard {
     /// future is cancelled while waiting for it.
     async fn terminate(mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = tokio::task::spawn_blocking(move || stop_child(&mut child)).await;
+            let process_group = self.process_group;
+            let _ = tokio::task::spawn_blocking(move || {
+                stop_managed_child(&mut child, process_group, Duration::from_secs(5))
+            })
+            .await;
         }
     }
 }
@@ -3497,31 +3928,10 @@ impl Drop for ChildGuard {
             // Cancellation path: kill and reap immediately so no long graceful wait runs
             // on a Tokio worker.
             if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = stop_managed_child(&mut child, self.process_group, Duration::ZERO);
             }
         }
     }
-}
-
-fn stop_child(child: &mut Child) -> std::io::Result<()> {
-    if child.try_wait()?.is_some() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(())
 }
 
 fn url_encode(input: &str) -> String {

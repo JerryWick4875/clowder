@@ -30,6 +30,12 @@
 | Agent Tool | 用户在运行环境中使用的 Agent 工具，如 Claude Code 或 Codex |
 | Agent Instance | 工具实例，运行环境中可单独选择的一套 Agent 工具配置。同一种工具可分别配置多个登录账号 |
 | Agent Adapter | 工具适配器，Daemon 通过它启动和控制 Agent 工具，识别可用能力并转换会话事件 |
+| Adapter Factory | 适配器工厂，Daemon 中按稳定工具标识注册的工厂抽象，负责目录校验、进程池化策略与适配器实例启动 |
+| Adapter Capability Matrix | 适配器能力矩阵，按 `(connection_generation, instance_id)` 与 `(connection_generation, instance_id, session_id)` 缓存并默认 fail-closed 的显式能力声明，会话能力只能收窄已确认的实例能力，涵盖交互、中断、拒绝附言、历史回放、插话、工具注入与 `config_options` |
+| Native Turn Handle | 不透明原生轮次句柄，适配器打开单轮时返回并仅保存在 Daemon 本地 SQLite（复用 `chat_requests.inbox_id` 列）的关联句柄，用于中断与历史恢复，不进入公共协议或日志 |
+| Process Lifecycle Policy | 进程生命周期策略，由各适配器工厂声明的子进程复用边界（`LongLivedShared`、`PerSession`、`PerTurn`），配合有界清理防止重连误杀或进程泄漏 |
+| Bounded Stdio Process | 有界 Stdio 子进程，独占并管理 `stdin`，通过受控的 `write_stdin`/`close_stdin` 使用输入管道，按 EOF、`SIGTERM`、`SIGKILL`、回收的顺序有界关闭 |
+| MCP Injection Slot | 不透明 MCP 注入槽（`McpInjection`），在适配器启动与会话创建/恢复选项中预留的工具无关扩展槽，`Debug` 脱敏载荷，供委派与后续探针使用 |
 | ACP | Agent Client Protocol，客户端与 Agent 工具交互的协议 |
 | MCP | Model Context Protocol，Agent 可通过它发现和调用 Clowder 提供的调度工具 |
 | Session | 会话，承载一次任务的消息、执行过程和结果 |
