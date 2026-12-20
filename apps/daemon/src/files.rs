@@ -195,6 +195,27 @@ impl PinnedAllowedRoot {
             linux_fd::pin_allowed_root(path)
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_unchanged(&self) -> Result<(), FileOpError> {
+        linux_fd::verify_pinned_root_unchanged_pub(self)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -444,6 +465,12 @@ mod linux_fd {
             dev: st.st_dev,
             ino: st.st_ino,
         })
+    }
+
+    pub(super) fn verify_pinned_root_unchanged_pub(
+        pinned: &PinnedAllowedRoot,
+    ) -> Result<(), FileOpError> {
+        verify_pinned_root_unchanged(pinned)
     }
 
     fn verify_pinned_root_unchanged(pinned: &PinnedAllowedRoot) -> Result<(), FileOpError> {

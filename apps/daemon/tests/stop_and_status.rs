@@ -80,6 +80,7 @@ async fn start_service(fake: &FakeHandle, work: &TempDir) -> (Arc<ChatService>, 
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let chat = Arc::new(ChatService::new("env_pair", account(), definitions, &state).unwrap());
@@ -363,6 +364,7 @@ async fn daemon_stop_during_cold_continuation_waits_for_adapter_and_forwards() {
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     // Real OpenCode reports interrupted:false for a session with no active prompt.
