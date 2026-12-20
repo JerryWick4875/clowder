@@ -14,6 +14,7 @@ struct Setup {
     cookie: String,
     csrf: String,
     env_id: String,
+    credential: String,
     session_id: String,
     request_id: String,
     daemon: WsStream,
@@ -168,6 +169,7 @@ async fn setup_with(supports_interrupt: bool, capabilities: &[&str]) -> Setup {
         cookie,
         csrf,
         env_id,
+        credential,
         session_id: String::new(),
         request_id: "req_stop_seed_0001".into(),
         daemon,
@@ -470,6 +472,117 @@ fn permission_event(item_id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn session_detail_distinguishes_unknown_new_generation_from_successful_chat_ack_capability() {
+    for acknowledged_support in [true, false] {
+        let mut setup = start_setup(true, &["permission", "question"]).await;
+        let initial = detail(&setup).await;
+        assert_eq!(
+            initial["target_capabilities"]["interrupt_capability"],
+            json!("supported")
+        );
+        assert_eq!(
+            initial["target_capabilities"]["supports_interrupt"],
+            json!(true)
+        );
+
+        // A replacement connection starts with an empty per-generation cache.
+        // Before sync or a successful chat ACK, false is only the fail-closed
+        // compatibility value; the capability itself is still unknown.
+        setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+        let ready = ws_receive_json(&mut setup.daemon).await;
+        assert_eq!(ready["type"], json!("daemon_ready"));
+        assert_eq!(ready["sync_required"], json!(true));
+        let sync = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+        let new_generation = sync["connection_generation"].as_u64().unwrap();
+        assert!(new_generation > setup.generation);
+        let unknown = wait_detail(&setup, &setup.session_id, |snapshot| {
+            snapshot["target_capabilities"]["interrupt_capability"] == json!("unknown")
+        })
+        .await;
+        assert_eq!(
+            unknown["target_capabilities"]["supports_interrupt"],
+            json!(false)
+        );
+
+        // Unknown remains fail-closed for the existing stop authorization gate.
+        let rejected = post_stop_with(
+            &setup,
+            &setup.session_id,
+            &setup.cookie,
+            &setup.csrf,
+            new_generation,
+        )
+        .await;
+        assert_eq!(rejected.status(), 422);
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["error"],
+            json!("interrupt_unsupported")
+        );
+        expect_no_daemon_type(&mut setup.daemon, "chat_stop", Duration::from_millis(100)).await;
+
+        let request_id = if acknowledged_support {
+            "req_new_gen_supported_01"
+        } else {
+            "req_new_gen_unsupported1"
+        };
+        let post = tokio::spawn({
+            let client = setup.client.clone();
+            let url = setup.server.url("/api/sessions");
+            let origin = setup.server.origin();
+            let cookie = setup.cookie.clone();
+            let csrf = setup.csrf.clone();
+            let session_id = setup.session_id.clone();
+            async move {
+                client
+                    .post(url)
+                    .header("Cookie", cookie)
+                    .header("X-CSRF-Token", csrf)
+                    .header("Origin", origin)
+                    .json(&json!({
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "connection_generation": new_generation,
+                        "text": "新代次确认停止能力"
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        });
+        let submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+        assert_eq!(submit["request_id"], json!(request_id));
+        send_daemon(
+            &mut setup.daemon,
+            json!({
+                "type": "chat_ack",
+                "request_id": request_id,
+                "environment_id": setup.env_id,
+                "session_id": setup.session_id,
+                "ok": true,
+                "interactions": ["permission", "question"],
+                "supports_interrupt": acknowledged_support,
+            }),
+        )
+        .await;
+        assert_eq!(post.await.unwrap().status(), 202);
+
+        let expected = if acknowledged_support {
+            "supported"
+        } else {
+            "unsupported"
+        };
+        let confirmed = wait_detail(&setup, &setup.session_id, |snapshot| {
+            snapshot["target_capabilities"]["interrupt_capability"] == json!(expected)
+        })
+        .await;
+        assert_eq!(
+            confirmed["target_capabilities"]["supports_interrupt"],
+            json!(acknowledged_support)
+        );
+    }
+}
+
+#[tokio::test]
 async fn server_stop_rejects_cross_account_offline_or_inactive_session_without_faking_interrupted()
 {
     // Cross-account, unknown, stale generation, invalid auth/CSRF and inactive
@@ -720,6 +833,10 @@ async fn server_stop_rejects_cross_account_offline_or_inactive_session_without_f
             ))
     );
     assert_eq!(snapshot["target_capabilities"]["supports_interrupt"], false);
+    assert_eq!(
+        snapshot["target_capabilities"]["interrupt_capability"],
+        "unknown"
+    );
 }
 
 #[tokio::test]
