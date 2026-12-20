@@ -2643,3 +2643,184 @@ test('会话视图最小挂载文件面板：默认不请求，打开后按当�
   await user.click(screen.getByRole('button', { name: '文件' }))
   expect(screen.queryByRole('complementary', { name: '文件面板' })).toBeNull()
 })
+
+test('会话视图挂载 Git 差异面板：默认不请求，打开后按当前会话与连接代次加载，切换会话跟随并与文件面板互斥', async () => {
+  const user = userEvent.setup()
+  function gitBinding(sessionId: string) {
+    return {
+      account: 'alice',
+      session_id: sessionId,
+      environment_id: 'env_laptop_alice',
+      instance_id: 'opencode-work',
+      system_account: 'alice',
+      connection_generation: 7,
+      root: '/work/project',
+    }
+  }
+  function gitStatusBody(sessionId: string, path: string) {
+    return {
+      request_id: 'git_chat_status',
+      action: 'git_status',
+      ok: true,
+      binding: gitBinding(sessionId),
+      path: '',
+      complete: true,
+      truncated: false,
+      truncation_reason: null,
+      content_kind: 'git_status',
+      repo: {
+        is_worktree: false,
+        branch: 'main',
+        head_oid: '1111111111111111111111111111111111111111',
+        unborn: false,
+        clean: false,
+      },
+      diff_scope: null,
+      baseline: null,
+      status_entries: [
+        {
+          path,
+          orig_path: null,
+          staged: 'unmodified',
+          unstaged: 'modified',
+          untracked: false,
+          renamed: false,
+          binary: false,
+          submodule: false,
+          invalid_utf8: false,
+        },
+      ],
+      content: null,
+      size_bytes: null,
+      digest: null,
+      binary: false,
+      submodule: false,
+      renamed: false,
+      error: null,
+    }
+  }
+  function gitDiffBody(sessionId: string, content: string) {
+    return {
+      request_id: 'git_chat_diff',
+      action: 'git_diff',
+      ok: true,
+      binding: gitBinding(sessionId),
+      path: '',
+      complete: true,
+      truncated: false,
+      truncation_reason: null,
+      content_kind: 'diff',
+      repo: {
+        is_worktree: false,
+        branch: 'main',
+        head_oid: '1111111111111111111111111111111111111111',
+        unborn: false,
+        clean: false,
+      },
+      diff_scope: 'unstaged',
+      baseline: 'index_to_worktree',
+      status_entries: [],
+      content,
+      size_bytes: content.length,
+      digest: 'd'.repeat(64),
+      binary: false,
+      submodule: false,
+      renamed: false,
+      error: null,
+    }
+  }
+  function fileTreeBody(sessionId: string) {
+    return {
+      request_id: 'fil_chat_tree',
+      action: 'tree',
+      ok: true,
+      binding: gitBinding(sessionId),
+      path: '',
+      complete: true,
+      truncated: false,
+      truncation_reason: null,
+      content_kind: 'tree',
+      nodes: [],
+      content: null,
+      size_bytes: null,
+      digest: null,
+      error: null,
+    }
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions/clw_ses_a/git/status?expected_generation=7') {
+      return json(200, gitStatusBody('clw_ses_a', 'a.txt'))
+    }
+    if (url === '/api/sessions/clw_ses_a/git/diff?expected_generation=7&scope=unstaged') {
+      return json(200, gitDiffBody('clw_ses_a', 'diff --git a/a.txt b/a.txt\n+A_DIFF\n'))
+    }
+    if (url === '/api/sessions/clw_ses_b/git/status?expected_generation=7') {
+      return json(200, gitStatusBody('clw_ses_b', 'b.txt'))
+    }
+    if (url === '/api/sessions/clw_ses_b/git/diff?expected_generation=7&scope=unstaged') {
+      return json(200, gitDiffBody('clw_ses_b', 'diff --git a/b.txt b/b.txt\n+B_DIFF\n'))
+    }
+    if (url === '/api/sessions/clw_ses_a/files/tree?expected_generation=7') {
+      return json(200, fileTreeBody('clw_ses_a'))
+    }
+    if (url === '/api/sessions/clw_ses_b/files/tree?expected_generation=7') {
+      return json(200, fileTreeBody('clw_ses_b'))
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(fetchMock.mock.calls.every(([input]) => !String(input).includes('/git/'))).toBe(true)
+  expect(fetchMock.mock.calls.every(([input]) => !String(input).includes('/files/'))).toBe(true)
+
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  const panel = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+  expect(await within(panel).findByRole('button', { name: /a\.txt/ })).toBeTruthy()
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) =>
+        String(input) === '/api/sessions/clw_ses_a/git/status?expected_generation=7',
+    ),
+  ).toBe(true)
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) =>
+        String(input) ===
+        '/api/sessions/clw_ses_a/git/diff?expected_generation=7&scope=unstaged',
+    ),
+  ).toBe(true)
+
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  const panelB = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+  expect(await within(panelB).findByRole('button', { name: /b\.txt/ })).toBeTruthy()
+  expect(await within(panelB).findByText('+B_DIFF')).toBeTruthy()
+  expect(within(panelB).queryByText(/A_DIFF/)).toBeNull()
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) =>
+        String(input) === '/api/sessions/clw_ses_b/git/status?expected_generation=7',
+    ),
+  ).toBe(true)
+
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  expect(await screen.findByRole('complementary', { name: '文件面板' })).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: 'Git 差异面板' })).toBeNull()
+  expect(await screen.findByText('工作区为空')).toBeTruthy()
+
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  const reopened = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+  expect(await within(reopened).findByRole('button', { name: /b\.txt/ })).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: '文件面板' })).toBeNull()
+
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  expect(screen.queryByRole('complementary', { name: 'Git 差异面板' })).toBeNull()
+})
