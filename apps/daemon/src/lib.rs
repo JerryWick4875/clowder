@@ -1,5 +1,6 @@
-//! Daemon-side Agent Adapter and safe read-only file/Git service implementations.
+//! Daemon-side Agent Adapter seam and safe read-only file/Git service implementations.
 
+pub mod adapter;
 pub mod chat;
 pub mod files;
 pub mod git;

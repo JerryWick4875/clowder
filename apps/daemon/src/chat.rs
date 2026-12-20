@@ -28,14 +28,17 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::adapter::{
+    AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
+    AdapterRegistry, AgentAdapter, CapabilitiesCache, ConfigOptionOverride, McpInjection,
+    NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest,
+    TurnRequest,
+};
 use crate::opencode::{
-    AdapterError, AdapterEvent, FormInfo, FormState, InstanceConfig, ModelSelection,
-    OpenCodeAdapter, PermissionDecision, PermissionRequest, ToolState, TurnStatus,
-    resolve_resource_in_directory,
+    AdapterError, AdapterEvent, FormInfo, FormState, ModelSelection, PermissionDecision,
+    PermissionRequest, ToolState, TurnStatus, resolve_resource_in_directory,
 };
-use crate::targets::{
-    InstanceCapabilities, InstanceCapabilitiesCache, InstanceDef, current_system_account,
-};
+use crate::targets::{InstanceCapabilitiesCache, InstanceDef, current_system_account};
 
 const MAX_ID_CHARS: usize = 200;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -1500,24 +1503,43 @@ impl ChatStore {
     }
 }
 
+/// Optional per-turn execution parameters projected through `ChatService` into
+/// `AgentAdapter::create_session` / `adopt_session` / `open_turn` without
+/// altering the existing `ChatSubmit` protocol frame or local `chat.sqlite`
+/// schema v3.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatTurnOptions {
+    pub effort: Option<String>,
+    pub config_options: Vec<ConfigOptionOverride>,
+    pub mcp_injection: Option<McpInjection>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ActiveRequestKey {
     session_id: String,
     request_id: String,
 }
 
-/// `None` = adapter launch/configuration still in progress, `Some(None)` =
-/// resolution failed, `Some(Some(adapter))` = ready to receive interrupt calls.
-type AdapterResolution = Option<Option<std::sync::Arc<OpenCodeAdapter>>>;
+#[derive(Clone)]
+struct ActiveTurnHandle {
+    adapter: std::sync::Arc<dyn AgentAdapter>,
+    turn_handle: NativeTurnHandle,
+}
+
+/// `None` = adapter launch/turn opening still in progress,
+/// `Some(None)` = resolution/open failed,
+/// `Some(Some(handle))` = ready to receive interrupt calls with the opaque handle.
+type AdapterResolution = Option<Option<ActiveTurnHandle>>;
 
 struct AdapterStartup {
-    result: Result<std::sync::Arc<OpenCodeAdapter>, AdapterError>,
+    result: Result<(std::sync::Arc<dyn AgentAdapter>, bool), AdapterError>,
     ready: tokio::sync::watch::Sender<AdapterResolution>,
 }
 
 #[derive(Clone)]
 struct ActiveRequest {
     environment_id: String,
+    instance_id: String,
     native_session_id: String,
     adapter: tokio::sync::watch::Receiver<AdapterResolution>,
     /// Remembers that an in-flight interrupt was already forwarded so repeated
@@ -1543,7 +1565,7 @@ enum PendingInteractionData {
 struct PendingInteraction {
     interaction_id: String,
     native_session_id: String,
-    adapter: std::sync::Arc<OpenCodeAdapter>,
+    adapter: std::sync::Arc<dyn AgentAdapter>,
     data: PendingInteractionData,
     claimed: bool,
 }
@@ -1599,11 +1621,12 @@ pub struct ChatService {
     actual_account: Option<String>,
     account_error: Option<&'static str>,
     definitions: Vec<InstanceDef>,
+    adapter_registry: std::sync::Arc<AdapterRegistry>,
     instance_capabilities: InstanceCapabilitiesCache,
     store: ChatStore,
     outbound: Mutex<OutboundChannel>,
     sync_lock: tokio::sync::Mutex<()>,
-    adapters: tokio::sync::Mutex<HashMap<String, std::sync::Arc<OpenCodeAdapter>>>,
+    adapters: tokio::sync::Mutex<HashMap<String, std::sync::Arc<dyn AgentAdapter>>>,
     adapter_launch_locks:
         tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     session_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
@@ -1638,7 +1661,8 @@ impl ChatService {
             actual_account,
             account_error,
             definitions,
-            instance_capabilities: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            adapter_registry: std::sync::Arc::new(AdapterRegistry::with_default_opencode()),
+            instance_capabilities: CapabilitiesCache::new(),
             store: ChatStore::open(state_dir)?,
             outbound: Mutex::new(OutboundChannel {
                 generation: 0,
@@ -1673,10 +1697,24 @@ impl ChatService {
         })
     }
 
-    /// Shared cache of per-instance capabilities populated by normal target
-    /// probing (`TargetRegistry::check_directory`).
+    /// Inject a custom `AdapterRegistry` so tests or future tool modules can
+    /// replace or register `AdapterFactory` implementations without modifying
+    /// `ChatService`.
+    pub fn with_adapter_registry(mut self, registry: std::sync::Arc<AdapterRegistry>) -> Self {
+        self.adapter_registry = registry;
+        self
+    }
+
+    /// Shared `AdapterRegistry` used by `ChatService` and connection-scoped
+    /// `TargetRegistry` instances.
+    pub fn adapter_registry(&self) -> std::sync::Arc<AdapterRegistry> {
+        std::sync::Arc::clone(&self.adapter_registry)
+    }
+
+    /// Shared generation-scoped cache of per-instance and per-session
+    /// capabilities populated by normal target probing (`TargetRegistry::check_directory`).
     pub fn capabilities_cache(&self) -> InstanceCapabilitiesCache {
-        std::sync::Arc::clone(&self.instance_capabilities)
+        self.instance_capabilities.clone()
     }
 
     /// Read-only projection of a persisted session's workspace binding for
@@ -1697,42 +1735,75 @@ impl ChatService {
             }))
     }
 
-    /// Record probed capabilities for an instance (sanitized to protocol
-    /// whitelist). Tests and target probing use this so reconnect sync reports
-    /// real capabilities rather than hardcoded defaults.
+    /// Record probed capabilities for an instance in the active connection
+    /// generation (sanitized to protocol whitelist).
     pub fn set_instance_capabilities(
         &self,
         instance_id: impl Into<String>,
         interactions: Vec<String>,
         supports_interrupt: bool,
     ) {
-        let mut seen = std::collections::HashSet::new();
-        let sanitized: Vec<String> = interactions
-            .into_iter()
-            .filter(|cap| matches!(cap.as_str(), "permission" | "question"))
-            .filter(|cap| seen.insert(cap.clone()))
-            .collect();
-        let mut cache = self
-            .instance_capabilities
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        cache.insert(
-            instance_id.into(),
-            InstanceCapabilities {
-                interactions: sanitized,
+        // This compatibility API only carries the historical interaction and
+        // interrupt bits. Permission reject messages are a separate capability
+        // and remain disabled unless the typed API confirms them explicitly.
+        self.instance_capabilities.set_instance_current(
+            instance_id,
+            AdapterCapabilities {
+                interactions,
                 supports_interrupt,
+                ..AdapterCapabilities::default()
             },
         );
     }
 
-    /// Clear cached capabilities for an instance so reconnect sync fails closed
-    /// until the next successful target probe.
+    /// Record the full typed capability matrix for an instance in the active
+    /// connection generation.
+    pub fn set_instance_adapter_capabilities(
+        &self,
+        instance_id: impl Into<String>,
+        capabilities: AdapterCapabilities,
+    ) {
+        self.instance_capabilities
+            .set_instance_current(instance_id, capabilities);
+    }
+
+    /// Record session-scoped capabilities in the active connection generation.
+    pub fn set_session_adapter_capabilities(
+        &self,
+        instance_id: impl Into<String>,
+        session_id: impl Into<String>,
+        capabilities: AdapterCapabilities,
+    ) {
+        let generation = self.instance_capabilities.current_generation();
+        self.instance_capabilities
+            .set_session(generation, instance_id, session_id, capabilities);
+    }
+
+    /// Resolve effective capabilities for `(instance_id, session_id)` in the
+    /// active connection generation; returns fail-closed defaults when
+    /// unprobed, cleared, or invalid.
+    pub fn effective_capabilities(
+        &self,
+        instance_id: &str,
+        session_id: Option<&str>,
+    ) -> AdapterCapabilities {
+        match session_id {
+            Some(session_id) => self
+                .instance_capabilities
+                .effective_for_session_current(instance_id, session_id),
+            None => self
+                .instance_capabilities
+                .get_instance_current(instance_id)
+                .unwrap_or_else(AdapterCapabilities::fail_closed),
+        }
+    }
+
+    /// Clear cached capabilities for an instance (and its sessions) so
+    /// acknowledgements and reconnect sync fail closed until the next
+    /// successful target probe.
     pub fn clear_instance_capabilities(&self, instance_id: &str) {
-        let mut cache = self
-            .instance_capabilities
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        cache.remove(instance_id);
+        self.instance_capabilities
+            .clear_instance_current(instance_id);
     }
 
     /// Publish the current WSS outbound queue. The returned generation is a
@@ -1810,11 +1881,16 @@ impl ChatService {
         outbound.sync_max_sent_seq = 0;
         outbound.sync_start_high_water_seq = None;
         outbound.sync_sent_event_ids.clear();
+        // Switching to a new connection generation unconditionally clears
+        // capabilities cached by any previous generation so reconnects fail closed.
+        self.instance_capabilities
+            .activate_generation(outbound.generation);
         outbound.generation
     }
 
     /// Disconnect only if the callback still belongs to the active generation.
-    /// A late close from an old socket must not detach its replacement.
+    /// A late close from an old socket must not detach its replacement or clear
+    /// the replacement's cached capabilities.
     pub fn detach_outbound(&self, generation: u64) {
         let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
         if outbound.generation == generation {
@@ -1824,6 +1900,7 @@ impl ChatService {
             outbound.live_gap = false;
             outbound.sync_round_id = None;
             outbound.sync_statuses.clear();
+            self.instance_capabilities.clear_generation(generation);
         }
     }
 
@@ -1891,6 +1968,22 @@ impl ChatService {
     ) {
         let service = std::sync::Arc::clone(self);
         self.spawn_request_task(async move { service.handle_submit(submit, replies).await });
+    }
+
+    /// Spawn a submit carrying optional Daemon-internal turn options
+    /// (`effort`, `config_options`, `mcp_injection`).
+    pub fn spawn_submit_with_options(
+        self: &std::sync::Arc<Self>,
+        submit: ChatSubmit,
+        options: ChatTurnOptions,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
+        let service = std::sync::Arc::clone(self);
+        self.spawn_request_task(async move {
+            service
+                .handle_submit_with_options(submit, options, replies)
+                .await
+        });
     }
 
     pub fn spawn_interaction(
@@ -2121,22 +2214,17 @@ impl ChatService {
         if !valid {
             return (Vec::new(), false);
         }
-        let cache = self
+        let effective = self
             .instance_capabilities
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        match cache.get(&session.instance_id) {
-            Some(caps) => (caps.interactions.clone(), caps.supports_interrupt),
-            // Unprobed or invalidated instance capabilities fail closed.
-            None => (Vec::new(), false),
-        }
+            .effective_for_session_current(&session.instance_id, &session.clowder_session_id);
+        (effective.interactions, effective.supports_interrupt)
     }
 
     async fn verify_turn_via_snapshot(
         &self,
         session: &SessionRow,
         request_id: &str,
-        inbox_id: &str,
+        turn_handle: &NativeTurnHandle,
     ) -> Result<Vec<BufferedEventRow>, &'static str> {
         let Some(actual) = self.actual_account.as_deref() else {
             return Err("snapshot_unavailable");
@@ -2156,101 +2244,185 @@ impl ChatService {
         {
             return Err("snapshot_unavailable");
         }
+        let Some(factory) = self.adapter_registry.get(&def.tool) else {
+            return Err("snapshot_unavailable");
+        };
         let model = ModelSelection::new(
             session.provider_id.clone(),
             session.model_id.clone(),
             session.variant.clone(),
         );
-        let cfg = self.instance_config(&def, &session.instance_id, &model);
-        let canonical = OpenCodeAdapter::new(cfg)
-            .validate_directory(Path::new(&session.directory))
+        let canonical = factory
+            .validate_directory(&def, Path::new(&session.directory))
             .map_err(|_| "session_binding_changed")?;
         if canonical.to_str() != Some(session.directory.as_str()) {
             return Err("session_binding_changed");
         }
-        let adapter = self
-            .adapter_for(&def, &session.instance_id, &model)
+        let launch_options = AdapterLaunchOptions::default();
+        let (adapter, ephemeral) = self
+            .adapter_for(
+                &def,
+                &model,
+                Some(&session.clowder_session_id),
+                &launch_options,
+            )
             .await
             .map_err(|_| "snapshot_unavailable")?;
-        adapter
-            .adopt_session(&session.native_session_id, &canonical, &model)
-            .await
-            .map_err(|error| match error {
-                AdapterError::SessionBindingChanged(_) => "session_binding_changed",
-                AdapterError::SessionNotOwned(_) => "session_mapping_missing",
-                _ => "snapshot_unavailable",
-            })?;
-        let recovered = adapter
-            .recover_turn(&session.native_session_id, inbox_id)
-            .await
-            .map_err(|_| "snapshot_unavailable")?;
-        let terminal = match &recovered.status {
-            TurnStatus::Succeeded => ChatEventData::Terminal {
-                status: "succeeded".to_owned(),
-                error: None,
-            },
-            TurnStatus::Failed { error } => ChatEventData::Terminal {
-                status: "failed".to_owned(),
-                error: Some(sanitize_terminal_category(error.category.as_str()).to_owned()),
-            },
-            TurnStatus::Interrupted { reason } => ChatEventData::Terminal {
-                status: "interrupted".to_owned(),
-                error: Some(sanitize_reason(reason)),
-            },
-            TurnStatus::Incomplete { .. } => return Err("history_incomplete"),
-        };
-        let mut events: Vec<ChatEventData> = Vec::new();
-        for tool in recovered.tools {
-            let state = match tool.state {
-                ToolState::Pending => "pending",
-                ToolState::Called => "called",
-                ToolState::Succeeded => "succeeded",
-                ToolState::Failed => "failed",
-            };
-            events.push(ChatEventData::Tool {
-                message_id: tool.assistant_message_id,
-                tool_call_id: tool.id,
-                name: tool.name,
-                state: state.to_owned(),
-            });
-        }
-        for final_text in recovered.final_texts {
-            if final_text.text.len() > MAX_CHAT_EVENT_TEXT_BYTES {
+        let outcome = async {
+            let probe_generation = self.instance_capabilities.current_generation();
+            if self
+                .instance_capabilities
+                .get_instance(probe_generation, &session.instance_id)
+                .is_none()
+            {
+                match adapter.probe_directory(&canonical).await {
+                    Ok(probe) => match probe.capabilities {
+                        Some(caps) => self.instance_capabilities.set_instance(
+                            probe_generation,
+                            &session.instance_id,
+                            caps,
+                        ),
+                        None => {
+                            self.instance_capabilities
+                                .clear_instance(probe_generation, &session.instance_id);
+                            return Err("history_incomplete");
+                        }
+                    },
+                    Err(_) => {
+                        self.instance_capabilities
+                            .clear_instance(probe_generation, &session.instance_id);
+                        return Err("history_incomplete");
+                    }
+                }
+            }
+            let adopt_generation = self.instance_capabilities.current_generation();
+            let adopt_caps = adapter
+                .adopt_session(SessionAdoptRequest {
+                    native_session_id: session.native_session_id.clone(),
+                    directory: canonical.clone(),
+                    model: model.clone(),
+                    config_options: Vec::new(),
+                    mcp_injection: None,
+                })
+                .await
+                .map_err(|error| match error {
+                    AdapterError::SessionBindingChanged(_) => "session_binding_changed",
+                    AdapterError::SessionNotOwned(_) => "session_mapping_missing",
+                    _ => "snapshot_unavailable",
+                })?;
+            let adopt_confirmed = adopt_caps.is_some();
+            if let Some(caps) = adopt_caps {
+                self.instance_capabilities.set_session(
+                    adopt_generation,
+                    &session.instance_id,
+                    &session.clowder_session_id,
+                    caps,
+                );
+            }
+            // History replay is a capability-gated recovery operation. An
+            // adapter that cannot re-adopt and confirm session capabilities
+            // must never fall through to recover_turn, even if an instance
+            // probe from an earlier phase advertised replay support.
+            if !adopt_confirmed
+                || !self
+                    .instance_capabilities
+                    .effective_for_session_current(
+                        &session.instance_id,
+                        &session.clowder_session_id,
+                    )
+                    .supports_history_replay
+            {
                 return Err("history_incomplete");
             }
-            events.push(ChatEventData::Text {
-                message_id: final_text.assistant_message_id,
-                text: final_text.text,
-            });
-        }
-        events.push(terminal);
-        let mut jsons = Vec::with_capacity(events.len());
-        for event in events {
-            let probe = ChatEventFrame {
-                message_type: CHAT_EVENT_TYPE.to_owned(),
-                request_id: request_id.to_owned(),
-                environment_id: self.environment_id.clone(),
-                session_id: session.clowder_session_id.clone(),
-                event_id: Some(format!("{request_id}:{}", i64::MAX)),
-                daemon_seq: Some(i64::MAX as u64),
-                event: event.clone(),
-            };
-            let fits = serde_json::to_string(&probe)
-                .is_ok_and(|text| text.len() <= DAEMON_WS_MAX_MESSAGE_BYTES);
-            if !fits {
-                return Err("history_incomplete");
+            let recovered = adapter
+                .recover_turn(&session.native_session_id, turn_handle)
+                .await
+                .map_err(|error| match error {
+                    AdapterError::Unsupported(_) => "history_incomplete",
+                    AdapterError::SessionBindingChanged(_) => "session_binding_changed",
+                    AdapterError::SessionNotOwned(_) => "session_mapping_missing",
+                    _ => "snapshot_unavailable",
+                })?;
+            // Fail closed into NeedsVerification if the recovered session or
+            // opaque turn handle does not match the persisted local binding.
+            if recovered.session_id != session.native_session_id
+                || recovered.inbox_id != turn_handle.as_str()
+            {
+                return Err("session_binding_changed");
             }
-            let json = serde_json::to_string(&event).map_err(|_| "history_incomplete")?;
-            jsons.push(json);
+            let terminal = match &recovered.status {
+                TurnStatus::Succeeded => ChatEventData::Terminal {
+                    status: "succeeded".to_owned(),
+                    error: None,
+                },
+                TurnStatus::Failed { error } => ChatEventData::Terminal {
+                    status: "failed".to_owned(),
+                    error: Some(sanitize_terminal_category(error.category.as_str()).to_owned()),
+                },
+                TurnStatus::Interrupted { reason } => ChatEventData::Terminal {
+                    status: "interrupted".to_owned(),
+                    error: Some(sanitize_reason(reason)),
+                },
+                TurnStatus::Incomplete { .. } => return Err("history_incomplete"),
+            };
+            let mut events: Vec<ChatEventData> = Vec::new();
+            for tool in recovered.tools {
+                let state = match tool.state {
+                    ToolState::Pending => "pending",
+                    ToolState::Called => "called",
+                    ToolState::Succeeded => "succeeded",
+                    ToolState::Failed => "failed",
+                };
+                events.push(ChatEventData::Tool {
+                    message_id: tool.assistant_message_id,
+                    tool_call_id: tool.id,
+                    name: tool.name,
+                    state: state.to_owned(),
+                });
+            }
+            for final_text in recovered.final_texts {
+                if final_text.text.len() > MAX_CHAT_EVENT_TEXT_BYTES {
+                    return Err("history_incomplete");
+                }
+                events.push(ChatEventData::Text {
+                    message_id: final_text.assistant_message_id,
+                    text: final_text.text,
+                });
+            }
+            events.push(terminal);
+            let mut jsons = Vec::with_capacity(events.len());
+            for event in events {
+                let probe = ChatEventFrame {
+                    message_type: CHAT_EVENT_TYPE.to_owned(),
+                    request_id: request_id.to_owned(),
+                    environment_id: self.environment_id.clone(),
+                    session_id: session.clowder_session_id.clone(),
+                    event_id: Some(format!("{request_id}:{}", i64::MAX)),
+                    daemon_seq: Some(i64::MAX as u64),
+                    event: event.clone(),
+                };
+                let fits = serde_json::to_string(&probe)
+                    .is_ok_and(|text| text.len() <= DAEMON_WS_MAX_MESSAGE_BYTES);
+                if !fits {
+                    return Err("history_incomplete");
+                }
+                let json = serde_json::to_string(&event).map_err(|_| "history_incomplete")?;
+                jsons.push(json);
+            }
+            match self.store.replace_request_buffered_events(
+                &session.clowder_session_id,
+                request_id,
+                &jsons,
+            ) {
+                Ok(Some(rows)) => Ok(rows),
+                Ok(None) | Err(_) => Err("buffer_truncated"),
+            }
         }
-        match self.store.replace_request_buffered_events(
-            &session.clowder_session_id,
-            request_id,
-            &jsons,
-        ) {
-            Ok(Some(rows)) => Ok(rows),
-            Ok(None) | Err(_) => Err("buffer_truncated"),
+        .await;
+        if ephemeral {
+            adapter.shutdown().await;
         }
+        outcome
     }
 
     async fn sync_one_session(
@@ -2435,15 +2607,16 @@ impl ChatService {
             {
                 return None;
             }
-            let inbox_id = self
+            let turn_handle = self
                 .store
                 .find_request(req_id)
                 .ok()
                 .flatten()
-                .and_then(|row| row.inbox_id);
-            if let Some(inbox_id) = inbox_id {
+                .and_then(|row| row.inbox_id)
+                .map(NativeTurnHandle::new);
+            if let Some(turn_handle) = turn_handle {
                 match self
-                    .verify_turn_via_snapshot(&local_session, req_id, &inbox_id)
+                    .verify_turn_via_snapshot(&local_session, req_id, &turn_handle)
                     .await
                 {
                     Ok(snapshot_rows) => {
@@ -2798,8 +2971,9 @@ impl ChatService {
     }
 
     /// Terminal process/environment shutdown, never used for a transient WSS
-    /// reconnect. Abort service-owned work before dropping every adapter so no
-    /// child process can outlive revocation or a fatal connection failure.
+    /// reconnect. Abort service-owned work and perform bounded shutdown on
+    /// every cached adapter so no child process can outlive revocation or a
+    /// fatal connection failure.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         {
@@ -2808,6 +2982,7 @@ impl ChatService {
             outbound.server_generation = None;
             outbound.managed = true;
         }
+        self.instance_capabilities.clear_all();
         let tasks: Vec<tokio::task::AbortHandle> = {
             let turns = self.turn_tasks.lock().unwrap_or_else(|p| p.into_inner());
             let requests = self.request_tasks.lock().unwrap_or_else(|p| p.into_inner());
@@ -2829,20 +3004,24 @@ impl ChatService {
             .clear();
         self.active_requests.lock().await.clear();
         self.pending_interactions.lock().await.clear();
-        self.adapters.lock().await.clear();
+        let adapters: Vec<std::sync::Arc<dyn AgentAdapter>> = self
+            .adapters
+            .lock()
+            .await
+            .drain()
+            .map(|(_, adapter)| adapter)
+            .collect();
+        for adapter in adapters {
+            adapter.shutdown().await;
+        }
     }
 
     fn ack_frame(&self, submit: &ChatSubmit, ok: bool, error: Option<&str>) -> ChatAck {
         let (interactions, supports_interrupt) = if ok {
-            let cache = self
+            let effective = self
                 .instance_capabilities
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            match cache.get(&submit.instance_id) {
-                Some(caps) => (caps.interactions.clone(), caps.supports_interrupt),
-                // Unprobed or invalidated instance capabilities fail closed.
-                None => (Vec::new(), false),
-            }
+                .effective_for_session_current(&submit.instance_id, &submit.session_id);
+            (effective.interactions, effective.supports_interrupt)
         } else {
             (Vec::new(), false)
         };
@@ -3062,18 +3241,19 @@ impl ChatService {
         {
             return Err("account_mismatch");
         }
+        let Some(factory) = self.adapter_registry.get(&def.tool) else {
+            return Err("tool_unavailable");
+        };
         let model = ModelSelection::new(
             submit.provider_id.clone(),
             submit.model_id.clone(),
             submit.variant.clone(),
         );
-        let cfg = self.instance_config(&def, &submit.instance_id, &model);
-        let canonical =
-            match OpenCodeAdapter::new(cfg).validate_directory(Path::new(&submit.directory)) {
-                Ok(path) => path,
-                Err(AdapterError::InvalidDirectory(_)) => return Err("invalid_directory"),
-                Err(_) => return Err("query_failed"),
-            };
+        let canonical = match factory.validate_directory(&def, Path::new(&submit.directory)) {
+            Ok(path) => path,
+            Err(AdapterError::InvalidDirectory(_)) => return Err("invalid_directory"),
+            Err(_) => return Err("query_failed"),
+        };
         let Some(canonical_text) = canonical.to_str() else {
             return Err("invalid_directory");
         };
@@ -3081,29 +3261,6 @@ impl ChatService {
             return Err("invalid_directory");
         }
         Ok((def, canonical, model))
-    }
-
-    fn instance_config(
-        &self,
-        def: &InstanceDef,
-        instance_id: &str,
-        model: &ModelSelection,
-    ) -> InstanceConfig {
-        let root = def.root.join(format!(
-            "chat-{instance_id}-{}",
-            stable_tag(&model.display())
-        ));
-        InstanceConfig::new(
-            instance_id,
-            def.binary.clone(),
-            root,
-            def.allowed_directories.clone(),
-            model.clone(),
-        )
-    }
-
-    fn adapter_key(instance_id: &str, model: &ModelSelection) -> String {
-        format!("{instance_id}\0{}", model.display())
     }
 
     async fn adapter_launch_lock(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -3117,35 +3274,73 @@ impl ChatService {
     async fn adapter_for(
         &self,
         def: &InstanceDef,
-        instance_id: &str,
         model: &ModelSelection,
-    ) -> Result<std::sync::Arc<OpenCodeAdapter>, AdapterError> {
-        let key = Self::adapter_key(instance_id, model);
+        session_id: Option<&str>,
+        launch_options: &AdapterLaunchOptions,
+    ) -> Result<(std::sync::Arc<dyn AgentAdapter>, bool), AdapterError> {
+        let factory = self
+            .adapter_registry
+            .get(&def.tool)
+            .ok_or_else(|| AdapterError::Unsupported(format!("unknown tool {}", def.tool)))?;
+        if factory.process_policy() == ProcessLifecyclePolicy::PerTurn {
+            let launched = factory
+                .launch(AdapterLaunchRequest {
+                    def,
+                    purpose: AdapterPurpose::Chat,
+                    model: Some(model),
+                    session_id,
+                    launch_options,
+                })
+                .await?;
+            return Ok((launched, true));
+        }
+        let key = factory.adapter_cache_key(def, AdapterPurpose::Chat, Some(model), session_id);
         {
             let adapters = self.adapters.lock().await;
-            if let Some(existing) = adapters.get(&key) {
-                return Ok(std::sync::Arc::clone(existing));
+            if let Some(existing) = adapters.get(&key)
+                && !existing.process_exited()
+            {
+                return Ok((std::sync::Arc::clone(existing), false));
             }
         }
-        // Launch per adapter key so different instances/models may start
+        // Launch per factory-determined cache key so distinct keys may start
         // concurrently while the same key is serialized and reused.
         let launch_lock = self.adapter_launch_lock(&key).await;
         let _launch_guard = launch_lock.lock().await;
-        {
-            let adapters = self.adapters.lock().await;
+        let dead = {
+            let mut adapters = self.adapters.lock().await;
             if let Some(existing) = adapters.get(&key) {
-                return Ok(std::sync::Arc::clone(existing));
+                if !existing.process_exited() {
+                    return Ok((std::sync::Arc::clone(existing), false));
+                }
+                adapters.remove(&key)
+            } else {
+                None
             }
+        };
+        if let Some(dead) = dead {
+            dead.shutdown().await;
         }
-        let cfg = self.instance_config(def, instance_id, model);
-        let launched = OpenCodeAdapter::new(cfg).launch().await?;
-        let adapter = std::sync::Arc::new(launched);
+        let adapter = factory
+            .launch(AdapterLaunchRequest {
+                def,
+                purpose: AdapterPurpose::Chat,
+                model: Some(model),
+                session_id,
+                launch_options,
+            })
+            .await?;
         let mut adapters = self.adapters.lock().await;
-        if let Some(existing) = adapters.get(&key) {
-            return Ok(std::sync::Arc::clone(existing));
+        if let Some(existing) = adapters.get(&key)
+            && !existing.process_exited()
+        {
+            let existing = std::sync::Arc::clone(existing);
+            drop(adapters);
+            adapter.shutdown().await;
+            return Ok((existing, false));
         }
         adapters.insert(key, std::sync::Arc::clone(&adapter));
-        Ok(adapter)
+        Ok((adapter, false))
     }
 
     async fn session_lock(&self, session_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -3244,6 +3439,7 @@ impl ChatService {
     fn map_interaction_error(error: &AdapterError) -> InteractionOutcome {
         match error {
             AdapterError::InteractionNotPending => InteractionOutcome::NotPending,
+            AdapterError::Unsupported(_) => InteractionOutcome::Unsupported,
             AdapterError::LoginUnavailable(_) | AdapterError::SessionNotOwned(_) => {
                 InteractionOutcome::Unauthorized
             }
@@ -3382,6 +3578,20 @@ impl ChatService {
         };
         let interaction_lock = self.interaction_lock(&active.native_session_id).await;
         let _interaction_guard = interaction_lock.lock().await;
+        if reply.kind == InteractionKind::Permission
+            && reply.decision == InteractionDecision::Reject
+            && reply.message.is_some()
+            && !self
+                .instance_capabilities
+                .effective_for_session_current(&active.instance_id, &reply.session_id)
+                .supports_permission_reject_message
+        {
+            // This is a local capability refusal. Do it before claiming the
+            // interaction or asking the upstream adapter for its state, so a
+            // caller can retry without creating a permanent claim conflict.
+            self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unsupported);
+            return;
+        }
         let pending = {
             let mut pending = self.pending_interactions.lock().await;
             let Some(entry) = pending.get_mut(&key) else {
@@ -3608,10 +3818,10 @@ impl ChatService {
         }
         // The active request is registered before adapter resolution so a
         // stop frame racing a cold adapter launch never sees not_active; wait
-        // for the launch result before deciding whether the interrupt can be
-        // forwarded.
+        // for the launch + open_turn result before deciding whether the
+        // interrupt can be forwarded with its opaque native turn handle.
         let mut adapter_rx = active.adapter.clone();
-        let adapter = loop {
+        let resolved_turn = loop {
             if let Some(resolved) = adapter_rx.borrow().clone() {
                 break resolved;
             }
@@ -3619,10 +3829,25 @@ impl ChatService {
                 break None;
             }
         };
-        let Some(adapter) = adapter else {
+        let Some(ActiveTurnHandle {
+            adapter,
+            turn_handle,
+        }) = resolved_turn
+        else {
             self.send_stop_ack(&replies, &stop, StopOutcome::Failed);
             return;
         };
+        // Stop is fail-closed against the current generation and session
+        // capability cache. The adapter must not see interrupt until the
+        // effective capability is explicitly confirmed as supported.
+        if !self
+            .instance_capabilities
+            .effective_for_session_current(&active.instance_id, &stop.session_id)
+            .supports_interrupt
+        {
+            self.send_stop_ack(&replies, &stop, StopOutcome::Failed);
+            return;
+        }
         // Serialize repeated stop frames for the same active turn. The first
         // caller performs the upstream interrupt; later callers observe the
         // forwarded flag and converge to the same idempotent acknowledgement.
@@ -3631,7 +3856,10 @@ impl ChatService {
             self.send_stop_ack(&replies, &stop, StopOutcome::Accepted);
             return;
         }
-        let outcome = match adapter.interrupt(&active.native_session_id).await {
+        let outcome = match adapter
+            .interrupt(&active.native_session_id, &turn_handle)
+            .await
+        {
             Ok(true) => {
                 *forwarded = true;
                 // A confirmed interrupt cancels pending permissions/forms
@@ -3655,9 +3883,9 @@ impl ChatService {
             AdapterError::RateLimited => "rate_limited",
             AdapterError::SessionNotOwned(_) => "session_not_owned",
             AdapterError::SessionBindingChanged(_) => "session_binding_changed",
-            AdapterError::InvalidModelSelection { .. } | AdapterError::ModelUnavailable { .. } => {
-                "tool_unavailable"
-            }
+            AdapterError::InvalidModelSelection { .. }
+            | AdapterError::ModelUnavailable { .. }
+            | AdapterError::Unsupported(_) => "tool_unavailable",
             _ => "query_failed",
         }
     }
@@ -3745,6 +3973,16 @@ impl ChatService {
         submit: ChatSubmit,
         replies: mpsc::UnboundedSender<Message>,
     ) {
+        self.handle_submit_with_options(submit, ChatTurnOptions::default(), replies)
+            .await;
+    }
+
+    pub async fn handle_submit_with_options(
+        self: std::sync::Arc<Self>,
+        submit: ChatSubmit,
+        options: ChatTurnOptions,
+        replies: mpsc::UnboundedSender<Message>,
+    ) {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
@@ -3802,6 +4040,11 @@ impl ChatService {
             }
         };
 
+        let launch_options = AdapterLaunchOptions {
+            mcp_injection: options.mcp_injection.clone(),
+            config_options: options.config_options.clone(),
+        };
+
         // Serialize the first native mapping creation for one Clowder session.
         let session_lock = self.session_lock(&submit.session_id).await;
         let session_guard = session_lock.lock().await;
@@ -3817,147 +4060,216 @@ impl ChatService {
                 return;
             }
         };
-        let (native_session_id, session_row, new_session) = if let Some(session) = stored_session {
-            let binding_matches = session.environment_id == submit.environment_id
-                && session.instance_id == submit.instance_id
-                && session.directory == submit.directory
-                && session.provider_id == submit.provider_id
-                && session.model_id == submit.model_id
-                && session.variant == submit.variant;
-            if !binding_matches {
-                let _ = self
-                    .store
-                    .finish_failed(&submit.request_id, "session_mismatch");
-                drop(session_guard);
-                self.send_ack(
-                    &replies,
-                    self.ack_frame(&submit, false, Some("session_mismatch")),
-                );
-                return;
-            }
-            // Verify upstream native session existence and directory/model
-            // binding before accepting continuation so drifted or vanished
-            // native sessions fail closed with a machine-readable reason.
-            let adapter = match self.adapter_for(&def, &submit.instance_id, &model).await {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    let code = Self::map_error(&error);
-                    let _ = self.store.finish_failed(&submit.request_id, code);
-                    drop(session_guard);
-                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
-                    return;
-                }
-            };
-            match self.validate_local_target(&submit) {
-                Ok((_, revalidated, _)) if revalidated == canonical => {}
-                Ok((_, _, _)) | Err("invalid_directory") => {
+        let (native_session_id, session_row, new_session, ephemeral_adapter) =
+            if let Some(session) = stored_session {
+                let binding_matches = session.environment_id == submit.environment_id
+                    && session.instance_id == submit.instance_id
+                    && session.directory == submit.directory
+                    && session.provider_id == submit.provider_id
+                    && session.model_id == submit.model_id
+                    && session.variant == submit.variant;
+                if !binding_matches {
                     let _ = self
                         .store
-                        .finish_failed(&submit.request_id, "invalid_directory");
+                        .finish_failed(&submit.request_id, "session_mismatch");
                     drop(session_guard);
                     self.send_ack(
                         &replies,
-                        self.ack_frame(&submit, false, Some("invalid_directory")),
+                        self.ack_frame(&submit, false, Some("session_mismatch")),
                     );
                     return;
                 }
-                Err(code) => {
-                    let _ = self.store.finish_failed(&submit.request_id, code);
-                    drop(session_guard);
-                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
-                    return;
-                }
-            }
-            if let Err(error) = adapter
-                .adopt_session(&session.native_session_id, &canonical, &model)
-                .await
-            {
-                let code = match error {
-                    AdapterError::SessionNotOwned(_) => "session_mapping_missing",
-                    other => Self::map_error(&other),
+                // Verify upstream native session existence and directory/model
+                // binding before accepting continuation so drifted or vanished
+                // native sessions fail closed with a machine-readable reason.
+                let (adapter, ephemeral) = match self
+                    .adapter_for(&def, &model, Some(&submit.session_id), &launch_options)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let code = Self::map_error(&error);
+                        let _ = self.store.finish_failed(&submit.request_id, code);
+                        drop(session_guard);
+                        self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                        return;
+                    }
                 };
-                let _ = self.store.finish_failed(&submit.request_id, code);
-                drop(session_guard);
-                self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
-                return;
-            }
-            (session.native_session_id.clone(), session, false)
-        } else {
-            if !submit.allow_create_session {
-                let _ = self
-                    .store
-                    .finish_failed(&submit.request_id, "session_mapping_missing");
-                drop(session_guard);
-                self.send_ack(
-                    &replies,
-                    self.ack_frame(&submit, false, Some("session_mapping_missing")),
-                );
-                return;
-            }
-            let adapter = match self.adapter_for(&def, &submit.instance_id, &model).await {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    let code = Self::map_error(&error);
-                    let _ = self.store.finish_failed(&submit.request_id, code);
-                    drop(session_guard);
-                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
-                    return;
+                match self.validate_local_target(&submit) {
+                    Ok((_, revalidated, _)) if revalidated == canonical => {}
+                    Ok((_, _, _)) | Err("invalid_directory") => {
+                        if ephemeral {
+                            adapter.shutdown().await;
+                        }
+                        let _ = self
+                            .store
+                            .finish_failed(&submit.request_id, "invalid_directory");
+                        drop(session_guard);
+                        self.send_ack(
+                            &replies,
+                            self.ack_frame(&submit, false, Some("invalid_directory")),
+                        );
+                        return;
+                    }
+                    Err(code) => {
+                        if ephemeral {
+                            adapter.shutdown().await;
+                        }
+                        let _ = self.store.finish_failed(&submit.request_id, code);
+                        drop(session_guard);
+                        self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                        return;
+                    }
                 }
-            };
-            match self.validate_local_target(&submit) {
-                Ok((_, revalidated, _)) if revalidated == canonical => {}
-                Ok((_, _, _)) | Err("invalid_directory") => {
+                let adopt_generation = self.instance_capabilities.current_generation();
+                match adapter
+                    .adopt_session(SessionAdoptRequest {
+                        native_session_id: session.native_session_id.clone(),
+                        directory: canonical.clone(),
+                        model: model.clone(),
+                        config_options: options.config_options.clone(),
+                        mcp_injection: options.mcp_injection.clone(),
+                    })
+                    .await
+                {
+                    Ok(Some(caps)) => {
+                        self.instance_capabilities.set_session(
+                            adopt_generation,
+                            &submit.instance_id,
+                            &submit.session_id,
+                            caps,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if ephemeral {
+                            adapter.shutdown().await;
+                        }
+                        let code = match error {
+                            AdapterError::SessionNotOwned(_) => "session_mapping_missing",
+                            other => Self::map_error(&other),
+                        };
+                        let _ = self.store.finish_failed(&submit.request_id, code);
+                        drop(session_guard);
+                        self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                        return;
+                    }
+                }
+                (
+                    session.native_session_id.clone(),
+                    session,
+                    false,
+                    ephemeral.then_some(adapter),
+                )
+            } else {
+                if !submit.allow_create_session {
                     let _ = self
                         .store
-                        .finish_failed(&submit.request_id, "invalid_directory");
+                        .finish_failed(&submit.request_id, "session_mapping_missing");
                     drop(session_guard);
                     self.send_ack(
                         &replies,
-                        self.ack_frame(&submit, false, Some("invalid_directory")),
+                        self.ack_frame(&submit, false, Some("session_mapping_missing")),
                     );
                     return;
                 }
-                Err(code) => {
-                    let _ = self.store.finish_failed(&submit.request_id, code);
+                let (adapter, ephemeral) = match self
+                    .adapter_for(&def, &model, Some(&submit.session_id), &launch_options)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let code = Self::map_error(&error);
+                        let _ = self.store.finish_failed(&submit.request_id, code);
+                        drop(session_guard);
+                        self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                        return;
+                    }
+                };
+                match self.validate_local_target(&submit) {
+                    Ok((_, revalidated, _)) if revalidated == canonical => {}
+                    Ok((_, _, _)) | Err("invalid_directory") => {
+                        if ephemeral {
+                            adapter.shutdown().await;
+                        }
+                        let _ = self
+                            .store
+                            .finish_failed(&submit.request_id, "invalid_directory");
+                        drop(session_guard);
+                        self.send_ack(
+                            &replies,
+                            self.ack_frame(&submit, false, Some("invalid_directory")),
+                        );
+                        return;
+                    }
+                    Err(code) => {
+                        if ephemeral {
+                            adapter.shutdown().await;
+                        }
+                        let _ = self.store.finish_failed(&submit.request_id, code);
+                        drop(session_guard);
+                        self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                        return;
+                    }
+                }
+                let create_generation = self.instance_capabilities.current_generation();
+                let outcome = match adapter
+                    .create_session(SessionCreateRequest {
+                        directory: canonical.clone(),
+                        model: model.clone(),
+                        config_options: options.config_options.clone(),
+                        mcp_injection: options.mcp_injection.clone(),
+                    })
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        if ephemeral {
+                            adapter.shutdown().await;
+                        }
+                        let code = Self::map_error(&error);
+                        let _ = self.store.finish_failed(&submit.request_id, code);
+                        drop(session_guard);
+                        self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                        return;
+                    }
+                };
+                let info = outcome.info;
+                if !valid_opaque(&info.id, MAX_ID_CHARS) {
+                    if ephemeral {
+                        adapter.shutdown().await;
+                    }
+                    let _ = self.store.finish_failed(&submit.request_id, "query_failed");
                     drop(session_guard);
-                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
+                    self.send_ack(
+                        &replies,
+                        self.ack_frame(&submit, false, Some("query_failed")),
+                    );
                     return;
                 }
-            }
-            let info = match adapter.create_session(&canonical).await {
-                Ok(info) => info,
-                Err(error) => {
-                    let code = Self::map_error(&error);
-                    let _ = self.store.finish_failed(&submit.request_id, code);
-                    drop(session_guard);
-                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
-                    return;
+                if let Some(caps) = outcome.capabilities {
+                    self.instance_capabilities.set_session(
+                        create_generation,
+                        &submit.instance_id,
+                        &submit.session_id,
+                        caps,
+                    );
                 }
+                let now = ChatStore::now();
+                let session = SessionRow {
+                    clowder_session_id: submit.session_id.clone(),
+                    environment_id: submit.environment_id.clone(),
+                    instance_id: submit.instance_id.clone(),
+                    native_session_id: info.id.clone(),
+                    directory: submit.directory.clone(),
+                    provider_id: submit.provider_id.clone(),
+                    model_id: submit.model_id.clone(),
+                    variant: submit.variant.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                (info.id, session, true, ephemeral.then_some(adapter))
             };
-            if !valid_opaque(&info.id, MAX_ID_CHARS) {
-                let _ = self.store.finish_failed(&submit.request_id, "query_failed");
-                drop(session_guard);
-                self.send_ack(
-                    &replies,
-                    self.ack_frame(&submit, false, Some("query_failed")),
-                );
-                return;
-            }
-            let now = ChatStore::now();
-            let session = SessionRow {
-                clowder_session_id: submit.session_id.clone(),
-                environment_id: submit.environment_id.clone(),
-                instance_id: submit.instance_id.clone(),
-                native_session_id: info.id.clone(),
-                directory: submit.directory.clone(),
-                provider_id: submit.provider_id.clone(),
-                model_id: submit.model_id.clone(),
-                variant: submit.variant.clone(),
-                created_at: now,
-                updated_at: now,
-            };
-            (info.id, session, true)
-        };
         if self
             .store
             .finish_accepted(
@@ -3971,6 +4283,9 @@ impl ChatService {
             )
             .is_err()
         {
+            if let Some(adapter) = ephemeral_adapter {
+                adapter.shutdown().await;
+            }
             let _ = self.store.finish_failed(&submit.request_id, "query_failed");
             drop(session_guard);
             self.send_ack(
@@ -3981,20 +4296,31 @@ impl ChatService {
         }
         drop(session_guard);
         self.send_ack(&replies, self.ack_frame(&submit, true, None));
-        let completed = self.spawn_turn(submit, def, canonical, model, native_session_id);
+        let completed = self.spawn_turn(
+            submit,
+            options,
+            def,
+            canonical,
+            model,
+            native_session_id,
+            ephemeral_adapter,
+        );
         // Preserve the caller's completion semantics without owning the actual
         // execution future. Aborting this wait during WSS teardown cannot drop
         // ActiveTurn, its SSE stream, or the adapter's child process.
         let _ = completed.await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_turn(
         self: &std::sync::Arc<Self>,
         submit: ChatSubmit,
+        options: ChatTurnOptions,
         def: InstanceDef,
         canonical: PathBuf,
         model: ModelSelection,
         native_session_id: String,
+        ephemeral_adapter: Option<std::sync::Arc<dyn AgentAdapter>>,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let key = ActiveRequestKey {
             session_id: submit.session_id.clone(),
@@ -4006,11 +4332,24 @@ impl ChatService {
         let mut tasks = self.turn_tasks.lock().unwrap_or_else(|p| p.into_inner());
         tasks.retain(|_, task| !task.is_finished());
         if self.shutting_down.load(Ordering::SeqCst) {
+            if let Some(adapter) = ephemeral_adapter {
+                tokio::spawn(async move {
+                    adapter.shutdown().await;
+                });
+            }
             return completed_rx;
         }
         let task = tokio::spawn(async move {
             service
-                .run_turn(&submit, &def, &canonical, &model, &native_session_id)
+                .run_turn(
+                    &submit,
+                    &options,
+                    &def,
+                    &canonical,
+                    &model,
+                    &native_session_id,
+                    ephemeral_adapter,
+                )
                 .await;
             service
                 .turn_tasks
@@ -4023,13 +4362,16 @@ impl ChatService {
         completed_rx
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         self: &std::sync::Arc<Self>,
         submit: &ChatSubmit,
+        options: &ChatTurnOptions,
         def: &InstanceDef,
         canonical: &Path,
         model: &ModelSelection,
         native_session_id: &str,
+        ephemeral_adapter: Option<std::sync::Arc<dyn AgentAdapter>>,
     ) {
         // Cross-adapter per-native-session mutual exclusion lives at the
         // service layer so adapter cache eviction can never bypass it.
@@ -4044,29 +4386,49 @@ impl ChatService {
         // Register the active turn before resolving/launching the adapter so
         // chat_stop can never race ahead and observe not_active during a cold
         // adapter launch; handle_stop waits on this watch channel until the
-        // adapter result is published.
+        // adapter + opaque turn handle result is published.
         let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
         self.active_requests.lock().await.insert(
             active_key.clone(),
             ActiveRequest {
                 environment_id: submit.environment_id.clone(),
+                instance_id: submit.instance_id.clone(),
                 native_session_id: native_session_id.to_owned(),
                 adapter: adapter_rx,
                 stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             },
         );
+        let launch_options = AdapterLaunchOptions {
+            mcp_injection: options.mcp_injection.clone(),
+            config_options: options.config_options.clone(),
+        };
+        let result = match ephemeral_adapter {
+            Some(adapter) => Ok((adapter, true)),
+            None => {
+                self.adapter_for(def, model, Some(&submit.session_id), &launch_options)
+                    .await
+            }
+        };
         let startup = AdapterStartup {
-            result: self.adapter_for(def, &submit.instance_id, model).await,
+            result,
             ready: adapter_tx,
         };
-        self.run_turn_inner(submit, canonical, model, native_session_id, startup)
-            .await;
+        self.run_turn_inner(
+            submit,
+            options,
+            canonical,
+            model,
+            native_session_id,
+            startup,
+        )
+        .await;
         self.clear_active_request(&active_key).await;
     }
 
     async fn run_turn_inner(
         self: &std::sync::Arc<Self>,
         submit: &ChatSubmit,
+        options: &ChatTurnOptions,
         canonical: &Path,
         model: &ModelSelection,
         native_session_id: &str,
@@ -4076,8 +4438,8 @@ impl ChatService {
             result: adapter_result,
             ready: adapter_tx,
         } = startup;
-        let adapter = match adapter_result {
-            Ok(adapter) => adapter,
+        let (adapter, ephemeral) = match adapter_result {
+            Ok(pair) => pair,
             Err(error) => {
                 let _ = adapter_tx.send(Some(None));
                 self.send_event(
@@ -4093,21 +4455,52 @@ impl ChatService {
         // Re-verify the persisted native session binding before every turn,
         // including after a Daemon restart when the adapter has no in-memory
         // ownership entry yet.
-        if let Err(error) = adapter
-            .adopt_session(native_session_id, canonical, model)
+        let adopt_generation = self.instance_capabilities.current_generation();
+        match adapter
+            .adopt_session(SessionAdoptRequest {
+                native_session_id: native_session_id.to_owned(),
+                directory: canonical.to_path_buf(),
+                model: model.clone(),
+                config_options: options.config_options.clone(),
+                mcp_injection: options.mcp_injection.clone(),
+            })
             .await
         {
-            let _ = adapter_tx.send(Some(None));
-            self.send_event(
-                submit,
-                ChatEventData::Terminal {
-                    status: "failed".to_owned(),
-                    error: Some(Self::map_error(&error).to_owned()),
-                },
-            );
-            return;
+            Ok(Some(caps)) => {
+                self.instance_capabilities.set_session(
+                    adopt_generation,
+                    &submit.instance_id,
+                    &submit.session_id,
+                    caps,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = adapter_tx.send(Some(None));
+                self.send_event(
+                    submit,
+                    ChatEventData::Terminal {
+                        status: "failed".to_owned(),
+                        error: Some(Self::map_error(&error).to_owned()),
+                    },
+                );
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return;
+            }
         }
-        let mut turn = match adapter.open_turn(native_session_id, &submit.text).await {
+        let effort = options
+            .effort
+            .clone()
+            .or_else(|| (submit.variant != "default").then(|| submit.variant.clone()));
+        let turn_request = TurnRequest {
+            text: submit.text.clone(),
+            model: model.clone(),
+            effort,
+            config_options: options.config_options.clone(),
+        };
+        let mut turn = match adapter.open_turn(native_session_id, turn_request).await {
             Ok(turn) => turn,
             Err(error) => {
                 let _ = adapter_tx.send(Some(None));
@@ -4118,18 +4511,27 @@ impl ChatService {
                         error: Some(Self::map_error(&error).to_owned()),
                     },
                 );
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
                 return;
             }
         };
-        // Persist the upstream inbox id locally so a later Daemon restart or
-        // buffer truncation can conservatively verify this round via history.
+        // Persist the opaque native turn handle locally in the existing
+        // `inbox_id` column (schema v3 unchanged) so later interrupts or
+        // conservative history recovery can correlate this round without ever
+        // exposing the handle on public wire frames.
+        let turn_handle = turn.turn_handle().clone();
         let _ = self
             .store
-            .record_request_inbox(&submit.request_id, turn.inbox_id());
+            .record_request_inbox(&submit.request_id, turn_handle.as_str());
         // Publish readiness only after session ownership is verified and the
-        // upstream prompt turn is open, so a queued stop can never reach an
-        // idle upstream session and receive a misleading interrupted:false.
-        let _ = adapter_tx.send(Some(Some(std::sync::Arc::clone(&adapter))));
+        // upstream turn is open, passing both the adapter and its opaque
+        // native turn handle to `handle_stop`.
+        let _ = adapter_tx.send(Some(Some(ActiveTurnHandle {
+            adapter: std::sync::Arc::clone(&adapter),
+            turn_handle,
+        })));
         let mut running_sent = false;
         let mut tool_names: HashMap<String, Option<String>> = HashMap::new();
         let mut terminal_sent = false;
@@ -4386,18 +4788,10 @@ impl ChatService {
             }
         }
         let _ = turn.finish(None);
+        if ephemeral {
+            adapter.shutdown().await;
+        }
     }
-}
-
-/// FNV-1a is a fixed, cross-version stable tag for deriving an isolated
-/// instance root from the model selection; Rust's DefaultHasher is not stable.
-fn stable_tag(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
 }
 
 #[cfg(test)]
