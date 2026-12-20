@@ -1,0 +1,789 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use clowder_cli::profile::{Profile, save_atomic};
+use serde_json::Value;
+use tempfile::tempdir;
+
+const SERVER_SCRIPT: &str = r#"
+import http.server
+import json
+import ssl
+import sys
+
+cert, key, port_file, log_file, mode, expected_token, allowed_directory = sys.argv[1:8]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, payload):
+        data = json.dumps(payload, separators=(",", ":")).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length else b""
+        auth = self.headers.get("Authorization", "")
+        try:
+            body = json.loads(raw.decode()) if raw else None
+        except Exception:
+            body = None
+        entry = {
+            "method": self.command,
+            "path": self.path,
+            "auth_ok": auth == "Bearer " + expected_token,
+            "token_in_path": expected_token in self.path,
+            "token_in_body": expected_token in raw.decode(errors="replace"),
+            "body": body,
+        }
+        with open(log_file, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        # The CLI cannot distinguish expired, revoked, or invalid tokens: the
+        # Server returns 401 {"error":"unauthenticated"} for all of them. This
+        # mode simulates that stable 401 response.
+        if mode == "expired":
+            self._send(401, {"error": "unauthenticated"})
+            return
+        if not entry["auth_ok"]:
+            self._send(401, {"error": "unauthenticated"})
+            return
+        path = self.path.split("?", 1)[0]
+        if self.command == "GET" and path == "/api/environments":
+            self._send(200, {"environments": [{
+                "id": "env_demo",
+                "name": "demo",
+                "device_name": "test-device",
+                "system_account": "master",
+                "status": "online",
+                "schedulable": True,
+                "connection_generation": 7,
+            }]})
+            return
+        if self.command == "GET" and path == "/api/environments/env_demo/schedulability":
+            self._send(200, {"environment_id": "env_demo", "status": "online", "schedulable": True})
+            return
+        if self.command == "GET" and path == "/api/environments/env_demo/instances":
+            self._send(200, {
+                "environment": {
+                    "id": "env_demo",
+                    "device_name": "test-device",
+                    "system_account": "master",
+                    "connection_generation": 7,
+                },
+                "instances": [{
+                    "id": "main",
+                    "tool": "opencode",
+                    "tool_label": "OpenCode",
+                    "system_account": "master",
+                    "status": "available",
+                }],
+            })
+            return
+        if self.command == "POST" and path == "/api/environments/env_demo/target/check":
+            directory = (body or {}).get("directory")
+            if directory != allowed_directory:
+                self._send(422, {"error": "invalid_directory"})
+                return
+            self._send(200, {
+                "target": {
+                    "environment_id": "env_demo",
+                    "instance_id": "main",
+                    "directory": directory,
+                    "canonical_directory": directory,
+                    "connection_generation": 7,
+                },
+                "models": [{
+                    "provider_id": "fixture",
+                    "id": "model-a",
+                    "name": "Fixture Model",
+                    "variants": ["default"],
+                    "tools": True,
+                }],
+            })
+            return
+        if self.command == "GET" and path == "/api/sessions":
+            self._send(200, {"sessions": [{
+                "id": "ses_demo",
+                "environment_id": "env_demo",
+                "device_name": "test-device",
+                "system_account": "master",
+                "instance_id": "main",
+                "directory": allowed_directory,
+                "canonical_directory": allowed_directory,
+                "provider_id": "fixture",
+                "model_id": "model-a",
+                "variant": "default",
+                "created_at": 10,
+                "updated_at": 20,
+                "first_message": "hello",
+                "needs_verification": False,
+                "verification_reason": None,
+            }]})
+            return
+        if self.command == "GET" and path == "/api/sessions/ses_demo":
+            self._send(200, {
+                "session": {"id": "ses_demo", "needs_verification": False},
+                "requests": [{"request_id": "req_demo", "state": "accepted"}],
+                "events": [],
+                "interactions": [],
+                "latest_seq": 0,
+                "last_seq": 0,
+                "has_more": False,
+                "next_cursor": None,
+                "pending_interaction_count": 0,
+                "active_request_id": None,
+                "stop_pending": False,
+                "needs_verification": False,
+                "verification_reason": None,
+                "continuation_available": True,
+                "continuation_unavailable_reason": None,
+                "target_capabilities": {
+                    "interactions": [],
+                    "supports_interrupt": False,
+                    "interrupt_capability": "unknown",
+                },
+            })
+            return
+        if self.command == "GET" and path == "/api/sessions/ses_demo/events":
+            self._send(200, {
+                "session_id": "ses_demo",
+                "events": [{"request_id": "req_demo", "seq": 1, "kind": "text", "event": {"text": "hi"}}],
+                "latest_seq": 1,
+                "last_seq": 1,
+                "has_more": False,
+                "next_cursor": None,
+            })
+            return
+        if self.command == "GET" and path == "/api/sessions/ses_forbidden":
+            self._send(403, {"error": "forbidden"})
+            return
+        if self.command == "GET" and path == "/api/sessions/ses_broken":
+            self._send(500, {"error": "internal_error"})
+            return
+        self._send(404, {"error": "not_found"})
+
+    do_GET = _handle
+    do_POST = _handle
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+server = Server(("127.0.0.1", 0), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(cert, key)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+with open(port_file, "w", encoding="utf-8") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+"#;
+
+struct TlsFixture {
+    child: Child,
+    port: u16,
+    ca_pem: PathBuf,
+    log: PathBuf,
+    stderr: PathBuf,
+}
+
+impl Drop for TlsFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn openssl(args: &[&str]) {
+    let output = Command::new("openssl").args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "openssl failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn generate_cert(root: &Path) -> PathBuf {
+    let ca_key = root.join("ca.key");
+    let ca_pem = root.join("ca.pem");
+    let server_key = root.join("server.key");
+    let server_csr = root.join("server.csr");
+    let server_pem = root.join("server.pem");
+    let ca_config = root.join("ca.cnf");
+    let server_config = root.join("server.cnf");
+    fs::write(
+        &ca_config,
+        "[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_ca\nprompt=no\n[req_distinguished_name]\nCN=CLI query test CA\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:1\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .unwrap();
+    fs::write(
+        &server_config,
+        "[req]\ndistinguished_name=req_distinguished_name\nprompt=no\n[req_distinguished_name]\nCN=localhost\n[v3_server]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-config",
+        ca_config.to_str().unwrap(),
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_pem.to_str().unwrap(),
+    ]);
+    openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-config",
+        server_config.to_str().unwrap(),
+        "-keyout",
+        server_key.to_str().unwrap(),
+        "-out",
+        server_csr.to_str().unwrap(),
+    ]);
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        server_csr.to_str().unwrap(),
+        "-CA",
+        ca_pem.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-extfile",
+        server_config.to_str().unwrap(),
+        "-extensions",
+        "v3_server",
+        "-out",
+        server_pem.to_str().unwrap(),
+    ]);
+    server_pem
+}
+
+fn start_server(
+    root: &Path,
+    mode: &str,
+    expected_token: &str,
+    allowed_directory: &str,
+) -> TlsFixture {
+    let server_pem = generate_cert(root);
+    let script = root.join("query_server.py");
+    fs::write(&script, SERVER_SCRIPT).unwrap();
+    let port_file = root.join("port");
+    let log = root.join("requests.jsonl");
+    let stderr_path = root.join("python.err");
+    let stderr = fs::File::create(&stderr_path).unwrap();
+    let child = Command::new("python3")
+        .arg(&script)
+        .arg(&server_pem)
+        .arg(root.join("server.key"))
+        .arg(&port_file)
+        .arg(&log)
+        .arg(mode)
+        .arg(expected_token)
+        .arg(allowed_directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let port = loop {
+        if let Ok(text) = fs::read_to_string(&port_file)
+            && let Ok(port) = text.trim().parse::<u16>()
+        {
+            break port;
+        }
+        if Instant::now() >= deadline {
+            let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("python HTTPS fixture did not start: {stderr}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    TlsFixture {
+        child,
+        port,
+        ca_pem: root.join("ca.pem"),
+        log,
+        stderr: stderr_path,
+    }
+}
+
+fn save_profile(root: &Path, server: &str, token: &str) -> PathBuf {
+    let dir = root.join("profile");
+    fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.join("profiles.json");
+    save_atomic(
+        &path,
+        "work",
+        &Profile {
+            server: server.to_owned(),
+            token: token.to_owned(),
+            ca_cert: None,
+        },
+    )
+    .unwrap();
+    path
+}
+
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_clowder-cli"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json_line(output: &std::process::Output) -> Value {
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    let trimmed = text.trim_end_matches('\n');
+    assert_eq!(trimmed.lines().count(), 1, "expected one JSON line: {text}");
+    serde_json::from_str(trimmed).unwrap()
+}
+
+fn query_args<'a>(
+    profile_file: &'a str,
+    ca_pem: &'a str,
+    command: &'a str,
+    extra: &'a [&'a str],
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "query",
+        command,
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca_pem,
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
+fn requests(log: &Path) -> Vec<Value> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn query_commands_return_stable_json_use_only_read_routes_and_do_not_modify_profile() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_query_fixture";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_before = fs::read(&profile_path).unwrap();
+    let profile_dir_entries = || {
+        let mut names: Vec<_> = fs::read_dir(profile_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let entries_before = profile_dir_entries();
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+
+    let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        ("environments", vec![], "environments"),
+        (
+            "schedulability",
+            vec!["--environment", "env_demo"],
+            "environment_id",
+        ),
+        ("instances", vec!["--environment", "env_demo"], "instances"),
+        (
+            "target-check",
+            vec![
+                "--environment",
+                "env_demo",
+                "--instance",
+                "main",
+                "--directory",
+                "/workspace/project",
+                "--generation",
+                "7",
+            ],
+            "models",
+        ),
+        ("sessions", vec![], "sessions"),
+        ("session", vec!["--session", "ses_demo"], "requests"),
+        (
+            "session-events",
+            vec!["--session", "ses_demo", "--after-seq", "0", "--limit", "10"],
+            "events",
+        ),
+    ];
+    for (command, extra, expected_field) in &cases {
+        let args = query_args(profile_file, ca, command, extra);
+        let output = run_cli(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let body = json_line(&output);
+        assert!(
+            body.get(*expected_field).is_some(),
+            "missing {expected_field}"
+        );
+        let raw = String::from_utf8(output.stdout).unwrap();
+        assert!(!raw.contains(token));
+        if *command == "environments" {
+            let raw = raw.into_bytes();
+            let repeated = run_cli(&args);
+            assert_eq!(repeated.status.code(), Some(0));
+            assert_eq!(repeated.stdout, raw);
+            assert_eq!(json_line(&repeated), body);
+        }
+    }
+
+    let target = run_cli(&query_args(
+        profile_file,
+        ca,
+        "target-check",
+        &[
+            "--environment",
+            "env_demo",
+            "--instance",
+            "main",
+            "--directory",
+            "/workspace/project",
+            "--generation",
+            "7",
+        ],
+    ));
+    let target_body = json_line(&target);
+    assert_eq!(
+        target_body["target"]["canonical_directory"],
+        "/workspace/project"
+    );
+    assert_eq!(target_body["models"][0]["id"], "model-a");
+
+    let requests = requests(&fixture.log);
+    assert_eq!(requests.len(), cases.len() + 2);
+    assert!(requests.iter().all(|entry| entry["auth_ok"] == true));
+    assert!(
+        requests
+            .iter()
+            .all(|entry| entry["token_in_path"] == false && entry["token_in_body"] == false)
+    );
+    for entry in &requests {
+        let method = entry["method"].as_str().unwrap();
+        let path = entry["path"].as_str().unwrap();
+        if path == "/api/environments/env_demo/target/check" {
+            assert_eq!(method, "POST");
+        } else {
+            assert_eq!(method, "GET", "unexpected write route: {path}");
+        }
+        assert!(!path.contains("/stop"));
+        assert!(!path.contains("/reply"));
+        assert!(!path.contains("/tokens"));
+        assert!(!path.contains("/device"));
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry["path"] == "/api/sessions/ses_demo/events?after_seq=0&limit=10")
+    );
+    assert_eq!(fs::read(&profile_path).unwrap(), profile_before);
+    assert_eq!(profile_dir_entries(), entries_before);
+    assert_eq!(fs::read_to_string(&fixture.stderr).unwrap_or_default(), "");
+}
+
+#[test]
+fn query_with_expired_token_returns_stable_auth_error_exit_4_without_writes() {
+    // Expired, revoked, and invalid tokens all surface as Server 401
+    // {"error":"unauthenticated"}; real `expires_at=0` coverage lives in the
+    // run-and-prove evidence, this fixture proves the CLI mapping is stable.
+    let dir = tempdir().unwrap();
+    let token = "clw_token_expired_fixture";
+    let fixture = start_server(dir.path(), "expired", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_before = fs::read(&profile_path).unwrap();
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+
+    for (command, extra) in [
+        ("environments", vec![]),
+        ("sessions", vec![]),
+        ("session", vec!["--session", "ses_demo"]),
+        (
+            "target-check",
+            vec![
+                "--environment",
+                "env_demo",
+                "--instance",
+                "main",
+                "--directory",
+                "/workspace/project",
+                "--generation",
+                "7",
+            ],
+        ),
+    ] {
+        let args = query_args(profile_file, ca, command, &extra);
+        let first = run_cli(&args);
+        assert_eq!(first.status.code(), Some(4), "{command}");
+        let body = json_line(&first);
+        assert_eq!(body, serde_json::json!({"error": "unauthenticated"}));
+        let raw = String::from_utf8(first.stdout.clone()).unwrap();
+        assert!(!raw.contains(token));
+        let second = run_cli(&args);
+        assert_eq!(second.status.code(), Some(4));
+        assert_eq!(second.stdout, first.stdout);
+        assert_eq!(second.stderr, first.stderr);
+    }
+
+    let requests = requests(&fixture.log);
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|entry| {
+        entry["token_in_path"] == false
+            && entry["token_in_body"] == false
+            && (entry["method"] == "GET"
+                || entry["path"] == "/api/environments/env_demo/target/check")
+    }));
+    assert_eq!(fs::read(&profile_path).unwrap(), profile_before);
+}
+
+#[test]
+fn query_short_or_unprefixed_token_does_not_corrupt_unauthorized_error_code() {
+    // The CLI cannot distinguish expired, revoked, or invalid tokens; the
+    // Server returns 401 {"error":"unauthenticated"} for all of them. A
+    // hand-edited profile with a short or non-server-issued token must not let
+    // defense-in-depth redaction rewrite that stable error code.
+    let dir = tempdir().unwrap();
+    let token = "clw_token_server_expected";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let short_root = dir.path().join("short");
+    fs::create_dir(&short_root).unwrap();
+    let profile_path = save_profile(&short_root, &server, "e");
+    let output = run_cli(&query_args(
+        profile_path.to_str().unwrap(),
+        fixture.ca_pem.to_str().unwrap(),
+        "environments",
+        &[],
+    ));
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        json_line(&output),
+        serde_json::json!({"error": "unauthenticated"})
+    );
+    let raw = String::from_utf8(output.stdout).unwrap();
+    assert!(!raw.contains("REDACTED"));
+    assert!(!raw.contains("clw_token_server_expected"));
+}
+
+#[test]
+fn query_known_directory_only_rejects_browsing_and_server_denied_directories() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_directory_fixture";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_before = fs::read(&profile_path).unwrap();
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+
+    for (command, extra, expected_error) in [
+        ("files", vec!["--environment", "env_demo"], "unknown_query"),
+        ("directories", vec![], "unknown_query"),
+        ("browse", vec!["--directory", "/etc"], "unknown_query"),
+        ("sessions", vec!["--directory", "/etc"], "invalid_arguments"),
+        ("session", vec!["--session", "../escape"], "invalid_session"),
+        (
+            "session-events",
+            vec![
+                "--session",
+                "ses_demo",
+                "--after-seq",
+                "1",
+                "--before-seq",
+                "2",
+            ],
+            "invalid_cursor",
+        ),
+        (
+            "target-check",
+            vec![
+                "--environment",
+                "env_demo",
+                "--instance",
+                "main",
+                "--directory",
+                "   ",
+                "--generation",
+                "7",
+            ],
+            "invalid_directory",
+        ),
+        (
+            "target-check",
+            vec![
+                "--environment",
+                "env_demo",
+                "--instance",
+                "../escape",
+                "--directory",
+                "/workspace/project",
+                "--generation",
+                "7",
+            ],
+            "invalid_instance",
+        ),
+    ] {
+        let args = query_args(profile_file, ca, command, &extra);
+        let output = run_cli(&args);
+        assert_eq!(output.status.code(), Some(2), "{command}");
+        assert_eq!(
+            json_line(&output),
+            serde_json::json!({"error": expected_error})
+        );
+    }
+    assert!(requests(&fixture.log).is_empty());
+
+    let denied = run_cli(&query_args(
+        profile_file,
+        ca,
+        "target-check",
+        &[
+            "--environment",
+            "env_demo",
+            "--instance",
+            "main",
+            "--directory",
+            "/etc",
+            "--generation",
+            "7",
+        ],
+    ));
+    assert_eq!(denied.status.code(), Some(5));
+    assert_eq!(
+        json_line(&denied),
+        serde_json::json!({"error": "invalid_directory"})
+    );
+    let requests = requests(&fixture.log);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "POST");
+    assert_eq!(
+        requests[0]["path"],
+        "/api/environments/env_demo/target/check"
+    );
+    assert_eq!(requests[0]["body"]["directory"], "/etc");
+    assert_eq!(requests[0]["auth_ok"], true);
+    assert_eq!(requests[0]["token_in_path"], false);
+    assert_eq!(requests[0]["token_in_body"], false);
+    assert_eq!(fs::read(&profile_path).unwrap(), profile_before);
+}
+
+#[test]
+fn query_usage_profile_auth_and_server_errors_have_stable_json_and_exit_codes() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_errors_fixture";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+    let missing_profile = dir.path().join("missing.json");
+    let missing_ca = dir.path().join("missing-ca.pem");
+
+    let cases: Vec<(Vec<&str>, i32, &str)> = vec![
+        (vec!["query"], 2, "missing_query"),
+        (vec!["query", "environments"], 2, "missing_profile"),
+        (
+            vec![
+                "query",
+                "environments",
+                "--profile",
+                "work",
+                "--profile-file",
+                missing_profile.to_str().unwrap(),
+            ],
+            4,
+            "profile_not_found",
+        ),
+        (
+            vec![
+                "query",
+                "environments",
+                "--profile",
+                "work",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                missing_ca.to_str().unwrap(),
+            ],
+            3,
+            "client_init_failed",
+        ),
+        (
+            query_args(profile_file, ca, "session", &["--session", "ses_forbidden"]),
+            5,
+            "forbidden",
+        ),
+        (
+            query_args(profile_file, ca, "session", &["--session", "ses_broken"]),
+            5,
+            "internal_error",
+        ),
+        (
+            query_args(profile_file, ca, "session", &["--session", "ses_missing"]),
+            5,
+            "not_found",
+        ),
+    ];
+    for (args, expected_code, expected_error) in cases {
+        let first = run_cli(&args);
+        assert_eq!(
+            first.status.code(),
+            Some(expected_code),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&first.stdout)
+        );
+        assert_eq!(
+            json_line(&first),
+            serde_json::json!({"error": expected_error})
+        );
+        let second = run_cli(&args);
+        assert_eq!(second.status.code(), Some(expected_code));
+        assert_eq!(second.stdout, first.stdout);
+        assert!(!String::from_utf8_lossy(&first.stdout).contains(token));
+    }
+}

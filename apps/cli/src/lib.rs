@@ -1,5 +1,8 @@
 //! Secure profile storage and HTTP client primitives for the Clowder CLI.
+pub mod args;
+pub mod http;
 pub mod profile;
+pub mod query;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_USAGE: i32 = 2;
