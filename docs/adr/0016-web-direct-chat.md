@@ -54,7 +54,7 @@ ADR-0014 约定事件词汇表留在 Daemon，跨进程传输时需要补共享 
   连接替换或撤销完成后旧代次无法再写入事件；未知请求/环境不符/字段不合白名单/旧代次的帧丢弃，
   不能把断流或未知事件变成成功。
 
-### Server 当前 schema v3 与浏览器接口
+### ADR-0016 引入的 Server schema v3 与浏览器接口（后续由 ADR-0017、ADR-0020 扩展至 v5）
 
 - `SCHEMA_VERSION` 从 2 升为 3：`init` 在单个 `IMMEDIATE` 事务中直接创建 v3（新增
   `chat_sessions`、`chat_requests`、`chat_events` 及索引）；`serve` 严格校验 v3、至少一个账号和
