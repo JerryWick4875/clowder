@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
-import { MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
+import { KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
 import { Chat, type ChatEventMessage } from './Chat'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
+import { TokenManagement } from './TokenManagement'
+import { parseRoute, ROUTE_PATHS, type AppRoute } from './routes'
 import styles from './App.module.css'
 
 interface Account {
@@ -48,6 +50,7 @@ interface CreatedInvitation {
 export interface AppLocation {
   protocol: string
   host: string
+  pathname?: string
 }
 
 type Phase = 'checking' | 'unavailable' | 'login' | 'ready'
@@ -227,6 +230,9 @@ export function App({ location = window.location }: { location?: AppLocation } =
 }
 
 function SecureApp({ location }: { location: AppLocation }) {
+  const [route, setRoute] = useState<AppRoute>(() =>
+    parseRoute(location.pathname ?? window.location.pathname),
+  )
   const [managing, setManaging] = useState(false)
   const [dark, setDark] = useState(false)
   const [phase, setPhase] = useState<Phase>('checking')
@@ -272,8 +278,33 @@ function SecureApp({ location }: { location: AppLocation }) {
 
   useDocumentTheme(dark ? 'dark' : 'light')
 
+  const navigate = useCallback((next: AppRoute, nextManaging = false) => {
+    setRoute(next)
+    const managingForEntry = next === 'chat' && nextManaging
+    setManaging(managingForEntry)
+    const path = ROUTE_PATHS[next]
+    const state = { managing: managingForEntry }
+    if (window.location.pathname !== path) {
+      window.history.pushState(state, '', path)
+    } else {
+      window.history.replaceState(state, '', path)
+    }
+  }, [])
+
+  useEffect(() => {
+    function handlePopState(event: PopStateEvent) {
+      const next = parseRoute(window.location.pathname)
+      setRoute(next)
+      setManaging(next === 'chat' && isRecord(event.state) && event.state.managing === true)
+    }
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
+
   const clearSessionState = useCallback(() => {
     setManaging(false)
+    setRoute('chat')
+    window.history.replaceState({ managing: false }, '', ROUTE_PATHS.chat)
     setPhase('login')
     setAccount(null)
     setCsrfToken('')
@@ -802,11 +833,45 @@ function SecureApp({ location }: { location: AppLocation }) {
           </span>
         </div>
         <div className={styles.accountBar}>
-          <Button variant="quiet" onClick={() => setManaging(!managing)}>
-            {managing ? <MessagesSquare aria-hidden /> : <Server aria-hidden />}
-            {managing ? '返回对话' : '环境与配对'}
+          <Button
+            variant="quiet"
+            aria-current={route !== 'tokens' && managing ? 'page' : undefined}
+            onClick={() => {
+              if (route === 'tokens') {
+                navigate('chat', true)
+              } else {
+                const nextManaging = !managing
+                setManaging(nextManaging)
+                window.history.replaceState(
+                  { managing: nextManaging },
+                  '',
+                  window.location.pathname,
+                )
+              }
+            }}
+          >
+            {route !== 'tokens' && managing ? (
+              <MessagesSquare aria-hidden />
+            ) : (
+              <Server aria-hidden />
+            )}
+            {route !== 'tokens' && managing ? '返回对话' : '环境与配对'}
           </Button>
-          {!managing && managementNotice && (
+          <Button
+            variant="quiet"
+            aria-current={route === 'tokens' ? 'page' : undefined}
+            onClick={() => {
+              if (route === 'tokens') {
+                navigate('chat')
+              } else {
+                navigate('tokens')
+              }
+            }}
+          >
+            {route === 'tokens' ? <MessagesSquare aria-hidden /> : <KeyRound aria-hidden />}
+            {route === 'tokens' ? '返回对话' : 'Token 管理'}
+          </Button>
+          {route !== 'tokens' && !managing && managementNotice && (
             <span className={styles.warning}>{managementNotice}</span>
           )}
           <span className={styles.username}>{account.username}</span>
@@ -822,7 +887,7 @@ function SecureApp({ location }: { location: AppLocation }) {
         </p>
       )}
 
-      <main hidden={managing} className={styles.desk}>
+      <main hidden={route !== 'chat' || managing} className={styles.desk}>
         <Chat
           environments={environments}
           csrfToken={csrfToken}
@@ -843,7 +908,7 @@ function SecureApp({ location }: { location: AppLocation }) {
           onSessionExpired={expireSession}
         />
       </main>
-      <main hidden={!managing} className={styles.content}>
+      <main hidden={route !== 'chat' || !managing} className={styles.content}>
         <h1>运行环境</h1>
         <p>每个运行环境对应一台设备和该设备上的一个系统账号。离线或已撤销的目标不能接收新工作。</p>
         <section className={styles.panel} aria-label="运行环境">
@@ -984,6 +1049,11 @@ function SecureApp({ location }: { location: AppLocation }) {
           当前登录账号：{account.username}。连接状态会随服务端会话变化更新。
         </p>
       </main>
+      {route === 'tokens' && (
+        <main className={styles.content}>
+          <TokenManagement csrfToken={csrfToken} onSessionExpired={expireSession} />
+        </main>
+      )}
     </div>
   )
 }

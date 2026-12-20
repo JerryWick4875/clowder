@@ -1,0 +1,251 @@
+.root {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+  padding: var(--space-4) 0;
+}
+
+.intro {
+  margin: var(--space-2) 0 0;
+  color: var(--muted);
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-lg);
+  padding: var(--space-6);
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.panel h2 {
+  margin: 0;
+  font-size: var(--size-title);
+  font-weight: 600;
+}
+
+.note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-caption);
+}
+
+.form {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.scopeSection {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.scopeFieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.scopeFieldset legend {
+  padding: 0;
+  margin-bottom: var(--space-2);
+  font-weight: 500;
+}
+
+.scopeList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.capabilityLabel code,
+.reservedList code,
+.scopes code {
+  font-family: var(--font-code);
+  font-size: var(--size-caption);
+}
+
+.reserved {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--muted);
+  font-size: var(--size-caption);
+  min-width: 0;
+}
+
+.reservedList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reservedList li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.error {
+  margin: 0;
+  color: var(--danger);
+}
+
+.inlineStatus {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-caption);
+}
+
+.secretPanel {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--highlight);
+  min-width: 0;
+}
+
+.secretPanel strong {
+  font-weight: 600;
+}
+
+.secretPanel code {
+  font-family: var(--font-code);
+  font-size: var(--size-body);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+}
+
+.secretActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.tokenList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.tokenItem {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--divider);
+  border-left: var(--space-1) solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  min-width: 0;
+}
+
+.tokenItem[data-status='expired'] {
+  border-left-color: var(--warning);
+}
+
+.tokenItem[data-status='revoked'] {
+  border-left-color: var(--danger);
+}
+
+.tokenHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tokenMeta {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.tokenName {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tokenMeta code {
+  font-family: var(--font-code);
+  color: var(--muted);
+  font-size: var(--size-caption);
+  overflow-wrap: anywhere;
+}
+
+.scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.scopes code {
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--highlight);
+  color: var(--text);
+}
+
+.tokenFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-caption);
+}
+
+.rowActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.loadFailure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 52rem) {
+  .panel {
+    padding: var(--space-4);
+  }
+}
