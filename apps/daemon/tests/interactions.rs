@@ -53,6 +53,7 @@ async fn start_turn(fake: &FakeHandle, work: &TempDir) -> Running {
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let chat = Arc::new(ChatService::new("env_pair", account(), definitions, &state).unwrap());

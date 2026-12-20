@@ -23,11 +23,13 @@ use clowder_protocol::{
     ChatSyncBatch, ChatSyncDone, ChatSyncRequest, ChatSyncSessionCursor, ChatSyncSessionState,
     DAEMON_WS_MAX_MESSAGE_BYTES, FILE_ACTION_READ, FILE_ACTION_TREE, FILE_REQUEST_TYPE,
     FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope, FileRequest, FileResponse,
-    FileSessionBinding, InteractionAnswerValue, InteractionDecision, InteractionKind,
-    InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION,
-    StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse, is_valid_daemon_event_identity,
-    is_valid_instance_id, validate_chat_sync_batch, validate_chat_sync_done,
-    validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
+    FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS, GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE,
+    GitDiffScope, GitEnvelope, GitRequest, GitResponse, InteractionAnswerValue,
+    InteractionDecision, InteractionKind, InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES,
+    MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse,
+    is_valid_daemon_event_identity, is_valid_instance_id, validate_chat_sync_batch,
+    validate_chat_sync_done, validate_interaction_event, validate_interaction_reply,
+    validate_relative_file_path,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
@@ -44,8 +46,8 @@ use crate::limiter::{LoginRateLimiter, RateLimitDecision, RateLimiter};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
-    ChatOutbound, FileOutbound, InteractionOutbound, StopOutbound, TargetBroker, TargetError,
-    TargetOutbound, classify_target_error,
+    ChatOutbound, FileOutbound, GitOutbound, InteractionOutbound, StopOutbound, TargetBroker,
+    TargetError, TargetOutbound, classify_target_error,
 };
 use crate::tls;
 use crate::web::{self, WebState};
@@ -213,6 +215,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/events", get(get_chat_session_events))
         .route("/api/sessions/{id}/files/tree", get(get_session_file_tree))
         .route("/api/sessions/{id}/files/read", get(get_session_file_read))
+        .route("/api/sessions/{id}/git/status", get(get_session_git_status))
+        .route("/api/sessions/{id}/git/diff", get(get_session_git_diff))
         .route(
             "/api/sessions/{id}/stop",
             post(stop_chat).layer(DefaultBodyLimit::max(4096)),
@@ -1954,6 +1958,413 @@ async fn handle_session_file_request(
             action,
             Some(binding),
             query.path,
+            "target_mismatch",
+        ),
+    }
+}
+
+struct GitQuery {
+    expected_generation: u64,
+    path: String,
+    scope: Option<GitDiffScope>,
+}
+
+fn parse_git_query(uri: &Uri, is_diff: bool) -> Result<GitQuery, (StatusCode, &'static str)> {
+    let mut expected_generation: Option<u64> = None;
+    let mut path: Option<String> = None;
+    let mut scope: Option<GitDiffScope> = None;
+    if let Some(query) = uri.query()
+        && !query.is_empty()
+    {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+            }
+            let (raw_key, raw_value) = pair
+                .split_once('=')
+                .ok_or((StatusCode::BAD_REQUEST, "invalid_query"))?;
+            match raw_key {
+                "expected_generation" => {
+                    if expected_generation.is_some() {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    let parsed: u64 = raw_value
+                        .parse()
+                        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_query"))?;
+                    if parsed == 0 {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    expected_generation = Some(parsed);
+                }
+                "path" if is_diff => {
+                    if path.is_some() {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    let decoded = decode_query_component(raw_value)
+                        .map_err(|code| (StatusCode::BAD_REQUEST, code))?;
+                    path = Some(decoded);
+                }
+                "scope" if is_diff => {
+                    if scope.is_some() {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    let parsed = match raw_value {
+                        "staged" => GitDiffScope::Staged,
+                        "unstaged" => GitDiffScope::Unstaged,
+                        _ => return Err((StatusCode::BAD_REQUEST, "invalid_query")),
+                    };
+                    scope = Some(parsed);
+                }
+                _ => return Err((StatusCode::BAD_REQUEST, "invalid_query")),
+            }
+        }
+    }
+    let Some(expected_generation) = expected_generation else {
+        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+    };
+    Ok(GitQuery {
+        expected_generation,
+        path: if is_diff {
+            path.unwrap_or_default()
+        } else {
+            String::new()
+        },
+        scope: if is_diff {
+            Some(scope.unwrap_or(GitDiffScope::Unstaged))
+        } else {
+            None
+        },
+    })
+}
+
+fn git_daemon_error_status(code: &str) -> StatusCode {
+    match code {
+        "not_a_git_repository" | "invalid_git_metadata" | "git_failed" => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        "git_metadata_outside_root" | "git_config_forbidden" => StatusCode::FORBIDDEN,
+        "git_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        other => file_daemon_error_status(other),
+    }
+}
+
+fn git_envelope_error_response(
+    status: StatusCode,
+    request_id: String,
+    action: &'static str,
+    binding: Option<FileSessionBinding>,
+    path: String,
+    scope: Option<GitDiffScope>,
+    error: &'static str,
+) -> Response {
+    (
+        status,
+        Json(GitEnvelope {
+            request_id,
+            action: action.to_owned(),
+            ok: false,
+            binding,
+            path,
+            complete: false,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: None,
+            repo: None,
+            diff_scope: scope,
+            baseline: None,
+            status_entries: Vec::new(),
+            content: None,
+            size_bytes: None,
+            digest: None,
+            binary: false,
+            submodule: false,
+            renamed: false,
+            error: Some(error.to_owned()),
+        }),
+    )
+        .into_response()
+}
+
+async fn get_session_git_status(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    handle_session_git_request(state, context, id, uri, GIT_ACTION_STATUS).await
+}
+
+async fn get_session_git_diff(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    handle_session_git_request(state, context, id, uri, GIT_ACTION_DIFF).await
+}
+
+async fn handle_session_git_request(
+    state: AppState,
+    context: AuthContext,
+    session_id: String,
+    uri: Uri,
+    action: &'static str,
+) -> Response {
+    let is_diff = action == GIT_ACTION_DIFF;
+    let request_id = format!("git_{}", &auth::generate_token()[..24]);
+    let query = match parse_git_query(&uri, is_diff) {
+        Ok(query) => query,
+        Err((status, code)) => {
+            return git_envelope_error_response(
+                status,
+                request_id,
+                action,
+                None,
+                String::new(),
+                None,
+                code,
+            );
+        }
+    };
+    let session = match state
+        .store
+        .find_chat_session_for_account(&session_id, context.account_id)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return git_envelope_error_response(
+                StatusCode::NOT_FOUND,
+                request_id,
+                action,
+                None,
+                query.path,
+                query.scope,
+                "not_found",
+            );
+        }
+        Err(_) => {
+            tracing::error!("git request session lookup failed");
+            return git_envelope_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                action,
+                None,
+                query.path,
+                query.scope,
+                "internal_error",
+            );
+        }
+    };
+    let record = match state
+        .store
+        .find_directory_for_account(&session.environment_id, context.account_id)
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return git_envelope_error_response(
+                StatusCode::NOT_FOUND,
+                request_id,
+                action,
+                None,
+                query.path,
+                query.scope,
+                "not_found",
+            );
+        }
+        Err(_) => {
+            tracing::error!("git request environment lookup failed");
+            return git_envelope_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                action,
+                None,
+                query.path,
+                query.scope,
+                "internal_error",
+            );
+        }
+    };
+    let binding = FileSessionBinding {
+        account: context.username.clone(),
+        session_id: session.id.clone(),
+        environment_id: session.environment_id.clone(),
+        instance_id: session.instance_id.clone(),
+        system_account: record.system_account.clone(),
+        connection_generation: query.expected_generation,
+        root: session.canonical_directory.clone(),
+    };
+
+    if is_diff && let Err(code) = validate_relative_file_path(&query.path, true) {
+        let status = if code == "git_path_forbidden" {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return git_envelope_error_response(
+            status,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
+            code,
+        );
+    }
+
+    match record.identity_status.as_deref() {
+        Some("active") => {}
+        Some("revoked") => {
+            return git_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                query.scope,
+                "environment_revoked",
+            );
+        }
+        _ => {
+            return git_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                query.scope,
+                "environment_unavailable",
+            );
+        }
+    }
+    match state.presence.current_generation(&session.environment_id) {
+        None => {
+            return git_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                query.scope,
+                "environment_offline",
+            );
+        }
+        Some(current_generation) if current_generation != query.expected_generation => {
+            return git_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                query.scope,
+                "generation_mismatch",
+            );
+        }
+        Some(_) => {}
+    }
+
+    let git_request = GitRequest {
+        message_type: GIT_REQUEST_TYPE.to_owned(),
+        request_id: request_id.clone(),
+        session_id: session.id.clone(),
+        environment_id: session.environment_id.clone(),
+        instance_id: session.instance_id.clone(),
+        expected_system_account: record.system_account.clone(),
+        expected_generation: query.expected_generation,
+        root: session.canonical_directory.clone(),
+        action: action.to_owned(),
+        path: query.path.clone(),
+        scope: query.scope,
+    };
+
+    match state.targets.request_git(git_request).await {
+        Ok((generation, response)) => {
+            let mut confirmed_binding = binding;
+            confirmed_binding.connection_generation = generation;
+            let status = if response.ok {
+                StatusCode::OK
+            } else {
+                git_daemon_error_status(response.error.as_deref().unwrap_or("target_mismatch"))
+            };
+            tracing::info!(
+                request_id = %response.request_id,
+                session_id = %response.session_id,
+                environment_id = %response.environment_id,
+                instance_id = %response.instance_id,
+                action,
+                ok = response.ok,
+                error = response.error.as_deref().unwrap_or("none"),
+                "git request completed"
+            );
+            (
+                status,
+                Json(GitEnvelope {
+                    request_id: response.request_id,
+                    action: response.action,
+                    ok: response.ok,
+                    binding: Some(confirmed_binding),
+                    path: response.path,
+                    complete: response.complete,
+                    truncated: response.truncated,
+                    truncation_reason: response.truncation_reason,
+                    content_kind: response.content_kind,
+                    repo: response.repo,
+                    diff_scope: response.scope,
+                    baseline: response.baseline,
+                    status_entries: response.status_entries,
+                    content: response.content,
+                    size_bytes: response.size_bytes,
+                    digest: response.digest,
+                    binary: response.binary,
+                    submodule: response.submodule,
+                    renamed: response.renamed,
+                    error: response.error,
+                }),
+            )
+                .into_response()
+        }
+        Err(TargetError::GenerationMismatch) => git_envelope_error_response(
+            StatusCode::CONFLICT,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
+            "generation_mismatch",
+        ),
+        Err(TargetError::ConcurrencyLimit) => git_envelope_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
+            "concurrency_limit_exceeded",
+        ),
+        Err(TargetError::Timeout) => git_envelope_error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
+            "timeout",
+        ),
+        Err(TargetError::Unavailable) => git_envelope_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
+            "target_unavailable",
+        ),
+        Err(TargetError::Mismatch | TargetError::InvalidResponse) => git_envelope_error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
             "target_mismatch",
         ),
     }
@@ -3909,6 +4320,29 @@ where
     .await
 }
 
+async fn deliver_git_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &mut GitOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let request_id = item.request_id.clone();
+    let mut cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        Some(&mut cancelled),
+        invalidated,
+        move |broker| broker.is_git_active_locked(environment_id, generation, &request_id),
+        send,
+    )
+    .await
+}
+
 async fn deliver_stop_outbound<F, E>(
     broker: &TargetBroker,
     environment_id: &str,
@@ -4545,6 +4979,7 @@ struct DaemonReaderPending {
     interaction: crate::targets::InteractionPendingResponses,
     stop: crate::targets::StopPendingResponses,
     file: crate::targets::FilePendingResponses,
+    git: crate::targets::GitPendingResponses,
 }
 
 /// Reads and processes Daemon frames independently from the write loop. This
@@ -4567,6 +5002,7 @@ async fn run_daemon_reader<St>(
         interaction: interaction_pending,
         stop: stop_pending,
         file: file_pending,
+        git: git_pending,
     } = pending;
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
@@ -4604,6 +5040,11 @@ async fn run_daemon_reader<St>(
                             && response.message_type == FILE_RESPONSE_TYPE
                         {
                             state.targets.complete_file(&file_pending, response);
+                        } else if let Ok(response) =
+                            serde_json::from_str::<GitResponse>(text.as_str())
+                            && response.message_type == GIT_RESPONSE_TYPE
+                        {
+                            state.targets.complete_git(&git_pending, response);
                         } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
                             && frame.message_type == CHAT_EVENT_TYPE
                         {
@@ -4692,6 +5133,8 @@ struct DaemonConnectionWiring {
     stop_pending: crate::targets::StopPendingResponses,
     file_outbound: tokio::sync::mpsc::UnboundedReceiver<FileOutbound>,
     file_pending: crate::targets::FilePendingResponses,
+    git_outbound: tokio::sync::mpsc::UnboundedReceiver<GitOutbound>,
+    git_pending: crate::targets::GitPendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
 }
@@ -4716,6 +5159,8 @@ where
         stop_pending,
         mut file_outbound,
         file_pending,
+        mut git_outbound,
+        git_pending,
         mut target_invalidated,
         write_timeout,
     } = wiring;
@@ -4733,6 +5178,7 @@ where
             interaction: interaction_pending,
             stop: stop_pending,
             file: file_pending,
+            git: git_pending,
         },
         control_tx,
     ));
@@ -4749,6 +5195,7 @@ where
     let mut interaction_outbound_closed = false;
     let mut stop_outbound_closed = false;
     let mut file_outbound_closed = false;
+    let mut git_outbound_closed = false;
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -4999,6 +5446,40 @@ where
                     None => file_outbound_closed = true,
                 }
             }
+            outgoing = git_outbound.recv(), if !git_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_git_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => git_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::DeliveryTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    "git outbound delivery deadline exceeded; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => git_outbound_closed = true,
+                }
+            }
         }
     }
     reader_handle.abort();
@@ -5043,6 +5524,8 @@ async fn handle_daemon_socket(
     let stop_pending = connection.stop_pending;
     let file_outbound = connection.file_outbound;
     let file_pending = connection.file_pending;
+    let git_outbound = connection.git_outbound;
+    let git_pending = connection.git_pending;
     let target_invalidated = connection.invalidated;
     // A revocation racing with registration must not leave a live broker entry.
     match state.store.environment_identity_status(&environment_id) {
@@ -5152,6 +5635,8 @@ async fn handle_daemon_socket(
             stop_pending,
             file_outbound,
             file_pending,
+            git_outbound,
+            git_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
         },
@@ -8116,6 +8601,8 @@ mod daemon_connection_tests {
                 stop_pending: connection.stop_pending,
                 file_outbound: connection.file_outbound,
                 file_pending: connection.file_pending,
+                git_outbound: connection.git_outbound,
+                git_pending: connection.git_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
             },
@@ -8280,6 +8767,8 @@ mod daemon_connection_tests {
                 stop_pending: connection.stop_pending,
                 file_outbound: connection.file_outbound,
                 file_pending: connection.file_pending,
+                git_outbound: connection.git_outbound,
+                git_pending: connection.git_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
             },

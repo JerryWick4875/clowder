@@ -124,6 +124,7 @@ async fn instance_directory_only_lists_account_bound_instances_and_rejects_wrong
             binary: "/bin/sh".into(),
             root: work.path().join("root-work"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         },
         InstanceDef {
@@ -132,6 +133,7 @@ async fn instance_directory_only_lists_account_bound_instances_and_rejects_wrong
             binary: "/bin/sh".into(),
             root: work.path().join("root-other"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(other_account()),
         },
         InstanceDef {
@@ -140,6 +142,7 @@ async fn instance_directory_only_lists_account_bound_instances_and_rejects_wrong
             binary: work.path().join("does-not-exist"),
             root: work.path().join("root-missing"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: None,
         },
     ];
@@ -230,6 +233,7 @@ async fn registry_with_fake(work: &TempDir, fake: &FakeHandle) -> TargetRegistry
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(effective_account()),
     }];
     TargetRegistry::new("env_pair", effective_account(), definitions)
@@ -321,6 +325,7 @@ async fn directory_check_maps_missing_login_and_symlink_escape_without_leaking_d
             binary: work.path().join("not-installed"),
             root: work.path().join("root"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         }],
     );
@@ -360,6 +365,7 @@ async fn dropping_registry_stops_launched_instance_process() {
             binary: script,
             root: work.path().join("instance-root"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         }],
     );
@@ -403,6 +409,7 @@ async fn failed_tool_start_is_reported_as_tool_unavailable_not_not_installed() {
             binary: script,
             root: work.path().join("instance-root"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         }],
     );
@@ -437,6 +444,7 @@ async fn executable_check_uses_effective_identity_permissions() {
             binary: executable,
             root: work.path().join("root-ok"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         },
         InstanceDef {
@@ -445,6 +453,7 @@ async fn executable_check_uses_effective_identity_permissions() {
             binary: no_owner_exec,
             root: work.path().join("root-owner"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         },
         InstanceDef {
@@ -453,6 +462,7 @@ async fn executable_check_uses_effective_identity_permissions() {
             binary: unreadable_exec,
             root: work.path().join("root-none"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         },
     ];
@@ -502,6 +512,7 @@ async fn exited_tool_process_is_restarted_on_next_explicit_directory_check() {
             binary: script,
             root: work.path().join("instance-root"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         }],
     );
@@ -581,6 +592,7 @@ async fn non_utf8_canonical_directory_is_rejected_before_starting_tool() {
             binary: script,
             root: work.path().join("instance-root"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         }],
     );

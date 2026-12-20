@@ -94,6 +94,8 @@ pub struct InstanceDef {
     #[serde(default)]
     pub allowed_directories: Vec<PathBuf>,
     #[serde(default)]
+    pub allowed_git_metadata_roots: Vec<PathBuf>,
+    #[serde(default)]
     pub system_account: Option<String>,
 }
 
@@ -128,6 +130,11 @@ pub fn load_instances(path: &Path) -> Result<Vec<InstanceDef>, String> {
         for dir in &def.allowed_directories {
             if !dir.is_absolute() {
                 return Err("Agent 实例允许目录必须是绝对路径。".into());
+            }
+        }
+        for dir in &def.allowed_git_metadata_roots {
+            if !dir.is_absolute() {
+                return Err("Agent 实例允许的 Git 元数据根目录必须是绝对路径。".into());
             }
         }
     }
