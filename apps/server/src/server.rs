@@ -2918,9 +2918,11 @@ enum OutboundDelivery {
     Invalidated,
     StaleRequest,
     SendFailed,
-    /// A started WSS write did not complete within its bounded deadline and
-    /// is treated as a real transport failure that terminates the connection.
-    WriteTimedOut,
+    /// The whole outbound delivery future (including waiting for the
+    /// generation gate or invalidation signal) exceeded its bounded deadline
+    /// and is conservatively treated as a transport failure that terminates
+    /// the connection.
+    DeliveryTimedOut,
     /// The send future was already polled at least once (a frame may be in the
     /// WebSocket encoder buffer). The connection must be terminated and never
     /// reused for further socket operations.
@@ -3086,7 +3088,7 @@ where
 {
     match tokio::time::timeout(deadline, future).await {
         Ok(delivery) => delivery,
-        Err(_) => OutboundDelivery::WriteTimedOut,
+        Err(_) => OutboundDelivery::DeliveryTimedOut,
     }
 }
 
@@ -3981,11 +3983,11 @@ where
                             OutboundDelivery::Sent => {}
                             OutboundDelivery::Invalidated => target_outbound_closed = true,
                             OutboundDelivery::StaleRequest => {}
-                            OutboundDelivery::WriteTimedOut => {
+                            OutboundDelivery::DeliveryTimedOut => {
                                 tracing::warn!(
                                     request_id = %item.request_id,
                                     environment_id,
-                                    "target outbound write timed out; closing connection"
+                                    "target outbound delivery deadline exceeded; closing connection"
                                 );
                                 break;
                             }
@@ -4015,11 +4017,11 @@ where
                             OutboundDelivery::Sent => {}
                             OutboundDelivery::Invalidated => chat_outbound_closed = true,
                             OutboundDelivery::StaleRequest => {}
-                            OutboundDelivery::WriteTimedOut => {
+                            OutboundDelivery::DeliveryTimedOut => {
                                 tracing::warn!(
                                     request_id = %item.request_id,
                                     environment_id,
-                                    "chat outbound write timed out; closing connection"
+                                    "chat outbound delivery deadline exceeded; closing connection"
                                 );
                                 break;
                             }
@@ -4049,11 +4051,11 @@ where
                             OutboundDelivery::Sent => {}
                             OutboundDelivery::Invalidated => interaction_outbound_closed = true,
                             OutboundDelivery::StaleRequest => {}
-                            OutboundDelivery::WriteTimedOut => {
+                            OutboundDelivery::DeliveryTimedOut => {
                                 tracing::warn!(
                                     request_id = %item.request_id,
                                     environment_id,
-                                    "interaction outbound write timed out; closing connection"
+                                    "interaction outbound delivery deadline exceeded; closing connection"
                                 );
                                 break;
                             }
@@ -4082,11 +4084,11 @@ where
                             OutboundDelivery::Sent => {}
                             OutboundDelivery::Invalidated => stop_outbound_closed = true,
                             OutboundDelivery::StaleRequest => {}
-                            OutboundDelivery::WriteTimedOut => {
+                            OutboundDelivery::DeliveryTimedOut => {
                                 tracing::warn!(
                                     request_id = %item.request_id,
                                     environment_id,
-                                    "stop outbound write timed out; closing connection"
+                                    "stop outbound delivery deadline exceeded; closing connection"
                                 );
                                 break;
                             }
@@ -5973,12 +5975,12 @@ mod target_dispatch_tests {
     }
 
     #[tokio::test]
-    async fn outbound_write_deadline_reports_transport_failure() {
+    async fn outbound_delivery_deadline_reports_transport_failure() {
         let delivery = deliver_outbound_with_timeout(Duration::from_millis(30), async {
             std::future::pending::<OutboundDelivery>().await
         })
         .await;
-        assert!(matches!(delivery, OutboundDelivery::WriteTimedOut));
+        assert!(matches!(delivery, OutboundDelivery::DeliveryTimedOut));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn database_revoke_success_and_broker_cleanup_share_generation_gate() {
