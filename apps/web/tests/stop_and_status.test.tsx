@@ -122,6 +122,7 @@ function makeDetail(
   options: {
     interactions?: ReturnType<typeof permissionInteraction>[]
     supportsInterrupt?: boolean
+    interruptCapability?: 'supported' | 'unsupported' | 'unknown'
     stopPending?: boolean
     activeRequestId?: string | null
     capabilities?: string[] | null
@@ -145,6 +146,9 @@ function makeDetail(
             ...(options.supportsInterrupt === undefined
               ? {}
               : { supports_interrupt: options.supportsInterrupt }),
+            ...(options.interruptCapability === undefined
+              ? {}
+              : { interrupt_capability: options.interruptCapability }),
           },
     active_request_id: options.activeRequestId ?? null,
     stop_pending: options.stopPending ?? false,
@@ -713,6 +717,173 @@ test('web_chat_offline_detail_refresh_keeps_known_stop_capability_disabled', asy
   view.rerender(<Chat {...baseProps} chatResync={2} />)
   await waitFor(() => expect(detailReads).toBe(3))
   await waitFor(() => expect(screen.queryByRole('button', { name: '停止' })).toBeNull())
+})
+
+test('web_chat_new_generation_unknown_preserves_known_support_until_authoritative_result', async () => {
+  const session = makeSession('clw_ses_unknown_generation', '新代次能力未知会话')
+  const requestId = 'req_unknown_generation_1'
+  const request = makeRequest(requestId, session.id, '重连后核对停止能力')
+  const runningEvent = {
+    request_id: requestId,
+    seq: 1,
+    event: { kind: 'status', status: 'running' },
+  }
+  function detailWith(
+    supportsInterrupt: boolean,
+    interruptCapability: 'supported' | 'unsupported' | 'unknown',
+    marker?: { seq: number; text: string },
+  ) {
+    return makeDetail(
+      session,
+      [request],
+      [
+        runningEvent,
+        ...(marker
+          ? [
+              {
+                request_id: requestId,
+                seq: marker.seq,
+                event: {
+                  kind: 'text',
+                  message_id: `msg_unknown_generation_${marker.seq}`,
+                  text: marker.text,
+                },
+              },
+            ]
+          : []),
+      ],
+      { supportsInterrupt, interruptCapability, activeRequestId: requestId },
+    )
+  }
+
+  let detail = detailWith(true, 'supported')
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [session] })
+    }
+    if (
+      url.startsWith(`/api/sessions/${session.id}/events`) &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return json(200, {
+        session_id: session.id,
+        events: [],
+        latest_seq: detail.latest_seq,
+        last_seq: detail.latest_seq,
+        has_more: false,
+        next_cursor: null,
+      })
+    }
+    if (url === `/api/sessions/${session.id}` && (!init?.method || init.method === 'GET')) {
+      return json(200, detail)
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const view = render(<Chat {...baseProps} />)
+  await user.click(await screen.findByRole('button', { name: /新代次能力未知会话/ }))
+  expect(await screen.findByText('运行中')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false)
+
+  const reconnectedEnvironments = environments.map((item) => ({
+    ...item,
+    connection_generation: 8,
+  }))
+  detail = detailWith(false, 'unknown', { seq: 2, text: '新代次未知能力响应已应用' })
+  view.rerender(
+    <Chat {...baseProps} environments={reconnectedEnvironments} chatResync={1} />,
+  )
+  expect(await screen.findByText('新代次未知能力响应已应用')).toBeTruthy()
+  const unknownStop = screen.getByRole('button', { name: '停止' })
+  expect(unknownStop.hasAttribute('disabled')).toBe(true)
+  const unknownReason = screen.getByText('当前连接尚未确认实例是否支持主动停止，暂时无法停止。')
+  expect(unknownReason.id).toBeTruthy()
+  expect(unknownStop.getAttribute('aria-describedby')).toBe(unknownReason.id)
+
+  detail = detailWith(true, 'supported', { seq: 3, text: '新代次支持能力响应已应用' })
+  view.rerender(
+    <Chat {...baseProps} environments={reconnectedEnvironments} chatResync={2} />,
+  )
+  expect(await screen.findByText('新代次支持能力响应已应用')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false)
+
+  detail = detailWith(false, 'unknown', { seq: 4, text: '再次未知能力响应已应用' })
+  view.rerender(
+    <Chat {...baseProps} environments={reconnectedEnvironments} chatResync={3} />,
+  )
+  expect(await screen.findByText('再次未知能力响应已应用')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(true)
+
+  detail = detailWith(false, 'unsupported', { seq: 5, text: '权威不支持响应已应用' })
+  view.rerender(
+    <Chat {...baseProps} environments={reconnectedEnvironments} chatResync={4} />,
+  )
+  expect(await screen.findByText('权威不支持响应已应用')).toBeTruthy()
+  await waitFor(() => expect(screen.queryByRole('button', { name: '停止' })).toBeNull())
+})
+
+test('web_chat_unknown_interrupt_capability_without_known_support_never_enables_stop', async () => {
+  const session = makeSession('clw_ses_unknown_initial', '首次能力未知会话')
+  const requestId = 'req_unknown_initial_001'
+  const request = makeRequest(requestId, session.id, '尚未确认停止能力')
+  let detail = makeDetail(
+    session,
+    [request],
+    [{ request_id: requestId, seq: 1, event: { kind: 'status', status: 'running' } }],
+    { supportsInterrupt: false, interruptCapability: 'unknown', activeRequestId: requestId },
+  )
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
+      return json(200, { sessions: [session] })
+    }
+    if (
+      url.startsWith(`/api/sessions/${session.id}/events`) &&
+      (!init?.method || init.method === 'GET')
+    ) {
+      return json(200, {
+        session_id: session.id,
+        events: [],
+        latest_seq: detail.latest_seq,
+        last_seq: detail.latest_seq,
+        has_more: false,
+        next_cursor: null,
+      })
+    }
+    if (url === `/api/sessions/${session.id}` && (!init?.method || init.method === 'GET')) {
+      return json(200, detail)
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const view = render(<Chat {...baseProps} />)
+  await user.click(await screen.findByRole('button', { name: /首次能力未知会话/ }))
+  expect(await screen.findByText('运行中')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '停止' })).toBeNull()
+
+  detail = makeDetail(
+    session,
+    [request],
+    [
+      { request_id: requestId, seq: 1, event: { kind: 'status', status: 'running' } },
+      {
+        request_id: requestId,
+        seq: 2,
+        event: {
+          kind: 'text',
+          message_id: 'msg_unknown_initial_supported',
+          text: '首次权威支持响应已应用',
+        },
+      },
+    ],
+    { supportsInterrupt: true, interruptCapability: 'supported', activeRequestId: requestId },
+  )
+  view.rerender(<Chat {...baseProps} chatResync={1} />)
+  expect(await screen.findByText('首次权威支持响应已应用')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '停止' }).hasAttribute('disabled')).toBe(false)
 })
 
 test('web_chat_stop_without_valid_connection_generation_disabled_with_reason', async () => {

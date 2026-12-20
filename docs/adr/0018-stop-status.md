@@ -12,7 +12,8 @@
 
 ### 能力声明与共享帧（`packages/protocol`）
 
-- `TargetResponse` 与 `ChatAck` 新增可选布尔字段 `supports_interrupt`（默认 `false`，仅在 `true` 时序列化）。旧 Daemon 省略字段时 Server/Web 一律按不支持处理并 fail-closed。`GET /api/sessions/{id}` 的 `target_capabilities` 返回 `{ "interactions": [...], "supports_interrupt": bool }`；`POST /api/environments/{id}/target/check` 的成功 `target_response` 与成功 `chat_ack` 都同步更新 Server 按 `(environment_id, connection_generation, instance_id)` 缓存的能力，因此刷新页面、重连或续聊后停止按钮显隐仍与当前实例能力一致。
+- `TargetResponse` 与 `ChatAck` 新增可选布尔字段 `supports_interrupt`（默认 `false`，仅在 `true` 时序列化）。旧 Daemon 在成功目标响应或 ACK 中省略该字段时，Server 将这次权威能力记为不支持并 fail-closed。`GET /api/sessions/{id}` 的 `target_capabilities` 返回 `{ "interactions": [...], "supports_interrupt": bool }`；`POST /api/environments/{id}/target/check` 的成功 `target_response` 与成功 `chat_ack` 都同步更新 Server 按 `(environment_id, connection_generation, instance_id)` 缓存的能力，因此刷新页面、重连或续聊后停止按钮显隐仍与当前实例能力一致。
+- 为区分新代次尚未确认与明确不支持，上述详情在保留 `supports_interrupt` 布尔兼容字段的同时新增 `interrupt_capability: "supported" | "unsupported" | "unknown"`。成功目标探测、成功 `chat_ack` 和已应用的 `chat_sync_done` 完整能力上报把当前代次缓存标为已知（包括显式 `false`）；仅交互能力更新不改变中断能力的已知状态。无当前代次、无缓存或当前代次尚未收到权威声明时为 `unknown`，此时兼容布尔仍为 `false`，停止接口继续 fail-closed，绝不因三态展示扩展而放宽门控。
 - 新增 Server→Daemon `chat_stop` 与 Daemon→Server `chat_stop_ack`。两帧都显式绑定 `request_id`、`session_id`、`environment_id`、`expected_system_account` 与 `connection_generation`；`chat_stop_ack` 回显完整绑定并携带 `ok` 与白名单 `outcome`：`accepted`/`not_active`/`unauthorized`/`conflict`/`failed`。`ok` 必须等于 `outcome == accepted`；未知枚举、控制字符、超长标识或零代次被协议校验与 Server Broker 拒绝，不满足绑定或代次的 ACK 不会结清等待者。
 - `accepted` 只表示 Daemon 已收到并转交上游中断调用，绝不代表任务已中断。中断终态继续使用 `ChatEventData::Terminal { status: "interrupted", error: <reason 白名单> }`；原因白名单沿用 ADR-0014 的 `user`/`shutdown`/`superseded`/`inactivity`（未知折叠为 `unknown`）。
 - 新增 Server 权威事件 `stop_requested` / `stop_failed { error }`。它们与 ADR-0017 的 `interaction_claimed`/`interaction_resolved` 一样只由 Server 持久化并广播，Daemon 发送同类 `chat_event` 会被白名单拒绝（`valid_chat_event` 返回 false），不能伪造停止状态。
@@ -35,6 +36,7 @@
 
 - Web 明确渲染 `running`/`waiting`/`succeeded`/`failed`/`interrupted` 五态（含“等待处理/等待审批”“正在停止，等待确认”“已提交，等待执行”子态），状态元素带 `data-state`，颜色只使用 `--success`/`--warning`/`--danger`/`--accent` 等主题变量与 Lucide 图标。等待停止确认时显示“正在停止，等待确认”，绝不显示“已中断”；只有权威详情或 WSS 的 `terminal(interrupted)` 到达后才显示“已中断”。
 - 停止按钮仅在 `target_capabilities.supports_interrupt === true` 且存在无终态的 `accepted` 活跃请求时出现（缺失/旧端一律隐藏）；环境离线、连接未就绪或无有效代次时按钮禁用并说明原因。点击后立即进入可见忙碌态（`aria-busy`、禁用重复点击），POST 只带当前连接代次；自然完成先到时终态覆盖并移除停止态，服务端 4xx/失败或迟到响应只提示原因并核对详情，不伪造终态。停止状态和错误按 `session_id::request_id` 隔离，切换会话不串。
+- Web 仅把在线当前代次的 `interrupt_capability: supported/unsupported` 当作权威结果并更新已确认能力；`unknown` 不覆盖历史确认值。若此前已确认支持，保留停止按钮但禁用，并以 `aria-describedby` 关联“当前连接尚未确认能力”的原因，直到权威 `supported` 恢复可用或 `unsupported` 隐藏；没有已知支持能力时不显示可点击按钮。旧 Server 缺少三态字段时，回退到原有“环境在线且有有效代次则布尔值为权威，离线/无代次保留已确认值”的兼容行为。
 - `rate_limited`/`quota_exhausted` 失败显示“执行失败（额度耗尽）”及“不会自动切换账号、模型或自动重试”的说明，提交阶段 429 错误也显示同类安全文案；不展示上游原始错误体/响应头。
 
 ## 备选方案

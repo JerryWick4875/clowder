@@ -76,6 +76,8 @@ interface ChatHistoryEvent {
   created_at?: number
 }
 
+type InterruptCapability = 'supported' | 'unsupported' | 'unknown'
+
 interface ChatDetail {
   session: ChatSession
   requests: ChatRequest[]
@@ -92,6 +94,8 @@ interface ChatDetail {
   pending_interaction_count: number
   target_capabilities: string[] | null
   supports_interrupt: boolean
+  /** Null means an older Server did not provide the tri-state capability field. */
+  interrupt_capability: InterruptCapability | null
   active_request_id: string | null
   stop_pending: boolean
   /** Server-authoritative recovery flags from #39 (`needs_verification` etc.). */
@@ -554,8 +558,25 @@ function parseDetail(value: unknown): ChatDetail | null {
       (item): item is string => typeof item === 'string',
     )
   }
-  const supportsInterrupt =
+  const legacySupportsInterrupt =
     isRecord(value.target_capabilities) && value.target_capabilities.supports_interrupt === true
+  const rawInterruptCapability = isRecord(value.target_capabilities)
+    ? value.target_capabilities.interrupt_capability
+    : undefined
+  const interruptCapability: InterruptCapability | null =
+    rawInterruptCapability === 'supported' ||
+    rawInterruptCapability === 'unsupported' ||
+    rawInterruptCapability === 'unknown'
+      ? rawInterruptCapability
+      : rawInterruptCapability === undefined
+        ? null
+        : 'unknown'
+  // The tri-state field is authoritative when present; a contradictory legacy
+  // boolean must not turn an unknown/unsupported declaration into an enabled control.
+  const supportsInterrupt =
+    interruptCapability === null
+      ? legacySupportsInterrupt
+      : interruptCapability === 'supported'
   const continuationReason =
     typeof value.continuation_unavailable_reason === 'string' &&
     value.continuation_unavailable_reason.length > 0
@@ -582,6 +603,7 @@ function parseDetail(value: unknown): ChatDetail | null {
       typeof value.pending_interaction_count === 'number' ? value.pending_interaction_count : 0,
     target_capabilities: targetCapabilities,
     supports_interrupt: supportsInterrupt,
+    interrupt_capability: interruptCapability,
     active_request_id:
       typeof value.active_request_id === 'string' ? value.active_request_id : null,
     stop_pending: value.stop_pending === true,
@@ -698,12 +720,13 @@ function mergeDetailSnapshot(
     history_complete: keepComplete ? true : current.history_complete,
     pending_interaction_count: fresh.pending_interaction_count,
     target_capabilities: fresh.target_capabilities,
-    // Offline/no-current-generation details return false even when the
-    // instance supports interrupt; keep the last known capability rather than
-    // downgrading an explicit true into a hidden button.
+    // Unknown, offline and no-current-generation details must not erase a
+    // previously confirmed capability. The tri-state itself still advances so
+    // a new-generation unknown control stays disabled until fresh confirmation.
     supports_interrupt: interruptCapabilityAuthoritative
       ? fresh.supports_interrupt
       : fresh.supports_interrupt || current.supports_interrupt,
+    interrupt_capability: fresh.interrupt_capability,
     active_request_id: fresh.active_request_id,
     stop_pending: fresh.stop_pending,
     needs_verification: fresh.needs_verification,
@@ -2941,10 +2964,17 @@ export function Chat({
         const sessionEnvironment = (environmentsRef.current ?? []).find(
           (environment) => environment.id === environmentId,
         )
+        const environmentAvailable = environmentCapabilitiesAvailable(sessionEnvironment)
+        const hasInterruptCapabilityState = parsed.interrupt_capability !== null
+        // New Servers explicitly distinguish unknown from unsupported. Older
+        // Servers retain the previous online + current-generation fallback.
         const interruptCapabilityAuthoritative =
-          environmentCapabilitiesAvailable(sessionEnvironment)
+          environmentAvailable && parsed.interrupt_capability !== 'unknown'
+        const confirmedInterruptSupport = hasInterruptCapabilityState
+          ? parsed.interrupt_capability === 'supported'
+          : parsed.supports_interrupt
         if (interruptCapabilityAuthoritative) {
-          knownInterruptCapabilities.current.set(sessionId, parsed.supports_interrupt)
+          knownInterruptCapabilities.current.set(sessionId, confirmedInterruptSupport)
         }
         const snapshot =
           !interruptCapabilityAuthoritative &&
@@ -3676,6 +3706,7 @@ export function Chat({
   const canStopRequest =
     Boolean(stopTargetRequest) &&
     supportsInterrupt &&
+    visibleDetail?.interrupt_capability !== 'unknown' &&
     !continuationUnavailable &&
     activeEnvironment?.status === 'online' &&
     Boolean(activeEnvironment?.connection_generation) &&
@@ -3701,6 +3732,8 @@ export function Chat({
       activeEnvironment.connection_generation <= 0
     )
       return '无法确认运行环境连接代次，暂时无法停止。'
+    if (visibleDetail?.interrupt_capability === 'unknown' && connection === 'connected')
+      return '当前连接尚未确认实例是否支持主动停止，暂时无法停止。'
     return '实时连接未就绪，暂时无法停止。'
   }
 

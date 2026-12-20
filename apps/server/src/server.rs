@@ -1187,7 +1187,7 @@ async fn get_chat_session(
         }
     };
     let events = chat_events_json(detail.events);
-    let (capabilities, supports_interrupt) = state
+    let (capabilities, interrupt_capability) = state
         .presence
         .current_generation(&detail.session.environment_id)
         .map(|generation| {
@@ -1197,7 +1197,7 @@ async fn get_chat_session(
                     generation,
                     &detail.session.instance_id,
                 ),
-                state.targets.supports_interrupt(
+                state.targets.interrupt_capability(
                     &detail.session.environment_id,
                     generation,
                     &detail.session.instance_id,
@@ -1205,6 +1205,12 @@ async fn get_chat_session(
             )
         })
         .unwrap_or_default();
+    let supports_interrupt = interrupt_capability == Some(true);
+    let interrupt_capability = match interrupt_capability {
+        Some(true) => "supported",
+        Some(false) => "unsupported",
+        None => "unknown",
+    };
     Json(json!({
         "session": chat_session_json(&detail.session),
         "requests": detail.requests.iter().map(chat_request_json).collect::<Vec<_>>(),
@@ -1224,6 +1230,7 @@ async fn get_chat_session(
         "target_capabilities": {
             "interactions": capabilities,
             "supports_interrupt": supports_interrupt,
+            "interrupt_capability": interrupt_capability,
         },
     }))
     .into_response()
