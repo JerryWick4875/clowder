@@ -27,7 +27,7 @@
 
 ### Daemon 停止与终态
 
-- Daemon 在解析/启动适配器之前先登记活跃请求，并通过内部 readiness 通道在适配器解析失败、或 `adopt_session` 完成核对后发布结果；`chat_stop` 在冷启动窗口等待该结果而不是得到 `not_active`。收到 `chat_stop` 后按 `request_id + session_id` 查活跃请求，并依次核对协议白名单、环境、Server 预期账号、本地配对账号、实际有效 UID、活跃请求环境与连接（由 Broker 代次绑定保证，ACK 原样回显代次）。未知/错误会话/请求/账号/环境不调用上游，只返回白名单 outcome；同一活跃轮次的重复停止通过内存转发标记幂等返回 `accepted`，不重复调用上游。
+- Daemon 在解析/启动适配器之前先登记活跃请求，并通过内部 readiness 通道在适配器解析失败、`adopt_session` 核对失败或 `open_turn` 调用失败时发布不可中断的 readiness 结果，仅在 `adopt_session` 核对通过且 `open_turn` 成功后发布可中断能力（避免排队停止先于 prompt 到达上游而误得 `not_active`）；`chat_stop` 在冷启动窗口等待该结果而不是得到 `not_active`。收到 `chat_stop` 后按 `request_id + session_id` 查活跃请求，并依次核对协议白名单、环境、Server 预期账号、本地配对账号、实际有效 UID、活跃请求环境与连接（由 Broker 代次绑定保证，ACK 原样回显代次）。未知/错误会话/请求/账号/环境不调用上游，只返回白名单 outcome；同一活跃轮次的重复停止通过内存转发标记幂等返回 `accepted`，不重复调用上游。
 - 核对通过后调用 OpenCode 适配器真实 `interrupt`（`POST /api/session/{native}/interrupt`）：`interrupted:true` 返回 `accepted`、清理该请求的本地 pending 审批/提问（避免停止后仍误答）并保持等待上游事件；`interrupted:false` 返回 `not_active`；上游 HTTP/传输/协议错误只折叠为 `conflict`/`failed`，不泄漏原始错误体。只有收到上游 `session.execution.interrupted`（或等效终止）并产生 `terminal(interrupted)` 才上报中断。停止与自然完成竞态时轮次单一终态先到者生效，已确认的 `succeeded` 不会被迟到中断覆盖。
 - 429/`RateLimited` 的失败继续通过安全映射写入 `terminal(failed, error=rate_limited/quota_exhausted)`，不重试、不创建新会话、不切换账号/模型。
 
