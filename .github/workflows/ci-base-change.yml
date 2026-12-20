@@ -1,0 +1,18 @@
+name: ci-base-change
+
+# `pull_request.edited` also fires for title/body edits and cannot filter on
+# `changes.base` at the event level. The job stays skipped for those edits;
+# its distinct check name leaves the `check` status untouched. A base branch
+# change reruns the full check through the reusable ci workflow.
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+
+jobs:
+  base-change-check:
+    name: base-change-check
+    if: ${{ github.event.changes.base != null }}
+    uses: ./.github/workflows/ci.yml
