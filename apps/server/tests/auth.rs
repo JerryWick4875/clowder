@@ -1,5 +1,6 @@
 mod common;
 
+use std::path::Path;
 use std::time::Duration;
 
 use common::*;
@@ -507,23 +508,55 @@ async fn login_rate_limit_blocks_online_guessing_and_unknown_users_equally() {
     );
 }
 
+fn assert_login_session_ttl(db: &Path, token: &str, expected_ttl_secs: i64) {
+    let token_hash = clowder_server::auth::hash_token(token);
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let (created_at, expires_at): (i64, i64) = conn
+        .query_row(
+            "SELECT created_at, expires_at FROM login_sessions WHERE token_hash = ?1",
+            rusqlite::params![token_hash.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        expires_at - created_at,
+        expected_ttl_secs,
+        "login session expiry must derive from the configured TTL"
+    );
+}
+
+fn expire_login_session(db: &Path, token: &str) {
+    let token_hash = clowder_server::auth::hash_token(token);
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE login_sessions SET expires_at = 0 WHERE token_hash = ?1",
+            rusqlite::params![token_hash.as_slice()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "login session must exist to be expired");
+}
+
 #[tokio::test]
 async fn login_session_expires_after_its_configured_lifetime() {
     let fixture = Fixture::new();
+    const SESSION_TTL_SECS: u64 = 600;
     let server = fixture.start_with(
         None,
-        vec![("CLOWDER_SESSION_TTL_SECS".to_owned(), "2".to_owned())],
+        vec![(
+            "CLOWDER_SESSION_TTL_SECS".to_owned(),
+            SESSION_TTL_SECS.to_string(),
+        )],
     );
     let client = fixture.client();
     let (status, body, cookies) =
         login(&server, &client, &fixture.username, &fixture.password).await;
     assert_eq!(status, 200);
     let session = cookie_pair(&cookies, "clowder_session").unwrap();
-    assert!(
-        cookies
-            .iter()
-            .any(|cookie| cookie.starts_with("clowder_session=") && cookie.contains("Max-Age=2"))
-    );
+    assert!(cookies.iter().any(|cookie| {
+        cookie.starts_with("clowder_session=")
+            && cookie.contains(&format!("Max-Age={SESSION_TTL_SECS}"))
+    }));
     let session_token = session.strip_prefix("clowder_session=").unwrap();
     let csrf = body["csrf_token"].as_str().unwrap();
     assert_eq!(
@@ -545,7 +578,8 @@ async fn login_session_expires_after_its_configured_lifetime() {
     assert_eq!(ws_receive_json(&mut ws).await, json!({ "type": "ready" }));
     assert_eq!(ws_receive_json(&mut ws).await["type"], json!("directory"));
 
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert_login_session_ttl(&fixture.db, session_token, SESSION_TTL_SECS as i64);
+    expire_login_session(&fixture.db, session_token);
     assert_eq!(
         get_with_cookie(&server, &client, "/api/environments", Some(&session))
             .await

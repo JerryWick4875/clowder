@@ -1005,6 +1005,17 @@ async fn invitation_is_claimed_verified_approved_then_consumed_once() {
     assert_eq!(sched_body["schedulable"], json!(false));
 }
 
+fn expire_pairing_invitation(db: &Path, id: &str) {
+    let conn = Connection::open(db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE pairing_invitations SET expires_at = 0 WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "invitation {id} must exist to be expired");
+}
+
 async fn wait_for_environment_status(
     server: &TestServer,
     client: &reqwest::Client,
@@ -1131,24 +1142,53 @@ async fn rejected_expired_and_raced_invitations_never_grant_environment_or_sched
     assert_eq!(listed[0]["device_name"], json!(winner_device));
 
     // Expired invitation: claimed but not approved in time cannot create any identity.
-    let mut short = fixture.start_with(
+    const EXPIRING_TTL_SECS: i64 = 600;
+    let mut expiring = fixture.start_with(
         None,
-        vec![("CLOWDER_PAIRING_TTL_SECS".to_owned(), "1".to_owned())],
+        vec![(
+            "CLOWDER_PAIRING_TTL_SECS".to_owned(),
+            EXPIRING_TTL_SECS.to_string(),
+        )],
     );
-    let short_client = fixture.client();
-    let (short_cookie, short_csrf, _) =
-        login_ok(&short, &short_client, &fixture.username, &fixture.password).await;
-    let (expired_id, expired_code, _) =
-        create_invitation(&short, &short_client, &short_cookie, &short_csrf).await;
-    let expired_claim =
-        claim_ok(&short, &short_client, &expired_code, "late-device", "alice").await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let expiring_client = fixture.client();
+    let (expiring_cookie, expiring_csrf, _) = login_ok(
+        &expiring,
+        &expiring_client,
+        &fixture.username,
+        &fixture.password,
+    )
+    .await;
+    let (expired_id, expired_code, expired_created) = create_invitation(
+        &expiring,
+        &expiring_client,
+        &expiring_cookie,
+        &expiring_csrf,
+    )
+    .await;
+    assert_eq!(
+        expired_created["invitation"]["expires_at"]
+            .as_i64()
+            .unwrap()
+            - expired_created["invitation"]["created_at"]
+                .as_i64()
+                .unwrap(),
+        EXPIRING_TTL_SECS
+    );
+    let expired_claim = claim_ok(
+        &expiring,
+        &expiring_client,
+        &expired_code,
+        "late-device",
+        "alice",
+    )
+    .await;
+    expire_pairing_invitation(&fixture.db, &expired_id);
     assert_eq!(
         approve(
-            &short,
-            &short_client,
-            &short_cookie,
-            &short_csrf,
+            &expiring,
+            &expiring_client,
+            &expiring_cookie,
+            &expiring_csrf,
             &expired_id
         )
         .await
@@ -1156,55 +1196,66 @@ async fn rejected_expired_and_raced_invitations_never_grant_environment_or_sched
         409
     );
     assert_eq!(
-        complete(&short, &short_client, &expired_claim)
+        complete(&expiring, &expiring_client, &expired_claim)
             .await
             .status(),
         409
     );
     assert_eq!(
-        daemon_status(&short, &short_client, &expired_claim)
+        daemon_status(&expiring, &expiring_client, &expired_claim)
             .await
             .json::<Value>()
             .await
             .unwrap(),
         json!({ "status": "expired" })
     );
-    let expired_list = list_invitations(&short, &short_client, &short_cookie).await;
+    let expired_list = list_invitations(&expiring, &expiring_client, &expiring_cookie).await;
     let expired_item = expired_list
         .iter()
         .find(|item| item["id"] == json!(expired_id))
         .unwrap();
     assert_eq!(expired_item["status"], json!("expired"));
-    let short_envs = list_environments(&short, &short_client, &short_cookie).await;
+    let expiring_envs = list_environments(&expiring, &expiring_client, &expiring_cookie).await;
     assert_eq!(
-        short_envs.len(),
+        expiring_envs.len(),
         1,
         "only the earlier raced environment exists"
     );
     assert!(
-        short_envs
+        expiring_envs
             .iter()
             .all(|item| item["device_name"] != json!("late-device")),
         "expired invitation must not create an environment"
     );
 
     // A pending invitation cannot be claimed after expiry either.
-    let (_pending_id, pending_code, _) =
-        create_invitation(&short, &short_client, &short_cookie, &short_csrf).await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (pending_id, pending_code, _) = create_invitation(
+        &expiring,
+        &expiring_client,
+        &expiring_cookie,
+        &expiring_csrf,
+    )
+    .await;
+    expire_pairing_invitation(&fixture.db, &pending_id);
     assert_eq!(
-        claim(&short, &short_client, &pending_code, "too-late", "alice")
-            .await
-            .status(),
+        claim(
+            &expiring,
+            &expiring_client,
+            &pending_code,
+            "too-late",
+            "alice"
+        )
+        .await
+        .status(),
         409
     );
-    let pending_list = list_invitations(&short, &short_client, &short_cookie).await;
+    let pending_list = list_invitations(&expiring, &expiring_client, &expiring_cookie).await;
     assert!(
         pending_list
             .iter()
             .all(|item| item["status"] != json!("pending") && item["status"] != json!("claimed"))
     );
-    short.stop();
+    expiring.stop();
 }
 
 #[tokio::test]
