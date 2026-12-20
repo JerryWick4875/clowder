@@ -213,6 +213,25 @@ test('非 HTTPS 入口不渲染密码表单、不发认证或 WSS 请求并提�
   expect(FakeWebSocket.instances).toHaveLength(0)
 })
 
+test('device confirmation route keeps top navigation exits working', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, emptyEnvironments)
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<App location={{ protocol: 'https:', host: 'localhost', pathname: '/device/confirm' }} />)
+  expect(await screen.findByRole('main', { name: 'CLI 设备确认' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '环境与配对' }))
+  expect(await screen.findByRole('region', { name: '配对邀请' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: 'Token 管理' }))
+  expect(await screen.findByText('Token 管理')).toBeTruthy()
+})
+
 test('初始检查遇到服务暂时不可用时显示系统故障而不是会话过期', async () => {
   const fetchMock = vi.fn(async () => {
     throw new TypeError('Failed to fetch')
