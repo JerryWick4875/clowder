@@ -2261,6 +2261,15 @@ async fn send_chat(
     let create = create_session;
     let (created, request) = match state.store.start_chat_request(&session, &request, create) {
         Ok(result) => result,
+        Err(StoreError::RequestConflict) => {
+            state.chat_attempts.finish(&attempt_id);
+            tracing::warn!(
+                account_id = context.account_id,
+                request_id = %request_id,
+                "chat request id belongs to another account"
+            );
+            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);
             tracing::error!("chat request creation failed");

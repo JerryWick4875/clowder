@@ -948,6 +948,134 @@ async fn cross_account_isolation_and_event_binding_rejections() {
 }
 
 #[tokio::test]
+async fn cross_account_request_id_collision_returns_request_conflict_without_leaking_owner_data() {
+    let fixture = Fixture::new();
+    insert_account(&fixture.db, "bob", "bob correct horse battery");
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie_a, csrf_a, _) =
+        login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (cookie_b, csrf_b, _) =
+        login_ok(&server, &client, "bob", "bob correct horse battery").await;
+    let (env_a, cred_a) =
+        pair_with_daemon(&server, &client, &cookie_a, &csrf_a, "laptop", "alice").await;
+    let (env_b, cred_b) =
+        pair_with_daemon(&server, &client, &cookie_b, &csrf_b, "desktop", "bob").await;
+    let mut daemon_a = daemon_ws_connect(&server, &fixture.ca.ca_der, &cred_a).await;
+    let mut daemon_b = daemon_ws_connect(&server, &fixture.ca.ca_der, &cred_b).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon_a).await["type"],
+        json!("daemon_ready")
+    );
+    assert_eq!(
+        ws_receive_json(&mut daemon_b).await["type"],
+        json!("daemon_ready")
+    );
+    let gen_a = environment_generation(&server, &client, &cookie_a, &env_a).await;
+    let gen_b = environment_generation(&server, &client, &cookie_b, &env_b).await;
+
+    let request_id = "req_cross_owner_0001";
+    let alice_text = "alice 的私密消息";
+    let pending = spawn_post_chat(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        json!({
+            "request_id": request_id,
+            "environment_id": env_a,
+            "instance_id": "opencode-work",
+            "directory": "/tmp/alice-work",
+            "canonical_directory": "/tmp/alice-work",
+            "connection_generation": gen_a,
+            "model": {"provider_id": "litellm", "id": "glm--glm-5.4", "variant": "default"},
+            "text": alice_text,
+        }),
+    );
+    let submit_a = next_daemon_submit(&mut daemon_a).await;
+    let session_a = submit_a["session_id"].as_str().unwrap().to_owned();
+    send_daemon_frame(
+        &mut daemon_a,
+        json!({
+            "type": "chat_ack",
+            "request_id": request_id,
+            "environment_id": env_a,
+            "session_id": session_a,
+            "ok": true,
+        }),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().status(), 202);
+
+    let bob_attempt = post_chat(
+        &server,
+        &client,
+        &cookie_b,
+        &csrf_b,
+        json!({
+            "request_id": request_id,
+            "environment_id": env_b,
+            "instance_id": "opencode-work",
+            "directory": "/tmp/bob-work",
+            "canonical_directory": "/tmp/bob-work",
+            "connection_generation": gen_b,
+            "model": {"provider_id": "litellm", "id": "glm--glm-5.4", "variant": "default"},
+            "text": "bob 复用同一个 request_id",
+        }),
+    )
+    .await;
+    assert_eq!(bob_attempt.status(), 409);
+    let bob_attempt_body: Value = bob_attempt.json().await.unwrap();
+    assert_eq!(
+        bob_attempt_body,
+        json!({"error": "request_conflict", "state": "failed"})
+    );
+    let serialized = bob_attempt_body.to_string();
+    assert!(!serialized.contains(&session_a));
+    assert!(!serialized.contains(&env_a));
+    assert!(!serialized.contains(alice_text));
+    assert!(!serialized.contains("/tmp/alice-work"));
+
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon_b, Duration::from_millis(150))
+            .await
+            .is_none(),
+        "colliding request must not be dispatched to Bob's daemon"
+    );
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon_a, Duration::from_millis(150))
+            .await
+            .is_none(),
+        "colliding request must not disturb Alice's daemon"
+    );
+
+    let bob_list: Value = client
+        .get(server.url("/api/sessions"))
+        .header("Cookie", &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_list["sessions"], json!([]));
+    let detail = session_detail(&server, &client, &cookie_a, &session_a).await;
+    assert_eq!(detail["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["requests"][0]["request_id"], json!(request_id));
+    assert_eq!(detail["requests"][0]["text"], json!(alice_text));
+    assert_eq!(detail["requests"][0]["state"], json!("accepted"));
+    let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+    let session_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |row| row.get(0))
+        .unwrap();
+    let request_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_requests", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(session_count, 1);
+    assert_eq!(request_count, 1);
+}
+
+#[tokio::test]
 async fn concurrent_same_request_and_uncertain_retry_deduplicate_and_keep_accepted() {
     let fixture = Fixture::new();
     let server = fixture.start();
