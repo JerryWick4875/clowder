@@ -21,6 +21,7 @@ import {
   CircleStop,
   Cpu,
   Folder,
+  FolderOpen,
   MessageSquare,
   MessagesSquare,
   Monitor,
@@ -28,6 +29,7 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
+import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
 import styles from './App.module.css'
 
@@ -2590,6 +2592,7 @@ export function Chat({
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
   const interactionInFlight = useRef(new Set<string>())
   const [stopUi, setStopUi] = useState<Record<string, StopUiState>>({})
+  const [showFiles, setShowFiles] = useState(false)
   const stopInFlight = useRef(new Set<string>())
   const pendingSubmissions = useRef(new Map<string, PendingSubmission>())
   const [notice, setNotice] = useState('')
@@ -3068,6 +3071,7 @@ export function Chat({
   const startNewSession = useCallback(() => {
     selectionEpoch.current += 1
     setNotice('')
+    setShowFiles(false)
     setActiveSessionId(null)
     setDetail(null)
     setDetailError('')
@@ -4031,8 +4035,13 @@ export function Chat({
     }
   }
 
+  const filesPanelOpen = showFiles && activeSessionId !== null
+
   return (
-    <section className={styles.chatGrid} aria-label="对话">
+    <section
+      className={`${styles.chatGrid} ${filesPanelOpen ? styles.chatGridWithFiles : ''}`}
+      aria-label="对话"
+    >
       <aside className={styles.sessionList} aria-label="会话导航">
         <div className={styles.statusRow}>
           <h2>会话列表</h2>
@@ -4125,6 +4134,16 @@ export function Chat({
             <p id={stopErrorId} role="alert" className={styles.error}>
               {stopTargetError}
             </p>
+          )}
+          {activeSessionId && (
+            <Button
+              aria-expanded={filesPanelOpen}
+              aria-controls={filesPanelOpen ? 'session-files-panel' : undefined}
+              onClick={() => setShowFiles((value) => !value)}
+            >
+              <FolderOpen aria-hidden />
+              文件
+            </Button>
           )}
           {activeEnvironment && (
             <span className={styles.presence} data-state={activeEnvironment.status}>
@@ -4655,6 +4674,18 @@ export function Chat({
           </div>
         </div>
       </div>
+      {filesPanelOpen && activeSessionId && (
+        <SessionFiles
+          key={activeSessionId}
+          sessionId={activeSessionId}
+          environmentId={activeSession?.environment_id ?? activeEnvironment?.id ?? ''}
+          directory={activeSession?.canonical_directory ?? activeSession?.directory ?? ''}
+          environmentStatus={activeEnvironment?.status ?? null}
+          connectionGeneration={activeEnvironment?.connection_generation ?? null}
+          connection={connection}
+          onSessionExpired={onSessionExpired}
+        />
+      )}
     </section>
   )
 }

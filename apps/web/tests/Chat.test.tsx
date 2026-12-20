@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import { Chat, type ChatEventMessage } from '../src/Chat'
@@ -2538,4 +2538,108 @@ test('执行事件先确认尚未列入历史的本次提交，详情失败仍�
   rerender(<Chat {...props} chatEvents={[{ nonce: 2, data: event }]} />)
   expect(screen.getByText(/复用请求 ID/).textContent).toContain(ids[1])
   expect(box).toHaveProperty('value', '下一条')
+})
+
+test('会话视图最小挂载文件面板：默认不请求，打开后按当前会话与连接代次加载，切换会话后跟随新目录', async () => {
+  const user = userEvent.setup()
+  function fileEnvelope(
+    action: 'tree' | 'read',
+    path: string,
+    sessionId: string,
+    body: Record<string, unknown>,
+  ) {
+    return {
+      request_id: 'fil_chat_test',
+      action,
+      ok: true,
+      binding: {
+        account: 'alice',
+        session_id: sessionId,
+        environment_id: 'env_laptop_alice',
+        instance_id: 'opencode-work',
+        system_account: 'alice',
+        connection_generation: 7,
+        root: '/work/project',
+      },
+      path,
+      complete: true,
+      truncated: false,
+      truncation_reason: null,
+      content_kind: action === 'tree' ? 'tree' : 'text',
+      nodes: [],
+      content: null,
+      size_bytes: null,
+      digest: null,
+      error: null,
+      ...body,
+    }
+  }
+  function treeNode(path: string) {
+    return {
+      path,
+      parent_path: '',
+      name: path,
+      kind: 'file',
+      depth: 1,
+      size_bytes: 5,
+      readable: true,
+      truncated: false,
+      error: null,
+    }
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions/clw_ses_a/files/tree?expected_generation=7') {
+      return json(200, fileEnvelope('tree', '', 'clw_ses_a', { nodes: [treeNode('a.txt')] }))
+    }
+    if (url === '/api/sessions/clw_ses_b/files/tree?expected_generation=7') {
+      return json(200, fileEnvelope('tree', '', 'clw_ses_b', { nodes: [treeNode('b.txt')] }))
+    }
+    if (url === '/api/sessions/clw_ses_a/files/read?expected_generation=7&path=a.txt') {
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', {
+          content: 'A_FILE_CONTENT',
+          size_bytes: 14,
+          digest: 'c'.repeat(64),
+        }),
+      )
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(fetchMock.mock.calls.every(([input]) => !String(input).includes('/files/'))).toBe(true)
+
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  expect(await within(panel).findByRole('treeitem', { name: 'a.txt' })).toBeTruthy()
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) => String(input) === '/api/sessions/clw_ses_a/files/tree?expected_generation=7',
+    ),
+  ).toBe(true)
+
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('A_FILE_CONTENT')).toBeTruthy()
+
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  const panelB = await screen.findByRole('complementary', { name: '文件面板' })
+  expect(await within(panelB).findByRole('treeitem', { name: 'b.txt' })).toBeTruthy()
+  expect(within(panelB).queryByText('A_FILE_CONTENT')).toBeNull()
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) => String(input) === '/api/sessions/clw_ses_b/files/tree?expected_generation=7',
+    ),
+  ).toBe(true)
+
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  expect(screen.queryByRole('complementary', { name: '文件面板' })).toBeNull()
 })
