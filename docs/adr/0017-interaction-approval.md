@@ -17,7 +17,7 @@
 - Server→Daemon 使用 `chat_interaction_reply`，Daemon→Server 使用 `chat_interaction_ack`。两帧都显式包含 `interaction_id`、`request_id`、`session_id`、`environment_id`、`expected_system_account`、交互 kind 和决定。决定闭合为 `once/reject/reply/cancel`；权限只允许 once/reject，提问只允许 reply/cancel，不提供 always。回复携带经校验的 answer/message；ACK 只携带 ok 与白名单 outcome：`applied/not_pending/expired/unsupported/unauthorized/conflict/failed`。
 - `target_response` 在成功的 `check_directory` 上增加 `interactions`。当前 OpenCode 适配器实际上报 `permission`、`question`，不声称 interrupt。新 Daemon 也在成功的 `chat_ack` 中可选上报同一能力集合，Server 按 `(environment_id, connection_generation, instance_id)` 缓存，因此重连或 Server 重启后已有会话续聊仍可响应交互。旧 Daemon 省略字段时能力为空，REST 返回 422 unsupported，且不会收到新帧。事件内部的交互类别字段命名为 `interaction_kind`，避免与 `ChatEventData` 自身的 `kind` 判别字段冲突。
 
-### Server schema v4 与权威状态机
+### ADR-0017 引入的 Server schema v4 与权威状态机（后续由 ADR-0020 扩展至 v5）
 
 - `SCHEMA_VERSION` 从 3 升为 4；`init` 在一个 IMMEDIATE 事务中直接创建 v4，`serve` 严格校验。v3 及更旧/未知结构原样拒绝，不迁移、不改 header、不保留另一份数据库。
 - 新增 `chat_interactions`，以 `(session_id, interaction_id)` 为主键，保存 request/environment/代次、kind/item、脱敏 `spec_json`、状态、决定、回答摘要、outcome 和时间。`interaction_id` 由 Server 按 `permission:<permission_id>` 或 `question:<form_id>` 派生。状态与 `chat_events` 序号在同一个 SQLite 事务提交。
