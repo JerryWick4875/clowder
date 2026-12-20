@@ -28,10 +28,12 @@
 - 浏览器 WSS 在 `ready` 后立即推送当前完整 `directory` 快照（首次连接与重连都能直接取得正确状态），并在邀请或目录变化时继续推送，两个独立浏览器会话同时收到；前端丢弃发起于更早 WSS 更新之前、晚到的 REST 响应，避免旧 REST 覆盖实时目录。REST `/api/environments` 与 WSS 目录包含 `device_name`、`system_account`、`status`（`online`/`offline`/`revoked`）与 `schedulable`。离线与已撤销均为不可调度。
 - Server 暴露 `GET /api/environments/{id}/schedulability` 作为权限 seam；内部只在数据库身份为 `active` 且当前活跃连接存在时允许调度。当前没有工作下发或工具执行入口。
 
-### 单 SQLite 当前 schema（v2）与无迁移
+### 单 SQLite 数据库与无迁移（#11 时为 schema v2）
 
-- **单一数据库文件。** `--database` 指向的 SQLite 文件保存全部状态：`accounts`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations` 及当前索引（含 `idx_environment_identities_credential`、`idx_pairing_invitations_token`、`idx_pairing_invitations_claim_token`、`idx_pairing_invitations_created`），`PRAGMA user_version = 2`。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希，不保存明文。
-- **由 `init` 直接创建当前结构。** 新数据库由 `init` 在单个 `IMMEDIATE` 事务中创建完整 v2 结构并设为 Unix `0600`；已有有效 v2 数据库重复 `init` 只报告已初始化，不改写文件或权限。`serve` 启动时校验当前 v2 结构与至少一个账号，不创建表、不改 header、不修改已有账号或数据；正常登录和配对按设计写入同一数据库。
+- **单一数据库文件。** `--database` 指向的 SQLite 文件保存全部状态。本决策（#11）把 schema 从 v1 升为 v2：在既有 `accounts`、`login_sessions`、`environments` 之上新增 `environment_identities`、`pairing_invitations` 及对应索引（`idx_environment_identities_credential`、`idx_pairing_invitations_token`、`idx_pairing_invitations_claim_token`、`idx_pairing_invitations_created`），`PRAGMA user_version = 2`。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希，不保存明文。
+  - **当前版本指针。** 当前 Server schema 已由后续 ADR 扩展为 v5（`PRAGMA user_version = 5`）：[ADR-0016](0016-web-direct-chat.md) 从 v2 升到 v3，新增 `chat_sessions`、`chat_requests`、`chat_events`；[ADR-0017](0017-interaction-approval.md) 升到 v4，新增 `chat_interactions`；[ADR-0020](0020-server-recovery-reconnect-sync.md) 升到 v5，新增 `chat_session_recovery` 以及 `chat_events` 的 `daemon_seq`、`event_id` 列和两条部分唯一去重索引。
+  - **当前对象清单。** 共 10 张表和 10 个具名索引（含上述两条部分唯一去重索引）；完整表名、索引名与约束定义以 [apps/server/README.md](../../apps/server/README.md) 和 `apps/server/src/db.rs` 为准，后续版本按该处维护，不在本 ADR 重复清单。
+- **由 `init` 直接创建对应版本的完整结构（不迁移）。** 在 #11 时，新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建完整 v2 结构并设为 Unix `0600`；已有有效 v2 数据库重复 `init` 只报告已初始化，不改写文件或权限。`serve` 启动时校验当时 v2 结构与至少一个账号，不创建表、不改 header、不修改已有账号或数据；正常登录和配对按设计写入同一数据库。该原则沿用至今：当前 `init` 在单个 `IMMEDIATE` 事务中直接创建对应版本的完整结构，`serve` 严格校验该版本（含聊天表定义、状态 CHECK 与索引的精确定义）和至少一个账号，并拒绝旧版本或未知版本，详见 ADR-0016、ADR-0017、ADR-0020 与 `apps/server/README.md`。
 - **严格校验与保守拒绝。** `init` 和 `serve` 拒绝旧版本（例如 #10 的 v1）、未知或更高版本、空文件、无关 SQLite 文件、结构不匹配或含非 Clowder 对象的数据库，以及符号链接、目录等非常规路径；被拒绝时保持文件内容、header、表与权限原样，不写入任何 schema 变化，不删除或改写其他对象。已有文件的权限不擅自修改。`serve` 在打开数据库前先校验 Web 构建、私有路径与 TLS 配置；数据库及其同名的 `-wal`/`-shm`/`-journal` 文件不能位于公共 Web 静态根内（含符号链接与路径别名）。
 - **Server 当前阶段使用默认日志模式。** 本阶段 Server 的 SQLite 数据库使用默认回滚日志模式，不启用 WAL（不预先限制未来 Daemon 的本地存储）。Server 当前不支持外部 WAL 模式或从 WAL 转换：`init` 与 `serve` 在只读预检和可写打开之前，结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL；检测到后以可操作错误拒绝，并保持主文件、`-wal`/`-shm` 文件和权限原样，不触发 checkpoint，也不删除这些文件。保持现有文件原样，并使用尚不存在的新路径运行 `init` 创建新数据库。
 - **没有额外的数据库文件、账号绑定摘要或迁移。** 不创建 `<database>.pairing` 等第二个数据库，也不在数据库中保存跨库账号绑定摘要。当前发布前阶段不提供旧库迁移或回滚流程：新的部署直接以 `init` 创建当前版本数据库，旧库保持原样并被拒绝。所有验证只在隔离临时目录中使用临时证书、账号和数据库完成，不触碰真实数据。
@@ -41,13 +43,13 @@
 - **共用长期令牌或把用户密码交给 Daemon**：违背 ADR-0010 的独立撤销要求，泄露单个环境会暴露全部环境或用户账号。
 - **在浏览器里直接显示/保存 Daemon 长期凭据**：让浏览器成为长期凭据持有者，扩大泄露面；本方案让凭据只经 HTTPS 完成响应送到 Daemon，浏览器永远看不到。
 - **批准时立即创建环境并保存可再次读取的明文凭据**：Server 需要临时或长期保存明文凭据，且 Daemon 中途退出会留下无主环境；本方案把环境创建、凭据签发和邀请消费合并到一次完成事务。
-- **保留 #10 的 schema v1 并新增相邻配对库**：需要派生私有文件、跨库账号绑定摘要与两库关系维护，增加额外关联与备份路径；当前发布前明确不需要兼容旧库，因此改用单一当前 schema v2。
-- **保留 v1 → v2 自动迁移与回退流程**：发布前无需兼容旧数据，迁移会引入额外的不可逆升级、回滚与备份承诺；当前由 `init` 直接创建 v2，旧版本库原样拒绝。
+- **保留 #10 的 schema v1 并新增相邻配对库**：需要派生私有文件、跨库账号绑定摘要与两库关系维护，增加额外关联与备份路径；当前发布前明确不需要兼容旧库，因此 #11 改用单一的 schema v2，后续版本扩展沿用同一单文件与无迁移规则。
+- **保留 v1 → v2 自动迁移与回退流程**：发布前无需兼容旧数据，迁移会引入额外的不可逆升级、回滚与备份承诺；当时由 `init` 直接创建 v2，旧版本库原样拒绝；后续版本沿用同一规则，由 `init` 直接创建对应版本的完整结构，旧版本库原样拒绝。
 - **把在线状态写入 SQLite**：进程崩溃会留下过期的“在线”行；在线状态由当前连接代次在内存中维护，数据库只持久化撤销等真值。
 
 ## 影响
 
-- 与既有文档/ADR 的关系：与 [ADR-0003](0003-server-and-daemons.md)、[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0010](0010-login-and-pairing.md) 无冲突。ADR-0004 规定 Daemon 用本地 SQLite 保存执行记录和待回传结果；本 ticket 尚无执行记录，因此 Daemon 目前只在受限文件中保存身份凭据（符合“独立且受限的本地存储”）；#13 引入本地执行记录时应使用独立 Daemon SQLite 数据库。Server 的账号、会话与配对状态按本决策放在同一个当前 schema v2 SQLite 文件中。ADR-0010 提到离线节点无法立即获知撤销：本 ticket 没有离线工作执行，Daemon 断线时持续重连，重连后凭据被拒或收到 `4403` 即停止；#13 若允许离线继续已有工作，必须另行限制授权范围和有效期。
+- 与既有文档/ADR 的关系：与 [ADR-0003](0003-server-and-daemons.md)、[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0010](0010-login-and-pairing.md) 无冲突。ADR-0004 规定 Daemon 用本地 SQLite 保存执行记录和待回传结果；本 ticket 尚无执行记录，因此 Daemon 目前只在受限文件中保存身份凭据（符合“独立且受限的本地存储”）；#13 引入本地执行记录时应使用独立 Daemon SQLite 数据库。Server 的账号、会话与配对状态按本决策放在同一个 SQLite 文件中（#11 时为 schema v2，后续版本扩展见 ADR-0016、ADR-0017、ADR-0020 与 `apps/server/README.md`）。ADR-0010 提到离线节点无法立即获知撤销：本 ticket 没有离线工作执行，Daemon 断线时持续重连，重连后凭据被拒或收到 `4403` 即停止；#13 若允许离线继续已有工作，必须另行限制授权范围和有效期。
 - [ADR-0012](0012-rust-workspace.md) 约定协议版本只用于本地诊断、握手差异留待首次接入协议确定；本决策把 `PROTOCOL_VERSION` 保持为 1，并在 `daemon_ready` 握手核对该值，不一致时 Daemon 停止连接，属于按原约定补全，不冲突。
 - ADR-0009 的重连序号补发与写操作核对针对调度消息；本 ticket 只实现连接身份和目录状态核对，工作消息序号与补发作为 #13 的对接契约。
 - Web 复用 `@clowder/ui` 现有组件（Button、Badge、Empty、Input、Switch、AlertDialog），只增加创建邀请、候选确认、目录状态与撤销、失败提示，不提供工具执行入口。
