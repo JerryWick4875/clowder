@@ -250,6 +250,7 @@ pub enum StoreError {
     InvitationExpired,
     InvitationConsumed,
     EnvironmentNotFound,
+    RequestConflict,
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
 }
@@ -275,6 +276,9 @@ impl std::fmt::Display for StoreError {
             Self::InvitationExpired => f.write_str("pairing invitation has expired"),
             Self::InvitationConsumed => f.write_str("pairing invitation was already consumed"),
             Self::EnvironmentNotFound => f.write_str("environment not found"),
+            Self::RequestConflict => {
+                f.write_str("chat request id is already owned by another account")
+            }
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -2438,7 +2442,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = Self::read_chat_request(&tx, &request.request_id, None)? {
             if existing.account_id != request.account_id {
-                return Err(StoreError::InvalidSchema);
+                return Err(StoreError::RequestConflict);
             }
             tx.commit()?;
             return Ok((false, existing));
@@ -3998,6 +4002,86 @@ mod chat_state_tests {
         assert!(created);
         assert_eq!(row.state, "submitting");
         (dir, store, row)
+    }
+
+    #[test]
+    fn cross_account_request_id_conflict_preserves_owner_and_reports_conflict() {
+        let (_dir, store, row) = store_with_outdated_session();
+        let bob_id: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO accounts (username, password_hash, created_at)
+                 VALUES ('bob', 'hash', 1)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let bob_session = ChatSessionRecord {
+            id: "clw_ses_bob".into(),
+            account_id: bob_id,
+            environment_id: row.environment_id.clone(),
+            instance_id: row.instance_id.clone(),
+            directory: row.directory.clone(),
+            canonical_directory: row.canonical_directory.clone(),
+            provider_id: row.provider_id.clone(),
+            model_id: row.model_id.clone(),
+            variant: row.variant.clone(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            device_name: "desktop".into(),
+            system_account: "bob".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+        };
+        let bob_request = ChatRequestRecord {
+            request_id: row.request_id.clone(),
+            session_id: bob_session.id.clone(),
+            account_id: bob_id,
+            environment_id: row.environment_id.clone(),
+            instance_id: row.instance_id.clone(),
+            directory: row.directory.clone(),
+            canonical_directory: row.canonical_directory.clone(),
+            provider_id: row.provider_id.clone(),
+            model_id: row.model_id.clone(),
+            variant: row.variant.clone(),
+            text: "bob tries to reuse alice request id".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bob".into(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        };
+        let err = store
+            .start_chat_request(&bob_session, &bob_request, true)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::RequestConflict));
+        assert!(
+            store
+                .find_chat_request_for_account(&row.request_id, bob_id)
+                .unwrap()
+                .is_none()
+        );
+        let owner = store
+            .find_chat_request_for_account(&row.request_id, row.account_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.account_id, row.account_id);
+        assert_eq!(owner.text, row.text);
+        assert_eq!(owner.session_id, row.session_id);
+        let bob_sessions: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                params![bob_session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bob_sessions, 0);
     }
 
     #[test]
