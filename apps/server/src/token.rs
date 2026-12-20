@@ -150,6 +150,20 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         {
             return Some(Capability::Files);
         }
+        if method == "GET"
+            && rest
+                .strip_suffix("/git/status")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Files);
+        }
+        if method == "GET"
+            && rest
+                .strip_suffix("/git/diff")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Files);
+        }
         if method == "POST"
             && rest
                 .strip_suffix("/stop")
@@ -236,6 +250,16 @@ mod tests {
                 Some(Capability::Files),
             ),
             (
+                "GET",
+                "/api/sessions/ses_example/git/status",
+                Some(Capability::Files),
+            ),
+            (
+                "GET",
+                "/api/sessions/ses_example/git/diff",
+                Some(Capability::Files),
+            ),
+            (
                 "POST",
                 "/api/sessions/ses_example/stop",
                 Some(Capability::ControlStop),
@@ -270,6 +294,11 @@ mod tests {
             ("POST", "/api/sessions/ses_example/files/tree"),
             ("GET", "/api/sessions/ses_example/files/unknown"),
             ("GET", "/api/sessions//files/read"),
+            ("POST", "/api/sessions/ses_example/git/status"),
+            ("POST", "/api/sessions/ses_example/git/diff"),
+            ("GET", "/api/sessions/ses_example/git/unknown"),
+            ("GET", "/api/sessions//git/status"),
+            ("GET", "/api/sessions//git/diff"),
             (
                 "POST",
                 "/api/sessions/ses_example/interactions/item/reply/extra",

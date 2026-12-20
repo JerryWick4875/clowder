@@ -14,10 +14,12 @@ use clowder_protocol::{
     ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
     FILE_MAX_CONCURRENT_PER_SESSION, FILE_REQUEST_TIMEOUT_SECS, FILE_REQUEST_TYPE,
     FILE_RESPONSE_MAX_BYTES, FILE_RESPONSE_TYPE, FileRequest, FileResponse,
+    GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS, GIT_REQUEST_TYPE,
+    GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GitRequest, GitResponse,
     TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
     TARGET_RESPONSE_TYPE, TargetRequest, TargetResponse, validate_chat_stop,
-    validate_chat_stop_ack, validate_file_request, validate_file_response,
-    validate_interaction_ack, validate_interaction_reply,
+    validate_chat_stop_ack, validate_file_request, validate_file_response, validate_git_request,
+    validate_git_response, validate_interaction_ack, validate_interaction_reply,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -27,6 +29,7 @@ use crate::presence::Presence;
 const TARGET_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const INTERACTION_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(FILE_REQUEST_TIMEOUT_SECS);
+const GIT_REQUEST_TIMEOUT: Duration = Duration::from_secs(GIT_REQUEST_TIMEOUT_SECS);
 static REGISTRATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_registration_id() -> String {
@@ -117,6 +120,15 @@ pub struct FilePendingRequest {
 pub type FilePendingResponses = Arc<Mutex<HashMap<String, FilePendingRequest>>>;
 type FilePendingMap = FilePendingResponses;
 
+pub struct GitPendingRequest {
+    registration_id: String,
+    sender: oneshot::Sender<GitResponse>,
+    cancel: watch::Sender<bool>,
+}
+
+pub type GitPendingResponses = Arc<Mutex<HashMap<String, GitPendingRequest>>>;
+type GitPendingMap = GitPendingResponses;
+
 struct PendingRequestGuard {
     gate: Arc<Mutex<()>>,
     pending: PendingMap,
@@ -194,6 +206,13 @@ pub struct FileOutbound {
     pub cancelled: watch::Receiver<bool>,
 }
 
+pub struct GitOutbound {
+    pub request_id: String,
+    pub generation: u64,
+    pub payload: String,
+    pub cancelled: watch::Receiver<bool>,
+}
+
 fn interaction_wait_key(request_id: &str, session_id: &str, interaction_id: &str) -> String {
     // Protocol identifier validation excludes control characters, so NUL is an
     // unambiguous internal delimiter and is never serialized to the wire.
@@ -221,6 +240,8 @@ pub struct TargetConnection {
     pub stop_pending: StopPendingResponses,
     pub file_outbound: mpsc::UnboundedReceiver<FileOutbound>,
     pub file_pending: FilePendingResponses,
+    pub git_outbound: mpsc::UnboundedReceiver<GitOutbound>,
+    pub git_pending: GitPendingResponses,
     pub invalidated: watch::Receiver<bool>,
     pub generation: u64,
 }
@@ -243,6 +264,8 @@ struct ConnectionEntry {
     stop_pending: StopPendingMap,
     file_outbound: mpsc::UnboundedSender<FileOutbound>,
     file_pending: FilePendingMap,
+    git_outbound: mpsc::UnboundedSender<GitOutbound>,
+    git_pending: GitPendingMap,
     capabilities: HashMap<String, InstanceCapabilities>,
     invalidated: watch::Sender<bool>,
 }
@@ -253,6 +276,8 @@ pub struct TargetBroker {
     interaction_timeout: Duration,
     file_timeout: Duration,
     file_in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    git_timeout: Duration,
+    git_in_flight: Arc<Mutex<HashMap<String, usize>>>,
     /// Serializes Presence + Broker registration/release/revocation with
     /// request enqueue so both generation views switch atomically.
     generation_gate: Arc<Mutex<()>>,
@@ -272,6 +297,8 @@ impl TargetBroker {
             interaction_timeout: INTERACTION_ACK_TIMEOUT,
             file_timeout: FILE_REQUEST_TIMEOUT,
             file_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            git_timeout: GIT_REQUEST_TIMEOUT,
+            git_in_flight: Arc::new(Mutex::new(HashMap::new())),
             generation_gate: Arc::new(Mutex::new(())),
             presence,
         }
@@ -281,6 +308,13 @@ impl TargetBroker {
     pub(crate) fn with_file_timeout(timeout: Duration, presence: Arc<Presence>) -> Self {
         let mut broker = Self::with_timeout(TARGET_REQUEST_TIMEOUT, presence);
         broker.file_timeout = timeout;
+        broker
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_git_timeout(timeout: Duration, presence: Arc<Presence>) -> Self {
+        let mut broker = Self::with_timeout(TARGET_REQUEST_TIMEOUT, presence);
+        broker.git_timeout = timeout;
         broker
     }
 
@@ -352,6 +386,18 @@ impl TargetBroker {
         }
     }
 
+    fn clear_git_pending(pending: &GitPendingMap) {
+        let entries: Vec<GitPendingRequest> = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
     fn register_locked(&self, environment_id: &str, generation: u64) -> Option<TargetConnection> {
         let mut guard = self
             .connections
@@ -369,6 +415,7 @@ impl TargetBroker {
             Self::clear_interaction_pending(&previous.interaction_pending);
             Self::clear_stop_pending(&previous.stop_pending);
             Self::clear_file_pending(&previous.file_pending);
+            Self::clear_git_pending(&previous.git_pending);
         }
         let (outbound, receiver) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -380,6 +427,8 @@ impl TargetBroker {
         let stop_pending: StopPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (file_outbound, file_receiver) = mpsc::unbounded_channel();
         let file_pending: FilePendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (git_outbound, git_receiver) = mpsc::unbounded_channel();
+        let git_pending: GitPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (invalidated, invalidated_rx) = watch::channel(false);
         guard.insert(
             environment_id.to_owned(),
@@ -395,6 +444,8 @@ impl TargetBroker {
                 stop_pending: Arc::clone(&stop_pending),
                 file_outbound,
                 file_pending: Arc::clone(&file_pending),
+                git_outbound,
+                git_pending: Arc::clone(&git_pending),
                 capabilities: HashMap::new(),
                 invalidated,
             },
@@ -410,6 +461,8 @@ impl TargetBroker {
             stop_pending,
             file_outbound: file_receiver,
             file_pending,
+            git_outbound: git_receiver,
+            git_pending,
             invalidated: invalidated_rx,
             generation,
         })
@@ -452,6 +505,7 @@ impl TargetBroker {
             Self::clear_interaction_pending(&entry.interaction_pending);
             Self::clear_stop_pending(&entry.stop_pending);
             Self::clear_file_pending(&entry.file_pending);
+            Self::clear_git_pending(&entry.git_pending);
         }
     }
 
@@ -470,6 +524,7 @@ impl TargetBroker {
             Self::clear_interaction_pending(&entry.interaction_pending);
             Self::clear_stop_pending(&entry.stop_pending);
             Self::clear_file_pending(&entry.file_pending);
+            Self::clear_git_pending(&entry.git_pending);
         }
         self.presence.revoke(environment_id);
     }
@@ -1790,6 +1845,233 @@ impl TargetBroker {
         }
         Ok((generation, response))
     }
+
+    pub fn complete_git(&self, pending: &GitPendingMap, response: GitResponse) -> bool {
+        let _gate = self.lock_gate();
+        let waiter = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&response.request_id)
+        };
+        match waiter {
+            Some(entry) => entry.sender.send(response).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_git_active_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        entry.generation == generation
+            && entry
+                .git_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(request_id)
+                .is_some_and(|pending| !pending.sender.is_closed())
+    }
+
+    pub async fn request_git(
+        &self,
+        mut request: GitRequest,
+    ) -> Result<(u64, GitResponse), TargetError> {
+        request.message_type = GIT_REQUEST_TYPE.to_owned();
+        if !validate_git_request(&request) {
+            return Err(TargetError::InvalidResponse);
+        }
+        struct SessionGitSlotGuard {
+            in_flight: Arc<Mutex<HashMap<String, usize>>>,
+            session_id: String,
+        }
+        impl Drop for SessionGitSlotGuard {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(count) = guard.get_mut(&self.session_id) {
+                    if *count <= 1 {
+                        guard.remove(&self.session_id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = self
+                .git_in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = guard.get(&request.session_id).copied().unwrap_or(0);
+            if current >= GIT_MAX_CONCURRENT_PER_SESSION {
+                return Err(TargetError::ConcurrencyLimit);
+            }
+            guard.insert(request.session_id.clone(), current + 1);
+        }
+        let _slot_guard = SessionGitSlotGuard {
+            in_flight: Arc::clone(&self.git_in_flight),
+            session_id: request.session_id.clone(),
+        };
+
+        let serialized =
+            serde_json::to_string(&request).map_err(|_| TargetError::InvalidResponse)?;
+        if serialized.len() > GIT_RESPONSE_MAX_BYTES {
+            return Err(TargetError::InvalidResponse);
+        }
+
+        let environment_id = request.environment_id.clone();
+        let expected_generation = request.expected_generation;
+        let request_id = request.request_id.clone();
+        let (sender, mut receiver) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pending, generation, registration_id) = {
+            let _gate = self.lock_gate();
+            if self.presence.current_generation(&environment_id) != Some(expected_generation) {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(&environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != expected_generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let registration_id = next_registration_id();
+            {
+                let mut waiters = entry
+                    .git_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if waiters.contains_key(&request_id) {
+                    return Err(TargetError::Unavailable);
+                }
+                waiters.insert(
+                    request_id.clone(),
+                    GitPendingRequest {
+                        registration_id: registration_id.clone(),
+                        sender,
+                        cancel: cancel_tx,
+                    },
+                );
+            }
+            if entry
+                .git_outbound
+                .send(GitOutbound {
+                    request_id: request_id.clone(),
+                    generation: entry.generation,
+                    payload: serialized,
+                    cancelled: cancel_rx,
+                })
+                .is_err()
+            {
+                let mut waiters = entry
+                    .git_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = waiters.remove(&request_id) {
+                    let _ = entry.cancel.send(true);
+                }
+                return Err(TargetError::Unavailable);
+            }
+            (
+                Arc::clone(&entry.git_pending),
+                entry.generation,
+                registration_id,
+            )
+        };
+        struct GitPendingGuard {
+            gate: Arc<Mutex<()>>,
+            pending: GitPendingMap,
+            request_id: String,
+            registration_id: String,
+        }
+        impl Drop for GitPendingGuard {
+            fn drop(&mut self) {
+                let _gate = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let removed = {
+                    let mut waiters = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if waiters
+                        .get(&self.request_id)
+                        .is_some_and(|entry| entry.registration_id == self.registration_id)
+                    {
+                        waiters.remove(&self.request_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.cancel.send(true);
+                }
+            }
+        }
+        let _guard = GitPendingGuard {
+            gate: Arc::clone(&self.generation_gate),
+            pending,
+            request_id: request_id.clone(),
+            registration_id,
+        };
+        tracing::info!(
+            request_id = %request_id,
+            session_id = %request.session_id,
+            environment_id = %environment_id,
+            instance_id = %request.instance_id,
+            action = %request.action,
+            "git request dispatched"
+        );
+        let response = match tokio::time::timeout(self.git_timeout, &mut receiver).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => return Err(TargetError::Unavailable),
+            Err(_) => return Err(TargetError::Timeout),
+        };
+        if response.message_type != GIT_RESPONSE_TYPE
+            || response.request_id != request_id
+            || response.session_id != request.session_id
+            || response.environment_id != environment_id
+            || response.instance_id != request.instance_id
+            || response.connection_generation != generation
+            || response.root != request.root
+            || response.action != request.action
+            || response.path != request.path
+            || response.scope != request.scope
+            || !validate_git_response(&response)
+        {
+            tracing::warn!(
+                request_id = %request_id,
+                session_id = %request.session_id,
+                environment_id = %environment_id,
+                "git response binding or validation mismatch"
+            );
+            return Err(TargetError::Mismatch);
+        }
+        if !self.is_generation_current(&environment_id, generation) {
+            return Err(TargetError::Unavailable);
+        }
+        Ok((generation, response))
+    }
 }
 
 #[cfg(test)]
@@ -2412,6 +2694,112 @@ mod file_broker_tests {
         let mut tampered = ok_file_response(&req, generation);
         tampered.root = "/etc".into();
         assert!(broker.complete_file(&file_pending, tampered));
+        assert_eq!(task.await.unwrap(), Err(TargetError::Mismatch));
+    }
+
+    fn sample_git_request(request_id: &str, session_id: &str, generation: u64) -> GitRequest {
+        GitRequest {
+            message_type: GIT_REQUEST_TYPE.into(),
+            request_id: request_id.into(),
+            session_id: session_id.into(),
+            environment_id: "env_git".into(),
+            instance_id: "opencode-work".into(),
+            expected_system_account: "alice".into(),
+            expected_generation: generation,
+            root: "/tmp/workspace".into(),
+            action: clowder_protocol::GIT_ACTION_DIFF.into(),
+            path: "src/main.rs".into(),
+            scope: Some(clowder_protocol::GitDiffScope::Unstaged),
+        }
+    }
+
+    fn ok_git_response(req: &GitRequest, generation: u64) -> GitResponse {
+        GitResponse {
+            message_type: GIT_RESPONSE_TYPE.into(),
+            request_id: req.request_id.clone(),
+            session_id: req.session_id.clone(),
+            environment_id: req.environment_id.clone(),
+            instance_id: req.instance_id.clone(),
+            connection_generation: generation,
+            root: req.root.clone(),
+            action: req.action.clone(),
+            path: req.path.clone(),
+            scope: req.scope,
+            ok: true,
+            complete: true,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: Some(clowder_protocol::GitContentKind::Diff),
+            repo: Some(clowder_protocol::GitRepoInfo {
+                is_worktree: false,
+                branch: Some("main".into()),
+                head_oid: Some("1".repeat(40)),
+                unborn: false,
+                clean: false,
+            }),
+            baseline: Some("index_to_worktree".into()),
+            status_entries: Vec::new(),
+            content: Some("diff --git a/src/main.rs b/src/main.rs\n".into()),
+            size_bytes: Some(39),
+            digest: Some("c".repeat(64)),
+            binary: false,
+            submodule: false,
+            renamed: false,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn git_broker_timeout_discards_late_response_and_enforces_concurrency_and_binding() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::with_git_timeout(
+            Duration::from_millis(30),
+            Arc::clone(&presence),
+        ));
+        let conn = broker.connect("env_git").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut git_outbound,
+            git_pending,
+            ..
+        } = conn;
+
+        // Timeout discards late response without affecting connection.
+        let req = sample_git_request("git_timeout_late_00001", "ses_git", generation);
+        assert_eq!(
+            broker.request_git(req.clone()).await,
+            Err(TargetError::Timeout)
+        );
+        let queued = git_outbound.recv().await.expect("queued");
+        assert!(queued.cancelled.borrow().to_owned());
+        assert!(!broker.complete_git(&git_pending, ok_git_response(&req, generation)));
+
+        // Generation mismatch and tampered binding/scope are rejected.
+        let broker2 = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn2 = broker2.connect("env_git").expect("connect2");
+        let gen2 = conn2.generation;
+        let TargetConnection {
+            mut git_outbound,
+            git_pending,
+            ..
+        } = conn2;
+        let wrong_gen = sample_git_request("git_wrong_gen_00000001", "ses_git", gen2 + 1);
+        assert_eq!(
+            broker2.request_git(wrong_gen).await,
+            Err(TargetError::GenerationMismatch)
+        );
+
+        let req2 = sample_git_request("git_tampered_000000001", "ses_git", gen2);
+        let b = Arc::clone(&broker2);
+        let task = tokio::spawn({
+            let req = req2.clone();
+            async move { b.request_git(req).await }
+        });
+        let _ = git_outbound.recv().await.expect("queued");
+        let mut tampered = ok_git_response(&req2, gen2);
+        tampered.scope = Some(clowder_protocol::GitDiffScope::Staged);
+        tampered.baseline = Some("head_to_index".into());
+        assert!(broker2.complete_git(&git_pending, tampered));
         assert_eq!(task.await.unwrap(), Err(TargetError::Mismatch));
     }
 }
