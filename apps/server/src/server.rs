@@ -21,11 +21,13 @@ use clowder_protocol::{
     CHAT_SYNC_DONE_TYPE, CHAT_SYNC_REQUEST_TYPE, ChatAck, ChatEventAck, ChatEventData,
     ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
     ChatSyncBatch, ChatSyncDone, ChatSyncRequest, ChatSyncSessionCursor, ChatSyncSessionState,
-    DAEMON_WS_MAX_MESSAGE_BYTES, InteractionAnswerValue, InteractionDecision, InteractionKind,
+    DAEMON_WS_MAX_MESSAGE_BYTES, FILE_ACTION_READ, FILE_ACTION_TREE, FILE_REQUEST_TYPE,
+    FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope, FileRequest, FileResponse,
+    FileSessionBinding, InteractionAnswerValue, InteractionDecision, InteractionKind,
     InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION,
     StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse, is_valid_daemon_event_identity,
     is_valid_instance_id, validate_chat_sync_batch, validate_chat_sync_done,
-    validate_interaction_event, validate_interaction_reply,
+    validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::json;
@@ -42,8 +44,8 @@ use crate::limiter::{LoginRateLimiter, RateLimitDecision, RateLimiter};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
-    ChatOutbound, InteractionOutbound, StopOutbound, TargetBroker, TargetError, TargetOutbound,
-    classify_target_error,
+    ChatOutbound, FileOutbound, InteractionOutbound, StopOutbound, TargetBroker, TargetError,
+    TargetOutbound, classify_target_error,
 };
 use crate::tls;
 use crate::web::{self, WebState};
@@ -209,6 +211,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/sessions/{id}/events", get(get_chat_session_events))
+        .route("/api/sessions/{id}/files/tree", get(get_session_file_tree))
+        .route("/api/sessions/{id}/files/read", get(get_session_file_read))
         .route(
             "/api/sessions/{id}/stop",
             post(stop_chat).layer(DefaultBodyLimit::max(4096)),
@@ -1037,6 +1041,9 @@ fn target_error_response(err: TargetError) -> Response {
         TargetError::Mismatch | TargetError::InvalidResponse => {
             error_response(StatusCode::BAD_GATEWAY, "target_mismatch")
         }
+        TargetError::ConcurrencyLimit => {
+            error_response(StatusCode::TOO_MANY_REQUESTS, "concurrency_limit_exceeded")
+        }
     }
 }
 
@@ -1524,6 +1531,434 @@ async fn get_chat_session_events(
     }
 }
 
+struct FileQuery {
+    expected_generation: u64,
+    path: String,
+    depth: Option<usize>,
+}
+
+fn decode_query_component(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err("invalid_query");
+                }
+                let hi = (bytes[index + 1] as char)
+                    .to_digit(16)
+                    .ok_or("invalid_query")?;
+                let lo = (bytes[index + 2] as char)
+                    .to_digit(16)
+                    .ok_or("invalid_query")?;
+                out.push(((hi << 4) | lo) as u8);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid_query")
+}
+
+/// Strictly parse query parameters for `/api/sessions/{id}/files/{tree,read}`.
+/// Rejects unknown parameters (including any caller-supplied binding overrides
+/// like `root`, `environment_id`, `instance_id`, or `system_account`),
+/// duplicate keys, missing/zero `expected_generation`, or out-of-range `depth`.
+fn parse_file_query(uri: &Uri, is_tree: bool) -> Result<FileQuery, (StatusCode, &'static str)> {
+    let mut expected_generation: Option<u64> = None;
+    let mut path: Option<String> = None;
+    let mut depth: Option<usize> = None;
+    if let Some(query) = uri.query()
+        && !query.is_empty()
+    {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+            }
+            let (raw_key, raw_value) = pair
+                .split_once('=')
+                .ok_or((StatusCode::BAD_REQUEST, "invalid_query"))?;
+            match raw_key {
+                "expected_generation" => {
+                    if expected_generation.is_some() {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    let parsed: u64 = raw_value
+                        .parse()
+                        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_query"))?;
+                    if parsed == 0 {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    expected_generation = Some(parsed);
+                }
+                "path" => {
+                    if path.is_some() {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    let decoded = decode_query_component(raw_value)
+                        .map_err(|code| (StatusCode::BAD_REQUEST, code))?;
+                    path = Some(decoded);
+                }
+                "depth" if is_tree => {
+                    if depth.is_some() {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    let parsed: usize = raw_value
+                        .parse()
+                        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_query"))?;
+                    if !(1..=FILE_TREE_MAX_DEPTH).contains(&parsed) {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+                    }
+                    depth = Some(parsed);
+                }
+                _ => return Err((StatusCode::BAD_REQUEST, "invalid_query")),
+            }
+        }
+    }
+    let Some(expected_generation) = expected_generation else {
+        return Err((StatusCode::BAD_REQUEST, "invalid_query"));
+    };
+    let path = match path {
+        Some(path) => path,
+        None if is_tree => String::new(),
+        None => return Err((StatusCode::BAD_REQUEST, "invalid_path")),
+    };
+    Ok(FileQuery {
+        expected_generation,
+        path,
+        depth: if is_tree {
+            Some(depth.unwrap_or(FILE_TREE_MAX_DEPTH))
+        } else {
+            None
+        },
+    })
+}
+
+fn file_daemon_error_status(code: &str) -> StatusCode {
+    match code {
+        "invalid_request" | "invalid_path" => StatusCode::BAD_REQUEST,
+        "git_path_forbidden" | "symlink_not_allowed" | "permission_denied" => StatusCode::FORBIDDEN,
+        "file_not_found" | "instance_not_found" => StatusCode::NOT_FOUND,
+        "generation_mismatch"
+        | "session_binding_mismatch"
+        | "account_mismatch"
+        | "execution_account_mismatch"
+        | "execution_account_unavailable"
+        | "environment_mismatch" => StatusCode::CONFLICT,
+        "response_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "non_regular_file" | "not_a_directory" | "unreadable" | "invalid_directory" => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        "concurrency_limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
+        "timeout" => StatusCode::GATEWAY_TIMEOUT,
+        "unsupported_platform" => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn file_envelope_error_response(
+    status: StatusCode,
+    request_id: String,
+    action: &'static str,
+    binding: Option<FileSessionBinding>,
+    path: String,
+    error: &'static str,
+) -> Response {
+    (
+        status,
+        Json(FileEnvelope {
+            request_id,
+            action: action.to_owned(),
+            ok: false,
+            binding,
+            path,
+            complete: false,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: None,
+            nodes: Vec::new(),
+            content: None,
+            size_bytes: None,
+            digest: None,
+            error: Some(error.to_owned()),
+        }),
+    )
+        .into_response()
+}
+
+async fn get_session_file_tree(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    handle_session_file_request(state, context, id, uri, FILE_ACTION_TREE).await
+}
+
+async fn get_session_file_read(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    handle_session_file_request(state, context, id, uri, FILE_ACTION_READ).await
+}
+
+async fn handle_session_file_request(
+    state: AppState,
+    context: AuthContext,
+    session_id: String,
+    uri: Uri,
+    action: &'static str,
+) -> Response {
+    let is_tree = action == FILE_ACTION_TREE;
+    let request_id = format!("fil_{}", &auth::generate_token()[..24]);
+    let query = match parse_file_query(&uri, is_tree) {
+        Ok(query) => query,
+        Err((status, code)) => {
+            return file_envelope_error_response(
+                status,
+                request_id,
+                action,
+                None,
+                String::new(),
+                code,
+            );
+        }
+    };
+    let session = match state
+        .store
+        .find_chat_session_for_account(&session_id, context.account_id)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return file_envelope_error_response(
+                StatusCode::NOT_FOUND,
+                request_id,
+                action,
+                None,
+                query.path,
+                "not_found",
+            );
+        }
+        Err(_) => {
+            tracing::error!("file request session lookup failed");
+            return file_envelope_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                action,
+                None,
+                query.path,
+                "internal_error",
+            );
+        }
+    };
+    let record = match state
+        .store
+        .find_directory_for_account(&session.environment_id, context.account_id)
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return file_envelope_error_response(
+                StatusCode::NOT_FOUND,
+                request_id,
+                action,
+                None,
+                query.path,
+                "not_found",
+            );
+        }
+        Err(_) => {
+            tracing::error!("file request environment lookup failed");
+            return file_envelope_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                request_id,
+                action,
+                None,
+                query.path,
+                "internal_error",
+            );
+        }
+    };
+    let binding = FileSessionBinding {
+        account: context.username.clone(),
+        session_id: session.id.clone(),
+        environment_id: session.environment_id.clone(),
+        instance_id: session.instance_id.clone(),
+        system_account: record.system_account.clone(),
+        connection_generation: query.expected_generation,
+        root: session.canonical_directory.clone(),
+    };
+
+    if let Err(code) = validate_relative_file_path(&query.path, is_tree) {
+        let status = if code == "git_path_forbidden" {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return file_envelope_error_response(
+            status,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            code,
+        );
+    }
+
+    match record.identity_status.as_deref() {
+        Some("active") => {}
+        Some("revoked") => {
+            return file_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                "environment_revoked",
+            );
+        }
+        _ => {
+            return file_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                "environment_unavailable",
+            );
+        }
+    }
+    match state.presence.current_generation(&session.environment_id) {
+        None => {
+            return file_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                "environment_offline",
+            );
+        }
+        Some(current_generation) if current_generation != query.expected_generation => {
+            return file_envelope_error_response(
+                StatusCode::CONFLICT,
+                request_id,
+                action,
+                Some(binding),
+                query.path,
+                "generation_mismatch",
+            );
+        }
+        Some(_) => {}
+    }
+
+    let file_request = FileRequest {
+        message_type: FILE_REQUEST_TYPE.to_owned(),
+        request_id: request_id.clone(),
+        session_id: session.id.clone(),
+        environment_id: session.environment_id.clone(),
+        instance_id: session.instance_id.clone(),
+        expected_system_account: record.system_account.clone(),
+        expected_generation: query.expected_generation,
+        root: session.canonical_directory.clone(),
+        action: action.to_owned(),
+        path: query.path.clone(),
+        max_depth: query.depth,
+    };
+
+    match state.targets.request_file(file_request).await {
+        Ok((generation, response)) => {
+            let mut confirmed_binding = binding;
+            confirmed_binding.connection_generation = generation;
+            let status = if response.ok {
+                StatusCode::OK
+            } else {
+                file_daemon_error_status(response.error.as_deref().unwrap_or("target_mismatch"))
+            };
+            tracing::info!(
+                request_id = %response.request_id,
+                session_id = %response.session_id,
+                environment_id = %response.environment_id,
+                instance_id = %response.instance_id,
+                action,
+                ok = response.ok,
+                error = response.error.as_deref().unwrap_or("none"),
+                "file request completed"
+            );
+            (
+                status,
+                Json(FileEnvelope {
+                    request_id: response.request_id,
+                    action: response.action,
+                    ok: response.ok,
+                    binding: Some(confirmed_binding),
+                    path: response.path,
+                    complete: response.complete,
+                    truncated: response.truncated,
+                    truncation_reason: response.truncation_reason,
+                    content_kind: response.content_kind,
+                    nodes: response.nodes,
+                    content: response.content,
+                    size_bytes: response.size_bytes,
+                    digest: response.digest,
+                    error: response.error,
+                }),
+            )
+                .into_response()
+        }
+        Err(TargetError::GenerationMismatch) => file_envelope_error_response(
+            StatusCode::CONFLICT,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            "generation_mismatch",
+        ),
+        Err(TargetError::ConcurrencyLimit) => file_envelope_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            "concurrency_limit_exceeded",
+        ),
+        Err(TargetError::Timeout) => file_envelope_error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            "timeout",
+        ),
+        Err(TargetError::Unavailable) => file_envelope_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            "target_unavailable",
+        ),
+        Err(TargetError::Mismatch | TargetError::InvalidResponse) => file_envelope_error_response(
+            StatusCode::BAD_GATEWAY,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            "target_mismatch",
+        ),
+    }
+}
+
 async fn get_chat_session(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -1793,7 +2228,7 @@ async fn stop_chat(
             );
             chat_error_with_state(StatusCode::CONFLICT, "target_generation_mismatch", "failed")
         }
-        Err(TargetError::Unavailable) => {
+        Err(TargetError::Unavailable) | Err(TargetError::ConcurrencyLimit) => {
             record_stop_failure(
                 &state,
                 context.account_id,
@@ -3118,7 +3553,7 @@ async fn dispatch_chat_request_inner(
                 _ => chat_error_with_state(StatusCode::BAD_GATEWAY, "target_mismatch", "uncertain"),
             }
         }
-        Err(TargetError::Unavailable) => {
+        Err(TargetError::Unavailable | TargetError::ConcurrencyLimit) => {
             let _ = state.store.mark_chat_request_uncertain(
                 &request.request_id,
                 context.account_id,
@@ -3446,6 +3881,29 @@ where
         move |broker| {
             broker.is_interaction_active_locked(environment_id, generation, &interaction_id)
         },
+        send,
+    )
+    .await
+}
+
+async fn deliver_file_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &mut FileOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let request_id = item.request_id.clone();
+    let mut cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        Some(&mut cancelled),
+        invalidated,
+        move |broker| broker.is_file_active_locked(environment_id, generation, &request_id),
         send,
     )
     .await
@@ -4086,6 +4544,7 @@ struct DaemonReaderPending {
     chat: crate::targets::ChatPendingResponses,
     interaction: crate::targets::InteractionPendingResponses,
     stop: crate::targets::StopPendingResponses,
+    file: crate::targets::FilePendingResponses,
 }
 
 /// Reads and processes Daemon frames independently from the write loop. This
@@ -4107,6 +4566,7 @@ async fn run_daemon_reader<St>(
         chat: chat_pending,
         interaction: interaction_pending,
         stop: stop_pending,
+        file: file_pending,
     } = pending;
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
@@ -4139,6 +4599,11 @@ async fn run_daemon_reader<St>(
                             && ack.message_type == CHAT_STOP_ACK_TYPE
                         {
                             state.targets.complete_stop(&stop_pending, ack);
+                        } else if let Ok(response) =
+                            serde_json::from_str::<FileResponse>(text.as_str())
+                            && response.message_type == FILE_RESPONSE_TYPE
+                        {
+                            state.targets.complete_file(&file_pending, response);
                         } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
                             && frame.message_type == CHAT_EVENT_TYPE
                         {
@@ -4225,6 +4690,8 @@ struct DaemonConnectionWiring {
     interaction_pending: crate::targets::InteractionPendingResponses,
     stop_outbound: tokio::sync::mpsc::UnboundedReceiver<StopOutbound>,
     stop_pending: crate::targets::StopPendingResponses,
+    file_outbound: tokio::sync::mpsc::UnboundedReceiver<FileOutbound>,
+    file_pending: crate::targets::FilePendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
 }
@@ -4247,6 +4714,8 @@ where
         interaction_pending,
         mut stop_outbound,
         stop_pending,
+        mut file_outbound,
+        file_pending,
         mut target_invalidated,
         write_timeout,
     } = wiring;
@@ -4263,6 +4732,7 @@ where
             chat: chat_pending,
             interaction: interaction_pending,
             stop: stop_pending,
+            file: file_pending,
         },
         control_tx,
     ));
@@ -4278,6 +4748,7 @@ where
     let mut chat_outbound_closed = false;
     let mut interaction_outbound_closed = false;
     let mut stop_outbound_closed = false;
+    let mut file_outbound_closed = false;
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -4494,6 +4965,40 @@ where
                     None => stop_outbound_closed = true,
                 }
             }
+            outgoing = file_outbound.recv(), if !file_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_file_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => file_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::DeliveryTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    "file outbound delivery deadline exceeded; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => file_outbound_closed = true,
+                }
+            }
         }
     }
     reader_handle.abort();
@@ -4536,6 +5041,8 @@ async fn handle_daemon_socket(
     let interaction_pending = connection.interaction_pending;
     let stop_outbound = connection.stop_outbound;
     let stop_pending = connection.stop_pending;
+    let file_outbound = connection.file_outbound;
+    let file_pending = connection.file_pending;
     let target_invalidated = connection.invalidated;
     // A revocation racing with registration must not leave a live broker entry.
     match state.store.environment_identity_status(&environment_id) {
@@ -4643,6 +5150,8 @@ async fn handle_daemon_socket(
             interaction_pending,
             stop_outbound,
             stop_pending,
+            file_outbound,
+            file_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
         },
@@ -7605,6 +8114,8 @@ mod daemon_connection_tests {
                 interaction_pending: connection.interaction_pending,
                 stop_outbound: connection.stop_outbound,
                 stop_pending: connection.stop_pending,
+                file_outbound: connection.file_outbound,
+                file_pending: connection.file_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
             },
@@ -7767,6 +8278,8 @@ mod daemon_connection_tests {
                 interaction_pending: connection.interaction_pending,
                 stop_outbound: connection.stop_outbound,
                 stop_pending: connection.stop_pending,
+                file_outbound: connection.file_outbound,
+                file_pending: connection.file_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
             },

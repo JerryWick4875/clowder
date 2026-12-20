@@ -1301,6 +1301,486 @@ pub fn validate_chat_event_ack(ack: &ChatEventAck) -> bool {
         })
 }
 
+/// Safe read-only file tree/read frames and common envelope contract (ADR-0022).
+/// Additive to `PROTOCOL_VERSION = 1`: older Daemons ignore `file_request` frames
+/// and Server times out fail-closed without touching the workspace or launching Agents.
+pub const FILE_REQUEST_TYPE: &str = "file_request";
+pub const FILE_RESPONSE_TYPE: &str = "file_response";
+pub const FILE_ACTION_TREE: &str = "tree";
+pub const FILE_ACTION_READ: &str = "read";
+
+/// Hard limits for S3-1 safe read-only file access (ADR-0022).
+pub const FILE_TREE_MAX_DEPTH: usize = 8;
+pub const FILE_TREE_MAX_NODES: usize = 1000;
+pub const FILE_READ_MAX_BYTES: usize = 512 * 1024;
+pub const FILE_RESPONSE_MAX_BYTES: usize = DAEMON_WS_MAX_MESSAGE_BYTES;
+pub const FILE_REQUEST_TIMEOUT_SECS: u64 = 5;
+pub const FILE_MAX_CONCURRENT_PER_SESSION: usize = 4;
+pub const FILE_MAX_CONCURRENT_GLOBAL: usize = 16;
+pub const FILE_MAX_PATH_BYTES: usize = 4096;
+pub const FILE_MAX_PATH_COMPONENTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileContentKind {
+    Tree,
+    Text,
+    Binary,
+    InvalidUtf8,
+}
+
+impl FileContentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Text => "text",
+            Self::Binary => "binary",
+            Self::InvalidUtf8 => "invalid_utf8",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTreeNodeKind {
+    File,
+    Directory,
+    InvalidUtf8,
+}
+
+impl FileTreeNodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::InvalidUtf8 => "invalid_utf8",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTreeNode {
+    /// Relative workspace path for valid UTF-8 entries; `None` for non-UTF-8 names
+    /// so filenames are never lossily decoded.
+    pub path: Option<String>,
+    /// Parent relative workspace path (`""` for direct children of root).
+    pub parent_path: String,
+    /// Entry basename for valid UTF-8 entries; `None` for non-UTF-8 names.
+    pub name: Option<String>,
+    pub kind: FileTreeNodeKind,
+    pub depth: usize,
+    pub size_bytes: Option<u64>,
+    pub readable: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Authoritative session/workspace binding echoed by S3 REST file envelopes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSessionBinding {
+    pub account: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub system_account: String,
+    pub connection_generation: u64,
+    pub root: String,
+}
+
+/// Common REST response envelope owned by S3-1 for file tree/read (and reused by S3-2/S3-3a/b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEnvelope {
+    pub request_id: String,
+    pub action: String,
+    pub ok: bool,
+    pub binding: Option<FileSessionBinding>,
+    pub path: String,
+    pub complete: bool,
+    pub truncated: bool,
+    pub truncation_reason: Option<String>,
+    pub content_kind: Option<FileContentKind>,
+    pub nodes: Vec<FileTreeNode>,
+    pub content: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub digest: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Server -> Daemon safe read-only file request. Bound to persisted session
+/// environment, instance, system account, connection generation and canonical root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRequest {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    /// Request-only system account from Server pairing record; verified against
+    /// Daemon local pairing and effective UID, never echoed in `FileResponse`.
+    pub expected_system_account: String,
+    pub expected_generation: u64,
+    pub root: String,
+    pub action: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<usize>,
+}
+
+/// Daemon -> Server safe read-only file response. Echoes full session/generation/root
+/// binding so Server can verify no cross-session or stale-generation response slips through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileResponse {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub connection_generation: u64,
+    pub root: String,
+    pub action: String,
+    pub path: String,
+    pub ok: bool,
+    pub complete: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_kind: Option<FileContentKind>,
+    #[serde(default)]
+    pub nodes: Vec<FileTreeNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Validate a relative workspace path for `files/tree` or `files/read`.
+/// Rejects traversal (`..`), `.`, leading/trailing/empty segments, backslashes,
+/// NUL/control characters, oversized paths, and any `.git` path component.
+pub fn validate_relative_file_path(
+    path: &str,
+    allow_empty: bool,
+) -> Result<Vec<&str>, &'static str> {
+    if path.len() > FILE_MAX_PATH_BYTES {
+        return Err("invalid_path");
+    }
+    if path
+        .chars()
+        .any(|ch| ch == '\0' || ch == '\\' || ch.is_control())
+    {
+        return Err("invalid_path");
+    }
+    if path.is_empty() {
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err("invalid_path")
+        };
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err("invalid_path");
+    }
+    let mut components = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err("invalid_path");
+        }
+        if segment == ".git" {
+            return Err("git_path_forbidden");
+        }
+        components.push(segment);
+        if components.len() > FILE_MAX_PATH_COMPONENTS {
+            return Err("invalid_path");
+        }
+    }
+    Ok(components)
+}
+
+pub fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_valid_file_truncation_reason(value: &str) -> bool {
+    matches!(value, "max_depth" | "max_nodes" | "max_bytes")
+}
+
+pub fn is_valid_daemon_file_error(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_request"
+            | "invalid_path"
+            | "git_path_forbidden"
+            | "file_not_found"
+            | "symlink_not_allowed"
+            | "non_regular_file"
+            | "not_a_directory"
+            | "permission_denied"
+            | "unreadable"
+            | "response_too_large"
+            | "concurrency_limit_exceeded"
+            | "timeout"
+            | "unsupported_platform"
+            | "generation_mismatch"
+            | "session_binding_mismatch"
+            | "instance_not_found"
+            | "account_mismatch"
+            | "execution_account_mismatch"
+            | "execution_account_unavailable"
+            | "environment_mismatch"
+            | "invalid_directory"
+    )
+}
+
+fn valid_file_root(root: &str) -> bool {
+    !root.is_empty()
+        && root.len() <= FILE_MAX_PATH_BYTES
+        && root.starts_with('/')
+        && !root.chars().any(|ch| ch == '\0' || ch.is_control())
+}
+
+pub fn validate_file_request(request: &FileRequest) -> bool {
+    if request.message_type != FILE_REQUEST_TYPE
+        || !is_valid_chat_request_id(&request.request_id)
+        || !valid_interaction_id(&request.session_id)
+        || !valid_interaction_id(&request.environment_id)
+        || !is_valid_instance_id(&request.instance_id)
+        || !valid_interaction_id(&request.expected_system_account)
+        || request.expected_generation == 0
+        || !valid_file_root(&request.root)
+    {
+        return false;
+    }
+    match request.action.as_str() {
+        FILE_ACTION_TREE => {
+            let depth_ok = request
+                .max_depth
+                .is_none_or(|depth| (1..=FILE_TREE_MAX_DEPTH).contains(&depth));
+            depth_ok && validate_relative_file_path(&request.path, true).is_ok()
+        }
+        FILE_ACTION_READ => {
+            request.max_depth.is_none() && validate_relative_file_path(&request.path, false).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn valid_file_tree_node(node: &FileTreeNode) -> bool {
+    if !(1..=FILE_TREE_MAX_DEPTH).contains(&node.depth) {
+        return false;
+    }
+    if validate_relative_file_path(&node.parent_path, true).is_err() {
+        return false;
+    }
+    match node.kind {
+        FileTreeNodeKind::File => {
+            let Some(path) = node.path.as_deref() else {
+                return false;
+            };
+            let Some(name) = node.name.as_deref() else {
+                return false;
+            };
+            let error_ok = if node.readable {
+                node.error.is_none()
+            } else {
+                node.error
+                    .as_deref()
+                    .is_some_and(|e| matches!(e, "unreadable" | "permission_denied"))
+            };
+            validate_relative_file_path(path, false).is_ok()
+                && !name.is_empty()
+                && !name.contains('/')
+                && name != ".git"
+                && !node.truncated
+                && error_ok
+        }
+        FileTreeNodeKind::Directory => {
+            let Some(path) = node.path.as_deref() else {
+                return false;
+            };
+            let Some(name) = node.name.as_deref() else {
+                return false;
+            };
+            let error_ok = if node.readable {
+                node.error.is_none()
+            } else {
+                node.error
+                    .as_deref()
+                    .is_some_and(|e| matches!(e, "unreadable" | "permission_denied"))
+            };
+            validate_relative_file_path(path, false).is_ok()
+                && !name.is_empty()
+                && !name.contains('/')
+                && name != ".git"
+                && node.size_bytes.is_none()
+                && error_ok
+        }
+        FileTreeNodeKind::InvalidUtf8 => {
+            node.path.is_none()
+                && node.name.is_none()
+                && node.size_bytes.is_none()
+                && !node.readable
+                && !node.truncated
+                && node.error.as_deref() == Some("invalid_utf8")
+        }
+    }
+}
+
+pub fn validate_file_response(response: &FileResponse) -> bool {
+    validate_file_response_with_limit(response, FILE_RESPONSE_MAX_BYTES)
+}
+
+pub fn validate_file_response_with_limit(response: &FileResponse, max_bytes: usize) -> bool {
+    if response.message_type != FILE_RESPONSE_TYPE
+        || !is_valid_chat_request_id(&response.request_id)
+        || !valid_interaction_id(&response.session_id)
+        || !valid_interaction_id(&response.environment_id)
+        || !is_valid_instance_id(&response.instance_id)
+        || response.connection_generation == 0
+        || !valid_file_root(&response.root)
+    {
+        return false;
+    }
+    let path_valid = match response.action.as_str() {
+        FILE_ACTION_TREE => {
+            if response.ok {
+                validate_relative_file_path(&response.path, true).is_ok()
+            } else {
+                response.path.len() <= FILE_MAX_PATH_BYTES
+                    && !response
+                        .path
+                        .chars()
+                        .any(|ch| ch == '\0' || ch.is_control())
+            }
+        }
+        FILE_ACTION_READ => {
+            if response.ok {
+                validate_relative_file_path(&response.path, false).is_ok()
+            } else {
+                response.path.len() <= FILE_MAX_PATH_BYTES
+                    && !response
+                        .path
+                        .chars()
+                        .any(|ch| ch == '\0' || ch.is_control())
+            }
+        }
+        _ => return false,
+    };
+    if !path_valid {
+        return false;
+    }
+    if response.ok {
+        if response.error.is_some() {
+            return false;
+        }
+        if response.complete && (response.truncated || response.truncation_reason.is_some()) {
+            return false;
+        }
+        if response.truncated {
+            if !response
+                .truncation_reason
+                .as_deref()
+                .is_some_and(is_valid_file_truncation_reason)
+            {
+                return false;
+            }
+        } else if response.truncation_reason.is_some() {
+            return false;
+        }
+        match response.action.as_str() {
+            FILE_ACTION_TREE => {
+                if !response.nodes.iter().all(valid_file_tree_node) {
+                    return false;
+                }
+                let has_unreadable_dir = response
+                    .nodes
+                    .iter()
+                    .any(|n| n.kind == FileTreeNodeKind::Directory && !n.readable);
+                if response.content_kind != Some(FileContentKind::Tree)
+                    || response.content.is_some()
+                    || response.size_bytes.is_some()
+                    || response.digest.is_some()
+                    || response.nodes.len() > FILE_TREE_MAX_NODES
+                    || response.complete != (!response.truncated && !has_unreadable_dir)
+                {
+                    return false;
+                }
+                if response.truncated
+                    && !matches!(
+                        response.truncation_reason.as_deref(),
+                        Some("max_depth" | "max_nodes")
+                    )
+                {
+                    return false;
+                }
+            }
+            FILE_ACTION_READ => {
+                if !response.nodes.is_empty() {
+                    return false;
+                }
+                if response.truncated && response.truncation_reason.as_deref() != Some("max_bytes")
+                {
+                    return false;
+                }
+                match response.content_kind {
+                    Some(FileContentKind::Text) => {
+                        let Some(content) = response.content.as_deref() else {
+                            return false;
+                        };
+                        if content.len() > FILE_READ_MAX_BYTES {
+                            return false;
+                        }
+                        if response.complete {
+                            if response.truncated
+                                || !response.digest.as_deref().is_some_and(is_valid_sha256_hex)
+                            {
+                                return false;
+                            }
+                        } else if !response.truncated || response.digest.is_some() {
+                            return false;
+                        }
+                    }
+                    Some(FileContentKind::Binary | FileContentKind::InvalidUtf8) => {
+                        if response.complete
+                            || response.content.is_some()
+                            || response.digest.is_some()
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    } else if response.complete
+        || response.truncated
+        || response.truncation_reason.is_some()
+        || response.content_kind.is_some()
+        || !response.nodes.is_empty()
+        || response.content.is_some()
+        || response.size_bytes.is_some()
+        || response.digest.is_some()
+        || !response
+            .error
+            .as_deref()
+            .is_some_and(is_valid_daemon_file_error)
+    {
+        return false;
+    }
+    serde_json::to_vec(response).is_ok_and(|bytes| bytes.len() <= max_bytes)
+}
+
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
@@ -1860,5 +2340,168 @@ mod interaction_tests {
             };
             assert!(validate_chat_sync_request(&request));
         }
+    }
+
+    #[test]
+    fn file_path_validation_rejects_traversal_git_and_control_chars() {
+        assert_eq!(validate_relative_file_path("", true), Ok(vec![]));
+        assert_eq!(validate_relative_file_path("", false), Err("invalid_path"));
+        assert_eq!(
+            validate_relative_file_path("src/lib.rs", false),
+            Ok(vec!["src", "lib.rs"])
+        );
+        assert_eq!(
+            validate_relative_file_path(".github/workflows/ci.yml", false),
+            Ok(vec![".github", "workflows", "ci.yml"])
+        );
+        for bad in [
+            "/etc/passwd",
+            "src/",
+            "src//lib.rs",
+            ".",
+            "..",
+            "../secret",
+            "src/../../secret",
+            "src/./lib.rs",
+            "src\\lib.rs",
+            "src/\0bad",
+            "src/\nnewline",
+        ] {
+            assert_eq!(
+                validate_relative_file_path(bad, true),
+                Err("invalid_path"),
+                "path {bad:?}"
+            );
+        }
+        for git_path in [".git", ".git/config", "sub/.git", "sub/.git/HEAD"] {
+            assert_eq!(
+                validate_relative_file_path(git_path, true),
+                Err("git_path_forbidden"),
+                "git path {git_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_request_and_response_enforce_binding_limits_and_semantics() {
+        let req = FileRequest {
+            message_type: FILE_REQUEST_TYPE.into(),
+            request_id: "fil_req_0123456789abcdef".into(),
+            session_id: "ses_1".into(),
+            environment_id: "env_1".into(),
+            instance_id: "opencode-work".into(),
+            expected_system_account: "alice".into(),
+            expected_generation: 3,
+            root: "/tmp/workspace".into(),
+            action: FILE_ACTION_READ.into(),
+            path: "src/main.rs".into(),
+            max_depth: None,
+        };
+        assert!(validate_file_request(&req));
+
+        let mut zero_gen = req.clone();
+        zero_gen.expected_generation = 0;
+        assert!(!validate_file_request(&zero_gen));
+
+        let mut git_req = req.clone();
+        git_req.path = ".git/HEAD".into();
+        assert!(!validate_file_request(&git_req));
+
+        let mut rel_root = req.clone();
+        rel_root.root = "relative/path".into();
+        assert!(!validate_file_request(&rel_root));
+
+        let digest = "a".repeat(64);
+        let resp = FileResponse {
+            message_type: FILE_RESPONSE_TYPE.into(),
+            request_id: req.request_id.clone(),
+            session_id: req.session_id.clone(),
+            environment_id: req.environment_id.clone(),
+            instance_id: req.instance_id.clone(),
+            connection_generation: 3,
+            root: req.root.clone(),
+            action: FILE_ACTION_READ.into(),
+            path: req.path.clone(),
+            ok: true,
+            complete: true,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: Some(FileContentKind::Text),
+            nodes: Vec::new(),
+            content: Some("hello\n".into()),
+            size_bytes: Some(6),
+            digest: Some(digest),
+            error: None,
+        };
+        assert!(validate_file_response(&resp));
+
+        // Truncated text must not claim complete or attach a digest.
+        let mut truncated_with_digest = resp.clone();
+        truncated_with_digest.complete = false;
+        truncated_with_digest.truncated = true;
+        truncated_with_digest.truncation_reason = Some("max_bytes".into());
+        assert!(!validate_file_response(&truncated_with_digest));
+        truncated_with_digest.digest = None;
+        assert!(validate_file_response(&truncated_with_digest));
+
+        // Invalid UTF-8 / binary must never carry content or digest or complete=true.
+        let invalid_utf8 = FileResponse {
+            complete: false,
+            content_kind: Some(FileContentKind::InvalidUtf8),
+            content: None,
+            digest: None,
+            ..resp.clone()
+        };
+        assert!(validate_file_response(&invalid_utf8));
+
+        // Serialized response limit is enforced.
+        let mut big = resp.clone();
+        big.content = Some("\u{0001}".repeat(FILE_READ_MAX_BYTES));
+        assert!(serde_json::to_vec(&big).unwrap().len() <= FILE_RESPONSE_MAX_BYTES);
+        assert!(validate_file_response(&big));
+        assert!(!validate_file_response_with_limit(&big, 1024));
+
+        // Tree with unreadable directory must have complete=false; unreadable regular file
+        // carries readable=false and permission_denied/unreadable.
+        let mut tree_resp = FileResponse {
+            action: FILE_ACTION_TREE.into(),
+            path: String::new(),
+            ok: true,
+            complete: true,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: Some(FileContentKind::Tree),
+            nodes: vec![
+                FileTreeNode {
+                    path: Some("locked.txt".into()),
+                    parent_path: String::new(),
+                    name: Some("locked.txt".into()),
+                    kind: FileTreeNodeKind::File,
+                    depth: 1,
+                    size_bytes: Some(5),
+                    readable: false,
+                    truncated: false,
+                    error: Some("permission_denied".into()),
+                },
+                FileTreeNode {
+                    path: Some("secret_dir".into()),
+                    parent_path: String::new(),
+                    name: Some("secret_dir".into()),
+                    kind: FileTreeNodeKind::Directory,
+                    depth: 1,
+                    size_bytes: None,
+                    readable: false,
+                    truncated: false,
+                    error: Some("permission_denied".into()),
+                },
+            ],
+            content: None,
+            size_bytes: None,
+            digest: None,
+            ..resp
+        };
+        assert!(!validate_file_response(&tree_resp));
+        tree_resp.complete = false;
+        assert!(validate_file_response(&tree_resp));
     }
 }
