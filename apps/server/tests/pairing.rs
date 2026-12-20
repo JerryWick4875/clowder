@@ -409,7 +409,7 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn current_v5_schema_is_created_by_init_with_auth_chat_tables_indexes_and_no_sidecar() {
+async fn current_v6_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar() {
     let fixture = Fixture::new();
     let db = &fixture.db;
     #[cfg(unix)]
@@ -453,7 +453,7 @@ async fn current_v5_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
         assert_eq!(has_claim_token, 2);
         (version, tables, indexes)
     };
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert_eq!(
         tables,
         vec![
@@ -465,6 +465,7 @@ async fn current_v5_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
             "chat_sessions",
             "environment_identities",
             "environments",
+            "external_tokens",
             "login_sessions",
             "pairing_invitations",
         ]
@@ -478,6 +479,7 @@ async fn current_v5_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
             "idx_chat_requests_session",
             "idx_chat_sessions_account",
             "idx_environment_identities_credential",
+            "idx_external_tokens_account",
             "idx_login_sessions_account",
             "idx_pairing_invitations_claim_token",
             "idx_pairing_invitations_created",
@@ -536,7 +538,7 @@ async fn current_v5_schema_is_created_by_init_with_auth_chat_tables_indexes_and_
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     drop(conn);
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
 }
@@ -672,7 +674,7 @@ async fn foreign_malformed_and_unsafe_database_paths_are_rejected_without_writin
         conn.execute_batch(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT);
              INSERT INTO accounts (id, username) VALUES (1, 'keep');
-             PRAGMA user_version = 5;",
+             PRAGMA user_version = 6;",
         )
         .unwrap();
     }

@@ -12,6 +12,10 @@
 | Daemon Credential | 守护进程凭据，运行环境身份对应的长期随机凭据，保存在 Daemon 本机受限存储中，通过 WSS 的 Authorization 请求头发送，可单独撤销 |
 | Built-in Account | 内置账号，用户通过 `clowder-server init` 在本机创建、用账号密码登录 Server 的身份；当前为单账号持久保存 |
 | Login Session | 登录会话，内置账号登录 Server 后得到的有限期访问状态；退出、过期或撤销后失效，同一登录会话的 WebSocket 同时关闭 |
+| External Token | 外部 token，owner 为 CLI 或脚本创建的有限期、可撤销身份；完整 secret 只在创建成功响应出现一次，Server 只保存 SHA-256 摘要，通过 HTTPS Bearer 请求头使用 |
+| Capability Scope | 能力范围，外部 token 可调用的权限名称；当前已实现 `read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`，`bot`、`files`、`delegation` 仅保留注册名 |
+| Creation Scope | 创建快照，token 创建时显式保存的 capability scope 集合；全权 token 也是当时允许集合的快照，不自动获得未来新增能力 |
+| Effective Scope | 有效权限，每次授权时计算的 `Creation Scope ∩ owner 当前有效能力`；带 `manage_tokens` 的 token 铸造新 token 时还不能超过调用 token 的 Effective Scope |
 | One-way door | 难回滚的改动（数据迁移、对外契约、权限/安全模型、删除公开能力），需维护者审批合并 |
 | ADE | Agent Development Environment，Agent 开发环境 |
 | Client | 客户端，用户通过桌面应用、浏览器或手机访问 Clowder 的入口 |
