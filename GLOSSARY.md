@@ -13,6 +13,10 @@
 | Built-in Account | 内置账号，用户通过 `clowder-server init` 在本机创建、用账号密码登录 Server 的身份；当前为单账号持久保存 |
 | Login Session | 登录会话，内置账号登录 Server 后得到的有限期访问状态；退出、过期或撤销后失效，同一登录会话的 WebSocket 同时关闭 |
 | External Token | 外部 token，owner 为 CLI 或脚本创建的有限期、可撤销身份；完整 secret 只在创建成功响应出现一次，Server 只保存 SHA-256 摘要，通过 HTTPS Bearer 请求头使用 |
+| Device Code | 设备码，CLI device flow 使用的短期一次性随机码；只能由登录 Web 的 owner 通过 CSRF 确认，过期、取消、拒绝和重放均不签发 token |
+| User Code | 用户设备码，与 Device Code 独立生成的易读短码；只用于登录 Web 查询待确认请求，不可兑换 Bearer token |
+| Device Flow | 设备绑定流程，CLI 创建 Device Code 并轮询，登录 Web 的 owner 查看 User Code 后确认或拒绝的一次性绑定流程 |
+| CLI Profile | CLI profile，保存 HTTPS Server origin、外部 token 和可选 CA 路径的本地 0600 JSON 记录；写入拒绝符号链接并采用原子替换 |
 | Capability Scope | 能力范围，外部 token 可调用的权限名称；当前已实现 `read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`、`files`，`bot`、`delegation` 仅保留注册名 |
 | Common File Envelope | 公共文件信封，S3-1 定义并由后续文件/Git/Web 面板共用的统一 REST 响应结构，包含 `request_id`、`action`、`ok`、`binding`、`path`、`complete`/`truncated`/`truncation_reason`、`content_kind`、`nodes`/`content`/`size_bytes`、`digest` 与稳定 `error` |
 | Session File Binding | 会话文件绑定，由 Server 持久化会话与配对记录派生并在 Daemon 本地 `chat.sqlite` 双重核验的七维工作区上下文（`account`/`session_id`/`environment_id`/`instance_id`/`system_account`/`connection_generation`/`root`） |

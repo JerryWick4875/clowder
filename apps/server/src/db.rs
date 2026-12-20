@@ -177,6 +177,20 @@ const V6_SCHEMA_SQL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_external_tokens_account
         ON external_tokens(account_id, created_at);
+    CREATE TABLE IF NOT EXISTS device_codes (
+        code_hash BLOB PRIMARY KEY,
+        user_code TEXT NOT NULL UNIQUE,
+        client_name TEXT NOT NULL,
+        requested_scope TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','cancelled','expired','consumed')),
+        account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+        token_id TEXT,
+        token_hash BLOB,
+        confirmed_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_device_codes_expires ON device_codes(expires_at);
 ";
 
 const CHAT_SESSIONS_TABLE_DEF: &str = "CREATE TABLE chat_sessions (
@@ -272,6 +286,7 @@ pub enum StoreError {
     TokenInvalidScope,
     TokenNotFound,
     TokenAlreadyRevoked,
+    DeviceCodeLimitReached,
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
 }
@@ -305,6 +320,7 @@ impl std::fmt::Display for StoreError {
             Self::TokenInvalidScope => f.write_str("external token scope is invalid"),
             Self::TokenNotFound => f.write_str("external token not found"),
             Self::TokenAlreadyRevoked => f.write_str("external token is already revoked"),
+            Self::DeviceCodeLimitReached => f.write_str("pending device code limit reached"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -421,6 +437,36 @@ pub struct NewExternalToken<'a> {
     pub name: &'a str,
     pub selection: &'a crate::token::ScopeSelection,
     pub caller_token_id: Option<&'a str>,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum DevicePoll {
+    Pending,
+    Authorized {
+        token_id: String,
+        token_hash: [u8; 32],
+    },
+    Rejected(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceCodeDetails {
+    pub code_hash: [u8; 32],
+    pub client_name: String,
+    pub requested_scope: std::collections::BTreeSet<crate::token::Capability>,
+    pub expires_at: i64,
+    pub status: String,
+}
+
+pub struct DeviceConfirmation<'a> {
+    pub code_hash: &'a [u8; 32],
+    pub account_id: i64,
+    pub approve: bool,
+    pub token_id: Option<&'a str>,
+    pub token_hash: Option<&'a [u8; 32]>,
+    pub token_name: &'a str,
+    pub scope: &'a std::collections::BTreeSet<crate::token::Capability>,
     pub now: i64,
 }
 
@@ -933,10 +979,51 @@ impl Store {
                 "chat_session_recovery",
                 "external_tokens",
                 "idx_external_tokens_account",
+                "device_codes",
+                "idx_device_codes_expires",
             ],
         )?;
         Self::validate_core_schema(conn)?;
         Self::validate_external_token_schema(conn)?;
+        let device_codes = [
+            ("code_hash", "BLOB", false, false, 1),
+            ("user_code", "TEXT", true, false, 0),
+            ("client_name", "TEXT", true, false, 0),
+            ("requested_scope", "TEXT", true, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+            ("expires_at", "INTEGER", true, false, 0),
+            ("status", "TEXT", true, false, 0),
+            ("account_id", "INTEGER", false, false, 0),
+            ("token_id", "TEXT", false, false, 0),
+            ("token_hash", "BLOB", false, false, 0),
+            ("confirmed_at", "INTEGER", false, false, 0),
+        ];
+        Self::check_table(conn, "device_codes", &device_codes)?;
+        Self::check_foreign_keys(
+            conn,
+            "device_codes",
+            &[("accounts", "account_id", "id", "SET NULL")],
+        )?;
+        if !Self::has_index(conn, "device_codes", &["user_code"], Some(true))?
+            || !Self::has_named_index(
+                conn,
+                "device_codes",
+                "idx_device_codes_expires",
+                &["expires_at"],
+            )?
+        {
+            return Err(StoreError::InvalidSchema);
+        }
+        let device_sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='device_codes'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !device_sql.contains(
+            "CHECK (status IN ('pending','approved','denied','cancelled','expired','consumed'))",
+        ) {
+            return Err(StoreError::InvalidSchema);
+        }
 
         let identities = [
             ("environment_id", "TEXT", false, false, 1),
@@ -2022,6 +2109,266 @@ impl Store {
             username: row.7,
             effective_scope,
         }))
+    }
+
+    pub fn create_device_code(
+        &self,
+        code_hash: &[u8; 32],
+        user_code: &str,
+        client_name: &str,
+        requested_scope: &std::collections::BTreeSet<crate::token::Capability>,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE device_codes SET status='expired' WHERE status IN ('pending','approved') AND expires_at <= ?1",
+            params![now],
+        )?;
+        tx.execute(
+            "UPDATE external_tokens SET revoked_at=?1 WHERE id IN (SELECT token_id FROM device_codes WHERE status='expired' AND expires_at<=?1) AND revoked_at IS NULL",
+            params![now],
+        )?;
+        let pending: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM device_codes WHERE status='pending' AND expires_at > ?1",
+            params![now],
+            |row| row.get(0),
+        )?;
+        if pending >= 1000 {
+            return Err(StoreError::DeviceCodeLimitReached);
+        }
+        let scope = Self::capabilities_json(requested_scope)?;
+        tx.execute(
+            "INSERT INTO device_codes
+             (code_hash,user_code,client_name,requested_scope,created_at,expires_at,status)
+             VALUES (?1,?2,?3,?4,?5,?6,'pending')",
+            params![
+                code_hash.as_slice(),
+                user_code,
+                client_name,
+                scope,
+                now,
+                expires_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn poll_device_code(
+        &self,
+        code_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<DevicePoll, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT status,expires_at,token_id,token_hash FROM device_codes WHERE code_hash=?1",
+                params![code_hash.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((mut status, expires_at, token_id, token_hash)) = row else {
+            return Err(StoreError::InvitationNotFound);
+        };
+        if matches!(status.as_str(), "pending" | "approved") && expires_at <= now {
+            tx.execute(
+                "UPDATE device_codes SET status='expired' WHERE code_hash=?1 AND status IN ('pending','approved')",
+                params![code_hash.as_slice()],
+            )?;
+            if let Some(hash) = token_hash.as_deref() {
+                tx.execute(
+                    "UPDATE external_tokens SET revoked_at=?1 WHERE token_hash=?2 AND revoked_at IS NULL",
+                    params![now, hash],
+                )?;
+            }
+            status = "expired".to_owned();
+        }
+        let result = match status.as_str() {
+            "pending" => DevicePoll::Pending,
+            "approved" => {
+                let id = token_id.ok_or(StoreError::TokenNotFound)?;
+                let bytes = token_hash.ok_or(StoreError::TokenNotFound)?;
+                if bytes.len() != 32 {
+                    return Err(StoreError::TokenNotFound);
+                }
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&bytes);
+                tx.execute("UPDATE device_codes SET status='consumed' WHERE code_hash=?1 AND status='approved' AND expires_at>?2", params![code_hash.as_slice(), now])?;
+                DevicePoll::Authorized {
+                    token_id: id,
+                    token_hash: hash,
+                }
+            }
+            other => DevicePoll::Rejected(other.to_owned()),
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn find_device_code_by_user_code(
+        &self,
+        user_code: &str,
+    ) -> Result<Option<DeviceCodeDetails>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn.query_row(
+            "SELECT code_hash,client_name,requested_scope,expires_at,status FROM device_codes WHERE user_code=?1",
+            params![user_code],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, String>(4)?)),
+        ).optional()?;
+        let Some((bytes, client_name, requested, expires_at, status)) = row else {
+            return Ok(None);
+        };
+        if bytes.len() != 32 {
+            return Err(StoreError::InvalidSchema);
+        }
+        let mut code_hash = [0u8; 32];
+        code_hash.copy_from_slice(&bytes);
+        Ok(Some(DeviceCodeDetails {
+            code_hash,
+            client_name,
+            requested_scope: Self::parse_capabilities(&requested)?,
+            expires_at,
+            status,
+        }))
+    }
+
+    pub fn expire_device_codes(&self, now: i64) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE device_codes SET status='expired' WHERE status='pending' AND expires_at<=?1",
+            params![now],
+        )?;
+        // Approved rows carry a secret only in the current process. Treat an approved
+        // row found during startup as expired so a restart cannot consume a token
+        // whose one-time secret no longer exists in memory.
+        tx.execute(
+            "UPDATE device_codes SET status='expired' WHERE status='approved'",
+            [],
+        )?;
+        tx.execute("UPDATE external_tokens SET revoked_at=?1 WHERE id IN (SELECT token_id FROM device_codes WHERE status='expired' AND expires_at<=?1) AND revoked_at IS NULL", params![now])?;
+        tx.execute("UPDATE external_tokens SET revoked_at=?1 WHERE id IN (SELECT token_id FROM device_codes WHERE status='expired' AND expires_at>?1) AND revoked_at IS NULL", params![now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn confirm_device_code(
+        &self,
+        request: DeviceConfirmation<'_>,
+    ) -> Result<String, StoreError> {
+        let DeviceConfirmation {
+            code_hash,
+            account_id,
+            approve,
+            token_id,
+            token_hash,
+            token_name,
+            scope,
+            now,
+        } = request;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT status,expires_at,requested_scope FROM device_codes WHERE code_hash=?1",
+                params![code_hash.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, expires_at, requested_json)) = row else {
+            return Err(StoreError::InvitationNotFound);
+        };
+        if status != "pending" {
+            if status == "expired" {
+                return Err(StoreError::InvitationExpired);
+            }
+            return Err(StoreError::InvitationUnavailable);
+        }
+        if expires_at <= now {
+            tx.execute(
+                "UPDATE device_codes SET status='expired' WHERE code_hash=?1 AND status='pending'",
+                params![code_hash.as_slice()],
+            )?;
+            tx.commit()?;
+            return Err(StoreError::InvitationExpired);
+        }
+        if !approve {
+            tx.execute("UPDATE device_codes SET status='denied',account_id=?1,confirmed_at=?2 WHERE code_hash=?3 AND status='pending'", params![account_id, now, code_hash.as_slice()])?;
+            tx.commit()?;
+            return Ok("denied".to_owned());
+        }
+        let requested = Self::parse_capabilities(&requested_json)?;
+        let owner_json: String = tx.query_row(
+            "SELECT capabilities FROM accounts WHERE id=?1",
+            params![account_id],
+            |row| row.get(0),
+        )?;
+        let owner = Self::parse_capabilities(&owner_json)?;
+        if !scope.is_subset(&requested) || !scope.is_subset(&owner) || scope.is_empty() {
+            return Err(StoreError::TokenScopeExceeded);
+        }
+        let id = token_id.ok_or(StoreError::TokenNotFound)?;
+        let hash = token_hash.ok_or(StoreError::TokenNotFound)?;
+        let active: i64 = tx.query_row("SELECT COUNT(*) FROM external_tokens WHERE account_id=?1 AND revoked_at IS NULL AND expires_at>?2", params![account_id, now], |row| row.get(0))?;
+        if active >= crate::token::MAX_ACTIVE_TOKENS_PER_OWNER {
+            return Err(StoreError::TokenLimitReached);
+        }
+        let expires_token = now.saturating_add(crate::token::TOKEN_TTL_SECS);
+        tx.execute("INSERT INTO external_tokens (id,token_hash,account_id,name,creation_scope,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![id, hash.as_slice(), account_id, token_name, Self::capabilities_json(scope)?, now, expires_token])?;
+        let changed = tx.execute("UPDATE device_codes SET status='approved',account_id=?,token_id=?,token_hash=?,confirmed_at=? WHERE code_hash=? AND status='pending' AND expires_at>?", params![account_id,id,hash.as_slice(),now,code_hash.as_slice(),now])?;
+        if changed != 1 {
+            return Err(StoreError::InvitationUnavailable);
+        }
+        tx.commit()?;
+        Ok("approved".to_owned())
+    }
+
+    pub fn cancel_device_code(&self, code_hash: &[u8; 32], now: i64) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT status,expires_at FROM device_codes WHERE code_hash=?1",
+                params![code_hash.as_slice()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((status, expires_at)) = row else {
+            return Err(StoreError::InvitationNotFound);
+        };
+        if status == "pending" && expires_at <= now {
+            tx.execute(
+                "UPDATE device_codes SET status='expired' WHERE code_hash=?1 AND status='pending'",
+                params![code_hash.as_slice()],
+            )?;
+            tx.commit()?;
+            return Err(StoreError::InvitationExpired);
+        }
+        if status != "pending" {
+            return Err(StoreError::InvitationUnavailable);
+        }
+        tx.execute(
+            "UPDATE device_codes SET status='cancelled' WHERE code_hash=?1 AND status='pending'",
+            params![code_hash.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_environments(&self) -> Result<Vec<EnvironmentRecord>, StoreError> {

@@ -1,5 +1,7 @@
 # Web 工作台
 
+CLI device confirmation 使用独立的 `/device/confirm` 路由和 `DeviceConfirmation.tsx` 组件。owner 输入 CLI 显示的独立 `user_code` 后，页面先展示 client name、requested scopes 和有效期，再复用登录会话与 CSRF 确认或拒绝，保持与 `/tokens` TokenManagement 页面分离。页面不读取或提交 URL 中的 device code，确认请求不会把 Bearer secret 写入 URL 或浏览器存储，终态操作会被禁用。
+
 [入口](src/main.tsx)加载 React 和共享主题。[正式入口](src/App.tsx)通过同源 API 完成登录、退出、创建配对邀请、核对候选设备与系统账号后批准/拒绝、展示实时运行环境目录和连接状态；未登录时显示登录表单，错误凭据使用统一提示，会话过期或服务端撤销后自动回到登录页。登录状态保存在 `Secure; HttpOnly; SameSite=Strict` 的 cookie 中，页面刷新后通过 `/api/auth/session` 恢复。
 
 生产环境由 [Server](../server/README.md) 在同一个 HTTPS 地址下提供 `apps/web/dist/` 静态资源和 `/api`、`/api/ws`。先在仓库根目录运行 `npm run build`，再用 `clowder-server serve` 配置可信证书启动服务。正式入口在渲染登录表单或发请求前核对 `location.protocol === 'https:'`：通过明文 HTTP 打开时只显示「请通过可信 HTTPS 打开 Clowder」的提示，不会渲染密码表单、不会发送认证请求，正式 WebSocket 固定使用 `wss://`。
