@@ -1,22 +1,20 @@
 name: ci
 
+# PR title/body edits must not trigger this workflow: a skipped `check` status
+# on the same head SHA would overwrite the real result. Base branch changes
+# are rechecked by ci-base-change.yml.
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, synchronize, reopened]
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   check:
-    if: >-
-      ${{
-        github.event_name != 'pull_request' ||
-        github.event.action != 'edited' ||
-        github.event.changes.base != null
-      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
