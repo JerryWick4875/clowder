@@ -22,6 +22,7 @@ import {
   Cpu,
   Folder,
   FolderOpen,
+  GitCompare,
   MessageSquare,
   MessagesSquare,
   Monitor,
@@ -29,6 +30,7 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
+import { SessionDiff } from './SessionDiff'
 import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
 import styles from './App.module.css'
@@ -2593,6 +2595,7 @@ export function Chat({
   const interactionInFlight = useRef(new Set<string>())
   const [stopUi, setStopUi] = useState<Record<string, StopUiState>>({})
   const [showFiles, setShowFiles] = useState(false)
+  const [showDiff, setShowDiff] = useState(false)
   const stopInFlight = useRef(new Set<string>())
   const pendingSubmissions = useRef(new Map<string, PendingSubmission>())
   const [notice, setNotice] = useState('')
@@ -3072,6 +3075,7 @@ export function Chat({
     selectionEpoch.current += 1
     setNotice('')
     setShowFiles(false)
+    setShowDiff(false)
     setActiveSessionId(null)
     setDetail(null)
     setDetailError('')
@@ -4036,10 +4040,11 @@ export function Chat({
   }
 
   const filesPanelOpen = showFiles && activeSessionId !== null
+  const diffPanelOpen = showDiff && activeSessionId !== null
 
   return (
     <section
-      className={`${styles.chatGrid} ${filesPanelOpen ? styles.chatGridWithFiles : ''}`}
+      className={`${styles.chatGrid} ${filesPanelOpen || diffPanelOpen ? styles.chatGridWithFiles : ''}`}
       aria-label="对话"
     >
       <aside className={styles.sessionList} aria-label="会话导航">
@@ -4136,14 +4141,32 @@ export function Chat({
             </p>
           )}
           {activeSessionId && (
-            <Button
-              aria-expanded={filesPanelOpen}
-              aria-controls={filesPanelOpen ? 'session-files-panel' : undefined}
-              onClick={() => setShowFiles((value) => !value)}
-            >
-              <FolderOpen aria-hidden />
-              文件
-            </Button>
+            <>
+              <Button
+                aria-expanded={filesPanelOpen}
+                aria-controls={filesPanelOpen ? 'session-files-panel' : undefined}
+                onClick={() => {
+                  const next = !showFiles
+                  setShowFiles(next)
+                  if (next) setShowDiff(false)
+                }}
+              >
+                <FolderOpen aria-hidden />
+                文件
+              </Button>
+              <Button
+                aria-expanded={diffPanelOpen}
+                aria-controls={diffPanelOpen ? 'session-diff-panel' : undefined}
+                onClick={() => {
+                  const next = !showDiff
+                  setShowDiff(next)
+                  if (next) setShowFiles(false)
+                }}
+              >
+                <GitCompare aria-hidden />
+                差异
+              </Button>
+            </>
           )}
           {activeEnvironment && (
             <span className={styles.presence} data-state={activeEnvironment.status}>
@@ -4676,6 +4699,18 @@ export function Chat({
       </div>
       {filesPanelOpen && activeSessionId && (
         <SessionFiles
+          key={activeSessionId}
+          sessionId={activeSessionId}
+          environmentId={activeSession?.environment_id ?? activeEnvironment?.id ?? ''}
+          directory={activeSession?.canonical_directory ?? activeSession?.directory ?? ''}
+          environmentStatus={activeEnvironment?.status ?? null}
+          connectionGeneration={activeEnvironment?.connection_generation ?? null}
+          connection={connection}
+          onSessionExpired={onSessionExpired}
+        />
+      )}
+      {diffPanelOpen && activeSessionId && (
+        <SessionDiff
           key={activeSessionId}
           sessionId={activeSessionId}
           environmentId={activeSession?.environment_id ?? activeEnvironment?.id ?? ''}
