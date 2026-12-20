@@ -1721,3 +1721,97 @@ async fn oversized_final_text_reports_incomplete_instead_of_sending_unusable_fra
     }
     assert_eq!(second_text.as_deref(), Some("第二轮成功"));
 }
+
+#[tokio::test]
+async fn running_status_send_failure_releases_active_turn_for_same_session() {
+    let work = TempDir::new().unwrap();
+    let fake = start_fake().await;
+    let (chat, canonical, state_dir) = start_chat(&fake, &work).await;
+    let req = "req_running_fail_0001";
+    let req2 = "req_running_fail_0002";
+
+    // With the durable outbound buffer, dropping the live reply endpoint only
+    // creates a socket gap and the event stays buffered; send_event still
+    // returns true because persistence succeeded. Force the exact StoreStopped
+    // outcome that makes send_event(Status) return false for only the first
+    // request so the running-status failure branch is exercised deterministically.
+    {
+        let db = rusqlite::Connection::open(state_dir.join("chat.sqlite")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_first_turn_outbound
+             BEFORE INSERT ON chat_outbound_events
+             WHEN NEW.request_id = '{req}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected outbound store failure');
+             END;"
+        ))
+        .unwrap();
+    }
+
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    spawn_submit(
+        &chat,
+        &tx1,
+        submit(
+            req,
+            "clw_ses_running_fail",
+            &canonical,
+            "第一轮 running 发送失败",
+        ),
+    );
+    assert_eq!(recv_ack(&mut rx1, req).await["ok"], json!(true));
+    let native = wait_native(&state_dir, "clw_ses_running_fail").await;
+    let prompts = wait_prompts(&fake, 1).await;
+    assert_eq!(prompts[0].0, native);
+    // Drop the first reply endpoint to mirror the original scenario; the
+    // trigger above is what fails the running-status send. ActiveTurn must
+    // still release so the same session can submit again.
+    drop(rx1);
+
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    chat.attach_outbound(tx2.clone());
+    spawn_submit(
+        &chat,
+        &tx2,
+        submit(req2, "clw_ses_running_fail", &canonical, "第二轮正常回复"),
+    );
+    let ack2 = recv_ack(&mut rx2, req2).await;
+    assert_eq!(ack2["ok"], json!(true), "{ack2}");
+    let prompts = wait_prompts(&fake, 2).await;
+    assert_eq!(prompts[1].0, native);
+    let inbox2 = prompts[1].1.clone();
+    fake.send_event(envelope(
+        "session.inbox.delivered",
+        "evt_running_fail_delivery_2",
+        json!({"sessionID": native, "inboxID": inbox2}),
+    ));
+    fake.send_event(envelope(
+        "session.text.ended",
+        "evt_running_fail_text_2",
+        json!({"sessionID": native, "assistantMessageID": "msg_running_fail_2", "ordinal": 0, "text": "第二轮成功"}),
+    ));
+    fake.send_event(envelope(
+        "session.execution.succeeded",
+        "evt_running_fail_done_2",
+        json!({"sessionID": native}),
+    ));
+    let mut second_text = None;
+    loop {
+        let frame = recv_event(&mut rx2).await;
+        if frame.request_id != req2 {
+            continue;
+        }
+        match frame.event {
+            ChatEventData::Status { .. } | ChatEventData::Delta { .. } => continue,
+            ChatEventData::Text { text, .. } => second_text = Some(text),
+            ChatEventData::Terminal { status, error } => {
+                assert_eq!(status, "succeeded");
+                assert_eq!(error, None);
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert_eq!(second_text.as_deref(), Some("第二轮成功"));
+}
