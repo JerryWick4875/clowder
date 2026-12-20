@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
@@ -38,7 +38,7 @@ use crate::db::{
     ChatEventPage, LoginSession, Store, StoreError,
 };
 use crate::error::CliError;
-use crate::limiter::{LoginRateLimiter, RateLimitDecision};
+use crate::limiter::{LoginRateLimiter, RateLimitDecision, RateLimiter};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
@@ -67,6 +67,9 @@ pub struct AppState {
     pub session_ttl_secs: u64,
     pub pairing_ttl_secs: u64,
     pub limiter: Arc<LoginRateLimiter>,
+    pub token_create_limiter: Arc<RateLimiter<i64>>,
+    pub token_revoke_limiter: Arc<RateLimiter<i64>>,
+    pub token_validation_limiter: Arc<RateLimiter<IpAddr>>,
     pub dummy_hash: Arc<String>,
     pub hash_semaphore: Arc<Semaphore>,
     pub revocations: broadcast::Sender<i64>,
@@ -115,11 +118,54 @@ pub struct ChatBroadcast {
 }
 
 #[derive(Clone, Debug)]
-pub struct AuthContext {
+pub struct BrowserAuth {
     pub session_id: i64,
+    pub csrf_token: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BearerAuth {
+    pub token_id: String,
+    pub effective_scope: std::collections::BTreeSet<crate::token::Capability>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AuthMethod {
+    Browser(BrowserAuth),
+    Bearer(BearerAuth),
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthContext {
     pub account_id: i64,
     pub username: String,
-    pub csrf_token: String,
+    pub method: AuthMethod,
+}
+
+impl AuthContext {
+    fn browser(&self) -> Option<&BrowserAuth> {
+        match &self.method {
+            AuthMethod::Browser(browser) => Some(browser),
+            AuthMethod::Bearer(_) => None,
+        }
+    }
+
+    fn bearer(&self) -> Option<&BearerAuth> {
+        match &self.method {
+            AuthMethod::Bearer(bearer) => Some(bearer),
+            AuthMethod::Browser(_) => None,
+        }
+    }
+
+    fn control_authorization(
+        &self,
+        required: crate::token::Capability,
+    ) -> Option<crate::db::BearerControlAuth<'_>> {
+        self.bearer().map(|bearer| crate::db::BearerControlAuth {
+            token_id: bearer.token_id.as_str(),
+            required,
+        })
+    }
 }
 
 impl FromRef<AppState> for WebState {
@@ -133,6 +179,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/session", get(current_session))
         .route("/api/auth/logout", post(logout))
+        .route(
+            "/api/tokens",
+            get(list_external_tokens).post(create_external_token),
+        )
+        .route("/api/tokens/{id}/revoke", post(revoke_external_token))
+        .route("/api/capabilities", get(list_capabilities))
         .route("/api/pairing", get(list_pairing_invitations))
         .route("/api/pairing/invitations", post(create_pairing_invitation))
         .route(
@@ -188,7 +240,58 @@ async fn api_guard(
     let path = request.uri().path();
     let is_api = path == "/api" || path.starts_with("/api/");
     let is_daemon_api = path == "/api/daemon" || path.starts_with("/api/daemon/");
-    if !is_api || path == "/api/auth/login" || is_daemon_api {
+    if is_daemon_api {
+        if path != "/api/daemon/ws" && request.headers().contains_key(header::AUTHORIZATION) {
+            return error_response(StatusCode::FORBIDDEN, "forbidden");
+        }
+        return next.run(request).await;
+    }
+    if !is_api || path == "/api/auth/login" {
+        return next.run(request).await;
+    }
+    if request.headers().contains_key(header::AUTHORIZATION) {
+        let Some(peer) = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connect_info| connect_info.0.ip())
+        else {
+            tracing::error!("external token peer address unavailable");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        if let RateLimitDecision::Limited { retry_after_secs } =
+            state.token_validation_limiter.try_acquire(peer)
+        {
+            return rate_limited(retry_after_secs);
+        }
+        if request.headers().contains_key(header::COOKIE) {
+            return error_response(StatusCode::UNAUTHORIZED, "bearer_cookie_conflict");
+        }
+        let bearer = match bearer_from_headers(&state, request.headers()) {
+            Ok(BearerLookupResult::Authenticated(context)) => context,
+            Ok(BearerLookupResult::Unauthenticated) => {
+                return error_response(StatusCode::UNAUTHORIZED, "unauthenticated");
+            }
+            Err(_) => {
+                tracing::error!("external token lookup failed");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            }
+        };
+        let Some(required) =
+            crate::token::required_capability(request.method().as_str(), request.uri().path())
+        else {
+            return error_response(StatusCode::FORBIDDEN, "forbidden");
+        };
+        if !bearer.effective_scope.contains(&required) {
+            return error_response(StatusCode::FORBIDDEN, "forbidden");
+        }
+        request.extensions_mut().insert(AuthContext {
+            account_id: bearer.account_id,
+            username: bearer.username,
+            method: AuthMethod::Bearer(BearerAuth {
+                token_id: bearer.token_id,
+                effective_scope: bearer.effective_scope,
+            }),
+        });
         return next.run(request).await;
     }
     match session_from_headers(&state, request.headers()) {
@@ -202,6 +305,56 @@ async fn api_guard(
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     }
+}
+
+struct BearerLookup {
+    account_id: i64,
+    username: String,
+    token_id: String,
+    effective_scope: std::collections::BTreeSet<crate::token::Capability>,
+}
+
+enum BearerLookupResult {
+    Authenticated(BearerLookup),
+    Unauthenticated,
+}
+
+fn bearer_from_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<BearerLookupResult, StoreError> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Ok(BearerLookupResult::Unauthenticated);
+    };
+    if values.next().is_some() {
+        return Ok(BearerLookupResult::Unauthenticated);
+    }
+    let Ok(value) = value.to_str() else {
+        return Ok(BearerLookupResult::Unauthenticated);
+    };
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return Ok(BearerLookupResult::Unauthenticated);
+    };
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || !(32..=256).contains(&token.len())
+        || !token.starts_with("clw_token_")
+    {
+        return Ok(BearerLookupResult::Unauthenticated);
+    }
+    let token_hash = auth::hash_token(token);
+    let Some(found) = state
+        .store
+        .find_external_token(&token_hash, auth::now_unix_secs())?
+    else {
+        return Ok(BearerLookupResult::Unauthenticated);
+    };
+    Ok(BearerLookupResult::Authenticated(BearerLookup {
+        account_id: found.token.account_id,
+        username: found.username,
+        token_id: found.token.id,
+        effective_scope: found.effective_scope,
+    }))
 }
 
 fn session_from_headers(
@@ -222,10 +375,12 @@ fn session_from_headers(
 
 fn auth_context_from(session: LoginSession) -> AuthContext {
     AuthContext {
-        session_id: session.id,
         account_id: session.account_id,
         username: session.username,
-        csrf_token: session.csrf_token,
+        method: AuthMethod::Browser(BrowserAuth {
+            session_id: session.id,
+            csrf_token: session.csrf_token,
+        }),
     }
 }
 
@@ -354,9 +509,12 @@ async fn consume_dummy_hash(state: &AppState) {
 }
 
 async fn current_session(Extension(context): Extension<AuthContext>) -> Response {
+    let Some(browser) = context.browser() else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    };
     Json(json!({
         "account": { "username": context.username },
-        "csrf_token": context.csrf_token,
+        "csrf_token": browser.csrf_token,
     }))
     .into_response()
 }
@@ -367,6 +525,9 @@ async fn logout(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
+    let Some(browser) = context.browser() else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    };
     if !same_origin(&headers, &uri) {
         return error_response(StatusCode::FORBIDDEN, "cross_origin");
     }
@@ -374,19 +535,19 @@ async fn logout(
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), context.csrf_token.as_bytes()) {
+    if !constant_time_eq(provided.as_bytes(), browser.csrf_token.as_bytes()) {
         return error_response(StatusCode::FORBIDDEN, "invalid_csrf");
     }
     if state
         .store
-        .revoke_login_session(context.session_id)
+        .revoke_login_session(browser.session_id)
         .is_err()
     {
         tracing::error!("logout revoke failed");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
-    let _ = state.revocations.send(context.session_id);
-    tracing::info!(session_id = context.session_id, "logout succeeded");
+    let _ = state.revocations.send(browser.session_id);
+    tracing::info!(session_id = browser.session_id, "logout succeeded");
 
     let mut response = StatusCode::NO_CONTENT.into_response();
     for cookie in [
@@ -405,6 +566,9 @@ fn require_browser_mutation(
     uri: &Uri,
     context: &AuthContext,
 ) -> Result<(), Response> {
+    let Some(browser) = context.browser() else {
+        return Ok(());
+    };
     if !same_origin(headers, uri) {
         return Err(error_response(StatusCode::FORBIDDEN, "cross_origin"));
     }
@@ -412,10 +576,197 @@ fn require_browser_mutation(
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), context.csrf_token.as_bytes()) {
+    if !constant_time_eq(provided.as_bytes(), browser.csrf_token.as_bytes()) {
         return Err(error_response(StatusCode::FORBIDDEN, "invalid_csrf"));
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTokenPayload {
+    name: String,
+    scopes: TokenScopePayload,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum TokenScopePayload {
+    All(String),
+    Explicit(Vec<String>),
+}
+
+fn external_token_json(token: &crate::db::ExternalTokenRecord) -> serde_json::Value {
+    json!({
+        "id": token.id,
+        "name": token.name,
+        "scopes": token.creation_scope.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+        "created_at": token.created_at,
+        "expires_at": token.expires_at,
+        "revoked_at": token.revoked_at,
+    })
+}
+
+fn parse_token_scope_selection(
+    payload: TokenScopePayload,
+) -> Result<crate::token::ScopeSelection, Response> {
+    match payload {
+        TokenScopePayload::All(value) if value == "all" => Ok(crate::token::ScopeSelection::Full),
+        TokenScopePayload::All(_) => Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_scope",
+        )),
+        TokenScopePayload::Explicit(names) => {
+            if names.is_empty() || names.len() > crate::token::MAX_TOKEN_SCOPES {
+                return Err(error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_scope",
+                ));
+            }
+            let mut scopes = std::collections::BTreeSet::new();
+            for name in names {
+                let Some(scope) = crate::token::Capability::implemented(&name) else {
+                    return Err(error_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_scope",
+                    ));
+                };
+                if !scopes.insert(scope) {
+                    return Err(error_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_scope",
+                    ));
+                }
+            }
+            Ok(crate::token::ScopeSelection::Explicit(scopes))
+        }
+    }
+}
+
+fn token_store_error(err: StoreError) -> Response {
+    match err {
+        StoreError::TokenLimitReached => {
+            error_response(StatusCode::CONFLICT, "token_limit_reached")
+        }
+        StoreError::TokenScopeExceeded => error_response(StatusCode::FORBIDDEN, "forbidden"),
+        StoreError::TokenNotFound => error_response(StatusCode::UNAUTHORIZED, "unauthenticated"),
+        StoreError::TokenAlreadyRevoked => error_response(StatusCode::CONFLICT, "token_revoked"),
+        StoreError::TokenInvalidScope => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+        _ => {
+            tracing::error!("external token storage failure");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+fn check_token_rate_limit<K: Copy + Eq + std::hash::Hash>(
+    limiter: &RateLimiter<K>,
+    key: K,
+) -> Result<(), Response> {
+    match limiter.try_acquire(key) {
+        RateLimitDecision::Allowed => Ok(()),
+        RateLimitDecision::Limited { retry_after_secs } => Err(rate_limited(retry_after_secs)),
+    }
+}
+
+async fn list_capabilities() -> Response {
+    let mut capabilities = crate::token::Capability::IMPLEMENTED
+        .iter()
+        .map(|capability| json!({"name": capability.as_str(), "implemented": true}))
+        .collect::<Vec<_>>();
+    capabilities.extend(
+        crate::token::Capability::RESERVED
+            .iter()
+            .map(|name| json!({"name": name, "implemented": false})),
+    );
+    Json(json!({"capabilities": capabilities})).into_response()
+}
+
+async fn create_external_token(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<CreateTokenPayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    if let Err(response) = check_token_rate_limit(&state.token_create_limiter, context.account_id) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !crate::token::valid_token_name(&payload.name) {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name");
+    }
+    let selection = match parse_token_scope_selection(payload.scopes) {
+        Ok(selection) => selection,
+        Err(response) => return response,
+    };
+    let id = crate::token::generate_token_id();
+    let secret = crate::token::generate_token_secret();
+    let token_hash = auth::hash_token(&secret);
+    match state
+        .store
+        .create_external_token(crate::db::NewExternalToken {
+            id: &id,
+            token_hash: &token_hash,
+            account_id: context.account_id,
+            name: &payload.name,
+            selection: &selection,
+            caller_token_id: context.bearer().map(|bearer| bearer.token_id.as_str()),
+            now: auth::now_unix_secs(),
+        }) {
+        Ok(token) => (
+            StatusCode::CREATED,
+            Json(json!({"token": external_token_json(&token), "secret": secret})),
+        )
+            .into_response(),
+        Err(err) => token_store_error(err),
+    }
+}
+
+async fn list_external_tokens(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Response {
+    match state.store.list_external_tokens(context.account_id) {
+        Ok(tokens) => Json(json!({
+            "tokens": tokens.iter().map(external_token_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(_) => {
+            tracing::error!("external token listing failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn revoke_external_token(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    if let Err(response) = check_token_rate_limit(&state.token_revoke_limiter, context.account_id) {
+        return response;
+    }
+    match state
+        .store
+        .revoke_external_token(&id, context.account_id, auth::now_unix_secs())
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(StoreError::TokenNotFound) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => token_store_error(err),
+    }
 }
 
 fn environment_status(record: &crate::db::DirectoryRecord, presence: &Presence) -> &'static str {
@@ -1330,6 +1681,7 @@ async fn stop_chat(
         &session.id,
         &active.request_id,
         context.account_id,
+        context.control_authorization(crate::token::Capability::ControlStop),
         auth::now_unix_secs(),
     ) {
         Ok(crate::db::BeginChatStopResult::Created(event)) => {
@@ -1344,6 +1696,9 @@ async fn stop_chat(
         }
         Ok(crate::db::BeginChatStopResult::NoActiveTurn) => {
             return chat_error_with_state(StatusCode::CONFLICT, "no_active_turn", "failed");
+        }
+        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+            return token_store_error(err);
         }
         Err(_) => {
             tracing::error!("chat stop marker persistence failed");
@@ -1720,6 +2075,7 @@ async fn reply_chat_interaction(
                 context.account_id,
                 decision.as_str(),
                 answer_summary.as_deref(),
+                context.control_authorization(crate::token::Capability::ControlInteractions),
                 auth::now_unix_secs(),
             );
             if let Ok(crate::db::ClaimInteractionResult::Claimed(_, event)) = &result {
@@ -1729,6 +2085,9 @@ async fn reply_chat_interaction(
         },
     ) {
         Some(Ok(result)) => result,
+        Some(Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded))) => {
+            return token_store_error(err);
+        }
         Some(Err(_)) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
@@ -2064,6 +2423,7 @@ async fn respond_submitting_chat(
         &existing.request_id,
         context.account_id,
         &existing.attempt_id,
+        context.control_authorization(crate::token::Capability::WriteSessions),
         now,
     ) {
         Ok(_) => {
@@ -2077,6 +2437,9 @@ async fn respond_submitting_chat(
                     .await;
             }
             respond_existing_chat(state, context, current).await
+        }
+        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+            token_store_error(err)
         }
         Err(_) => {
             tracing::error!(
@@ -2266,7 +2629,12 @@ async fn send_chat(
         updated_at: now,
     };
     let create = create_session;
-    let (created, request) = match state.store.start_chat_request(&session, &request, create) {
+    let (created, request) = match state.store.start_chat_request(
+        &session,
+        &request,
+        create,
+        context.control_authorization(crate::token::Capability::WriteSessions),
+    ) {
         Ok(result) => result,
         Err(StoreError::RequestConflict) => {
             state.chat_attempts.finish(&attempt_id);
@@ -2276,6 +2644,10 @@ async fn send_chat(
                 "chat request id belongs to another account"
             );
             return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
+        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+            state.chat_attempts.finish(&attempt_id);
+            return token_store_error(err);
         }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);
@@ -2338,12 +2710,17 @@ async fn resubmit_uncertain_chat(
         &existing.request_id,
         context.account_id,
         &attempt_id,
+        context.control_authorization(crate::token::Capability::WriteSessions),
         now,
     ) {
         Ok(Some((claimed, row))) => (claimed, row),
         Ok(None) => {
             state.chat_attempts.finish(&attempt_id);
             return error_response(StatusCode::NOT_FOUND, "not_found");
+        }
+        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+            state.chat_attempts.finish(&attempt_id);
+            return token_store_error(err);
         }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);
@@ -4280,11 +4657,15 @@ async fn websocket(
     uri: Uri,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let Some(browser) = context.browser() else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    };
+    let session_id = browser.session_id;
     if !same_origin(&headers, &uri) {
         return error_response(StatusCode::FORBIDDEN, "cross_origin");
     }
     let now = auth::now_unix_secs();
-    match state.store.is_login_session_valid(context.session_id, now) {
+    match state.store.is_login_session_valid(session_id, now) {
         Ok(true) => {}
         Ok(false) => return error_response(StatusCode::UNAUTHORIZED, "unauthenticated"),
         Err(_) => {
@@ -4292,20 +4673,20 @@ async fn websocket(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     }
-    let context_for_socket = context.clone();
+    let account_id = context.account_id;
     upgrade
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, context_for_socket))
+        .on_upgrade(move |socket| handle_socket(socket, state, account_id, session_id))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthContext) {
+async fn handle_socket(mut socket: WebSocket, state: AppState, account_id: i64, session_id: i64) {
     let mut revocations = state.revocations.subscribe();
     let mut environment_events = state.presence.subscribe();
     let mut chat_events = state.chat_events.subscribe();
 
     // Re-check after subscribing so a logout between middleware and upgrade cannot slip through.
-    if !handle_session_check(&mut socket, check_session(&state, context.session_id)).await {
+    if !handle_session_check(&mut socket, check_session(&state, session_id)).await {
         return;
     }
     if send_json(&mut socket, json!({ "type": "ready" }))
@@ -4314,7 +4695,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
     {
         return;
     }
-    match directory_snapshot(&state, context.account_id) {
+    match directory_snapshot(&state, account_id) {
         Ok(snapshot) => {
             if send_json(&mut socket, snapshot).await.is_err() {
                 return;
@@ -4333,7 +4714,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
         tokio::select! {
             event = revocations.recv() => {
                 match event {
-                    Ok(session_id) if session_id == context.session_id => {
+                    Ok(revoked_session_id) if revoked_session_id == session_id => {
                         close_revoked(&mut socket).await;
                         return;
                     }
@@ -4341,7 +4722,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !handle_session_check(
                             &mut socket,
-                            check_session(&state, context.session_id),
+                            check_session(&state, session_id),
                         )
                         .await
                         {
@@ -4351,7 +4732,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = handle_session_check(
                             &mut socket,
-                            check_session(&state, context.session_id),
+                            check_session(&state, session_id),
                         )
                         .await;
                         return;
@@ -4362,7 +4743,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
                 match event {
                     Ok(EnvironmentEvent::Changed)
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        match directory_snapshot(&state, context.account_id) {
+                        match directory_snapshot(&state, account_id) {
                             Ok(snapshot) => {
                                 if send_json(&mut socket, snapshot).await.is_err() {
                                     return;
@@ -4381,7 +4762,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
             }
             event = chat_events.recv() => {
                 match event {
-                    Ok(message) if message.account_id == context.account_id => {
+                    Ok(message) if message.account_id == account_id => {
                         if send_json(
                             &mut socket,
                             json!({
@@ -4412,7 +4793,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, context: AuthCont
                 }
             }
             _ = poll.tick() => {
-                if !handle_session_check(&mut socket, check_session(&state, context.session_id))
+                if !handle_session_check(&mut socket, check_session(&state, session_id))
                     .await
                 {
                     return;
@@ -4791,6 +5172,21 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
             RATE_LIMIT_ATTEMPTS,
             Duration::from_secs(RATE_LIMIT_WINDOW_SECS),
             RATE_LIMIT_MAX_ENTRIES,
+        )),
+        token_create_limiter: Arc::new(RateLimiter::new(
+            crate::token::TOKEN_CREATE_LIMIT,
+            Duration::from_secs(crate::token::TOKEN_RATE_LIMIT_WINDOW_SECS),
+            crate::token::TOKEN_RATE_LIMIT_MAX_ENTRIES,
+        )),
+        token_revoke_limiter: Arc::new(RateLimiter::new(
+            crate::token::TOKEN_REVOKE_LIMIT,
+            Duration::from_secs(crate::token::TOKEN_RATE_LIMIT_WINDOW_SECS),
+            crate::token::TOKEN_RATE_LIMIT_MAX_ENTRIES,
+        )),
+        token_validation_limiter: Arc::new(RateLimiter::new(
+            crate::token::TOKEN_VALIDATION_LIMIT,
+            Duration::from_secs(crate::token::TOKEN_RATE_LIMIT_WINDOW_SECS),
+            crate::token::TOKEN_RATE_LIMIT_MAX_ENTRIES,
         )),
         dummy_hash: Arc::new(dummy_hash),
         hash_semaphore: Arc::new(Semaphore::new(4)),
@@ -6155,7 +6551,9 @@ mod chat_dispatch_guard_tests {
             created_at: 1,
             updated_at: 1,
         };
-        let (created, _) = store.start_chat_request(&session, &request, true).unwrap();
+        let (created, _) = store
+            .start_chat_request(&session, &request, true, None)
+            .unwrap();
         assert!(created);
         (dir, store, request_id, session)
     }
@@ -6169,7 +6567,7 @@ mod chat_dispatch_guard_tests {
                 .unwrap()
         );
         let (claimed, row) = store
-            .claim_chat_retry(&request_id, 1, "att_new", 11)
+            .claim_chat_retry(&request_id, 1, "att_new", None, 11)
             .unwrap()
             .unwrap();
         assert!(claimed);
@@ -6226,7 +6624,9 @@ mod chat_dispatch_guard_tests {
             created_at: 13,
             updated_at: 13,
         };
-        let (created, _) = store.start_chat_request(&session, &next, false).unwrap();
+        let (created, _) = store
+            .start_chat_request(&session, &next, false, None)
+            .unwrap();
         assert!(created);
         {
             let mut guard = ChatDispatchGuard {
@@ -6588,7 +6988,9 @@ mod daemon_connection_tests {
             created_at: 1,
             updated_at: 1,
         };
-        let (created, _) = store.start_chat_request(&session, &request, true).unwrap();
+        let (created, _) = store
+            .start_chat_request(&session, &request, true, None)
+            .unwrap();
         assert!(created);
         assert!(
             store
@@ -6609,6 +7011,9 @@ mod daemon_connection_tests {
             session_ttl_secs: 60,
             pairing_ttl_secs: 60,
             limiter: Arc::new(LoginRateLimiter::new(5, Duration::from_secs(60), 16)),
+            token_create_limiter: Arc::new(RateLimiter::new(16, Duration::from_secs(60), 16)),
+            token_revoke_limiter: Arc::new(RateLimiter::new(32, Duration::from_secs(60), 16)),
+            token_validation_limiter: Arc::new(RateLimiter::new(120, Duration::from_secs(60), 16)),
             dummy_hash: Arc::new("dummy".into()),
             hash_semaphore: Arc::new(Semaphore::new(1)),
             revocations,
@@ -6684,6 +7089,312 @@ mod daemon_connection_tests {
             .unwrap()
     }
 
+    fn bearer_control_context(
+        fixture: &ConnectionFixture,
+        capability: crate::token::Capability,
+    ) -> (String, AuthContext) {
+        let token_id = "tok_control_revocation";
+        let secret = "clw_token_control_revocation_test_00000000000000000000";
+        let now = auth::now_unix_secs();
+        fixture
+            .state
+            .store
+            .create_external_token(crate::db::NewExternalToken {
+                id: token_id,
+                token_hash: &auth::hash_token(secret),
+                account_id: 1,
+                name: "control race",
+                selection: &crate::token::ScopeSelection::Explicit(
+                    [capability].into_iter().collect(),
+                ),
+                caller_token_id: None,
+                now,
+            })
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {secret}")).unwrap(),
+        );
+        let BearerLookupResult::Authenticated(authenticated) =
+            bearer_from_headers(&fixture.state, &headers).unwrap()
+        else {
+            panic!("control token must pass the entry authorization check")
+        };
+        (
+            token_id.to_owned(),
+            AuthContext {
+                account_id: authenticated.account_id,
+                username: authenticated.username,
+                method: AuthMethod::Bearer(BearerAuth {
+                    token_id: authenticated.token_id,
+                    effective_scope: authenticated.effective_scope,
+                }),
+            },
+        )
+    }
+
+    fn browser_context() -> AuthContext {
+        AuthContext {
+            account_id: 1,
+            username: "alice".into(),
+            method: AuthMethod::Browser(BrowserAuth {
+                session_id: 1,
+                csrf_token: "csrf".into(),
+            }),
+        }
+    }
+
+    async fn revoke_control_bearer(state: AppState, token_id: String) {
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("https://test.local"));
+        headers.insert("x-csrf-token", HeaderValue::from_static("csrf"));
+        let uri: Uri = format!("https://test.local/api/tokens/{token_id}/revoke")
+            .parse()
+            .unwrap();
+        let response = revoke_external_token(
+            State(state),
+            Extension(browser_context()),
+            AxumPath(token_id),
+            headers,
+            uri,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    fn pause_control_before_write(
+        store: &Store,
+    ) -> (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>) {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let hook_entered = Arc::clone(&entered);
+        let hook_release = Arc::clone(&release);
+        store.set_control_authorization_hook(Some(Arc::new(move || {
+            hook_entered.wait();
+            hook_release.wait();
+        })));
+        (entered, release)
+    }
+
+    async fn arrive_at_control_barrier(barrier: Arc<std::sync::Barrier>) {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || barrier.wait()),
+        )
+        .await
+        .expect("control barrier timeout")
+        .unwrap();
+    }
+
+    fn spawn_control(
+        future: impl Future<Output = Response> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Response> {
+        tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(future))
+    }
+
+    #[tokio::test]
+    async fn revoke_winning_before_stop_write_returns_401_without_state_or_outbound() {
+        let mut fixture = connection_fixture();
+        fixture.targets.set_interrupt_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+        let (token_id, context) =
+            bearer_control_context(&fixture, crate::token::Capability::ControlStop);
+        let (entered, release) = pause_control_before_write(&fixture.state.store);
+        let state = fixture.state.clone();
+        let session_id = fixture.session_id.clone();
+        let generation = fixture.generation;
+        let mut control = spawn_control(stop_chat(
+            State(state),
+            Extension(context),
+            AxumPath(session_id.clone()),
+            HeaderMap::new(),
+            format!("https://test.local/api/sessions/{session_id}/stop")
+                .parse()
+                .unwrap(),
+            Ok(Json(StopChatPayload {
+                connection_generation: generation,
+            })),
+        ));
+        arrive_at_control_barrier(entered).await;
+        revoke_control_bearer(fixture.state.clone(), token_id).await;
+        arrive_at_control_barrier(release).await;
+
+        let response = tokio::select! {
+            response = &mut control => response.unwrap(),
+            _outbound = fixture.connection.stop_outbound.recv() => {
+                assert!(fixture.targets.complete_stop(
+                    &fixture.connection.stop_pending,
+                    ChatStopAck {
+                        message_type: CHAT_STOP_ACK_TYPE.into(),
+                        request_id: fixture.request_id.clone(),
+                        session_id: fixture.session_id.clone(),
+                        environment_id: fixture.environment_id.clone(),
+                        connection_generation: generation,
+                        expected_system_account: "alice".into(),
+                        ok: true,
+                        outcome: StopOutcome::Accepted,
+                    },
+                ));
+                control.await.unwrap()
+            }
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(fixture.connection.stop_outbound.try_recv().is_err());
+        let current = fixture
+            .state
+            .store
+            .find_chat_request_for_account(&fixture.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "accepted");
+        let detail = fixture
+            .state
+            .store
+            .chat_session_detail(&fixture.session_id, 1)
+            .unwrap()
+            .unwrap();
+        assert!(!detail.stop_pending);
+        assert!(
+            detail
+                .events
+                .iter()
+                .all(|event| event.kind != "stop_requested")
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_winning_before_interaction_claim_returns_401_without_state_or_outbound() {
+        let mut fixture = connection_fixture();
+        fixture.targets.set_interaction_capabilities(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            vec!["permission".into()],
+        );
+        let pending = seed_permission(&fixture, fixture.generation, "per_token_revoke");
+        let (token_id, context) =
+            bearer_control_context(&fixture, crate::token::Capability::ControlInteractions);
+        let (entered, release) = pause_control_before_write(&fixture.state.store);
+        let state = fixture.state.clone();
+        let session_id = fixture.session_id.clone();
+        let interaction_id = pending.interaction_id.clone();
+        let control = spawn_control(reply_chat_interaction(
+            State(state),
+            Extension(context),
+            AxumPath((session_id.clone(), interaction_id.clone())),
+            HeaderMap::new(),
+            format!(
+                "https://test.local/api/sessions/{session_id}/interactions/{interaction_id}/reply"
+            )
+            .parse()
+            .unwrap(),
+            Ok(Json(InteractionReplyPayload {
+                decision: "once".into(),
+                answer: None,
+                message: None,
+            })),
+        ));
+        arrive_at_control_barrier(entered).await;
+        revoke_control_bearer(fixture.state.clone(), token_id).await;
+        arrive_at_control_barrier(release).await;
+
+        let response = tokio::time::timeout(Duration::from_secs(2), control)
+            .await
+            .expect("revoked interaction reply must finish")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(fixture.connection.interaction_outbound.try_recv().is_err());
+        let current = fixture
+            .state
+            .store
+            .find_chat_interaction_for_account(&fixture.session_id, &interaction_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "pending");
+        assert_eq!(current.decision, None);
+        let request = fixture
+            .state
+            .store
+            .find_chat_request_for_account(&fixture.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.state, "accepted");
+    }
+
+    #[tokio::test]
+    async fn revoke_winning_before_chat_insert_returns_401_without_state_or_outbound() {
+        let mut fixture = connection_fixture();
+        let (token_id, context) =
+            bearer_control_context(&fixture, crate::token::Capability::WriteSessions);
+        let (entered, release) = pause_control_before_write(&fixture.state.store);
+        let state = fixture.state.clone();
+        let session_id = fixture.session_id.clone();
+        let request_id = "req_revoked_control_0001".to_owned();
+        let payload = SendChatPayload {
+            request_id: request_id.clone(),
+            session_id: Some(session_id.clone()),
+            environment_id: None,
+            instance_id: None,
+            directory: None,
+            canonical_directory: None,
+            connection_generation: Some(fixture.generation),
+            model: None,
+            text: "must not dispatch after revoke".into(),
+        };
+        let mut control = spawn_control(send_chat(
+            State(state),
+            Extension(context),
+            HeaderMap::new(),
+            "https://test.local/api/sessions".parse().unwrap(),
+            Ok(Json(payload)),
+        ));
+        arrive_at_control_barrier(entered).await;
+        revoke_control_bearer(fixture.state.clone(), token_id).await;
+        arrive_at_control_barrier(release).await;
+
+        let response = tokio::select! {
+            response = &mut control => response.unwrap(),
+            _outbound = fixture.connection.chat_outbound.recv() => {
+                assert!(fixture.targets.complete_chat(
+                    &fixture.connection.chat_pending,
+                    ChatAck {
+                        message_type: CHAT_ACK_TYPE.into(),
+                        request_id: request_id.clone(),
+                        environment_id: fixture.environment_id.clone(),
+                        session_id: session_id.clone(),
+                        ok: true,
+                        error: None,
+                        interactions: Vec::new(),
+                        supports_interrupt: true,
+                    },
+                ));
+                control.await.unwrap()
+            }
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(fixture.connection.chat_outbound.try_recv().is_err());
+        assert!(
+            fixture
+                .state
+                .store
+                .find_chat_request_for_account(&request_id, 1)
+                .unwrap()
+                .is_none()
+        );
+        let accepted = fixture
+            .state
+            .store
+            .find_chat_request_for_account(&fixture.request_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.state, "accepted");
+    }
+
     fn controlled_sink(
         block_flush: bool,
     ) -> (
@@ -6726,7 +7437,7 @@ mod daemon_connection_tests {
                 worker_entered.wait();
                 worker_release.wait();
                 matches!(
-                    worker_store.claim_chat_interaction(&worker_pending, 1, "once", None, 20),
+                    worker_store.claim_chat_interaction(&worker_pending, 1, "once", None, None, 20),
                     Ok(ClaimInteractionResult::Claimed(_, _))
                 )
             })
@@ -6759,7 +7470,7 @@ mod daemon_connection_tests {
                     fixture
                         .state
                         .store
-                        .claim_chat_interaction(&pending, 1, "reject", None, 21)
+                        .claim_chat_interaction(&pending, 1, "reject", None, None, 21)
                 })
                 .is_none(),
             "an old generation must not enter the claim CAS after replacement"
@@ -6788,7 +7499,7 @@ mod daemon_connection_tests {
         let ClaimInteractionResult::Claimed(claimed, _) = fixture
             .state
             .store
-            .claim_chat_interaction(&pending, 1, "once", None, 20)
+            .claim_chat_interaction(&pending, 1, "once", None, None, 20)
             .unwrap()
         else {
             panic!("permission must be claimed before dispatch")
@@ -7110,10 +7821,12 @@ mod daemon_connection_tests {
             true,
         );
         let context = AuthContext {
-            session_id: 1,
             account_id: 1,
             username: "alice".into(),
-            csrf_token: "csrf".into(),
+            method: AuthMethod::Browser(BrowserAuth {
+                session_id: 1,
+                csrf_token: "csrf".into(),
+            }),
         };
         let mut headers = HeaderMap::new();
         headers.insert("origin", HeaderValue::from_static("https://test.local"));

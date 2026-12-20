@@ -1,6 +1,6 @@
 # Server 中心服务
 
-Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API、配对邀请、运行环境身份与实时目录。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md) 和 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)；提问与审批见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)。
+Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API、配对邀请、运行环境身份与实时目录。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md) 和 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)；提问与审批见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)，外部 token 与 Bearer scope 见 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)。
 
 ## 本机首次初始化
 
@@ -19,12 +19,12 @@ printf '%s\n' "$TEST_PASSWORD" | cargo run --locked -p clowder-server -- init --
 
 账号名为 1 到 64 个 Unicode 字符，不能包含空白或控制字符；密码至少 8 个 Unicode 字符，最多 1024 字节，保存为 Argon2id 哈希（包含随机盐）。重复初始化返回非零并提示不会覆盖已有账号。
 
-`--database` 指向的 SQLite 数据库使用当前 schema v5（`PRAGMA user_version = 5`），同时保存账号、登录会话、运行环境、配对邀请、环境身份与直聊会话/请求/事件/交互/恢复状态（`accounts`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations`、`chat_sessions`、`chat_requests`、`chat_events`、`chat_interactions`、`chat_session_recovery` 及当前索引，含 `chat_events` 的 `(session_id, daemon_seq)` 与 `(session_id, event_id)` 部分唯一去重索引）。邀请代码、认领凭证与 Daemon 长期凭据只保存 SHA-256 哈希。schema v5 严格校验聊天表定义、状态 CHECK 精确约束与索引唯一性/来源/部分索引/键列及定义，任何约束或去重索引被替换或缺失均原样拒绝；schema v4 及更旧数据库按无迁移规则原样拒绝。详见 [ADR-0020](../../docs/adr/0020-server-recovery-reconnect-sync.md)。
+`--database` 指向的 SQLite 数据库使用当前 schema v6（`PRAGMA user_version = 6`），同时保存账号与 owner 当前能力、外部 token、登录会话、运行环境、配对邀请、环境身份与直聊会话/请求/事件/交互/恢复状态（`accounts`、`external_tokens`、`login_sessions`、`environments`、`environment_identities`、`pairing_invitations`、`chat_sessions`、`chat_requests`、`chat_events`、`chat_interactions`、`chat_session_recovery` 及当前索引，含 `chat_events` 的 `(session_id, daemon_seq)` 与 `(session_id, event_id)` 部分唯一去重索引）。邀请代码、认领凭证、Daemon 长期凭据与外部 token secret 只保存 SHA-256 哈希。schema v6 严格校验聊天表定义、状态 CHECK 精确约束与索引唯一性/来源/部分索引/键列及定义，任何约束或去重索引被替换或缺失均原样拒绝；schema v5 及更旧数据库按无迁移规则原样拒绝。详见 [ADR-0020](../../docs/adr/0020-server-recovery-reconnect-sync.md) 与 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)。
 
-- 新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建当前 v5 结构并设为 Unix `0600`；重复 `init` 只校验并报告已初始化，不改写文件或权限。
-- `serve` 打开数据库时严格校验当前 v5 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；并在监听对外端口之前，在单个 `IMMEDIATE` 事务内将重启前遗留的 `submitting` 请求与 `claimed` 审批收敛为 `uncertain`（原因 `server_restarted`，同时追加 `interaction_resolved` 事件），绝不自动重发命令或伪造成功；启动恢复失败时事务完整回滚且阻止服务启动。正常登录和配对写入同一个数据库。
+- 新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建当前 v6 结构并设为 Unix `0600`；重复 `init` 只校验并报告已初始化，不改写文件或权限。
+- `serve` 打开数据库时严格校验当前 v6 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；并在监听对外端口之前，在单个 `IMMEDIATE` 事务内将重启前遗留的 `submitting` 请求与 `claimed` 审批收敛为 `uncertain`（原因 `server_restarted`，同时追加 `interaction_resolved` 事件），绝不自动重发命令或伪造成功；启动恢复失败时事务完整回滚且阻止服务启动。正常登录和配对写入同一个数据库。
 - `serve` 和 `init` 都会拒绝旧版本库（含 #10 的 schema v1）、未知或更高版本、结构不匹配、含非 Clowder 对象、空文件、无关 SQLite 文件，以及符号链接、目录等非常规路径；拒绝时保持文件内容、header 与权限原样。已有文件权限不会被擅自修改。
-- 当前只支持 SQLite 默认回滚日志模式，不支持外部 WAL 模式或从 WAL 转换。在任何只读预检和可写打开之前，`serve` 与 `init` 会结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL 模式，即使主文件本身看似当前 v5 schema，也会以可操作错误拒绝，且不 checkpoint、不修改或删除主文件和 `-wal`/`-shm` 文件、不改变权限。请保持现有文件原样，并使用尚不存在的新路径重新运行 `clowder-server init` 创建新数据库。
+- 当前只支持 SQLite 默认回滚日志模式，不支持外部 WAL 模式或从 WAL 转换。在任何只读预检和可写打开之前，`serve` 与 `init` 会结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL 模式，即使主文件本身看似当前 v6 schema，也会以可操作错误拒绝，且不 checkpoint、不修改或删除主文件和 `-wal`/`-shm` 文件、不改变权限。请保持现有文件原样，并使用尚不存在的新路径重新运行 `clowder-server init` 创建新数据库。
 - 当前不提供数据库迁移、回滚或额外的数据库文件：`--database` 只有一个 SQLite 文件，不创建 `<database>.pairing` 或其他配对库，也不使用跨库账号绑定摘要。详见 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)。
 
 ## 配置可信 HTTPS 并启动
@@ -47,7 +47,7 @@ cargo run --locked -p clowder-server -- serve \
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的当前 schema v5 SQLite 数据库（账号、会话、配对、目录与直聊/恢复状态）；旧版本库会被原样拒绝；未初始化时拒绝启动并提示先运行 `init` |
+| `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的当前 schema v6 SQLite 数据库（账号/owner 能力、外部 token、会话、配对、目录与直聊/恢复状态）；旧版本库会被原样拒绝；未初始化时拒绝启动并提示先运行 `init` |
 | `--bind <IP>` | `CLOWDER_BIND` | `127.0.0.1` | 监听地址；局域网访问需显式设为 `0.0.0.0` |
 | `--port <端口>` | `CLOWDER_PORT` | `8443` | 监听端口；`0` 由系统分配端口并打印实际地址 |
 | `--cert <路径>` | `CLOWDER_TLS_CERT` | 无（必填） | PEM 证书链 |
@@ -76,7 +76,18 @@ cargo run --locked -p clowder-server -- serve --help
 - 登录成功后设置会话 cookie：`clowder_session` 使用 `Secure; HttpOnly; SameSite=Strict; Path=/` 和有限的 `Max-Age`；数据库只保存令牌的 SHA-256 哈希。`clowder_csrf` 保存给同源前端使用的 CSRF 令牌（不含 `HttpOnly`，不会用于认证）。
 - `GET /api/auth/session`：需要登录，返回当前账号和 `csrf_token`；页面刷新后靠它恢复登录状态。
 - `POST /api/auth/logout`：需要登录、同源 `Origin` 和匹配会话的 `X-CSRF-Token`。服务端删除登录会话、清除 cookie，并立即关闭该登录会话的所有已打开 WebSocket；其他登录会话不受影响。撤销结果写入 SQLite，重启服务后旧会话仍被拒绝。
-- 除 `POST /api/auth/login` 与 `/api/daemon/*` 外的所有 `/api` 路径默认要求登录会话：未登录返回 `401 {"error":"unauthenticated"}`，已登录但路径不存在返回 `404 {"error":"not_found"}`。没有远程初始化入口。
+- 除 `POST /api/auth/login` 与 `/api/daemon/*` 外的所有 `/api` 路径经过统一默认拒绝守卫：Browser-only 路径要求登录会话，未登录返回 `401 {"error":"unauthenticated"}`，已登录但路径不存在返回 `404 {"error":"not_found"}`；外部 Bearer 只能进入 ADR-0021 显式登记且具备有效 scope 的路由，其余路径返回 `403 forbidden`。没有远程初始化入口。
+
+### 外部 token 与 Bearer scope
+
+以下 REST 已就绪，供后续 Web TokenManagement 页面和 CLI 使用；本版本不包含该页面、device flow 或 CLI 业务命令。完整契约见 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)。
+
+- `GET /api/capabilities`：返回五个已实现 scope 与 `bot`、`files`、`delegation` 三个 `implemented:false` 注册名。reserved 名称不能授予，也没有可调用的 Bot/文件/委派业务入口。
+- `POST /api/tokens`：浏览器需要 Cookie、同源 Origin 与 CSRF；带 `manage_tokens` 的 Bearer 也可创建。body 为 `{"name":"...","scopes":["read_targets"]}` 或 `{"name":"...","scopes":"all"}`，`201` 返回最小 token DTO 与一次性 `secret`。默认 TTL 300 秒，每 owner 最多 8 个 active token；完整 secret 不在 SQLite、列表、URL、日志或错误体出现，数据库只保存 SHA-256 摘要。
+- `GET /api/tokens`：只列当前 owner 的 `id`、`name`、创建快照 `scopes`、`created_at`、`expires_at`、`revoked_at`，不返回 secret。有效权限始终为创建快照与 owner 当前能力的交集；全权选择也是创建时快照。Bearer 创建子 token 还不能超过调用 token 当前有效 scope。
+- `POST /api/tokens/{id}/revoke`：成功 `204`，未知/跨 owner `404 not_found`，重复撤销 `409 token_revoked`。撤销后下一次 Bearer 检查立即 `401`，不改写已 accepted 请求状态。Bearer 新发送/重试、stop 与交互回复还在各自权威控制写入的 `IMMEDIATE` 事务内复核撤销、TTL、owner 当前能力与所需 scope；撤销先提交时返回 `401`，不落控制状态也不向 Daemon 入队，控制状态先提交时允许该已建立操作完成既定出站与结算，不伪造 accepted 失败。
+- Bearer 与任何浏览器 Cookie 同时出现返回 `401 bearer_cookie_conflict`。Bearer 写操作不要求 Origin/CSRF，但不能访问配对、浏览器 WSS、device confirm 或 `/api/daemon/*`。创建/撤销/校验限流分别为 16 次/60 秒/owner、32 次/60 秒/owner、120 次/60 秒/来源 IP，超限返回 `429 too_many_attempts` 与 `Retry-After`。所有进入外部认证守卫且带 Authorization 的请求都在格式解析前计数，包括格式非法、非 Bearer 与 Bearer/Cookie 冲突，轮换 secret 或格式不能绕过。
+- 路由 scope：`manage_tokens` 管理 token；`read_targets` 读取环境/实例/目标并查询会话与事件；`write_sessions` 发起、续聊与重传会话请求；`control_interactions` 回复交互；`control_stop` 停止。未登记路由对 Bearer 默认拒绝。
 
 ### 邀请与运行环境目录（浏览器会话）
 
@@ -94,7 +105,7 @@ cargo run --locked -p clowder-server -- serve --help
 
 ### Web 直聊（浏览器会话）
 
-详见 [ADR-0016](../../docs/adr/0016-web-direct-chat.md)。以下接口均要求登录会话；写接口同时要求同源 `Origin` 与匹配的 `X-CSRF-Token`。
+详见 [ADR-0016](../../docs/adr/0016-web-direct-chat.md)。以下接口支持浏览器会话；外部 Bearer 按上节 scope 表进入对应读写入口。浏览器写接口同时要求同源 `Origin` 与匹配的 `X-CSRF-Token`，Bearer 写接口不使用 Cookie/CSRF。
 
 - `GET /api/sessions`：只列出当前登录账号且至少含一条非 `failed` 请求的会话（按更新时间倒序；仅失败请求的 ghost 会话保留用于幂等但不列出），含会话/环境/设备/账号/实例/目录/模型与首条消息文本，不生成猜测标题；不保存/返回原生会话标识（映射只留在运行环境 Daemon 本地 SQLite）。
 - 会话详情中的归属、请求状态和事件来自同一个 SQLite 读取事务。Daemon WSS 的消息和单帧上限均为 3 MiB + 4 KiB，允许单条 512 KiB 的回复文本经过 JSON 转义。浏览器入站限制保持 64 KiB。
@@ -126,4 +137,4 @@ just check apps/server
 cargo test --locked -p clowder-server
 ```
 
-集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、单一当前 v5 schema 且无额外数据库文件、旧 v4/v1/无关/结构不匹配/符号链接数据库原样拒绝、当前 v5 主文件叠加未 checkpoint 的 WAL 更高版本时保持主文件、`-wal`/`-shm` 文件及权限原样拒绝、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏、静态文件路径穿越/符号链接逃逸，以及配对邀请的创建/认领/批准/拒绝/过期/并发竞争/一次性消费、候选与目录 WSS 推送、两个独立浏览器会话同见目录、旧连接关闭不覆盖重连状态、独立凭据撤销、认领凭证与原邀请代码/跨会话隔离、离线/已撤销不可调度、WSS 静默断开检测、旧代次关闭不影响新代次、首次/重连目录快照和秘密不出现在日志、列表与 URL；`session_recovery` 还覆盖事件游标有界分页与 `after_seq`/`before_seq` 连续补齐、跨账号与非法游标/上下界拒绝、长会话中详情事件页之外的待办/停止/活跃状态一致性、首浏览器断开后后台继续与第二登录恢复历史/待办/续聊沿用同一会话，以及重启收敛、重连同步去重与精确事件 ACK、低序号缺口补发、快照终态事务恢复、能力刷新清零与待核对降级。
+集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、单一当前 v6 schema 且无额外数据库文件、旧 v5/v4/v1/无关/结构不匹配/符号链接数据库原样拒绝、当前 v6 主文件叠加未 checkpoint 的 WAL 更高版本时保持主文件、`-wal`/`-shm` 文件及权限原样拒绝、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏、静态文件路径穿越/符号链接逃逸，以及配对邀请的创建/认领/批准/拒绝/过期/并发竞争/一次性消费、候选与目录 WSS 推送、两个独立浏览器会话同见目录、旧连接关闭不覆盖重连状态、独立凭据撤销、认领凭证与原邀请代码/跨会话隔离、离线/已撤销不可调度、WSS 静默断开检测、旧代次关闭不影响新代次、首次/重连目录快照和秘密不出现在日志、列表与 URL；`session_recovery` 还覆盖事件游标有界分页与 `after_seq`/`before_seq` 连续补齐、跨账号与非法游标/上下界拒绝、长会话中详情事件页之外的待办/停止/活跃状态一致性、首浏览器断开后后台继续与第二登录恢复历史/待办/续聊沿用同一会话，以及重启收敛、重连同步去重与精确事件 ACK、低序号缺口补发、快照终态事务恢复、能力刷新清零与待核对降级。`token_auth` 还覆盖一次性 secret 与摘要落库、owner scope 交集、全权快照、mint 防提权、Bearer/Cookie 互斥、CSRF、逐路由 allow/deny、Daemon/device confirm 隔离、撤销立即生效且 accepted 不降级、多账号隔离、active 上限、格式轮换不可绕过的限流和并发创建/撤销竞态。Server lib 测试另枚举完整注册路由的 scope/拒绝策略，并以真实 Store/handler/Broker 和确定性 barrier 驱动撤销与 stop、交互回复、新发送，断言撤销先提交时返回 401、不落控制状态且无 Daemon 出站。

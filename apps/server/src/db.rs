@@ -5,19 +5,20 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 5 is the single current schema: it contains the accounts, login
-/// sessions, environments, environment identities, pairing invitations,
-/// persisted chat sessions/requests/events/interactions/recovery state and
-/// their deduplication indexes. Databases with any other version are rejected
-/// as-is; there is no migration or rollback path between schema versions.
-pub const SCHEMA_VERSION: i64 = 5;
+/// Version 6 is the single current schema: it contains the accounts, owner
+/// capabilities, external tokens, login sessions, environments, environment
+/// identities, pairing invitations, persisted chat state and deduplication
+/// indexes. Databases with any other version are rejected as-is; there is no
+/// migration or rollback path between schema versions.
+pub const SCHEMA_VERSION: i64 = 6;
 
 const V1_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\"]'
     );
     CREATE TABLE IF NOT EXISTS login_sessions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -163,6 +164,21 @@ const V5_SCHEMA_SQL: &str = "
     );
 ";
 
+const V6_SCHEMA_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS external_tokens (
+        id TEXT PRIMARY KEY,
+        token_hash BLOB NOT NULL UNIQUE,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        creation_scope TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_external_tokens_account
+        ON external_tokens(account_id, created_at);
+";
+
 const CHAT_SESSIONS_TABLE_DEF: &str = "CREATE TABLE chat_sessions (
     id TEXT PRIMARY KEY,
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -251,6 +267,11 @@ pub enum StoreError {
     InvitationConsumed,
     EnvironmentNotFound,
     RequestConflict,
+    TokenLimitReached,
+    TokenScopeExceeded,
+    TokenInvalidScope,
+    TokenNotFound,
+    TokenAlreadyRevoked,
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
 }
@@ -279,6 +300,11 @@ impl std::fmt::Display for StoreError {
             Self::RequestConflict => {
                 f.write_str("chat request id is already owned by another account")
             }
+            Self::TokenLimitReached => f.write_str("active external token limit reached"),
+            Self::TokenScopeExceeded => f.write_str("external token scope exceeds authority"),
+            Self::TokenInvalidScope => f.write_str("external token scope is invalid"),
+            Self::TokenNotFound => f.write_str("external token not found"),
+            Self::TokenAlreadyRevoked => f.write_str("external token is already revoked"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -368,6 +394,40 @@ pub struct LoginSession {
     pub username: String,
     pub csrf_token: String,
     pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalTokenRecord {
+    pub id: String,
+    pub account_id: i64,
+    pub name: String,
+    pub creation_scope: std::collections::BTreeSet<crate::token::Capability>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalTokenAuth {
+    pub token: ExternalTokenRecord,
+    pub username: String,
+    pub effective_scope: std::collections::BTreeSet<crate::token::Capability>,
+}
+
+pub struct NewExternalToken<'a> {
+    pub id: &'a str,
+    pub token_hash: &'a [u8; 32],
+    pub account_id: i64,
+    pub name: &'a str,
+    pub selection: &'a crate::token::ScopeSelection,
+    pub caller_token_id: Option<&'a str>,
+    pub now: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct BearerControlAuth<'a> {
+    pub token_id: &'a str,
+    pub required: crate::token::Capability,
 }
 
 #[derive(Debug, Clone)]
@@ -638,9 +698,26 @@ pub struct ChatSessionDetail {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    #[cfg(test)]
+    control_authorization_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>>,
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn set_control_authorization_hook(
+        &self,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>,
+    ) {
+        *self.control_authorization_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn run_control_authorization_hook(&self) {
+        let hook = self.control_authorization_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     fn connect(path: &Path, create: bool) -> Result<Connection, StoreError> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
         if create {
@@ -761,6 +838,7 @@ impl Store {
             ("username", "TEXT", true, false, 0),
             ("password_hash", "TEXT", true, false, 0),
             ("created_at", "INTEGER", true, false, 0),
+            ("capabilities", "TEXT", true, true, 0),
         ];
         let login_sessions = [
             ("id", "INTEGER", false, false, 1),
@@ -799,6 +877,36 @@ impl Store {
         Ok(())
     }
 
+    fn validate_external_token_schema(conn: &Connection) -> Result<(), StoreError> {
+        let columns = [
+            ("id", "TEXT", false, false, 1),
+            ("token_hash", "BLOB", true, false, 0),
+            ("account_id", "INTEGER", true, false, 0),
+            ("name", "TEXT", true, false, 0),
+            ("creation_scope", "TEXT", true, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+            ("expires_at", "INTEGER", true, false, 0),
+            ("revoked_at", "INTEGER", false, false, 0),
+        ];
+        Self::check_table(conn, "external_tokens", &columns)?;
+        Self::check_foreign_keys(
+            conn,
+            "external_tokens",
+            &[("accounts", "account_id", "id", "CASCADE")],
+        )?;
+        if !Self::has_index(conn, "external_tokens", &["token_hash"], Some(true))?
+            || !Self::has_named_index(
+                conn,
+                "external_tokens",
+                "idx_external_tokens_account",
+                &["account_id", "created_at"],
+            )?
+        {
+            return Err(StoreError::InvalidSchema);
+        }
+        Ok(())
+    }
+
     fn validate_current_schema(conn: &Connection) -> Result<(), StoreError> {
         Self::check_objects(
             conn,
@@ -823,9 +931,12 @@ impl Store {
                 "chat_interactions",
                 "idx_chat_interactions_session_state",
                 "chat_session_recovery",
+                "external_tokens",
+                "idx_external_tokens_account",
             ],
         )?;
         Self::validate_core_schema(conn)?;
+        Self::validate_external_token_schema(conn)?;
 
         let identities = [
             ("environment_id", "TEXT", false, false, 1),
@@ -1409,6 +1520,7 @@ impl Store {
                 tx.execute_batch(V3_SCHEMA_SQL)?;
                 tx.execute_batch(V4_SCHEMA_SQL)?;
                 tx.execute_batch(V5_SCHEMA_SQL)?;
+                tx.execute_batch(V6_SCHEMA_SQL)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 Self::validate_current_schema(&tx)?;
                 tx.commit()?;
@@ -1478,6 +1590,8 @@ impl Store {
         Ok((
             Self {
                 conn: Mutex::new(conn),
+                #[cfg(test)]
+                control_authorization_hook: Mutex::new(None),
             },
             false,
         ))
@@ -1525,6 +1639,8 @@ impl Store {
         Self::check_serve_connection(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            control_authorization_hook: Mutex::new(None),
         })
     }
 
@@ -1647,6 +1763,265 @@ impl Store {
             params![now],
         )?;
         Ok(())
+    }
+
+    fn parse_capabilities(
+        value: &str,
+    ) -> Result<std::collections::BTreeSet<crate::token::Capability>, StoreError> {
+        let names = serde_json::from_str::<Vec<String>>(value)
+            .map_err(|_| StoreError::TokenInvalidScope)?;
+        names
+            .iter()
+            .map(|name| {
+                crate::token::Capability::implemented(name).ok_or(StoreError::TokenInvalidScope)
+            })
+            .collect()
+    }
+
+    fn capabilities_json(
+        capabilities: &std::collections::BTreeSet<crate::token::Capability>,
+    ) -> Result<String, StoreError> {
+        let names = capabilities
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect::<Vec<_>>();
+        serde_json::to_string(&names).map_err(|_| StoreError::TokenInvalidScope)
+    }
+
+    fn authorize_bearer_control_tx(
+        tx: &Connection,
+        account_id: i64,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let Some(authorization) = authorization else {
+            return Ok(());
+        };
+        let (creation_scope, owner_capabilities) = tx
+            .query_row(
+                "SELECT t.creation_scope, a.capabilities
+                 FROM external_tokens t JOIN accounts a ON a.id = t.account_id
+                 WHERE t.id = ?1 AND t.account_id = ?2
+                   AND t.revoked_at IS NULL AND t.expires_at > ?3",
+                params![authorization.token_id, account_id, now],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::TokenNotFound)?;
+        let effective_scope = Self::parse_capabilities(&creation_scope)?
+            .intersection(&Self::parse_capabilities(&owner_capabilities)?)
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        if !effective_scope.contains(&authorization.required) {
+            return Err(StoreError::TokenScopeExceeded);
+        }
+        Ok(())
+    }
+
+    fn parse_external_token(
+        row: (String, i64, String, String, i64, i64, Option<i64>),
+    ) -> Result<ExternalTokenRecord, StoreError> {
+        Ok(ExternalTokenRecord {
+            id: row.0,
+            account_id: row.1,
+            name: row.2,
+            creation_scope: Self::parse_capabilities(&row.3)?,
+            created_at: row.4,
+            expires_at: row.5,
+            revoked_at: row.6,
+        })
+    }
+
+    pub fn create_external_token(
+        &self,
+        new: NewExternalToken<'_>,
+    ) -> Result<ExternalTokenRecord, StoreError> {
+        let NewExternalToken {
+            id,
+            token_hash,
+            account_id,
+            name,
+            selection,
+            caller_token_id,
+            now,
+        } = new;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner_json = tx.query_row(
+            "SELECT capabilities FROM accounts WHERE id = ?1",
+            params![account_id],
+            |row| row.get::<_, String>(0),
+        )?;
+        let owner_capabilities = Self::parse_capabilities(&owner_json)?;
+        let allowed = if let Some(caller_token_id) = caller_token_id {
+            let caller = tx
+                .query_row(
+                    "SELECT creation_scope FROM external_tokens
+                     WHERE id = ?1 AND account_id = ?2 AND revoked_at IS NULL AND expires_at > ?3",
+                    params![caller_token_id, account_id, now],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or(StoreError::TokenNotFound)?;
+            let caller_scope = Self::parse_capabilities(&caller)?
+                .intersection(&owner_capabilities)
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            if !caller_scope.contains(&crate::token::Capability::ManageTokens) {
+                return Err(StoreError::TokenScopeExceeded);
+            }
+            caller_scope
+        } else {
+            owner_capabilities
+        };
+        let creation_scope = match selection {
+            crate::token::ScopeSelection::Full => allowed.clone(),
+            crate::token::ScopeSelection::Explicit(requested) => {
+                if requested.is_empty() || !requested.is_subset(&allowed) {
+                    return Err(StoreError::TokenScopeExceeded);
+                }
+                requested.clone()
+            }
+        };
+        if creation_scope.is_empty() {
+            return Err(StoreError::TokenScopeExceeded);
+        }
+        let active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM external_tokens
+             WHERE account_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+            params![account_id, now],
+            |row| row.get(0),
+        )?;
+        if active >= crate::token::MAX_ACTIVE_TOKENS_PER_OWNER {
+            return Err(StoreError::TokenLimitReached);
+        }
+        let creation_json = Self::capabilities_json(&creation_scope)?;
+        let expires_at = now.saturating_add(crate::token::TOKEN_TTL_SECS);
+        tx.execute(
+            "INSERT INTO external_tokens
+                (id, token_hash, account_id, name, creation_scope, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                token_hash.as_slice(),
+                account_id,
+                name,
+                creation_json,
+                now,
+                expires_at
+            ],
+        )?;
+        let record = Self::parse_external_token((
+            id.to_owned(),
+            account_id,
+            name.to_owned(),
+            Self::capabilities_json(&creation_scope)?,
+            now,
+            expires_at,
+            None,
+        ))?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub fn list_external_tokens(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<ExternalTokenRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, name, creation_scope, created_at, expires_at, revoked_at
+             FROM external_tokens WHERE account_id = ?1 ORDER BY created_at DESC, id",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().map(Self::parse_external_token).collect()
+    }
+
+    pub fn revoke_external_token(
+        &self,
+        id: &str,
+        account_id: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE external_tokens SET revoked_at = ?1
+             WHERE id = ?2 AND account_id = ?3 AND revoked_at IS NULL",
+            params![now, id, account_id],
+        )?;
+        if changed == 0 {
+            let state = tx
+                .query_row(
+                    "SELECT revoked_at FROM external_tokens WHERE id = ?1 AND account_id = ?2",
+                    params![id, account_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?;
+            return match state {
+                Some(Some(_)) => Err(StoreError::TokenAlreadyRevoked),
+                _ => Err(StoreError::TokenNotFound),
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn find_external_token(
+        &self,
+        token_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<Option<ExternalTokenAuth>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT t.id, t.account_id, t.name, t.creation_scope, t.created_at,
+                        t.expires_at, t.revoked_at, a.username, a.capabilities
+                 FROM external_tokens t JOIN accounts a ON a.id = t.account_id
+                 WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND t.expires_at > ?2",
+                params![token_hash.as_slice(), now],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let token = Self::parse_external_token((row.0, row.1, row.2, row.3, row.4, row.5, row.6))?;
+        let owner_capabilities = Self::parse_capabilities(&row.8)?;
+        let effective_scope = token
+            .creation_scope
+            .intersection(&owner_capabilities)
+            .copied()
+            .collect();
+        Ok(Some(ExternalTokenAuth {
+            token,
+            username: row.7,
+            effective_scope,
+        }))
     }
 
     pub fn list_environments(&self) -> Result<Vec<EnvironmentRecord>, StoreError> {
@@ -2327,10 +2702,14 @@ impl Store {
         session_id: &str,
         request_id: &str,
         account_id: i64,
+        authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<BeginChatStopResult, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
         let state: Option<String> = tx
             .query_row(
                 "SELECT state FROM chat_requests
@@ -2437,9 +2816,18 @@ impl Store {
         session: &ChatSessionRecord,
         request: &ChatRequestRecord,
         create_session: bool,
+        authorization: Option<BearerControlAuth<'_>>,
     ) -> Result<(bool, ChatRequestRecord), StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(
+            &tx,
+            request.account_id,
+            authorization,
+            request.updated_at,
+        )?;
         if let Some(existing) = Self::read_chat_request(&tx, &request.request_id, None)? {
             if existing.account_id != request.account_id {
                 return Err(StoreError::RequestConflict);
@@ -2608,10 +2996,14 @@ impl Store {
         request_id: &str,
         account_id: i64,
         attempt_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
         let changed = tx.execute(
             "UPDATE chat_requests
              SET state = 'uncertain', error = 'request_settlement_failed', updated_at = ?1
@@ -2631,10 +3023,14 @@ impl Store {
         request_id: &str,
         account_id: i64,
         attempt_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<Option<(bool, ChatRequestRecord)>, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
         let Some(mut existing) = Self::read_chat_request(&tx, request_id, Some(account_id))? else {
             tx.commit()?;
             return Ok(None);
@@ -3115,13 +3511,17 @@ impl Store {
         account_id: i64,
         decision: &str,
         answer_summary: Option<&str>,
+        authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<ClaimInteractionResult, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
         let session_id = expected.session_id.as_str();
         let interaction_id = expected.interaction_id.as_str();
         let generation = expected.connection_generation;
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
         let Some(interaction) =
             Self::read_interaction_for_account(&tx, session_id, interaction_id, account_id)?
         else {
@@ -3998,7 +4398,9 @@ mod chat_state_tests {
             created_at: now,
             updated_at: now,
         };
-        let (created, row) = store.start_chat_request(&session, &request, true).unwrap();
+        let (created, row) = store
+            .start_chat_request(&session, &request, true, None)
+            .unwrap();
         assert!(created);
         assert_eq!(row.state, "submitting");
         (dir, store, row)
@@ -4055,7 +4457,7 @@ mod chat_state_tests {
             updated_at: row.updated_at,
         };
         let err = store
-            .start_chat_request(&bob_session, &bob_request, true)
+            .start_chat_request(&bob_session, &bob_request, true, None)
             .unwrap_err();
         assert!(matches!(err, StoreError::RequestConflict));
         assert!(
@@ -4115,7 +4517,7 @@ mod chat_state_tests {
         assert_eq!(current.state, "accepted");
         assert_eq!(current.error, None);
         let (claimed, existing) = store
-            .claim_chat_retry(&row.request_id, 1, "att_retry", 23)
+            .claim_chat_retry(&row.request_id, 1, "att_retry", None, 23)
             .unwrap()
             .unwrap();
         assert!(!claimed);
@@ -4137,14 +4539,14 @@ mod chat_state_tests {
                 .unwrap()
         );
         let first = store
-            .claim_chat_retry(&row.request_id, 1, "att_retry_one", 21)
+            .claim_chat_retry(&row.request_id, 1, "att_retry_one", None, 21)
             .unwrap()
             .unwrap();
         assert!(first.0);
         assert_eq!(first.1.state, "submitting");
         assert_eq!(first.1.attempt_id, "att_retry_one");
         let second = store
-            .claim_chat_retry(&row.request_id, 1, "att_retry_two", 22)
+            .claim_chat_retry(&row.request_id, 1, "att_retry_two", None, 22)
             .unwrap()
             .unwrap();
         assert!(!second.0);
@@ -4241,11 +4643,11 @@ mod chat_state_tests {
             .unwrap()
             .unwrap();
         let first = store
-            .claim_chat_interaction(&pending, 1, "once", None, 21)
+            .claim_chat_interaction(&pending, 1, "once", None, None, 21)
             .unwrap();
         assert!(matches!(first, ClaimInteractionResult::Claimed(_, _)));
         let second = store
-            .claim_chat_interaction(&pending, 1, "reject", None, 22)
+            .claim_chat_interaction(&pending, 1, "reject", None, None, 22)
             .unwrap();
         assert!(matches!(
             second,
@@ -4320,7 +4722,7 @@ mod chat_state_tests {
             .unwrap();
         assert!(matches!(
             store
-                .claim_chat_interaction(&pending, 1, "once", None, 17)
+                .claim_chat_interaction(&pending, 1, "once", None, None, 17)
                 .unwrap(),
             ClaimInteractionResult::Claimed(_, _)
         ));
@@ -4351,7 +4753,7 @@ mod chat_state_tests {
         };
         assert!(
             store
-                .start_chat_request(&session, &second_request, false)
+                .start_chat_request(&session, &second_request, false, None)
                 .unwrap()
                 .0
         );

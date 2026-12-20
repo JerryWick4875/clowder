@@ -1,0 +1,255 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::auth;
+
+pub const TOKEN_TTL_SECS: i64 = 300;
+pub const MAX_ACTIVE_TOKENS_PER_OWNER: i64 = 8;
+pub const MAX_TOKEN_NAME_CHARS: usize = 64;
+pub const MAX_TOKEN_SCOPES: usize = 5;
+pub const TOKEN_CREATE_LIMIT: u32 = 16;
+pub const TOKEN_REVOKE_LIMIT: u32 = 32;
+pub const TOKEN_VALIDATION_LIMIT: u32 = 120;
+pub const TOKEN_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+pub const TOKEN_RATE_LIMIT_MAX_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    ReadTargets,
+    WriteSessions,
+    ControlInteractions,
+    ControlStop,
+    ManageTokens,
+}
+
+impl Capability {
+    pub const IMPLEMENTED: [Self; 5] = [
+        Self::ReadTargets,
+        Self::WriteSessions,
+        Self::ControlInteractions,
+        Self::ControlStop,
+        Self::ManageTokens,
+    ];
+    pub const RESERVED: [&'static str; 3] = ["bot", "files", "delegation"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadTargets => "read_targets",
+            Self::WriteSessions => "write_sessions",
+            Self::ControlInteractions => "control_interactions",
+            Self::ControlStop => "control_stop",
+            Self::ManageTokens => "manage_tokens",
+        }
+    }
+
+    pub fn implemented(name: &str) -> Option<Self> {
+        Self::IMPLEMENTED
+            .into_iter()
+            .find(|capability| capability.as_str() == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeSelection {
+    Full,
+    Explicit(BTreeSet<Capability>),
+}
+
+pub fn generate_token_id() -> String {
+    format!("tok_{}", &auth::generate_token()[..24])
+}
+
+pub fn generate_token_secret() -> String {
+    format!("clw_token_{}", auth::generate_token())
+}
+
+pub fn valid_token_name(name: &str) -> bool {
+    let length = name.chars().count();
+    (1..=MAX_TOKEN_NAME_CHARS).contains(&length)
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
+/// Central route registry for external Bearer authorization. `None` is
+/// fail-closed: the route is browser-only, public, Daemon-only, or unknown.
+pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
+    if path == "/api/capabilities" && method == "GET" {
+        return Some(Capability::ManageTokens);
+    }
+    if matches!(method, "GET" | "POST") && path == "/api/tokens" {
+        return Some(Capability::ManageTokens);
+    }
+    if method == "POST"
+        && path
+            .strip_prefix("/api/tokens/")
+            .and_then(|rest| rest.strip_suffix("/revoke"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
+        return Some(Capability::ManageTokens);
+    }
+    if path == "/api/environments" && method == "GET" {
+        return Some(Capability::ReadTargets);
+    }
+    if let Some(rest) = path.strip_prefix("/api/environments/") {
+        if method == "GET"
+            && rest
+                .strip_suffix("/schedulability")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::ReadTargets);
+        }
+        if method == "GET"
+            && rest
+                .strip_suffix("/instances")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::ReadTargets);
+        }
+        if method == "POST"
+            && rest
+                .strip_suffix("/target/check")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::ReadTargets);
+        }
+    }
+    if path == "/api/sessions" {
+        return match method {
+            "GET" => Some(Capability::ReadTargets),
+            "POST" => Some(Capability::WriteSessions),
+            _ => None,
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/api/sessions/") {
+        if method == "GET" && !rest.is_empty() && !rest.contains('/') {
+            return Some(Capability::ReadTargets);
+        }
+        if method == "GET"
+            && rest
+                .strip_suffix("/events")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::ReadTargets);
+        }
+        if method == "POST"
+            && rest
+                .strip_suffix("/stop")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::ControlStop);
+        }
+        if method == "POST"
+            && rest
+                .split_once("/interactions/")
+                .is_some_and(|(session_id, interaction)| {
+                    !session_id.is_empty()
+                        && !session_id.contains('/')
+                        && interaction
+                            .strip_suffix("/reply")
+                            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                })
+        {
+            return Some(Capability::ControlInteractions);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_api_route_has_an_explicit_external_scope_policy() {
+        let registered_routes = [
+            ("POST", "/api/auth/login", None),
+            ("GET", "/api/auth/session", None),
+            ("POST", "/api/auth/logout", None),
+            ("GET", "/api/tokens", Some(Capability::ManageTokens)),
+            ("POST", "/api/tokens", Some(Capability::ManageTokens)),
+            (
+                "POST",
+                "/api/tokens/tok_example/revoke",
+                Some(Capability::ManageTokens),
+            ),
+            ("GET", "/api/capabilities", Some(Capability::ManageTokens)),
+            ("GET", "/api/pairing", None),
+            ("POST", "/api/pairing/invitations", None),
+            ("POST", "/api/pairing/pair_example/approve", None),
+            ("POST", "/api/pairing/pair_example/reject", None),
+            ("GET", "/api/environments", Some(Capability::ReadTargets)),
+            ("POST", "/api/environments/env_example/revoke", None),
+            (
+                "GET",
+                "/api/environments/env_example/schedulability",
+                Some(Capability::ReadTargets),
+            ),
+            (
+                "GET",
+                "/api/environments/env_example/instances",
+                Some(Capability::ReadTargets),
+            ),
+            (
+                "POST",
+                "/api/environments/env_example/target/check",
+                Some(Capability::ReadTargets),
+            ),
+            ("GET", "/api/sessions", Some(Capability::ReadTargets)),
+            ("POST", "/api/sessions", Some(Capability::WriteSessions)),
+            (
+                "GET",
+                "/api/sessions/ses_example",
+                Some(Capability::ReadTargets),
+            ),
+            (
+                "GET",
+                "/api/sessions/ses_example/events",
+                Some(Capability::ReadTargets),
+            ),
+            (
+                "POST",
+                "/api/sessions/ses_example/stop",
+                Some(Capability::ControlStop),
+            ),
+            (
+                "POST",
+                "/api/sessions/ses_example/interactions/permission:item/reply",
+                Some(Capability::ControlInteractions),
+            ),
+            ("POST", "/api/daemon/pairing/claim", None),
+            ("POST", "/api/daemon/pairing/status", None),
+            ("POST", "/api/daemon/pairing/complete", None),
+            ("GET", "/api/daemon/ws", None),
+            ("GET", "/api/ws", None),
+        ];
+        for (method, path, expected) in registered_routes {
+            assert_eq!(
+                required_capability(method, path),
+                expected,
+                "{method} {path}"
+            );
+        }
+
+        for (method, path) in [
+            ("DELETE", "/api/tokens"),
+            ("PUT", "/api/sessions"),
+            ("POST", "/api/tokens//revoke"),
+            ("POST", "/api/tokens/tok_example/extra/revoke"),
+            ("GET", "/api/environments/env_example/unknown"),
+            ("GET", "/api/sessions/ses_example/unknown"),
+            (
+                "POST",
+                "/api/sessions/ses_example/interactions/item/reply/extra",
+            ),
+            ("GET", "/api/not-registered"),
+        ] {
+            assert_eq!(
+                required_capability(method, path),
+                None,
+                "fail-closed {method} {path}"
+            );
+        }
+    }
+}
