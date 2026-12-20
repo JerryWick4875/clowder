@@ -119,6 +119,7 @@ async fn start_chat_full(
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(effective_account()),
     }];
     let mut chat =
@@ -1408,6 +1409,7 @@ async fn first_create_rechecks_directory_after_adapter_launch_rejects_symlink_sw
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(effective_account()),
     }];
     let chat = Arc::new(
@@ -1566,6 +1568,7 @@ async fn adapter_launches_are_serialized_per_key_and_parallel_across_keys() {
             binary: bin_a,
             root: work.path().join("root-a"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         },
         InstanceDef {
@@ -1574,6 +1577,7 @@ async fn adapter_launches_are_serialized_per_key_and_parallel_across_keys() {
             binary: bin_b,
             root: work.path().join("root-b"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(effective_account()),
         },
     ];

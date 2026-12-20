@@ -88,6 +88,7 @@ impl DaemonFileFixture {
             binary: spy_binary,
             root: instance_root,
             allowed_directories: vec![allowed_dir.clone()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(account.clone()),
         }];
 
@@ -591,6 +592,7 @@ async fn serialized_response_limit_is_enforced() {
             binary: fx.workspace.join("unused"),
             root: fx.workspace.clone(),
             allowed_directories: vec![fx.allowed_dir.clone()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(fx.account.clone()),
         }],
         Arc::clone(&fx.chat),
@@ -915,6 +917,7 @@ async fn timeout_retains_session_and_global_permits_until_worker_exits() {
                 binary: fx.workspace.join("unused"),
                 root: fx.workspace.clone(),
                 allowed_directories: vec![fx.allowed_dir.clone()],
+                allowed_git_metadata_roots: Vec::new(),
                 system_account: Some(fx.account.clone()),
             }],
             Arc::clone(&fx.chat),

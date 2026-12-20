@@ -5,7 +5,8 @@ use clowder_protocol::{
     CHAT_EVENT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
     CHAT_SYNC_REQUEST_TYPE, ChatEventAck, ChatInteractionReply, ChatStop, ChatSubmit,
     ChatSyncRequest, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, FILE_REQUEST_TYPE,
-    FileRequest, PROTOCOL_VERSION, TARGET_REQUEST_TYPE, TargetRequest,
+    FileRequest, GIT_REQUEST_TYPE, GitRequest, PROTOCOL_VERSION, TARGET_REQUEST_TYPE,
+    TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -22,6 +23,7 @@ use crate::state;
 use crate::tls;
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::files::FileService;
+use clowder_daemon::git::GitService;
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
@@ -123,6 +125,12 @@ async fn connect_once(
     let files = Arc::new(FileService::new(
         identity_environment_id,
         identity_system_account,
+        definitions.clone(),
+        Arc::clone(&chat),
+    ));
+    let git = Arc::new(GitService::new(
+        identity_environment_id,
+        identity_system_account,
         definitions,
         Arc::clone(&chat),
     ));
@@ -190,6 +198,7 @@ async fn connect_once(
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
     let mut file_tasks: JoinSet<()> = JoinSet::new();
+    let mut git_tasks: JoinSet<()> = JoinSet::new();
 
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -358,6 +367,29 @@ async fn connect_once(
                                     let _ = replies.send(Message::Text(serialized.into()));
                                 }
                             });
+                        } else if let Ok(git_request) =
+                            serde_json::from_str::<GitRequest>(text.as_str())
+                            && git_request.message_type == GIT_REQUEST_TYPE
+                        {
+                            let git = Arc::clone(&git);
+                            let replies = out_tx.clone();
+                            let mut cancelled = cancel_rx.clone();
+                            git_tasks.spawn(async move {
+                                if *cancelled.borrow() {
+                                    return;
+                                }
+                                let response = tokio::select! {
+                                    biased;
+                                    _ = cancelled.changed() => return,
+                                    response = git.handle(git_request, server_generation) => response,
+                                };
+                                if *cancelled.borrow() {
+                                    return;
+                                }
+                                if let Ok(serialized) = serde_json::to_string(&response) {
+                                    let _ = replies.send(Message::Text(serialized.into()));
+                                }
+                            });
                         }
                     }
                     Some(Ok(Message::Binary(_)))
@@ -372,6 +404,7 @@ async fn connect_once(
             }
             Some(_) = probe_tasks.join_next(), if !probe_tasks.is_empty() => {}
             Some(_) = file_tasks.join_next(), if !file_tasks.is_empty() => {}
+            Some(_) = git_tasks.join_next(), if !git_tasks.is_empty() => {}
         }
     }
     }.await;
@@ -381,6 +414,8 @@ async fn connect_once(
     while probe_tasks.join_next().await.is_some() {}
     file_tasks.abort_all();
     while file_tasks.join_next().await.is_some() {}
+    git_tasks.abort_all();
+    while git_tasks.join_next().await.is_some() {}
     outcome
 }
 

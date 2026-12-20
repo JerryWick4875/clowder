@@ -268,6 +268,7 @@ async fn start_turn_configured(
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let mut service = ChatService::new("env_pair", account(), definitions, &state).unwrap();
@@ -1153,6 +1154,7 @@ async fn daemon_disconnect_during_session_create_converges_retry_without_stuck_p
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let chat = Arc::new(
@@ -1534,6 +1536,7 @@ async fn disconnect_during_submit_approval_and_delivery_executes_counted_operati
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let chat = Arc::new(
@@ -2060,6 +2063,7 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
             binary: launcher(work.path(), &fake.base_url()),
             root: work.path().join("instance-root"),
             allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
             system_account: Some(account()),
         }];
         let restarted =
@@ -2186,6 +2190,7 @@ async fn recovery_allows_same_native_session_continuation_or_explains_why_contin
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let restarted =
@@ -2298,6 +2303,7 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
 
@@ -2454,6 +2460,7 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         binary: work.path().join("missing-opencode-bin"),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let mut failing_registry = TargetRegistry::new("env_pair", account(), missing_defs)
@@ -2658,6 +2665,7 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
+        allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account()),
     }];
     let chat =

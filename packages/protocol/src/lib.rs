@@ -1781,6 +1781,459 @@ pub fn validate_file_response_with_limit(response: &FileResponse, max_bytes: usi
     serde_json::to_vec(response).is_ok_and(|bytes| bytes.len() <= max_bytes)
 }
 
+/// Safe read-only Git status/diff frames and REST envelope contract (ADR-0023).
+/// Additive to `PROTOCOL_VERSION = 1`: older Daemons ignore `git_request` frames
+/// and Server times out fail-closed without touching the repository or launching Agents.
+pub const GIT_REQUEST_TYPE: &str = "git_request";
+pub const GIT_RESPONSE_TYPE: &str = "git_response";
+pub const GIT_ACTION_STATUS: &str = "git_status";
+pub const GIT_ACTION_DIFF: &str = "git_diff";
+
+/// Hard limits for S3-2 safe read-only Git status/diff access (ADR-0023).
+pub const GIT_STATUS_MAX_ENTRIES: usize = 1000;
+pub const GIT_DIFF_MAX_BYTES: usize = 512 * 1024;
+pub const GIT_RESPONSE_MAX_BYTES: usize = DAEMON_WS_MAX_MESSAGE_BYTES;
+pub const GIT_REQUEST_TIMEOUT_SECS: u64 = 5;
+pub const GIT_MAX_CONCURRENT_PER_SESSION: usize = 4;
+pub const GIT_MAX_CONCURRENT_GLOBAL: usize = 16;
+pub const GIT_CONFIG_SCAN_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffScope {
+    Staged,
+    Unstaged,
+}
+
+impl GitDiffScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+        }
+    }
+
+    pub fn baseline_str(self) -> &'static str {
+        match self {
+            Self::Staged => "head_to_index",
+            Self::Unstaged => "index_to_worktree",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitContentKind {
+    GitStatus,
+    Diff,
+    Binary,
+    InvalidUtf8,
+}
+
+impl GitContentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GitStatus => "git_status",
+            Self::Diff => "diff",
+            Self::Binary => "binary",
+            Self::InvalidUtf8 => "invalid_utf8",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitChangeKind {
+    Unmodified,
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+    Unmerged,
+    Untracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRepoInfo {
+    pub is_worktree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    pub unborn: bool,
+    pub clean: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusEntry {
+    /// Relative path inside the bound workspace; `None` if non-UTF-8 or unsafe.
+    pub path: Option<String>,
+    /// Original relative path for renames/copies (`None` otherwise or if non-UTF-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_path: Option<String>,
+    /// HEAD -> index staged status.
+    pub staged: GitChangeKind,
+    /// index -> worktree unstaged status.
+    pub unstaged: GitChangeKind,
+    pub untracked: bool,
+    pub renamed: bool,
+    pub binary: bool,
+    pub submodule: bool,
+    pub invalid_utf8: bool,
+}
+
+/// REST response envelope for S3-2 Git status/diff reusing S3-1 common envelope
+/// fields and `FileSessionBinding` (ADR-0022, ADR-0023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitEnvelope {
+    pub request_id: String,
+    pub action: String,
+    pub ok: bool,
+    pub binding: Option<FileSessionBinding>,
+    pub path: String,
+    pub complete: bool,
+    pub truncated: bool,
+    pub truncation_reason: Option<String>,
+    pub content_kind: Option<GitContentKind>,
+    pub repo: Option<GitRepoInfo>,
+    pub diff_scope: Option<GitDiffScope>,
+    pub baseline: Option<String>,
+    pub status_entries: Vec<GitStatusEntry>,
+    pub content: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub digest: Option<String>,
+    pub binary: bool,
+    pub submodule: bool,
+    pub renamed: bool,
+    pub error: Option<String>,
+}
+
+/// Server -> Daemon safe read-only Git request bound to persisted session
+/// environment, instance, system account, connection generation and canonical root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRequest {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    /// Request-only system account from Server pairing record; verified against
+    /// Daemon local pairing and effective UID, never echoed in `GitResponse`.
+    pub expected_system_account: String,
+    pub expected_generation: u64,
+    pub root: String,
+    pub action: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GitDiffScope>,
+}
+
+/// Daemon -> Server safe read-only Git response echoing full binding and sanitized results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitResponse {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub connection_generation: u64,
+    pub root: String,
+    pub action: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GitDiffScope>,
+    pub ok: bool,
+    pub complete: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_kind: Option<GitContentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<GitRepoInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default)]
+    pub status_entries: Vec<GitStatusEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub submodule: bool,
+    #[serde(default)]
+    pub renamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn is_valid_git_truncation_reason(value: &str) -> bool {
+    matches!(value, "max_entries" | "max_bytes")
+}
+
+pub fn is_valid_daemon_git_error(code: &str) -> bool {
+    is_valid_daemon_file_error(code)
+        || matches!(
+            code,
+            "not_a_git_repository"
+                | "git_metadata_outside_root"
+                | "git_config_forbidden"
+                | "invalid_git_metadata"
+                | "git_unavailable"
+                | "git_failed"
+        )
+}
+
+fn is_valid_git_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_git_repo_info(repo: &GitRepoInfo) -> bool {
+    let branch_ok = repo
+        .branch
+        .as_deref()
+        .is_none_or(|b| !b.is_empty() && b.len() <= 1024 && !b.chars().any(char::is_control));
+    let head_ok = if repo.unborn {
+        repo.head_oid.is_none()
+    } else {
+        repo.head_oid.as_deref().is_some_and(is_valid_git_oid)
+    };
+    branch_ok && head_ok
+}
+
+fn valid_git_status_entry(entry: &GitStatusEntry) -> bool {
+    if let Some(path) = entry.path.as_deref()
+        && validate_relative_file_path(path, false).is_err()
+    {
+        return false;
+    }
+    if let Some(orig) = entry.orig_path.as_deref()
+        && validate_relative_file_path(orig, false).is_err()
+    {
+        return false;
+    }
+    if !entry.invalid_utf8 && entry.path.is_none() {
+        return false;
+    }
+    if entry.untracked
+        && (entry.staged != GitChangeKind::Unmodified
+            || entry.unstaged != GitChangeKind::Untracked
+            || entry.renamed
+            || entry.orig_path.is_some())
+    {
+        return false;
+    }
+    let expected_renamed =
+        entry.staged == GitChangeKind::Renamed || entry.unstaged == GitChangeKind::Renamed;
+    if entry.renamed != expected_renamed {
+        return false;
+    }
+    let allows_orig = matches!(entry.staged, GitChangeKind::Renamed | GitChangeKind::Copied)
+        || matches!(
+            entry.unstaged,
+            GitChangeKind::Renamed | GitChangeKind::Copied
+        );
+    allows_orig || entry.orig_path.is_none()
+}
+
+pub fn validate_git_request(request: &GitRequest) -> bool {
+    if request.message_type != GIT_REQUEST_TYPE
+        || !is_valid_chat_request_id(&request.request_id)
+        || !valid_interaction_id(&request.session_id)
+        || !valid_interaction_id(&request.environment_id)
+        || !is_valid_instance_id(&request.instance_id)
+        || !valid_interaction_id(&request.expected_system_account)
+        || request.expected_generation == 0
+        || !valid_file_root(&request.root)
+    {
+        return false;
+    }
+    match request.action.as_str() {
+        GIT_ACTION_STATUS => request.path.is_empty() && request.scope.is_none(),
+        GIT_ACTION_DIFF => {
+            request.scope.is_some() && validate_relative_file_path(&request.path, true).is_ok()
+        }
+        _ => false,
+    }
+}
+
+pub fn validate_git_response(response: &GitResponse) -> bool {
+    validate_git_response_with_limit(response, GIT_RESPONSE_MAX_BYTES)
+}
+
+pub fn validate_git_response_with_limit(response: &GitResponse, max_bytes: usize) -> bool {
+    if response.message_type != GIT_RESPONSE_TYPE
+        || !is_valid_chat_request_id(&response.request_id)
+        || !valid_interaction_id(&response.session_id)
+        || !valid_interaction_id(&response.environment_id)
+        || !is_valid_instance_id(&response.instance_id)
+        || response.connection_generation == 0
+        || !valid_file_root(&response.root)
+    {
+        return false;
+    }
+    let path_and_scope_ok = match response.action.as_str() {
+        GIT_ACTION_STATUS => {
+            response.scope.is_none()
+                && if response.ok {
+                    response.path.is_empty()
+                } else {
+                    response.path.len() <= FILE_MAX_PATH_BYTES
+                        && !response
+                            .path
+                            .chars()
+                            .any(|ch| ch == '\0' || ch.is_control())
+                }
+        }
+        GIT_ACTION_DIFF => {
+            response.scope.is_some()
+                && if response.ok {
+                    validate_relative_file_path(&response.path, true).is_ok()
+                } else {
+                    response.path.len() <= FILE_MAX_PATH_BYTES
+                        && !response
+                            .path
+                            .chars()
+                            .any(|ch| ch == '\0' || ch.is_control())
+                }
+        }
+        _ => return false,
+    };
+    if !path_and_scope_ok {
+        return false;
+    }
+    if response.ok {
+        if response.error.is_some() || !response.repo.as_ref().is_some_and(valid_git_repo_info) {
+            return false;
+        }
+        if response.complete && (response.truncated || response.truncation_reason.is_some()) {
+            return false;
+        }
+        if response.truncated {
+            if !response
+                .truncation_reason
+                .as_deref()
+                .is_some_and(is_valid_git_truncation_reason)
+            {
+                return false;
+            }
+        } else if response.truncation_reason.is_some() {
+            return false;
+        }
+        match response.action.as_str() {
+            GIT_ACTION_STATUS => {
+                if response.content_kind != Some(GitContentKind::GitStatus)
+                    || response.baseline.is_some()
+                    || response.content.is_some()
+                    || response.size_bytes.is_some()
+                    || response.digest.is_some()
+                    || response.binary
+                    || response.status_entries.len() > GIT_STATUS_MAX_ENTRIES
+                    || !response.status_entries.iter().all(valid_git_status_entry)
+                    || response.complete != !response.truncated
+                    || response.submodule != response.status_entries.iter().any(|e| e.submodule)
+                    || response.renamed != response.status_entries.iter().any(|e| e.renamed)
+                {
+                    return false;
+                }
+                if response.truncated
+                    && response.truncation_reason.as_deref() != Some("max_entries")
+                {
+                    return false;
+                }
+            }
+            GIT_ACTION_DIFF => {
+                let Some(scope) = response.scope else {
+                    return false;
+                };
+                if !response.status_entries.is_empty()
+                    || response.baseline.as_deref() != Some(scope.baseline_str())
+                {
+                    return false;
+                }
+                if response.truncated && response.truncation_reason.as_deref() != Some("max_bytes")
+                {
+                    return false;
+                }
+                match response.content_kind {
+                    Some(GitContentKind::Diff) => {
+                        let Some(content) = response.content.as_deref() else {
+                            return false;
+                        };
+                        if response.binary
+                            || response.size_bytes.is_none()
+                            || content.len() > GIT_DIFF_MAX_BYTES
+                        {
+                            return false;
+                        }
+                        if response.complete {
+                            if response.truncated
+                                || !response.digest.as_deref().is_some_and(is_valid_sha256_hex)
+                            {
+                                return false;
+                            }
+                        } else if !response.truncated || response.digest.is_some() {
+                            return false;
+                        }
+                    }
+                    Some(GitContentKind::Binary) => {
+                        if !response.binary
+                            || response.complete
+                            || response.content.is_some()
+                            || response.digest.is_some()
+                        {
+                            return false;
+                        }
+                    }
+                    Some(GitContentKind::InvalidUtf8) => {
+                        if response.binary
+                            || response.complete
+                            || response.content.is_some()
+                            || response.digest.is_some()
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    } else if response.complete
+        || response.truncated
+        || response.truncation_reason.is_some()
+        || response.content_kind.is_some()
+        || response.repo.is_some()
+        || response.baseline.is_some()
+        || !response.status_entries.is_empty()
+        || response.content.is_some()
+        || response.size_bytes.is_some()
+        || response.digest.is_some()
+        || response.binary
+        || response.submodule
+        || response.renamed
+        || !response
+            .error
+            .as_deref()
+            .is_some_and(is_valid_daemon_git_error)
+    {
+        return false;
+    }
+    serde_json::to_vec(response).is_ok_and(|bytes| bytes.len() <= max_bytes)
+}
+
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
@@ -2503,5 +2956,191 @@ mod interaction_tests {
         assert!(!validate_file_response(&tree_resp));
         tree_resp.complete = false;
         assert!(validate_file_response(&tree_resp));
+    }
+
+    #[test]
+    fn git_request_and_response_enforce_binding_baseline_limits_and_semantics() {
+        let status_req = GitRequest {
+            message_type: GIT_REQUEST_TYPE.into(),
+            request_id: "git_req_0123456789abcdef".into(),
+            session_id: "ses_1".into(),
+            environment_id: "env_1".into(),
+            instance_id: "opencode-work".into(),
+            expected_system_account: "alice".into(),
+            expected_generation: 2,
+            root: "/tmp/workspace".into(),
+            action: GIT_ACTION_STATUS.into(),
+            path: String::new(),
+            scope: None,
+        };
+        assert!(validate_git_request(&status_req));
+
+        let mut status_with_path = status_req.clone();
+        status_with_path.path = "a.txt".into();
+        assert!(!validate_git_request(&status_with_path));
+
+        let mut status_with_scope = status_req.clone();
+        status_with_scope.scope = Some(GitDiffScope::Staged);
+        assert!(!validate_git_request(&status_with_scope));
+
+        let diff_req = GitRequest {
+            action: GIT_ACTION_DIFF.into(),
+            path: "src/lib.rs".into(),
+            scope: Some(GitDiffScope::Staged),
+            ..status_req.clone()
+        };
+        assert!(validate_git_request(&diff_req));
+
+        let mut diff_missing_scope = diff_req.clone();
+        diff_missing_scope.scope = None;
+        assert!(!validate_git_request(&diff_missing_scope));
+
+        let mut diff_git_path = diff_req.clone();
+        diff_git_path.path = ".git/config".into();
+        assert!(!validate_git_request(&diff_git_path));
+
+        let mut diff_traversal = diff_req.clone();
+        diff_traversal.path = "../outside.txt".into();
+        assert!(!validate_git_request(&diff_traversal));
+
+        let repo = GitRepoInfo {
+            is_worktree: true,
+            branch: Some("main".into()),
+            head_oid: Some("1".repeat(40)),
+            unborn: false,
+            clean: false,
+        };
+        let status_resp = GitResponse {
+            message_type: GIT_RESPONSE_TYPE.into(),
+            request_id: status_req.request_id.clone(),
+            session_id: status_req.session_id.clone(),
+            environment_id: status_req.environment_id.clone(),
+            instance_id: status_req.instance_id.clone(),
+            connection_generation: 2,
+            root: status_req.root.clone(),
+            action: GIT_ACTION_STATUS.into(),
+            path: String::new(),
+            scope: None,
+            ok: true,
+            complete: true,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: Some(GitContentKind::GitStatus),
+            repo: Some(repo.clone()),
+            baseline: None,
+            status_entries: vec![
+                GitStatusEntry {
+                    path: Some("renamed.txt".into()),
+                    orig_path: Some("old.txt".into()),
+                    staged: GitChangeKind::Renamed,
+                    unstaged: GitChangeKind::Unmodified,
+                    untracked: false,
+                    renamed: true,
+                    binary: false,
+                    submodule: false,
+                    invalid_utf8: false,
+                },
+                GitStatusEntry {
+                    path: Some("libs/sub".into()),
+                    orig_path: None,
+                    staged: GitChangeKind::Unmodified,
+                    unstaged: GitChangeKind::Modified,
+                    untracked: false,
+                    renamed: false,
+                    binary: false,
+                    submodule: true,
+                    invalid_utf8: false,
+                },
+            ],
+            content: None,
+            size_bytes: None,
+            digest: None,
+            binary: false,
+            submodule: true,
+            renamed: true,
+            error: None,
+        };
+        assert!(validate_git_response(&status_resp));
+
+        // Summary flags must agree with status entries.
+        let mut wrong_flags = status_resp.clone();
+        wrong_flags.submodule = false;
+        assert!(!validate_git_response(&wrong_flags));
+
+        // Status must never attach a digest.
+        let mut status_with_digest = status_resp.clone();
+        status_with_digest.digest = Some("a".repeat(64));
+        assert!(!validate_git_response(&status_with_digest));
+
+        // Diff response enforces fixed baseline and complete-only digest.
+        let diff_resp = GitResponse {
+            action: GIT_ACTION_DIFF.into(),
+            path: "src/lib.rs".into(),
+            scope: Some(GitDiffScope::Staged),
+            content_kind: Some(GitContentKind::Diff),
+            repo: Some(repo),
+            baseline: Some("head_to_index".into()),
+            status_entries: Vec::new(),
+            content: Some("diff --git a/src/lib.rs b/src/lib.rs\n".into()),
+            size_bytes: Some(37),
+            digest: Some("b".repeat(64)),
+            binary: false,
+            submodule: false,
+            renamed: false,
+            ..status_resp.clone()
+        };
+        assert!(validate_git_response(&diff_resp));
+
+        // Mismatched baseline is rejected.
+        let mut bad_baseline = diff_resp.clone();
+        bad_baseline.baseline = Some("index_to_worktree".into());
+        assert!(!validate_git_response(&bad_baseline));
+
+        // Truncated diff must never carry digest or complete=true.
+        let mut truncated_diff = diff_resp.clone();
+        truncated_diff.complete = false;
+        truncated_diff.truncated = true;
+        truncated_diff.truncation_reason = Some("max_bytes".into());
+        assert!(!validate_git_response(&truncated_diff));
+        truncated_diff.digest = None;
+        assert!(validate_git_response(&truncated_diff));
+
+        // Binary diff must never carry content, digest, or complete=true.
+        let binary_diff = GitResponse {
+            complete: false,
+            content_kind: Some(GitContentKind::Binary),
+            content: None,
+            digest: None,
+            binary: true,
+            ..diff_resp.clone()
+        };
+        assert!(validate_git_response(&binary_diff));
+
+        // Serialized limit check.
+        assert!(!validate_git_response_with_limit(&diff_resp, 128));
+
+        // Error response rejects unknown error codes and non-empty payloads.
+        let err_resp = GitResponse {
+            ok: false,
+            complete: false,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: None,
+            repo: None,
+            baseline: None,
+            status_entries: Vec::new(),
+            content: None,
+            size_bytes: None,
+            digest: None,
+            binary: false,
+            submodule: false,
+            renamed: false,
+            error: Some("git_config_forbidden".into()),
+            ..status_resp
+        };
+        assert!(validate_git_response(&err_resp));
+        let mut raw_stderr_err = err_resp;
+        raw_stderr_err.error = Some("fatal: raw stderr leaked".into());
+        assert!(!validate_git_response(&raw_stderr_err));
     }
 }
