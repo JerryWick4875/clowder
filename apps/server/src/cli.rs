@@ -83,7 +83,7 @@ fn serve_help() -> String {
   --pairing-ttl-secs <秒> 配对邀请有效期秒数（默认取 CLOWDER_PAIRING_TTL_SECS，否则 300）\n\
   --help                显示本帮助\n\
 \n\
-单个 --database SQLite 文件保存账号、登录会话、配对邀请、运行环境身份与目录（当前 schema v4）。\n\
+单个 --database SQLite 文件保存账号、登录会话、配对邀请、运行环境身份与目录，以及直聊会话/请求/事件/交互/恢复状态（当前 schema v5）。\n\
 本地配置与数据在同一文件中，不需要任何额外的数据库文件；旧版本库会原样拒绝，不自动迁移或改写。\n\
 环境变量：CLOWDER_DATABASE、CLOWDER_BIND、CLOWDER_PORT、CLOWDER_TLS_CERT、\n\
 CLOWDER_TLS_KEY、CLOWDER_WEB_DIR、CLOWDER_SESSION_TTL_SECS、\n\
