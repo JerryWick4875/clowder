@@ -198,6 +198,11 @@ mod tests {
             ("POST", "/api/auth/login", None),
             ("GET", "/api/auth/session", None),
             ("POST", "/api/auth/logout", None),
+            ("POST", "/api/device/flow", None),
+            ("POST", "/api/device/flow/poll", None),
+            ("POST", "/api/device/flow/cancel", None),
+            ("POST", "/api/device/flow/confirm", None),
+            ("GET", "/api/device/flow", None),
             ("GET", "/api/tokens", Some(Capability::ManageTokens)),
             ("POST", "/api/tokens", Some(Capability::ManageTokens)),
             (

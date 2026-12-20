@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use clowder_protocol::{
     validate_relative_file_path,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use rand::{RngCore, rngs::OsRng};
 use serde_json::json;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -63,6 +65,13 @@ const WS_LIVENESS_TIMEOUT: Duration = Duration::from_millis(3000);
 const WS_OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CHAT_TEXT_BYTES: usize = 6000;
 const MAX_CHAT_ID_CHARS: usize = 200;
+const DEVICE_CODE_TTL_SECS: i64 = 300;
+const DEVICE_CREATE_LIMIT: u32 = 30;
+const DEVICE_POLL_LIMIT: u32 = 120;
+const DEVICE_CANCEL_LIMIT: u32 = 30;
+const DEVICE_RATE_WINDOW_SECS: u64 = 60;
+const DEVICE_RATE_MAX_ENTRIES: usize = 1024;
+const DEVICE_SECRET_MAX_ENTRIES: usize = 1000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -74,6 +83,11 @@ pub struct AppState {
     pub token_create_limiter: Arc<RateLimiter<i64>>,
     pub token_revoke_limiter: Arc<RateLimiter<i64>>,
     pub token_validation_limiter: Arc<RateLimiter<IpAddr>>,
+    pub device_create_limiter: Arc<RateLimiter<IpAddr>>,
+    pub device_poll_limiter: Arc<RateLimiter<IpAddr>>,
+    pub device_cancel_limiter: Arc<RateLimiter<IpAddr>>,
+    pub device_secrets: Arc<Mutex<HashMap<[u8; 32], DeviceSecretEntry>>>,
+    pub device_flow_gate: Arc<Mutex<()>>,
     pub dummy_hash: Arc<String>,
     pub hash_semaphore: Arc<Semaphore>,
     pub revocations: broadcast::Sender<i64>,
@@ -81,6 +95,18 @@ pub struct AppState {
     pub targets: Arc<TargetBroker>,
     pub chat_events: broadcast::Sender<ChatBroadcast>,
     pub chat_attempts: Arc<ChatAttemptTracker>,
+}
+
+#[derive(Clone)]
+pub struct DeviceSecretEntry {
+    pub secret: String,
+    pub expires_at: i64,
+}
+
+fn cleanup_device_secrets(state: &AppState, now: i64) {
+    if let Ok(mut secrets) = state.device_secrets.lock() {
+        secrets.retain(|_, entry| entry.expires_at > now);
+    }
 }
 
 #[derive(Default)]
@@ -189,6 +215,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/tokens/{id}/revoke", post(revoke_external_token))
         .route("/api/capabilities", get(list_capabilities))
+        .route(
+            "/api/device/flow",
+            get(device_flow_details).post(create_device_flow),
+        )
+        .route("/api/device/flow/poll", post(poll_device_flow))
+        .route("/api/device/flow/cancel", post(cancel_device_flow))
+        .route("/api/device/flow/confirm", post(confirm_device_flow))
         .route("/api/pairing", get(list_pairing_invitations))
         .route("/api/pairing/invitations", post(create_pairing_invitation))
         .route(
@@ -254,7 +287,12 @@ async fn api_guard(
         }
         return next.run(request).await;
     }
-    if !is_api || path == "/api/auth/login" {
+    let public_device = request.method() == axum::http::Method::POST
+        && matches!(
+            path,
+            "/api/device/flow" | "/api/device/flow/poll" | "/api/device/flow/cancel"
+        );
+    if !is_api || path == "/api/auth/login" || public_device {
         return next.run(request).await;
     }
     if request.headers().contains_key(header::AUTHORIZATION) {
@@ -502,6 +540,402 @@ async fn login(
         }
     }
     response
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceFlowCreateRequest {
+    client_name: String,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceCodeRequest {
+    device_code: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceConfirmRequest {
+    user_code: String,
+    decision: String,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+}
+
+fn invalid_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    payload
+        .map(|Json(value)| value)
+        .map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid_request"))
+}
+
+fn parse_device_scope(
+    scopes: Option<Vec<String>>,
+) -> Result<std::collections::BTreeSet<crate::token::Capability>, &'static str> {
+    let names = scopes.unwrap_or_else(|| vec!["read_targets".to_owned()]);
+    if names.is_empty() || names.len() > crate::token::MAX_TOKEN_SCOPES {
+        return Err("invalid_scope");
+    }
+    let mut result = std::collections::BTreeSet::new();
+    for name in names {
+        let Some(scope) = crate::token::Capability::implemented(&name) else {
+            return Err("invalid_scope");
+        };
+        if !result.insert(scope) {
+            return Err("invalid_scope");
+        }
+    }
+    Ok(result)
+}
+
+fn device_code_hash(value: &str) -> Option<[u8; 32]> {
+    if value.len() < 16
+        || value.len() > 256
+        || !value.starts_with("clw_device_")
+        || value.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(auth::hash_token(value))
+}
+
+fn normalize_user_code(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_uppercase();
+    let bytes = normalized.as_bytes();
+    if bytes.len() != 9 || bytes[4] != b'-' {
+        return None;
+    }
+    if bytes[..4]
+        .iter()
+        .chain(bytes[5..].iter())
+        .all(|byte| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(byte))
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+fn generate_user_code() -> String {
+    let alphabet = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    let mut output = String::with_capacity(9);
+    for index in 0..8 {
+        output.push(alphabet[(bytes[index] & 0x1f) as usize] as char);
+        if index == 3 {
+            output.push('-');
+        }
+    }
+    output
+}
+
+fn device_rate_limit(limiter: &RateLimiter<IpAddr>, peer: IpAddr) -> Result<(), Response> {
+    check_token_rate_limit(limiter, peer)
+}
+
+async fn create_device_flow(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    payload: Result<Json<DeviceFlowCreateRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = device_rate_limit(&state.device_create_limiter, peer.ip()) {
+        return response;
+    }
+    let Ok(payload) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !crate::token::valid_token_name(&payload.client_name) {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_client");
+    }
+    let scope = match parse_device_scope(payload.scopes) {
+        Ok(scope) => scope,
+        Err(code) => return error_response(StatusCode::UNPROCESSABLE_ENTITY, code),
+    };
+    let now = auth::now_unix_secs();
+    let expires_at = now.saturating_add(DEVICE_CODE_TTL_SECS);
+    for _ in 0..3 {
+        let code = format!("clw_device_{}", auth::generate_token());
+        let user_code = generate_user_code();
+        let hash = auth::hash_token(&code);
+        match state.store.create_device_code(
+            &hash,
+            &user_code,
+            &payload.client_name,
+            &scope,
+            now,
+            expires_at,
+        ) {
+            Ok(()) => {
+                return Json(json!({
+                    "device_code": code,
+                    "user_code": user_code,
+                    "verification_uri": "/device/confirm",
+                    "expires_at": expires_at,
+                    "interval": 2,
+                    "client_name": payload.client_name,
+                    "scopes": scope.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+                }))
+                .into_response();
+            }
+            Err(crate::db::StoreError::DeviceCodeLimitReached) => {
+                return rate_limited(DEVICE_RATE_WINDOW_SECS);
+            }
+            Err(crate::db::StoreError::Sqlite(rusqlite::Error::SqliteFailure(_, _))) => continue,
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        }
+    }
+    error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+}
+
+async fn device_flow_details(State(state): State<AppState>, uri: Uri) -> Response {
+    let Some(user_code) = uri
+        .query()
+        .and_then(|query| {
+            query
+                .split('&')
+                .find_map(|part| part.strip_prefix("user_code="))
+        })
+        .and_then(normalize_user_code)
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_user_code");
+    };
+    match state.store.find_device_code_by_user_code(&user_code) {
+        Ok(Some(details)) => {
+            let status = if matches!(details.status.as_str(), "pending" | "approved")
+                && details.expires_at <= auth::now_unix_secs()
+            {
+                "expired"
+            } else {
+                details.status.as_str()
+            };
+            Json(json!({
+                "user_code": user_code,
+                "client_name": details.client_name,
+                "scopes": details.requested_scope.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+                "expires_at": details.expires_at,
+                "status": status,
+            }))
+            .into_response()
+        }
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "device_code_not_found"),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+async fn poll_device_flow(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    payload: Result<Json<DeviceCodeRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = device_rate_limit(&state.device_poll_limiter, peer.ip()) {
+        return response;
+    }
+    let Ok(payload) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(hash) = device_code_hash(&payload.device_code) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_device_code");
+    };
+    let _gate = state
+        .device_flow_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = auth::now_unix_secs();
+    cleanup_device_secrets(&state, now);
+    match state.store.poll_device_code(&hash, now) {
+        Ok(crate::db::DevicePoll::Pending) => Json(json!({"status":"pending"})).into_response(),
+        Ok(crate::db::DevicePoll::Authorized { token_id, .. }) => {
+            let secret = state
+                .device_secrets
+                .lock()
+                .ok()
+                .and_then(|mut values| values.remove(&hash));
+            let Some(secret) = secret else {
+                return error_response(StatusCode::CONFLICT, "device_code_unavailable");
+            };
+            Json(json!({"status":"authorized", "token_id": token_id, "secret": secret.secret}))
+                .into_response()
+        }
+        Ok(crate::db::DevicePoll::Rejected(status)) => {
+            Json(json!({"status": status})).into_response()
+        }
+        Err(crate::db::StoreError::InvitationNotFound) => {
+            error_response(StatusCode::NOT_FOUND, "device_code_not_found")
+        }
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+async fn cancel_device_flow(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    payload: Result<Json<DeviceCodeRequest>, JsonRejection>,
+) -> Response {
+    if let Err(response) = device_rate_limit(&state.device_cancel_limiter, peer.ip()) {
+        return response;
+    }
+    let Ok(payload) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(hash) = device_code_hash(&payload.device_code) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_device_code");
+    };
+    let _gate = state
+        .device_flow_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match state.store.cancel_device_code(&hash, auth::now_unix_secs()) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(crate::db::StoreError::InvitationExpired) => {
+            error_response(StatusCode::CONFLICT, "device_code_expired")
+        }
+        Err(crate::db::StoreError::InvitationUnavailable) => {
+            error_response(StatusCode::CONFLICT, "device_code_unavailable")
+        }
+        Err(crate::db::StoreError::InvitationNotFound) => {
+            error_response(StatusCode::NOT_FOUND, "device_code_not_found")
+        }
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+async fn confirm_device_flow(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<DeviceConfirmRequest>, JsonRejection>,
+) -> Response {
+    if context.browser().is_none() {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    if let Err(response) = check_token_rate_limit(&state.token_create_limiter, context.account_id) {
+        return response;
+    }
+    let Ok(payload) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(user_code) = normalize_user_code(&payload.user_code) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_user_code");
+    };
+    let approve = match payload.decision.as_str() {
+        "approve" | "approved" => true,
+        "deny" | "denied" | "reject" => false,
+        _ => return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_decision"),
+    };
+    let Some(details) = (match state.store.find_device_code_by_user_code(&user_code) {
+        Ok(details) => details,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "device_code_not_found");
+    };
+    let scope = match payload.scopes {
+        Some(scopes) => match parse_device_scope(Some(scopes)) {
+            Ok(scope) => scope,
+            Err(code) => return error_response(StatusCode::UNPROCESSABLE_ENTITY, code),
+        },
+        None => details.requested_scope.clone(),
+    };
+    let _gate = state
+        .device_flow_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = auth::now_unix_secs();
+    cleanup_device_secrets(&state, now);
+    let Some(current) = (match state.store.find_device_code_by_user_code(&user_code) {
+        Ok(details) => details,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "device_code_not_found");
+    };
+    if current.status == "expired" {
+        return error_response(StatusCode::CONFLICT, "device_code_expired");
+    }
+    if current.status != "pending" {
+        return error_response(StatusCode::CONFLICT, "device_code_unavailable");
+    }
+    if current.expires_at <= now {
+        let _ = state
+            .store
+            .confirm_device_code(crate::db::DeviceConfirmation {
+                code_hash: &current.code_hash,
+                account_id: context.account_id,
+                approve: false,
+                token_id: None,
+                token_hash: None,
+                token_name: &current.client_name,
+                scope: &scope,
+                now,
+            });
+        return error_response(StatusCode::CONFLICT, "device_code_expired");
+    }
+    let (token_id, token_hash) = if approve {
+        let mut secrets = state
+            .device_secrets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if secrets.len() >= DEVICE_SECRET_MAX_ENTRIES {
+            return rate_limited(DEVICE_RATE_WINDOW_SECS);
+        }
+        let secret = crate::token::generate_token_secret();
+        let hash = auth::hash_token(&secret);
+        secrets.insert(
+            current.code_hash,
+            DeviceSecretEntry {
+                secret: secret.clone(),
+                expires_at: current.expires_at,
+            },
+        );
+        (Some(crate::token::generate_token_id()), Some(hash))
+    } else {
+        (None, None)
+    };
+    let result = state
+        .store
+        .confirm_device_code(crate::db::DeviceConfirmation {
+            code_hash: &current.code_hash,
+            account_id: context.account_id,
+            approve,
+            token_id: token_id.as_deref(),
+            token_hash: token_hash.as_ref(),
+            token_name: &current.client_name,
+            scope: &scope,
+            now,
+        });
+    match result {
+        Ok(status) => Json(json!({"status": status})).into_response(),
+        Err(error) => {
+            if token_hash.is_some()
+                && let Ok(mut secrets) = state.device_secrets.lock()
+            {
+                secrets.remove(&current.code_hash);
+            }
+            match error {
+                crate::db::StoreError::InvitationNotFound => {
+                    error_response(StatusCode::NOT_FOUND, "device_code_not_found")
+                }
+                crate::db::StoreError::InvitationExpired => {
+                    error_response(StatusCode::CONFLICT, "device_code_expired")
+                }
+                crate::db::StoreError::InvitationUnavailable => {
+                    error_response(StatusCode::CONFLICT, "device_code_unavailable")
+                }
+                crate::db::StoreError::TokenScopeExceeded => {
+                    error_response(StatusCode::FORBIDDEN, "forbidden")
+                }
+                crate::db::StoreError::TokenLimitReached => {
+                    error_response(StatusCode::CONFLICT, "token_limit_reached")
+                }
+                _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            }
+        }
+    }
 }
 
 async fn consume_dummy_hash(state: &AppState) {
@@ -6126,6 +6560,9 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
             config.database.display()
         )),
     })?;
+    store
+        .expire_device_codes(auth::now_unix_secs())
+        .map_err(|err| CliError::runtime(format!("启动清理 device flow 状态失败：{err}")))?;
     let recovery = store
         .recover_on_startup(auth::now_unix_secs())
         .map_err(|err| CliError::runtime(format!("启动恢复数据库状态失败：{err}")))?;
@@ -6182,6 +6619,23 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
             Duration::from_secs(crate::token::TOKEN_RATE_LIMIT_WINDOW_SECS),
             crate::token::TOKEN_RATE_LIMIT_MAX_ENTRIES,
         )),
+        device_create_limiter: Arc::new(RateLimiter::new(
+            DEVICE_CREATE_LIMIT,
+            Duration::from_secs(DEVICE_RATE_WINDOW_SECS),
+            DEVICE_RATE_MAX_ENTRIES,
+        )),
+        device_poll_limiter: Arc::new(RateLimiter::new(
+            DEVICE_POLL_LIMIT,
+            Duration::from_secs(DEVICE_RATE_WINDOW_SECS),
+            DEVICE_RATE_MAX_ENTRIES,
+        )),
+        device_cancel_limiter: Arc::new(RateLimiter::new(
+            DEVICE_CANCEL_LIMIT,
+            Duration::from_secs(DEVICE_RATE_WINDOW_SECS),
+            DEVICE_RATE_MAX_ENTRIES,
+        )),
+        device_secrets: Arc::new(Mutex::new(HashMap::new())),
+        device_flow_gate: Arc::new(Mutex::new(())),
         dummy_hash: Arc::new(dummy_hash),
         hash_semaphore: Arc::new(Semaphore::new(4)),
         revocations,
@@ -8008,6 +8462,11 @@ mod daemon_connection_tests {
             token_create_limiter: Arc::new(RateLimiter::new(16, Duration::from_secs(60), 16)),
             token_revoke_limiter: Arc::new(RateLimiter::new(32, Duration::from_secs(60), 16)),
             token_validation_limiter: Arc::new(RateLimiter::new(120, Duration::from_secs(60), 16)),
+            device_create_limiter: Arc::new(RateLimiter::new(30, Duration::from_secs(60), 16)),
+            device_poll_limiter: Arc::new(RateLimiter::new(120, Duration::from_secs(60), 16)),
+            device_cancel_limiter: Arc::new(RateLimiter::new(30, Duration::from_secs(60), 16)),
+            device_secrets: Arc::new(Mutex::new(HashMap::new())),
+            device_flow_gate: Arc::new(Mutex::new(())),
             dummy_hash: Arc::new("dummy".into()),
             hash_semaphore: Arc::new(Semaphore::new(1)),
             revocations,

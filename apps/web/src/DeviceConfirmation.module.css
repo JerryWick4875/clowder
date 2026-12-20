@@ -1,0 +1,8 @@
+.page { max-width: 36rem; margin: 4rem auto; padding: var(--space-6); }
+.panel { display: grid; gap: var(--space-4); background: var(--surface); border: 1px solid var(--divider); border-radius: var(--radius-lg); padding: var(--space-6); box-shadow: var(--shadow); }
+.actions { display: flex; gap: var(--space-3); flex-wrap: wrap; }
+.meta { display: grid; gap: var(--space-2); margin: 0; }
+.meta dt { color: var(--muted); font-size: var(--size-caption); }
+.meta dd { margin: 0; }
+.error { color: var(--danger); }
+.note { color: var(--muted); }
