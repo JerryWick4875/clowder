@@ -1674,4 +1674,50 @@ async fn oversized_final_text_reports_incomplete_instead_of_sending_unusable_fra
             _ => panic!("unexpected content for oversized reply"),
         }
     }
+
+    // The failed send path must still release the active turn so the same
+    // session can accept another prompt.
+    let req2 = "req_oversize_00000002";
+    spawn_submit(
+        &chat,
+        &tx,
+        submit(req2, "clw_ses_limit", &canonical, "第二轮正常回复"),
+    );
+    let ack2 = recv_ack(&mut rx, req2).await;
+    assert_eq!(ack2["ok"], json!(true), "{ack2}");
+    let prompts = wait_prompts(&fake, 2).await;
+    let inbox2 = prompts[1].1.clone();
+    fake.send_event(envelope(
+        "session.inbox.delivered",
+        "evt_delivery_2",
+        json!({"sessionID": native, "inboxID": inbox2}),
+    ));
+    fake.send_event(envelope(
+        "session.text.ended",
+        "evt_second_text",
+        json!({"sessionID": native, "assistantMessageID": "msg_second", "ordinal": 0, "text": "第二轮成功"}),
+    ));
+    fake.send_event(envelope(
+        "session.execution.succeeded",
+        "evt_done_2",
+        json!({"sessionID": native}),
+    ));
+    let mut second_text = None;
+    loop {
+        let frame = recv_event(&mut rx).await;
+        if frame.request_id != req2 {
+            continue;
+        }
+        match frame.event {
+            ChatEventData::Status { .. } | ChatEventData::Delta { .. } => continue,
+            ChatEventData::Text { text, .. } => second_text = Some(text),
+            ChatEventData::Terminal { status, error } => {
+                assert_eq!(status, "succeeded");
+                assert_eq!(error, None);
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert_eq!(second_text.as_deref(), Some("第二轮成功"));
 }
