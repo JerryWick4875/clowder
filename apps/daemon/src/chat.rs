@@ -106,6 +106,9 @@ fn valid_model_label(value: &str, max_chars: usize) -> bool {
 fn sanitize_action(raw: &str) -> String {
     match raw {
         "read" | "write" | "edit" | "patch" | "delete" | "command" | "webfetch" => raw.to_owned(),
+        // OpenCode reports bash permission requests as "shell"; normalize to the
+        // existing shared "command" category instead of forwarding upstream values.
+        "shell" => "command".to_owned(),
         _ => "unknown".to_owned(),
     }
 }

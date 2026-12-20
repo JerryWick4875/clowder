@@ -137,6 +137,32 @@ fn permission(native: &str, id: &str) -> Value {
     })
 }
 
+/// Assert no object anywhere in the JSON frame carries a raw upstream "shell" action.
+fn assert_no_shell_action_field(value: &Value) {
+    match value {
+        Value::Object(entries) => {
+            assert_ne!(
+                entries.get("action").and_then(Value::as_str),
+                Some("shell"),
+                "raw upstream action must not be forwarded"
+            );
+            for (key, nested) in entries {
+                assert!(
+                    !key.contains("shell"),
+                    "unexpected shell in object key {key:?}"
+                );
+                assert_no_shell_action_field(nested);
+            }
+        }
+        Value::Array(values) => {
+            for nested in values {
+                assert_no_shell_action_field(nested);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
 // The native adapter exposes DELETE for forms; REST-level not_cancellable
 // coverage uses a controlled shared question event instead of this fixture.
 fn form(native: &str, id: &str) -> Value {
@@ -269,6 +295,90 @@ async fn daemon_permission_outside_workspace_is_displayed_without_auto_reply() {
             .iter()
             .all(|(method, path, _)| { !(method == "POST" && path.ends_with("/reply")) })
     );
+}
+
+#[tokio::test]
+async fn daemon_shell_permission_action_maps_to_command_and_preserves_decisions() {
+    let work = TempDir::new().unwrap();
+    let fake = start_fake().await;
+    let mut running = start_turn(&fake, &work).await;
+
+    fake.send_event(json!({
+        "type": "session.tool.input.started",
+        "id": "evt_tool_started",
+        "data": {
+            "sessionID": running.native_session_id,
+            "assistantMessageID": "msg_1",
+            "id": "call_1",
+            "name": "shell"
+        }
+    }));
+    let mut allow = permission(&running.native_session_id, "per_command_once");
+    allow["action"] = json!("shell");
+    allow["resources"] = json!(["uname -a"]);
+    allow["message"] = json!("Run shell command");
+    fake.state.lock().unwrap().permission_detail = json!({"data": allow});
+    fake.send_event(json!({"type":"permission.asked","id":"evt_command_once","data":allow}));
+    let event = recv_chat_kind(&mut running.rx, "permission").await;
+    assert_eq!(event["event"]["action"], "command");
+    assert_eq!(event["event"]["permission_id"], "per_command_once");
+    assert_eq!(event["event"]["resources"][0]["raw"], "uname -a");
+    assert_eq!(event["event"]["source_tool"], "shell");
+    assert_eq!(event["event"]["message"], "Run shell command");
+    assert_no_shell_action_field(&event);
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|(method, path, _)| !(method == "POST" && path.ends_with("/reply")))
+    );
+
+    let ack = apply(
+        &mut running,
+        reply("per_command_once", InteractionDecision::Once),
+    )
+    .await;
+    assert_eq!(ack.outcome, clowder_protocol::InteractionOutcome::Applied);
+    let calls = fake.requests();
+    let allow_body = calls
+        .iter()
+        .find(|(method, path, _)| {
+            method == "POST" && path.ends_with("/permission/per_command_once/reply")
+        })
+        .and_then(|(_, _, body)| body.as_ref())
+        .unwrap();
+    assert_eq!(allow_body["decision"], "once");
+
+    let mut reject = permission(&running.native_session_id, "per_command_reject");
+    reject["action"] = json!("shell");
+    reject["message"] = json!("Run shell command");
+    fake.state.lock().unwrap().permission_detail = json!({"data": reject});
+    let request_count_before_reject = fake.requests().len();
+    fake.send_event(json!({"type":"permission.asked","id":"evt_command_reject","data":reject}));
+    let event = recv_chat_kind(&mut running.rx, "permission").await;
+    assert_eq!(event["event"]["action"], "command");
+    assert_eq!(event["event"]["source_tool"], "shell");
+    assert_eq!(event["event"]["message"], "Run shell command");
+    assert_no_shell_action_field(&event);
+    assert!(
+        fake.requests()[request_count_before_reject..]
+            .iter()
+            .all(|(method, path, _)| !(method == "POST" && path.ends_with("/reply"))),
+        "no reply should be sent before an explicit decision"
+    );
+    let mut rejected = reply("per_command_reject", InteractionDecision::Reject);
+    rejected.message = Some("User rejected this operation".into());
+    let ack = apply(&mut running, rejected).await;
+    assert_eq!(ack.outcome, clowder_protocol::InteractionOutcome::Applied);
+    let calls = fake.requests();
+    let reject_body = calls
+        .iter()
+        .find(|(method, path, _)| {
+            method == "POST" && path.ends_with("/permission/per_command_reject/reply")
+        })
+        .and_then(|(_, _, body)| body.as_ref())
+        .unwrap();
+    assert_eq!(reject_body["decision"], "reject");
+    assert_eq!(reject_body["message"], "User rejected this operation");
 }
 
 #[tokio::test]
