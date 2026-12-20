@@ -12,4 +12,5 @@ pub mod presence;
 pub mod server;
 pub mod targets;
 pub mod tls;
+pub mod token;
 pub mod web;
