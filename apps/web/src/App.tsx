@@ -4,6 +4,7 @@ import { KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
 import { Chat, type ChatEventMessage } from './Chat'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
 import { TokenManagement } from './TokenManagement'
+import { DeviceConfirmation } from './DeviceConfirmation'
 import { parseRoute, ROUTE_PATHS, type AppRoute } from './routes'
 import styles from './App.module.css'
 
@@ -835,9 +836,9 @@ function SecureApp({ location }: { location: AppLocation }) {
         <div className={styles.accountBar}>
           <Button
             variant="quiet"
-            aria-current={route !== 'tokens' && managing ? 'page' : undefined}
+            aria-current={route === 'chat' && managing ? 'page' : undefined}
             onClick={() => {
-              if (route === 'tokens') {
+              if (route !== 'chat') {
                 navigate('chat', true)
               } else {
                 const nextManaging = !managing
@@ -850,12 +851,12 @@ function SecureApp({ location }: { location: AppLocation }) {
               }
             }}
           >
-            {route !== 'tokens' && managing ? (
+            {route === 'chat' && managing ? (
               <MessagesSquare aria-hidden />
             ) : (
               <Server aria-hidden />
             )}
-            {route !== 'tokens' && managing ? '返回对话' : '环境与配对'}
+            {route === 'chat' && managing ? '返回对话' : '环境与配对'}
           </Button>
           <Button
             variant="quiet"
@@ -871,7 +872,7 @@ function SecureApp({ location }: { location: AppLocation }) {
             {route === 'tokens' ? <MessagesSquare aria-hidden /> : <KeyRound aria-hidden />}
             {route === 'tokens' ? '返回对话' : 'Token 管理'}
           </Button>
-          {route !== 'tokens' && !managing && managementNotice && (
+          {route === 'chat' && !managing && managementNotice && (
             <span className={styles.warning}>{managementNotice}</span>
           )}
           <span className={styles.username}>{account.username}</span>
@@ -1053,6 +1054,9 @@ function SecureApp({ location }: { location: AppLocation }) {
         <main className={styles.content}>
           <TokenManagement csrfToken={csrfToken} onSessionExpired={expireSession} />
         </main>
+      )}
+      {route === 'device' && (
+        <DeviceConfirmation csrfToken={csrfToken} onSessionExpired={expireSession} />
       )}
     </div>
   )
