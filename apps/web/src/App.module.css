@@ -290,6 +290,12 @@ body {
   grid-template-rows: minmax(0, 1fr);
   gap: var(--space-4);
 }
+.chatGridWithFiles {
+  grid-template-columns:
+    clamp(15rem, 19%, 20rem)
+    minmax(0, 1fr)
+    clamp(18rem, 27%, 27rem);
+}
 .sessionList,
 .conversation {
   min-width: 0;
@@ -1015,6 +1021,34 @@ body:has(.workspace) [role='option'] small {
   border-left: var(--space-1) solid var(--accent);
   border-radius: var(--radius);
 }
+@media (max-width: 64rem) {
+  .chatGridWithFiles {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 30rem 26rem;
+    align-content: start;
+    overflow-y: auto;
+    gap: var(--space-2);
+  }
+  .chatGridWithFiles .sessionList {
+    min-height: 8rem;
+    max-height: 20vh;
+  }
+  .chatGridWithFiles .sessionItems {
+    display: flex;
+    overflow-x: auto;
+    min-width: 0;
+    width: 100%;
+  }
+  .chatGridWithFiles .sessionItems li {
+    width: min(16rem, 80%);
+    flex: none;
+  }
+  .chatGridWithFiles .sessionText strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+  }
+}
 @media (max-width: 52rem) {
   .desk {
     padding: var(--space-2);
@@ -1030,6 +1064,9 @@ body:has(.workspace) [role='option'] small {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
     gap: var(--space-2);
+  }
+  .chatGridWithFiles {
+    grid-template-rows: auto 30rem 26rem;
   }
   .sessionList {
     padding: var(--space-2);
