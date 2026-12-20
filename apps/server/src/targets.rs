@@ -1138,16 +1138,25 @@ impl TargetBroker {
         if !still_current {
             return Err(TargetError::Unavailable);
         }
-        if ack.ok && !ack.interactions.is_empty() {
-            self.set_interaction_capabilities(
+        if ack.ok {
+            if !ack.interactions.is_empty() {
+                self.set_interaction_capabilities(
+                    environment_id,
+                    generation,
+                    &submit.instance_id,
+                    ack.interactions.clone(),
+                );
+            }
+            // Always overwrite on a successful ACK, including `false`
+            // (wire-level omitted fields deserialize to `false`), so a stale
+            // cached true can never survive and weaken fail-closed interrupt
+            // gating (ADR-0018).
+            self.set_interrupt_capability(
                 environment_id,
                 generation,
                 &submit.instance_id,
-                ack.interactions.clone(),
+                ack.supports_interrupt,
             );
-        }
-        if ack.ok && ack.supports_interrupt {
-            self.set_interrupt_capability(environment_id, generation, &submit.instance_id, true);
         }
         Ok((generation, ack))
     }
@@ -1552,6 +1561,87 @@ mod chat_waiter_tests {
             vec!["permission", "question"]
         );
         assert!(broker.supports_interrupt("env_waiter", generation, "opencode-work"));
+    }
+
+    #[tokio::test]
+    async fn successful_chat_ack_false_downgrades_stale_interrupt_capability() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let connection = broker.connect("env_waiter_downgrade").expect("connection");
+        let generation = connection.generation;
+        let TargetConnection {
+            mut chat_outbound,
+            chat_pending,
+            ..
+        } = connection;
+        let submit = ChatSubmit {
+            message_type: CHAT_SUBMIT_TYPE.into(),
+            request_id: "req_downgrade_waiter_01".into(),
+            session_id: "clw_ses_waiter".into(),
+            environment_id: "env_waiter_downgrade".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            expected_system_account: None,
+            allow_create_session: true,
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            text: "hello".into(),
+        };
+        let first_broker = Arc::clone(&broker);
+        let first_submit = submit.clone();
+        let first = tokio::spawn(async move {
+            first_broker
+                .submit_chat("env_waiter_downgrade", generation, "alice", first_submit)
+                .await
+        });
+        let _queued = chat_outbound.recv().await.expect("queued chat submit");
+        assert!(broker.complete_chat(
+            &chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: submit.request_id.clone(),
+                environment_id: "env_waiter_downgrade".into(),
+                session_id: "clw_ses_waiter".into(),
+                ok: true,
+                error: None,
+                interactions: Vec::new(),
+                supports_interrupt: true,
+            }
+        ));
+        first.await.unwrap().expect("first waiter completes");
+        assert!(broker.supports_interrupt("env_waiter_downgrade", generation, "opencode-work"));
+
+        let second_submit = ChatSubmit {
+            request_id: "req_downgrade_waiter_02".into(),
+            ..submit
+        };
+        let second_broker = Arc::clone(&broker);
+        let second = tokio::spawn(async move {
+            second_broker
+                .submit_chat("env_waiter_downgrade", generation, "alice", second_submit)
+                .await
+        });
+        let _queued = chat_outbound.recv().await.expect("queued chat submit");
+        // A later successful ACK with `false` (wire-level omitted fields
+        // deserialize to `false`) must clear the stale cached `true` instead of
+        // weakening fail-closed semantics.
+        assert!(broker.complete_chat(
+            &chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: "req_downgrade_waiter_02".into(),
+                environment_id: "env_waiter_downgrade".into(),
+                session_id: "clw_ses_waiter".into(),
+                ok: true,
+                error: None,
+                interactions: Vec::new(),
+                supports_interrupt: false,
+            }
+        ));
+        let second_result = second.await.unwrap().expect("second waiter completes");
+        assert!(second_result.1.ok);
+        assert!(!broker.supports_interrupt("env_waiter_downgrade", generation, "opencode-work"));
     }
 }
 
