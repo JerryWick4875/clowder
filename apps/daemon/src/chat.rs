@@ -4146,7 +4146,7 @@ impl ChatService {
                         status: "running".to_owned(),
                     },
                 ) {
-                    return;
+                    break;
                 }
             }
             let outgoing = match next {
@@ -4327,7 +4327,7 @@ impl ChatService {
             if let Some(outgoing) = outgoing
                 && !self.send_event(submit, outgoing)
             {
-                return;
+                break;
             }
             if terminal_sent || turn.terminal().is_some() {
                 if !terminal_sent {
