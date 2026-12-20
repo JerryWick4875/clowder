@@ -85,6 +85,7 @@ fn subcommand_help_documents_options_and_environment_variables() {
     assert_eq!(serve.status.code(), Some(0));
     assert!(serve.stderr.is_empty());
     let serve_help = String::from_utf8(serve.stdout).unwrap();
+    let schema_version = format!("schema v{}", clowder_server::db::SCHEMA_VERSION);
     for expected in [
         "--database",
         "--bind",
@@ -102,10 +103,15 @@ fn subcommand_help_documents_options_and_environment_variables() {
         "CLOWDER_WEB_DIR",
         "CLOWDER_SESSION_TTL_SECS",
         "CLOWDER_PAIRING_TTL_SECS",
+        schema_version.as_str(),
     ] {
         assert!(
             serve_help.contains(expected),
             "serve help missing {expected}: {serve_help}"
         );
     }
+    assert!(
+        !serve_help.contains("schema v4"),
+        "serve help should not mention stale schema v4: {serve_help}"
+    );
 }
