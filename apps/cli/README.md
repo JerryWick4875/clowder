@@ -11,6 +11,9 @@ cargo run --locked -p clowder-cli -- query target-check --profile work --environ
 cargo run --locked -p clowder-cli -- query sessions --profile work
 cargo run --locked -p clowder-cli -- query session --profile work --session SESSION_ID
 cargo run --locked -p clowder-cli -- query session-events --profile work --session SESSION_ID --after-seq 0 --limit 50
+cargo run --locked -p clowder-cli -- chat submit --profile work --environment ENV_ID --instance INSTANCE_ID --directory /workspace/project --canonical-directory /workspace/project --generation 7 --provider litellm --model glm--glm-5.4 --text 'hello' --key turn-1
+cargo run --locked -p clowder-cli -- chat continue --profile work --session SESSION_ID --generation 7 --text 'continue' --key turn-2
+cargo run --locked -p clowder-cli -- query request-state --profile work --request REQUEST_ID
 ```
 
 ## profile 与 HTTPS
@@ -48,3 +51,7 @@ token 只从 profile 读取并放在 HTTPS `Authorization: Bearer` 请求头，�
 | `5` | device flow 或服务端请求失败 | 参数通过本地校验但 Server/Daemon 拒绝（如 `invalid_directory`、`forbidden`、`not_found`）、5xx、非 JSON 响应、429 限流 |
 
 过期或已撤销 token 的查询返回 `{"error":"unauthenticated"}`、退出码 `4`，不会自动刷新 token、重试写操作或修改 profile。
+
+## chat submit、续聊与恢复
+
+`chat submit` 和 `chat continue` 每次只发送一个 HTTPS POST。`--key` 是 owner-scoped client idempotency key，重复 key 和相同参数返回原 request，参数 fingerprint 改变返回 `idempotency_conflict`。Server 的作用域是 owner，profile 不会自动形成服务端命名空间。不同 profile 使用手写 key 时请自行加入 profile 前缀。网络断线不会自动重发。使用 `query request-state` 读取权威状态，使用 `query session-events --after-seq CURSOR` 按游标恢复事件，不会重复已经确认的事件。

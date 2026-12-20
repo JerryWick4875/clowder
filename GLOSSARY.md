@@ -23,6 +23,8 @@
 | Descriptor-Relative Read | 描述符相对读取，Daemon 在 Linux 上以逐段 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 固定工作区 root FD 后，所有目录枚举与文件打开均相对父 FD 执行并在同一打开 FD 上完成 `fstat` 与 `read` 的防 TOCTOU 读取原语 |
 | Creation Scope | 创建快照，token 创建时显式保存的 capability scope 集合；全权 token 也是当时允许集合的快照，不自动获得未来新增能力 |
 | Effective Scope | 有效权限，每次授权时计算的 `Creation Scope ∩ owner 当前有效能力`；带 `manage_tokens` 的 token 铸造新 token 时还不能超过调用 token 的 Effective Scope |
+| Client Idempotency Key | 客户端幂等键，按 owner 隔离并持久化映射到一次 chat request；相同 key 只能复用相同参数 fingerprint |
+| Request State | 请求状态，Server SQLite 中 chat request 的权威状态，CLI 只读查询恢复时不得触发写操作 |
 | One-way door | 难回滚的改动（数据迁移、对外契约、权限/安全模型、删除公开能力），需维护者审批合并 |
 | ADE | Agent Development Environment，Agent 开发环境 |
 | Client | 客户端，用户通过桌面应用、浏览器或手机访问 Clowder 的入口 |

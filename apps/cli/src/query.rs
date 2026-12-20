@@ -20,7 +20,7 @@ const MAX_DIRECTORY_CHARS: usize = 4096;
 const MAX_EVENT_LIMIT: usize = 500;
 const MIN_REDACTION_TOKEN_LEN: usize = 16;
 const REDACTION_TOKEN_PREFIX: &str = "clw_token_";
-const ARGUMENT_FLAGS: [&str; 11] = [
+const ARGUMENT_FLAGS: [&str; 12] = [
     "profile",
     "profile-file",
     "ca-cert",
@@ -32,6 +32,7 @@ const ARGUMENT_FLAGS: [&str; 11] = [
     "after-seq",
     "before-seq",
     "limit",
+    "request",
 ];
 
 fn redact_string(value: &mut String, token: &str) {
@@ -65,7 +66,7 @@ fn redactable_secret(token: &str) -> Option<&str> {
         .then_some(token)
 }
 
-fn render(value: &Value, token: Option<&str>) -> String {
+pub(crate) fn render(value: &Value, token: Option<&str>) -> String {
     match token.and_then(redactable_secret) {
         Some(secret) => {
             let mut redacted = value.clone();
@@ -77,11 +78,11 @@ fn render(value: &Value, token: Option<&str>) -> String {
     .unwrap_or_else(|_| "{\"error\":\"serialization\"}".into())
 }
 
-fn emit(value: &Value, token: Option<&str>) {
+pub(crate) fn emit(value: &Value, token: Option<&str>) {
     println!("{}", render(value, token));
 }
 
-fn strict_identifier(value: &str) -> bool {
+pub(crate) fn strict_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.chars().count() <= MAX_ID_CHARS
         && value
@@ -91,7 +92,7 @@ fn strict_identifier(value: &str) -> bool {
 
 /// Mirrors `clowder_protocol::is_valid_instance_id`; duplicated locally so the
 /// CLI keeps its current dependency set.
-fn valid_instance_id(value: &str) -> bool {
+pub(crate) fn valid_instance_id(value: &str) -> bool {
     let count = value.chars().count();
     (1..=64).contains(&count)
         && value != "."
@@ -101,13 +102,13 @@ fn valid_instance_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn valid_directory(value: &str) -> bool {
+pub(crate) fn valid_directory(value: &str) -> bool {
     !value.trim().is_empty()
         && value.chars().count() <= MAX_DIRECTORY_CHARS
         && !value.chars().any(char::is_control)
 }
 
-fn positive_u64(value: &str) -> Option<u64> {
+pub(crate) fn positive_u64(value: &str) -> Option<u64> {
     value.parse::<u64>().ok().filter(|parsed| *parsed > 0)
 }
 
@@ -159,6 +160,7 @@ fn allowed_flags(command: &str) -> Option<&'static [&'static str]> {
             "generation",
         ]),
         "session" => Some(&["profile", "profile-file", "ca-cert", "session"]),
+        "request-state" => Some(&["profile", "profile-file", "ca-cert", "request"]),
         "session-events" => Some(&[
             "profile",
             "profile-file",
@@ -250,6 +252,17 @@ fn prepare(command: &str, flags: &BTreeMap<String, String>) -> Result<Prepared, 
                 body: None,
             })
         }
+        "request-state" => {
+            let request = flags.get("request").ok_or("missing_request")?;
+            if !strict_identifier(request) {
+                return Err("invalid_request");
+            }
+            Ok(Prepared {
+                method: Method::GET,
+                route: format!("/api/requests/{request}"),
+                body: None,
+            })
+        }
         "session-events" => {
             let session = flags.get("session").ok_or("missing_session")?;
             if !strict_identifier(session) {
@@ -295,7 +308,7 @@ fn prepare(command: &str, flags: &BTreeMap<String, String>) -> Result<Prepared, 
     }
 }
 
-fn profile_error_code(error: &str) -> &'static str {
+pub(crate) fn profile_error_code(error: &str) -> &'static str {
     match error {
         "profile_not_found"
         | "profile_invalid"
@@ -438,6 +451,9 @@ mod tests {
             events.route,
             "/api/sessions/ses_demo/events?after_seq=5&limit=50"
         );
+        let request_state = prepare("request-state", &flags(&[("request", "req_demo")])).unwrap();
+        assert_eq!(request_state.method, Method::GET);
+        assert_eq!(request_state.route, "/api/requests/req_demo");
         let check = prepare(
             "target-check",
             &flags(&[
