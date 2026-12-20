@@ -12,9 +12,12 @@ use std::time::Duration;
 use clowder_protocol::{
     CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, ChatAck,
     ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
+    FILE_MAX_CONCURRENT_PER_SESSION, FILE_REQUEST_TIMEOUT_SECS, FILE_REQUEST_TYPE,
+    FILE_RESPONSE_MAX_BYTES, FILE_RESPONSE_TYPE, FileRequest, FileResponse,
     TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
     TARGET_RESPONSE_TYPE, TargetRequest, TargetResponse, validate_chat_stop,
-    validate_chat_stop_ack, validate_interaction_ack, validate_interaction_reply,
+    validate_chat_stop_ack, validate_file_request, validate_file_response,
+    validate_interaction_ack, validate_interaction_reply,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -23,6 +26,7 @@ use crate::presence::Presence;
 
 const TARGET_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const INTERACTION_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(FILE_REQUEST_TIMEOUT_SECS);
 static REGISTRATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_registration_id() -> String {
@@ -64,6 +68,7 @@ pub enum TargetError {
     GenerationMismatch,
     Mismatch,
     InvalidResponse,
+    ConcurrencyLimit,
 }
 
 pub struct PendingRequest {
@@ -102,6 +107,15 @@ pub struct StopPendingRequest {
 
 pub type StopPendingResponses = Arc<Mutex<HashMap<String, StopPendingRequest>>>;
 type StopPendingMap = StopPendingResponses;
+
+pub struct FilePendingRequest {
+    registration_id: String,
+    sender: oneshot::Sender<FileResponse>,
+    cancel: watch::Sender<bool>,
+}
+
+pub type FilePendingResponses = Arc<Mutex<HashMap<String, FilePendingRequest>>>;
+type FilePendingMap = FilePendingResponses;
 
 struct PendingRequestGuard {
     gate: Arc<Mutex<()>>,
@@ -173,6 +187,13 @@ pub struct StopOutbound {
     pub payload: String,
 }
 
+pub struct FileOutbound {
+    pub request_id: String,
+    pub generation: u64,
+    pub payload: String,
+    pub cancelled: watch::Receiver<bool>,
+}
+
 fn interaction_wait_key(request_id: &str, session_id: &str, interaction_id: &str) -> String {
     // Protocol identifier validation excludes control characters, so NUL is an
     // unambiguous internal delimiter and is never serialized to the wire.
@@ -198,6 +219,8 @@ pub struct TargetConnection {
     pub interaction_pending: InteractionPendingResponses,
     pub stop_outbound: mpsc::UnboundedReceiver<StopOutbound>,
     pub stop_pending: StopPendingResponses,
+    pub file_outbound: mpsc::UnboundedReceiver<FileOutbound>,
+    pub file_pending: FilePendingResponses,
     pub invalidated: watch::Receiver<bool>,
     pub generation: u64,
 }
@@ -218,6 +241,8 @@ struct ConnectionEntry {
     interaction_pending: InteractionPendingMap,
     stop_outbound: mpsc::UnboundedSender<StopOutbound>,
     stop_pending: StopPendingMap,
+    file_outbound: mpsc::UnboundedSender<FileOutbound>,
+    file_pending: FilePendingMap,
     capabilities: HashMap<String, InstanceCapabilities>,
     invalidated: watch::Sender<bool>,
 }
@@ -226,6 +251,8 @@ pub struct TargetBroker {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     timeout: Duration,
     interaction_timeout: Duration,
+    file_timeout: Duration,
+    file_in_flight: Arc<Mutex<HashMap<String, usize>>>,
     /// Serializes Presence + Broker registration/release/revocation with
     /// request enqueue so both generation views switch atomically.
     generation_gate: Arc<Mutex<()>>,
@@ -243,9 +270,18 @@ impl TargetBroker {
             connections: Mutex::new(HashMap::new()),
             timeout,
             interaction_timeout: INTERACTION_ACK_TIMEOUT,
+            file_timeout: FILE_REQUEST_TIMEOUT,
+            file_in_flight: Arc::new(Mutex::new(HashMap::new())),
             generation_gate: Arc::new(Mutex::new(())),
             presence,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_file_timeout(timeout: Duration, presence: Arc<Presence>) -> Self {
+        let mut broker = Self::with_timeout(TARGET_REQUEST_TIMEOUT, presence);
+        broker.file_timeout = timeout;
+        broker
     }
 
     #[cfg(test)]
@@ -304,6 +340,18 @@ impl TargetBroker {
             .clear();
     }
 
+    fn clear_file_pending(pending: &FilePendingMap) {
+        let entries: Vec<FilePendingRequest> = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
     fn register_locked(&self, environment_id: &str, generation: u64) -> Option<TargetConnection> {
         let mut guard = self
             .connections
@@ -320,6 +368,7 @@ impl TargetBroker {
             Self::clear_chat_pending(&previous.chat_pending);
             Self::clear_interaction_pending(&previous.interaction_pending);
             Self::clear_stop_pending(&previous.stop_pending);
+            Self::clear_file_pending(&previous.file_pending);
         }
         let (outbound, receiver) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -329,6 +378,8 @@ impl TargetBroker {
         let interaction_pending: InteractionPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (stop_outbound, stop_receiver) = mpsc::unbounded_channel();
         let stop_pending: StopPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (file_outbound, file_receiver) = mpsc::unbounded_channel();
+        let file_pending: FilePendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (invalidated, invalidated_rx) = watch::channel(false);
         guard.insert(
             environment_id.to_owned(),
@@ -342,6 +393,8 @@ impl TargetBroker {
                 interaction_pending: Arc::clone(&interaction_pending),
                 stop_outbound,
                 stop_pending: Arc::clone(&stop_pending),
+                file_outbound,
+                file_pending: Arc::clone(&file_pending),
                 capabilities: HashMap::new(),
                 invalidated,
             },
@@ -355,6 +408,8 @@ impl TargetBroker {
             interaction_pending,
             stop_outbound: stop_receiver,
             stop_pending,
+            file_outbound: file_receiver,
+            file_pending,
             invalidated: invalidated_rx,
             generation,
         })
@@ -396,6 +451,7 @@ impl TargetBroker {
             Self::clear_chat_pending(&entry.chat_pending);
             Self::clear_interaction_pending(&entry.interaction_pending);
             Self::clear_stop_pending(&entry.stop_pending);
+            Self::clear_file_pending(&entry.file_pending);
         }
     }
 
@@ -413,6 +469,7 @@ impl TargetBroker {
             Self::clear_chat_pending(&entry.chat_pending);
             Self::clear_interaction_pending(&entry.interaction_pending);
             Self::clear_stop_pending(&entry.stop_pending);
+            Self::clear_file_pending(&entry.file_pending);
         }
         self.presence.revoke(environment_id);
     }
@@ -1507,6 +1564,232 @@ impl TargetBroker {
         }
         Ok(ack)
     }
+
+    pub fn complete_file(&self, pending: &FilePendingMap, response: FileResponse) -> bool {
+        let _gate = self.lock_gate();
+        let waiter = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&response.request_id)
+        };
+        match waiter {
+            Some(entry) => entry.sender.send(response).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_file_active_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        entry.generation == generation
+            && entry
+                .file_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(request_id)
+                .is_some_and(|pending| !pending.sender.is_closed())
+    }
+
+    pub async fn request_file(
+        &self,
+        mut request: FileRequest,
+    ) -> Result<(u64, FileResponse), TargetError> {
+        request.message_type = FILE_REQUEST_TYPE.to_owned();
+        if !validate_file_request(&request) {
+            return Err(TargetError::InvalidResponse);
+        }
+        struct SessionFileSlotGuard {
+            in_flight: Arc<Mutex<HashMap<String, usize>>>,
+            session_id: String,
+        }
+        impl Drop for SessionFileSlotGuard {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(count) = guard.get_mut(&self.session_id) {
+                    if *count <= 1 {
+                        guard.remove(&self.session_id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = self
+                .file_in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = guard.get(&request.session_id).copied().unwrap_or(0);
+            if current >= FILE_MAX_CONCURRENT_PER_SESSION {
+                return Err(TargetError::ConcurrencyLimit);
+            }
+            guard.insert(request.session_id.clone(), current + 1);
+        }
+        let _slot_guard = SessionFileSlotGuard {
+            in_flight: Arc::clone(&self.file_in_flight),
+            session_id: request.session_id.clone(),
+        };
+
+        let serialized =
+            serde_json::to_string(&request).map_err(|_| TargetError::InvalidResponse)?;
+        if serialized.len() > FILE_RESPONSE_MAX_BYTES {
+            return Err(TargetError::InvalidResponse);
+        }
+
+        let environment_id = request.environment_id.clone();
+        let expected_generation = request.expected_generation;
+        let request_id = request.request_id.clone();
+        let (sender, mut receiver) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pending, generation, registration_id) = {
+            let _gate = self.lock_gate();
+            if self.presence.current_generation(&environment_id) != Some(expected_generation) {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(&environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != expected_generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let registration_id = next_registration_id();
+            {
+                let mut waiters = entry
+                    .file_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if waiters.contains_key(&request_id) {
+                    return Err(TargetError::Unavailable);
+                }
+                waiters.insert(
+                    request_id.clone(),
+                    FilePendingRequest {
+                        registration_id: registration_id.clone(),
+                        sender,
+                        cancel: cancel_tx,
+                    },
+                );
+            }
+            if entry
+                .file_outbound
+                .send(FileOutbound {
+                    request_id: request_id.clone(),
+                    generation: entry.generation,
+                    payload: serialized,
+                    cancelled: cancel_rx,
+                })
+                .is_err()
+            {
+                let mut waiters = entry
+                    .file_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = waiters.remove(&request_id) {
+                    let _ = entry.cancel.send(true);
+                }
+                return Err(TargetError::Unavailable);
+            }
+            (
+                Arc::clone(&entry.file_pending),
+                entry.generation,
+                registration_id,
+            )
+        };
+        struct FilePendingGuard {
+            gate: Arc<Mutex<()>>,
+            pending: FilePendingMap,
+            request_id: String,
+            registration_id: String,
+        }
+        impl Drop for FilePendingGuard {
+            fn drop(&mut self) {
+                let _gate = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let removed = {
+                    let mut waiters = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if waiters
+                        .get(&self.request_id)
+                        .is_some_and(|entry| entry.registration_id == self.registration_id)
+                    {
+                        waiters.remove(&self.request_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.cancel.send(true);
+                }
+            }
+        }
+        let _guard = FilePendingGuard {
+            gate: Arc::clone(&self.generation_gate),
+            pending,
+            request_id: request_id.clone(),
+            registration_id,
+        };
+        tracing::info!(
+            request_id = %request_id,
+            session_id = %request.session_id,
+            environment_id = %environment_id,
+            instance_id = %request.instance_id,
+            action = %request.action,
+            "file request dispatched"
+        );
+        let response = match tokio::time::timeout(self.file_timeout, &mut receiver).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => return Err(TargetError::Unavailable),
+            Err(_) => return Err(TargetError::Timeout),
+        };
+        if response.message_type != FILE_RESPONSE_TYPE
+            || response.request_id != request_id
+            || response.session_id != request.session_id
+            || response.environment_id != environment_id
+            || response.instance_id != request.instance_id
+            || response.connection_generation != generation
+            || response.root != request.root
+            || response.action != request.action
+            || response.path != request.path
+            || !validate_file_response(&response)
+        {
+            tracing::warn!(
+                request_id = %request_id,
+                session_id = %request.session_id,
+                environment_id = %environment_id,
+                "file response binding or validation mismatch"
+            );
+            return Err(TargetError::Mismatch);
+        }
+        if !self.is_generation_current(&environment_id, generation) {
+            return Err(TargetError::Unavailable);
+        }
+        Ok((generation, response))
+    }
 }
 
 #[cfg(test)]
@@ -1916,5 +2199,219 @@ mod capability_validation_tests {
             "permission".into(),
         ]));
         assert!(!valid_interaction_capabilities(&["interrupt".into()]));
+    }
+}
+
+#[cfg(test)]
+mod file_broker_tests {
+    use super::*;
+    use clowder_protocol::{FILE_ACTION_READ, FileContentKind};
+
+    fn sample_file_request(request_id: &str, session_id: &str, generation: u64) -> FileRequest {
+        FileRequest {
+            message_type: FILE_REQUEST_TYPE.into(),
+            request_id: request_id.into(),
+            session_id: session_id.into(),
+            environment_id: "env_file".into(),
+            instance_id: "opencode-work".into(),
+            expected_system_account: "alice".into(),
+            expected_generation: generation,
+            root: "/tmp/workspace".into(),
+            action: FILE_ACTION_READ.into(),
+            path: "README.md".into(),
+            max_depth: None,
+        }
+    }
+
+    fn ok_file_response(req: &FileRequest, generation: u64) -> FileResponse {
+        FileResponse {
+            message_type: FILE_RESPONSE_TYPE.into(),
+            request_id: req.request_id.clone(),
+            session_id: req.session_id.clone(),
+            environment_id: req.environment_id.clone(),
+            instance_id: req.instance_id.clone(),
+            connection_generation: generation,
+            root: req.root.clone(),
+            action: req.action.clone(),
+            path: req.path.clone(),
+            ok: true,
+            complete: true,
+            truncated: false,
+            truncation_reason: None,
+            content_kind: Some(FileContentKind::Text),
+            nodes: Vec::new(),
+            content: Some("hello\n".into()),
+            size_bytes: Some(6),
+            digest: Some("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03".into()),
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn file_broker_enforces_timeout_and_discards_late_response() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::with_file_timeout(
+            Duration::from_millis(60),
+            Arc::clone(&presence),
+        ));
+        let conn = broker.connect("env_file").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut file_outbound,
+            file_pending,
+            ..
+        } = conn;
+
+        let req = sample_file_request("fil_timeout_0000000001", "ses_file", generation);
+        let result = broker.request_file(req.clone()).await;
+        assert_eq!(result, Err(TargetError::Timeout));
+
+        // Drain outbound item; waiter was already cleaned up on timeout.
+        let queued = file_outbound.recv().await.expect("queued");
+        assert_eq!(queued.request_id, req.request_id);
+        assert!(*queued.cancelled.borrow());
+        // Late response arriving after timeout must be discarded.
+        assert!(!broker.complete_file(&file_pending, ok_file_response(&req, generation)));
+    }
+
+    #[tokio::test]
+    async fn file_broker_cancellation_is_scoped_to_request_id() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_file").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut file_outbound,
+            file_pending,
+            ..
+        } = conn;
+
+        let req_a = sample_file_request("fil_cancel_a_000000001", "ses_file", generation);
+        let req_b = sample_file_request("fil_cancel_b_000000002", "ses_file", generation);
+        let b1 = Arc::clone(&broker);
+        let task_a = tokio::spawn({
+            let req = req_a.clone();
+            async move { b1.request_file(req).await }
+        });
+        let b2 = Arc::clone(&broker);
+        let task_b = tokio::spawn({
+            let req = req_b.clone();
+            async move { b2.request_file(req).await }
+        });
+
+        let item1 = file_outbound.recv().await.expect("first");
+        let item2 = file_outbound.recv().await.expect("second");
+        let (a_item, b_item) = if item1.request_id == req_a.request_id {
+            (item1, item2)
+        } else {
+            (item2, item1)
+        };
+
+        // Cancel only request A.
+        task_a.abort();
+        let _ = task_a.await;
+        assert!(*a_item.cancelled.borrow());
+        assert!(!*b_item.cancelled.borrow());
+        assert!(!broker.complete_file(&file_pending, ok_file_response(&req_a, generation)));
+
+        // Request B completes normally on the same connection.
+        assert!(broker.complete_file(&file_pending, ok_file_response(&req_b, generation)));
+        let (resp_gen, resp) = task_b.await.unwrap().expect("req_b succeeds");
+        assert_eq!(resp_gen, generation);
+        assert_eq!(resp.request_id, req_b.request_id);
+    }
+
+    #[tokio::test]
+    async fn file_broker_enforces_per_session_concurrency_limit_of_four() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_file").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut file_outbound,
+            file_pending,
+            ..
+        } = conn;
+
+        let mut tasks = Vec::new();
+        let mut reqs = Vec::new();
+        for idx in 0..FILE_MAX_CONCURRENT_PER_SESSION {
+            let req =
+                sample_file_request(&format!("fil_conc_slot_{idx:08}"), "ses_shared", generation);
+            reqs.push(req.clone());
+            let b = Arc::clone(&broker);
+            tasks.push(tokio::spawn(async move { b.request_file(req).await }));
+        }
+        // Wait for all 4 slots to be registered on outbound.
+        for _ in 0..FILE_MAX_CONCURRENT_PER_SESSION {
+            file_outbound.recv().await.expect("queued");
+        }
+
+        // 5th concurrent request on same session is rejected immediately.
+        let fifth = sample_file_request("fil_conc_slot_00000005", "ses_shared", generation);
+        assert_eq!(
+            broker.request_file(fifth).await,
+            Err(TargetError::ConcurrencyLimit)
+        );
+
+        // Different session still succeeds concurrently.
+        let other = sample_file_request("fil_conc_other_0000001", "ses_other", generation);
+        let b = Arc::clone(&broker);
+        let other_task = tokio::spawn({
+            let req = other.clone();
+            async move { b.request_file(req).await }
+        });
+        let queued_other = file_outbound.recv().await.expect("other queued");
+        assert_eq!(queued_other.request_id, other.request_id);
+        assert!(broker.complete_file(&file_pending, ok_file_response(&other, generation)));
+        other_task.await.unwrap().expect("other session succeeds");
+
+        // Release all 4 slots and verify a new request succeeds.
+        for req in &reqs {
+            assert!(broker.complete_file(&file_pending, ok_file_response(req, generation)));
+        }
+        for task in tasks {
+            task.await.unwrap().expect("slot request succeeds");
+        }
+        let after = sample_file_request("fil_conc_after_0000001", "ses_shared", generation);
+        let b = Arc::clone(&broker);
+        let after_task = tokio::spawn({
+            let req = after.clone();
+            async move { b.request_file(req).await }
+        });
+        let _ = file_outbound.recv().await.expect("after queued");
+        assert!(broker.complete_file(&file_pending, ok_file_response(&after, generation)));
+        after_task.await.unwrap().expect("after release succeeds");
+    }
+
+    #[tokio::test]
+    async fn file_broker_rejects_mismatched_generation_and_tampered_response() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_file").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut file_outbound,
+            file_pending,
+            ..
+        } = conn;
+
+        let wrong_gen = sample_file_request("fil_wrong_gen_00000001", "ses_file", generation + 1);
+        assert_eq!(
+            broker.request_file(wrong_gen).await,
+            Err(TargetError::GenerationMismatch)
+        );
+
+        let req = sample_file_request("fil_tampered_000000001", "ses_file", generation);
+        let b = Arc::clone(&broker);
+        let task = tokio::spawn({
+            let req = req.clone();
+            async move { b.request_file(req).await }
+        });
+        let _ = file_outbound.recv().await.expect("queued");
+        let mut tampered = ok_file_response(&req, generation);
+        tampered.root = "/etc".into();
+        assert!(broker.complete_file(&file_pending, tampered));
+        assert_eq!(task.await.unwrap(), Err(TargetError::Mismatch));
     }
 }
