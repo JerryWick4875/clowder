@@ -333,29 +333,32 @@ pub(crate) fn profile_error_code(error: &str) -> &'static str {
     }
 }
 
-pub async fn run(args: &[String]) -> i32 {
-    let Ok((positionals, flags)) = parse_args(args, &ARGUMENT_FLAGS) else {
-        emit(&json!({"error":"invalid_arguments"}), None);
-        return EXIT_USAGE;
-    };
-    let Some(command) = positionals.first().map(String::as_str) else {
-        emit(&json!({"error":"missing_query"}), None);
-        return EXIT_USAGE;
-    };
-    if positionals.len() != 1 {
-        emit(&json!({"error":"invalid_arguments"}), None);
-        return EXIT_USAGE;
-    }
-    let Some(name) = flags.get("profile") else {
-        emit(&json!({"error":"missing_profile"}), None);
-        return EXIT_USAGE;
-    };
-    let prepared = match prepare(command, &flags) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            emit(&json!({"error": error}), None);
-            return EXIT_USAGE;
+/// Result of one read-only query execution before JSON rendering. Recovery
+/// callers consume the same outcome so error mapping, exit codes, token
+/// redaction, and timeout/CA behavior stay in one implementation.
+pub(crate) struct Outcome {
+    pub exit_code: i32,
+    pub body: Value,
+    pub token: Option<String>,
+}
+
+impl Outcome {
+    fn error(exit_code: i32, code: &'static str, token: Option<&str>) -> Self {
+        Self {
+            exit_code,
+            body: json!({"error": code}),
+            token: token.map(str::to_owned),
         }
+    }
+}
+
+async fn execute(command: &str, flags: &BTreeMap<String, String>) -> Outcome {
+    let Some(name) = flags.get("profile") else {
+        return Outcome::error(EXIT_USAGE, "missing_profile", None);
+    };
+    let prepared = match prepare(command, flags) {
+        Ok(prepared) => prepared,
+        Err(error) => return Outcome::error(EXIT_USAGE, error, None),
     };
     let path = flags
         .get("profile-file")
@@ -364,13 +367,11 @@ pub async fn run(args: &[String]) -> i32 {
     let profile = match profile::load(&path, name) {
         Ok(profile) => profile,
         Err(error) => {
-            emit(&json!({"error":profile_error_code(&error)}), None);
-            return EXIT_AUTH;
+            return Outcome::error(EXIT_AUTH, profile_error_code(&error), None);
         }
     };
     let Ok(http) = client(&profile, flags.get("ca-cert").map(String::as_str)) else {
-        emit(&json!({"error":"client_init_failed"}), Some(&profile.token));
-        return EXIT_NETWORK;
+        return Outcome::error(EXIT_NETWORK, "client_init_failed", Some(&profile.token));
     };
     let mut request = http
         .request(
@@ -388,24 +389,47 @@ pub async fn run(args: &[String]) -> i32 {
                 Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
                 Err(_) => None,
             };
-            let (body, invalid_response) = match parsed {
-                Some(body) => (body, false),
-                None => (json!({"error":"invalid_response"}), true),
-            };
-            emit(&body, Some(&profile.token));
-            if status == StatusCode::UNAUTHORIZED {
+            let invalid_response = parsed.is_none();
+            let body = parsed.unwrap_or_else(|| json!({"error":"invalid_response"}));
+            let exit_code = if status == StatusCode::UNAUTHORIZED {
                 EXIT_AUTH
             } else if status.is_success() && !invalid_response {
                 EXIT_OK
             } else {
                 EXIT_DEVICE
+            };
+            Outcome {
+                exit_code,
+                body,
+                token: Some(profile.token),
             }
         }
-        Err(_) => {
-            emit(&json!({"error":"network"}), Some(&profile.token));
-            EXIT_NETWORK
-        }
+        Err(_) => Outcome::error(EXIT_NETWORK, "network", Some(&profile.token)),
     }
+}
+
+/// Consumes S2-3a's authoritative read-only request-state query without adding
+/// a second route or store path.
+pub(crate) async fn request_state(flags: &BTreeMap<String, String>) -> Outcome {
+    execute("request-state", flags).await
+}
+
+pub async fn run(args: &[String]) -> i32 {
+    let Ok((positionals, flags)) = parse_args(args, &ARGUMENT_FLAGS) else {
+        emit(&json!({"error":"invalid_arguments"}), None);
+        return EXIT_USAGE;
+    };
+    let Some(command) = positionals.first().map(String::as_str) else {
+        emit(&json!({"error":"missing_query"}), None);
+        return EXIT_USAGE;
+    };
+    if positionals.len() != 1 {
+        emit(&json!({"error":"invalid_arguments"}), None);
+        return EXIT_USAGE;
+    }
+    let outcome = execute(command, &flags).await;
+    emit(&outcome.body, outcome.token.as_deref());
+    outcome.exit_code
 }
 
 #[cfg(test)]

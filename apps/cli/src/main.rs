@@ -1,6 +1,6 @@
 use clowder_cli::{
     EXIT_AUTH, EXIT_DEVICE, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, args::parse_args, http::client,
-    profile, query, submit,
+    profile, query, recovery, submit,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -186,6 +186,7 @@ async fn main() {
             device_login(&args[2..]).await
         }
         Some("query") => query_command(&args[1..]).await,
+        Some("recovery") => recovery::run(&args[1..]).await,
         Some("chat") => submit::run(&args[1..]).await,
         _ => {
             output(json!({"error":"usage"}));
