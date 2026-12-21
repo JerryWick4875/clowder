@@ -459,6 +459,7 @@ async fn current_v6_schema_is_created_by_init_with_auth_chat_token_tables_indexe
         vec![
             "accounts",
             "chat_events",
+            "chat_idempotency",
             "chat_interactions",
             "chat_requests",
             "chat_session_recovery",
@@ -476,6 +477,8 @@ async fn current_v6_schema_is_created_by_init_with_auth_chat_token_tables_indexe
         vec![
             "idx_chat_events_session_daemon_seq",
             "idx_chat_events_session_event_id",
+            "idx_chat_idempotency_account",
+            "idx_chat_idempotency_request",
             "idx_chat_interactions_session_state",
             "idx_chat_requests_session",
             "idx_chat_sessions_account",

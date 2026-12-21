@@ -245,6 +245,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
+        .route("/api/requests/{id}", get(get_chat_request_state))
         .route("/api/sessions/{id}/events", get(get_chat_session_events))
         .route("/api/sessions/{id}/files/tree", get(get_session_file_tree))
         .route("/api/sessions/{id}/files/read", get(get_session_file_read))
@@ -2867,6 +2868,34 @@ async fn get_chat_session(
     .into_response()
 }
 
+/// Read-only authoritative request state used by recovery clients. This route
+/// never dispatches, retries, approves, or changes the request state.
+async fn get_chat_request_state(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let (request, session) = match state
+        .store
+        .chat_request_state_for_account(&id, context.account_id)
+    {
+        Ok(Some(state)) => state,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    Json(json!({
+        "request": chat_request_json(&request),
+        "session_id": session.id,
+        "environment_id": request.environment_id,
+        "connection_generation": state.presence.current_generation(&request.environment_id),
+        "needs_verification": session.needs_verification,
+        "verification_reason": session.verification_reason,
+        "continuation_available": session.continuation_unavailable_reason.is_none(),
+        "continuation_unavailable_reason": session.continuation_unavailable_reason,
+    }))
+    .into_response()
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopChatPayload {
@@ -3527,7 +3556,11 @@ fn chat_error_with_state(status: StatusCode, code: &'static str, state: &str) ->
 }
 
 fn chat_daemon_error_response(code: &'static str, state: &'static str) -> Response {
-    let status = match code {
+    chat_error_with_state(chat_daemon_error_status(code), code, state)
+}
+
+fn chat_daemon_error_status(code: &str) -> StatusCode {
+    match code {
         "invalid_directory" => StatusCode::UNPROCESSABLE_ENTITY,
         "instance_not_found" | "account_mismatch" => StatusCode::NOT_FOUND,
         "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
@@ -3544,8 +3577,7 @@ fn chat_daemon_error_response(code: &'static str, state: &'static str) -> Respon
         | "session_binding_changed"
         | "session_not_owned" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
-    };
-    chat_error_with_state(status, code, state)
+    }
 }
 
 struct ChatTargetBinding<'a> {
@@ -3625,6 +3657,25 @@ fn chat_payload_matches_request(
         )
 }
 
+fn chat_payload_fingerprint(payload: &SendChatPayload) -> String {
+    let canonical = serde_json::json!({
+        "session_id": payload.session_id,
+        "environment_id": payload.environment_id,
+        "instance_id": payload.instance_id,
+        "directory": payload.directory,
+        "canonical_directory": payload.canonical_directory,
+        "connection_generation": payload.connection_generation,
+        "model": payload.model.as_ref().map(|model| serde_json::json!({
+            "provider_id": model.provider_id,
+            "id": model.id,
+            "variant": model.variant,
+        })),
+        "text": payload.text,
+    });
+    let digest = auth::hash_token(&canonical.to_string());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn chat_environment_error(
     state: &AppState,
     context: &AuthContext,
@@ -3689,6 +3740,46 @@ async fn respond_existing_chat(
     }
 }
 
+async fn respond_idempotent_chat(
+    state: &AppState,
+    context: &AuthContext,
+    existing: crate::db::ChatRequestRecord,
+) -> Response {
+    match existing.state.as_str() {
+        "accepted" => respond_existing_chat(state, context, existing).await,
+        "failed" => {
+            let code = classify_chat_error(existing.error.as_deref());
+            (
+                chat_daemon_error_status(code),
+                Json(json!({
+                    "request": chat_request_json(&existing),
+                    "error": code,
+                    "state": "failed",
+                })),
+            )
+                .into_response()
+        }
+        "submitting" => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "request": chat_request_json(&existing),
+                "error": "request_in_flight",
+                "state": "submitting",
+            })),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "request": chat_request_json(&existing),
+                "error": "request_uncertain",
+                "state": "uncertain",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn respond_submitting_chat(
     state: &AppState,
     context: &AuthContext,
@@ -3749,6 +3840,42 @@ async fn send_chat(
     let Ok(Json(payload)) = payload else {
         return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
     };
+    let idempotency_key = match parse_idempotency_key(&headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let fingerprint = idempotency_key
+        .as_deref()
+        .map(|_| chat_payload_fingerprint(&payload));
+    if let (Some(key), Some(fingerprint)) = (idempotency_key.as_deref(), fingerprint.as_deref()) {
+        let mapped = match state
+            .store
+            .find_chat_idempotency_for_account(context.account_id, key)
+        {
+            Ok(mapped) => mapped,
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        if let Some((stored_fingerprint, mapped_request_id)) = mapped {
+            if stored_fingerprint != fingerprint {
+                return chat_error_with_state(
+                    StatusCode::CONFLICT,
+                    "idempotency_conflict",
+                    "failed",
+                );
+            }
+            let existing = match state
+                .store
+                .find_chat_request_for_account(&mapped_request_id, context.account_id)
+            {
+                Ok(Some(existing)) => existing,
+                Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            return respond_idempotent_chat(&state, &context, existing).await;
+        }
+    }
     let request_id = payload.request_id.clone();
     if !valid_chat_request_id(&request_id) {
         return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
@@ -3769,6 +3896,39 @@ async fn send_chat(
     } {
         if !chat_payload_matches_request(&payload, &existing) {
             return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
+        if idempotency_key.is_some() {
+            let Some(fingerprint) = fingerprint.as_deref() else {
+                return chat_error_with_state(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_idempotency_key",
+                    "failed",
+                );
+            };
+            if let Err(error) = state.store.bind_chat_idempotency(
+                context.account_id,
+                idempotency_key.as_deref().unwrap_or_default(),
+                fingerprint,
+                &existing.request_id,
+                now,
+                context.control_authorization(crate::token::Capability::WriteSessions),
+            ) {
+                return match error {
+                    StoreError::IdempotencyConflict => chat_error_with_state(
+                        StatusCode::CONFLICT,
+                        "idempotency_conflict",
+                        "failed",
+                    ),
+                    StoreError::RequestConflict => {
+                        chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed")
+                    }
+                    StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
+                        token_store_error(error)
+                    }
+                    _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+                };
+            }
+            return respond_idempotent_chat(&state, &context, existing).await;
         }
         if existing.state == "uncertain" {
             return resubmit_uncertain_chat(
@@ -3909,13 +4069,18 @@ async fn send_chat(
         updated_at: now,
     };
     let create = create_session;
-    let (created, request) = match state.store.start_chat_request(
+    let start_result = match state.store.start_chat_request(
         &session,
         &request,
         create,
         context.control_authorization(crate::token::Capability::WriteSessions),
+        idempotency_key.as_deref().zip(fingerprint.as_deref()),
     ) {
         Ok(result) => result,
+        Err(StoreError::IdempotencyConflict) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "idempotency_conflict", "failed");
+        }
         Err(StoreError::RequestConflict) => {
             state.chat_attempts.finish(&attempt_id);
             tracing::warn!(
@@ -3935,20 +4100,66 @@ async fn send_chat(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
-    if !created {
-        state.chat_attempts.finish(&attempt_id);
-        if !chat_payload_matches_request(&payload, &request) {
-            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+    match start_result {
+        crate::db::StartChatRequestResult::Created(request) => {
+            dispatch_chat_request(&state, &context, &request, generation).await
         }
-        if request.state == "uncertain" {
-            return resubmit_uncertain_chat(&state, &context, request, Some(generation)).await;
+        crate::db::StartChatRequestResult::IdempotencyHit(request) => {
+            state.chat_attempts.finish(&attempt_id);
+            if !chat_payload_matches_request(&payload, &request) {
+                return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+            }
+            respond_idempotent_chat(&state, &context, request).await
         }
-        if request.state == "submitting" {
-            return respond_submitting_chat(&state, &context, request, Some(generation)).await;
+        crate::db::StartChatRequestResult::RequestIdHit(request) => {
+            state.chat_attempts.finish(&attempt_id);
+            if !chat_payload_matches_request(&payload, &request) {
+                return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+            }
+            if idempotency_key.is_some() {
+                let Some(fingerprint) = fingerprint.as_deref() else {
+                    return chat_error_with_state(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_idempotency_key",
+                        "failed",
+                    );
+                };
+                if let Err(error) = state.store.bind_chat_idempotency(
+                    context.account_id,
+                    idempotency_key.as_deref().unwrap_or_default(),
+                    fingerprint,
+                    &request.request_id,
+                    now,
+                    context.control_authorization(crate::token::Capability::WriteSessions),
+                ) {
+                    return match error {
+                        StoreError::IdempotencyConflict => chat_error_with_state(
+                            StatusCode::CONFLICT,
+                            "idempotency_conflict",
+                            "failed",
+                        ),
+                        StoreError::RequestConflict => chat_error_with_state(
+                            StatusCode::CONFLICT,
+                            "request_conflict",
+                            "failed",
+                        ),
+                        StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
+                            token_store_error(error)
+                        }
+                        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+                    };
+                }
+                return respond_idempotent_chat(&state, &context, request).await;
+            }
+            if request.state == "uncertain" {
+                return resubmit_uncertain_chat(&state, &context, request, Some(generation)).await;
+            }
+            if request.state == "submitting" {
+                return respond_submitting_chat(&state, &context, request, Some(generation)).await;
+            }
+            respond_existing_chat(&state, &context, request).await
         }
-        return respond_existing_chat(&state, &context, request).await;
     }
-    dispatch_chat_request(&state, &context, &request, generation).await
 }
 
 async fn resubmit_uncertain_chat(
@@ -4013,6 +4224,57 @@ async fn resubmit_uncertain_chat(
         return respond_existing_chat(state, context, row).await;
     }
     dispatch_chat_request(state, context, &row, generation).await
+}
+
+fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(chat_error_with_state(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "failed",
+        ));
+    }
+    let value = value.to_str().map_err(|_| {
+        chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_idempotency_key", "failed")
+    })?;
+    if value.trim() != value
+        || value.is_empty()
+        || value.chars().count() > 200
+        || value.chars().any(char::is_control)
+    {
+        return Err(chat_error_with_state(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "failed",
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+#[cfg(test)]
+mod idempotency_header_tests {
+    use super::*;
+
+    #[test]
+    fn parser_rejects_duplicates_non_utf8_whitespace_and_controls() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_idempotency_key(&headers).unwrap(), None);
+        headers.append("idempotency-key", HeaderValue::from_static("one"));
+        headers.append("idempotency-key", HeaderValue::from_static("two"));
+        assert!(parse_idempotency_key(&headers).is_err());
+        for value in ["", "  ", " leading", "trailing "] {
+            let mut headers = HeaderMap::new();
+            headers.insert("idempotency-key", HeaderValue::from_str(value).unwrap());
+            assert!(parse_idempotency_key(&headers).is_err());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(parse_idempotency_key(&headers).is_err());
+    }
 }
 
 async fn read_chat_request_or_error(
@@ -7999,10 +8261,13 @@ mod chat_dispatch_guard_tests {
             created_at: 1,
             updated_at: 1,
         };
-        let (created, _) = store
-            .start_chat_request(&session, &request, true, None)
+        let result = store
+            .start_chat_request(&session, &request, true, None, None)
             .unwrap();
-        assert!(created);
+        assert!(matches!(
+            result,
+            crate::db::StartChatRequestResult::Created(_)
+        ));
         (dir, store, request_id, session)
     }
 
@@ -8072,10 +8337,13 @@ mod chat_dispatch_guard_tests {
             created_at: 13,
             updated_at: 13,
         };
-        let (created, _) = store
-            .start_chat_request(&session, &next, false, None)
+        let result = store
+            .start_chat_request(&session, &next, false, None, None)
             .unwrap();
-        assert!(created);
+        assert!(matches!(
+            result,
+            crate::db::StartChatRequestResult::Created(_)
+        ));
         {
             let mut guard = ChatDispatchGuard {
                 store: Arc::clone(&store),
@@ -8436,10 +8704,13 @@ mod daemon_connection_tests {
             created_at: 1,
             updated_at: 1,
         };
-        let (created, _) = store
-            .start_chat_request(&session, &request, true, None)
+        let result = store
+            .start_chat_request(&session, &request, true, None, None)
             .unwrap();
-        assert!(created);
+        assert!(matches!(
+            result,
+            crate::db::StartChatRequestResult::Created(_)
+        ));
         assert!(
             store
                 .accept_chat_request(&request_id, 1, "att_bp_seed", 2)
