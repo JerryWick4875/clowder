@@ -1,6 +1,6 @@
 # Clowder CLI
 
-CLI 通过 HTTPS device flow 绑定本地 profile，再用独立的只读命令查询已授权的目标与会话。device flow 启动后，在同一 Server 的 `/device/confirm` 页面登录，输入 CLI 显示的 `user_code`，CLI 轮询成功后把 token 原子写入本地 profile。
+CLI 通过 HTTPS device flow 绑定本地 profile，再用独立的只读命令查询已授权的目标、会话与恢复状态。device flow 启动后，在同一 Server 的 `/device/confirm` 页面登录，输入 CLI 显示的 `user_code`，CLI 轮询成功后把 token 原子写入本地 profile。
 
 ```bash
 cargo run --locked -p clowder-cli -- device login --server https://clowder.example --profile work --profile-file ~/.config/clowder/profiles.json --ca-cert ./ca.pem
@@ -14,6 +14,7 @@ cargo run --locked -p clowder-cli -- query session-events --profile work --sessi
 cargo run --locked -p clowder-cli -- chat submit --profile work --environment ENV_ID --instance INSTANCE_ID --directory /workspace/project --canonical-directory /workspace/project --generation 7 --provider litellm --model glm--glm-5.4 --text 'hello' --key turn-1
 cargo run --locked -p clowder-cli -- chat continue --profile work --session SESSION_ID --generation 7 --text 'continue' --key turn-2
 cargo run --locked -p clowder-cli -- query request-state --profile work --request REQUEST_ID
+cargo run --locked -p clowder-cli -- recovery --profile work --request REQUEST_ID
 ```
 
 ## profile 与 HTTPS
@@ -54,4 +55,26 @@ token 只从 profile 读取并放在 HTTPS `Authorization: Bearer` 请求头，�
 
 ## chat submit、续聊与恢复
 
-`chat submit` 和 `chat continue` 每次只发送一个 HTTPS POST。`--key` 是 owner-scoped client idempotency key，重复 key 和相同参数返回原 request，参数 fingerprint 改变返回 `idempotency_conflict`。Server 的作用域是 owner，profile 不会自动形成服务端命名空间。不同 profile 使用手写 key 时请自行加入 profile 前缀。网络断线不会自动重发。使用 `query request-state` 读取权威状态，使用 `query session-events --after-seq CURSOR` 按游标恢复事件，不会重复已经确认的事件。
+`chat submit` 和 `chat continue` 每次只发送一个 HTTPS POST。`--key` 是 owner-scoped client idempotency key，重复 key 和相同参数返回原 request，参数 fingerprint 改变返回 `idempotency_conflict`。Server 的作用域是 owner，profile 不会自动形成服务端命名空间。不同 profile 使用手写 key 时请自行加入 profile 前缀。网络断线不会自动重发。使用 `query request-state` 读取权威状态（恢复场景见下节「恢复查询」），使用 `query session-events --after-seq CURSOR` 按游标恢复事件，不会重复已经确认的事件。
+
+## 恢复查询
+
+`recovery` 用于 `chat submit`/`chat continue` 结果不确定、Daemon 离线或重连代次变化、Server 重启以及 `needs_verification` 等场景。它通过同一个只读 `GET /api/requests/{id}` 权威接口和同一份 query 执行实现读取已有 request，只校验并投影 Server 返回的字段，不新增查询栈，也不派生第二套请求状态。
+
+```bash
+cargo run --locked -p clowder-cli -- recovery --profile work --request REQUEST_ID
+```
+
+`--request` 必填，标识校验与 `query request-state` 一致。缺少 `--profile` 返回 `{"error":"missing_profile"}`，缺少 `--request` 返回 `{"error":"missing_request"}`，非法 request 标识返回 `{"error":"invalid_request"}`，额外位置参数、未知或重复参数返回 `{"error":"invalid_arguments"}`，均退出码 `2`。每次调用最多发出一个只读 `GET /api/requests/{request}`，不发送 POST，不批准交互、不回复、不停止任务、不重发请求、不切换账号、不扩大 scope，也不修改本地 profile。
+
+成功时输出一行稳定 JSON，字段与 Server 权威状态一一对应：
+
+| 字段 | 含义 |
+|---|---|
+| `request` | Server 权威 request 对象；`state` 保留 `submitting`/`accepted`/`failed`/`uncertain`，Server 重启收敛时 `error` 为 `server_restarted` |
+| `session_id`、`environment_id` | 该 request 所属的会话与运行环境 |
+| `connection_generation` | 当前活跃 Daemon 连接代次；离线或没有活跃连接时为 `null`，重连后由 Server 返回新的权威代次，CLI 不据此写操作 |
+| `needs_verification`、`verification_reason` | Server 记录的待核对标记与原因；CLI 只报告，不自动批准或伪造成功 |
+| `continuation_available`、`continuation_unavailable_reason` | 是否允许续聊及不可续聊原因；为 `false` 时 CLI 不自动续聊或换账号，需调用者按权威状态处理 |
+
+`recovery` 的成功读取即使遇到 `request.state` 为 `uncertain`、`connection_generation` 为 `null`（离线）、代次变化或 `needs_verification`/`continuation_available: false` 也返回退出码 `0`，因为调用本身是成功的只读查询。查询失败沿用同一退出码表：网络或 TLS 失败返回 `3`（`{"error":"network"}` 或 `{"error":"client_init_failed"}`），profile 或 token 认证失败返回 `4`（过期或已撤销 token 返回 `{"error":"unauthenticated"}`），Server 拒绝、非 JSON 或响应字段缺失/类型错误返回 `5`（如 `{"error":"not_found"}`、`{"error":"invalid_response"}`）。重复执行同一请求得到相同 JSON 字节和相同退出码，token 脱敏与不落 URL/日志的规则与其它只读查询一致。
