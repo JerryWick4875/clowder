@@ -47,6 +47,7 @@
 | Session | 会话，承载一次任务的消息、执行过程和结果 |
 | SubAgent | 受另一个 Agent 委派、在子会话中完成部分工作的 Agent |
 | Bot | 拥有持久身份的机器人，用户可为其配置默认运行环境、Agent 工具、模型、提示词、技能、工具和跨会话记忆模式 |
+| Bot Session Snapshot | Bot 会话快照，首次直聊成功时写入会话的 Bot 版本、目标、连接代次、模型和提示词，用于后续续聊时保持配置不漂移 |
 | Bot Scope | 外部 token 的 `bot` Capability Scope，允许 owner 代表自己访问 Bot 管理接口；每次授权仍与 owner 当前能力求交集 |
 | Memory Provider | 记忆服务接口，Clowder 通过它接入可替换的外部记忆服务，供获准的 Bot 存取跨会话记忆 |
 | Panel | 面板，工作台中的独立界面区域，如对话、文件预览或终端 |

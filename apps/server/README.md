@@ -90,7 +90,11 @@ cargo run --locked -p clowder-server -- serve --help
 
 创建请求字段为 `name`、`environment_id`、`instance_id`、`directory`、正整数 `connection_generation`、`model.provider_id`、`model.id`、`model.variant`，以及可选 `prompt`（最多 4096 字节，不能含控制字符）。响应的 `bot` DTO 返回 `id`、owner 目标字段、`canonical_directory`、模型、`prompt`、`status`、`version`、`deleted_at`、`created_at` 和 `updated_at`。名称为 1–128 个字符，拒绝首尾空白和控制字符，owner 内精确匹配且永久占用。`201` 创建成功，`400 invalid_bot`（含未知字段）、`401` 未认证、`403 forbidden`、`404 not_found`、`409 name_taken`/目标状态错误、`422 invalid_name`/`invalid_prompt`/`invalid_directory`/`model_unavailable` 和 `502 query_failed` 等错误按统一 error DTO 返回。
 
-创建前与写事务内都会复用 target check 在线校验环境归属、active 状态、代次、实例、目录、模型、variant 和能力。`variants` 为空时 variant 必须是 `default`，非空时必须命中目录。校验失败不会落库。schema v6 严格校验包含 `bots` 表及两个非 partial 索引，旧库缺少表、列或索引会拒绝启动且不改写原文件。#89 负责后续编辑/禁用/删除，#137 负责 session 关联和首次直聊，本节不预先实现这些接口。
+创建前与写事务内都会复用 target check 在线校验环境归属、active 状态、代次、实例、目录、模型、variant 和能力。`variants` 为空时 variant 必须是 `default`，非空时必须命中目录。校验失败不会落库。schema v6 严格校验包含 `bots` 表、`chat_sessions.bot_id`、`chat_sessions.bot_snapshot` 及 Bot 会话索引，旧库缺少表、列或索引会拒绝启动且不改写原文件。#89 负责后续编辑/禁用/删除。
+
+### Bot 会话与首次直聊
+
+`GET /api/bots/{id}/sessions` 返回当前 owner 的 Bot 会话，跨 owner 或未知 Bot 返回 `404 not_found`。`POST /api/sessions` 可带 `bot_id` 和 `choice`。`choice` 只能是 `new_session` 或 `recent_session`。新会话会在写入前重新在线校验 Bot 默认目标，并在同一事务写入 `bot_id` 与不可变 `bot_snapshot`。校验失败不创建 session。多会话时 `recent_session` 必须显式提供 `session_id`，省略 `session_id` 仅在恰好一个历史会话时选中，多会话返回 `409 choice_required`，无会话返回 `409 no_session`。`new_session` 不接受目标覆盖字段。续聊读取 session snapshot，Bot 后续配置变化不会漂移。Bearer Bot 提交同时需要 `write_sessions` 与 `bot` 有效 scope，缺少任一 scope 返回 `403 forbidden`，撤销后返回 `401`。禁用和删除分别返回 `409 bot_disabled` 与 `409 bot_deleted`，均带 `state: failed`。幂等键和 request-state 继续复用现有 chat 写链。
 - `POST /api/tokens`：浏览器需要 Cookie、同源 Origin 与 CSRF；带 `manage_tokens` 的 Bearer 也可创建。body 为 `{"name":"...","scopes":["read_targets"]}` 或 `{"name":"...","scopes":"all"}`，`201` 返回最小 token DTO 与一次性 `secret`。默认 TTL 300 秒，每 owner 最多 8 个 active token；完整 secret 不在 SQLite、列表、URL、日志或错误体出现，数据库只保存 SHA-256 摘要。
 - `GET /api/tokens`：只列当前 owner 的 `id`、`name`、创建快照 `scopes`、`created_at`、`expires_at`、`revoked_at`，不返回 secret。有效权限始终为创建快照与 owner 当前能力的交集；全权选择也是创建时快照。Bearer 创建子 token 还不能超过调用 token 当前有效 scope。
 - `POST /api/tokens/{id}/revoke`：成功 `204`，未知/跨 owner `404 not_found`，重复撤销 `409 token_revoked`。撤销后下一次 Bearer 检查立即 `401`，不改写已 accepted 请求状态。Bearer 新发送/重试、stop 与交互回复还在各自权威控制写入的 `IMMEDIATE` 事务内复核撤销、TTL、owner 当前能力与所需 scope；撤销先提交时返回 `401`，不落控制状态也不向 Daemon 入队，控制状态先提交时允许该已建立操作完成既定出站与结算，不伪造 accepted 失败。

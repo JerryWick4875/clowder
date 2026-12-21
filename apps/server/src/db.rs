@@ -91,10 +91,15 @@ const V3_SCHEMA_SQL: &str = "
         model_id TEXT NOT NULL,
         variant TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+        bot_snapshot TEXT,
+        CHECK (bot_id IS NULL OR bot_snapshot IS NOT NULL)
     );
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_account
         ON chat_sessions(account_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_chat_sessions_bot
+        ON chat_sessions(account_id, bot_id, updated_at);
     CREATE TABLE IF NOT EXISTS chat_requests (
         request_id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
@@ -237,7 +242,10 @@ const CHAT_SESSIONS_TABLE_DEF: &str = "CREATE TABLE chat_sessions (
     model_id TEXT NOT NULL,
     variant TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+    bot_snapshot TEXT,
+    CHECK (bot_id IS NULL OR bot_snapshot IS NOT NULL)
 )";
 const CHAT_REQUESTS_TABLE_DEF: &str = "CREATE TABLE chat_requests (
     request_id TEXT PRIMARY KEY,
@@ -356,6 +364,10 @@ pub enum StoreError {
     IdempotencyConflict,
     DeviceCodeLimitReached,
     BotNameTaken,
+    BotSessionInvalid,
+    BotSessionConflict,
+    BotDisabled,
+    BotDeleted,
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
 }
@@ -394,6 +406,12 @@ impl std::fmt::Display for StoreError {
             }
             Self::DeviceCodeLimitReached => f.write_str("pending device code limit reached"),
             Self::BotNameTaken => f.write_str("bot name already exists for this owner"),
+            Self::BotSessionInvalid => f.write_str("bot session association is invalid"),
+            Self::BotSessionConflict => {
+                f.write_str("bot session snapshot conflicts with current version")
+            }
+            Self::BotDisabled => f.write_str("bot is disabled"),
+            Self::BotDeleted => f.write_str("bot is deleted"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -547,6 +565,7 @@ pub struct DeviceConfirmation<'a> {
 pub struct BearerControlAuth<'a> {
     pub token_id: &'a str,
     pub required: crate::token::Capability,
+    pub additional: Option<crate::token::Capability>,
 }
 
 #[derive(Debug, Clone)]
@@ -659,6 +678,8 @@ pub struct ChatSessionRecord {
     pub needs_verification: bool,
     pub verification_reason: Option<String>,
     pub continuation_unavailable_reason: Option<String>,
+    pub bot_id: Option<String>,
+    pub bot_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1080,6 +1101,7 @@ impl Store {
                 "idx_pairing_invitations_created",
                 "chat_sessions",
                 "idx_chat_sessions_account",
+                "idx_chat_sessions_bot",
                 "chat_requests",
                 "idx_chat_requests_session",
                 "chat_events",
@@ -1280,6 +1302,8 @@ impl Store {
             ("variant", "TEXT", true, false, 0),
             ("created_at", "INTEGER", true, false, 0),
             ("updated_at", "INTEGER", true, false, 0),
+            ("bot_id", "TEXT", false, false, 0),
+            ("bot_snapshot", "TEXT", false, false, 0),
         ];
         let chat_requests = [
             ("request_id", "TEXT", false, false, 1),
@@ -1348,7 +1372,10 @@ impl Store {
         Self::check_foreign_keys(
             conn,
             "chat_sessions",
-            &[("accounts", "account_id", "id", "CASCADE")],
+            &[
+                ("accounts", "account_id", "id", "CASCADE"),
+                ("bots", "bot_id", "id", "SET NULL"),
+            ],
         )?;
         Self::check_foreign_keys(
             conn,
@@ -1453,12 +1480,20 @@ impl Store {
             conn,
             "chat_sessions",
             &["id"],
-            &[(
-                "idx_chat_sessions_account",
-                &["account_id", "created_at"],
-                false,
-                false,
-            )],
+            &[
+                (
+                    "idx_chat_sessions_account",
+                    &["account_id", "created_at"],
+                    false,
+                    false,
+                ),
+                (
+                    "idx_chat_sessions_bot",
+                    &["account_id", "bot_id", "updated_at"],
+                    false,
+                    false,
+                ),
+            ],
         )?;
         Self::validate_chat_indexes(
             conn,
@@ -2095,7 +2130,11 @@ impl Store {
             .intersection(&Self::parse_capabilities(&owner_capabilities)?)
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
-        if !effective_scope.contains(&authorization.required) {
+        if !effective_scope.contains(&authorization.required)
+            || authorization
+                .additional
+                .is_some_and(|required| !effective_scope.contains(&required))
+        {
             return Err(StoreError::TokenScopeExceeded);
         }
         Ok(())
@@ -3577,6 +3616,181 @@ impl Store {
     /// Persist the request (and, for a first message, its single session row)
     /// atomically. Idempotency hits are distinct from request-id retransmits so
     /// callers can return the original request without dispatching again.
+    fn validate_bot_session_tx(
+        tx: &rusqlite::Transaction<'_>,
+        session: &ChatSessionRecord,
+        create_session: bool,
+    ) -> Result<(), StoreError> {
+        let Some(bot_id) = session.bot_id.as_deref() else {
+            if session.bot_snapshot.is_some() {
+                return Err(StoreError::BotSessionInvalid);
+            }
+            return Ok(());
+        };
+        let snapshot = session
+            .bot_snapshot
+            .as_deref()
+            .ok_or(StoreError::BotSessionInvalid)?;
+        let snapshot_value = serde_json::from_str::<serde_json::Value>(snapshot)
+            .map_err(|_| StoreError::BotSessionInvalid)?;
+        let expected_version = snapshot_value
+            .get("version")
+            .and_then(|version| version.as_i64())
+            .filter(|version| *version >= 1)
+            .ok_or(StoreError::BotSessionInvalid)?;
+        let snapshot_bot_id = snapshot_value
+            .get("bot_id")
+            .and_then(|value| value.as_str())
+            .ok_or(StoreError::BotSessionInvalid)?;
+        if snapshot_bot_id != bot_id {
+            return Err(StoreError::BotSessionInvalid);
+        }
+        let snapshot_environment_id = snapshot_value
+            .get("environment_id")
+            .and_then(|value| value.as_str())
+            .ok_or(StoreError::BotSessionInvalid)?;
+        if snapshot_environment_id != session.environment_id {
+            return Err(StoreError::BotSessionInvalid);
+        }
+        let generation = snapshot_value
+            .get("connection_generation")
+            .and_then(|value| value.as_i64())
+            .filter(|generation| *generation > 0)
+            .ok_or(StoreError::BotSessionInvalid)?;
+        let required_strings = [
+            "instance_id",
+            "directory",
+            "canonical_directory",
+            "provider_id",
+            "model_id",
+            "variant",
+        ];
+        if required_strings.iter().any(|key| {
+            snapshot_value
+                .get(key)
+                .and_then(|value| value.as_str())
+                .is_none_or(str::is_empty)
+        }) || generation <= 0
+        {
+            return Err(StoreError::BotSessionInvalid);
+        }
+        let snapshot_string = |key: &str| {
+            snapshot_value
+                .get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+        };
+        if snapshot_string("instance_id") != session.instance_id
+            || snapshot_string("directory") != session.directory
+            || snapshot_string("canonical_directory") != session.canonical_directory
+            || snapshot_string("provider_id") != session.provider_id
+            || snapshot_string("model_id") != session.model_id
+            || snapshot_string("variant") != session.variant
+        {
+            return Err(StoreError::BotSessionInvalid);
+        }
+        let bot = tx
+            .query_row(
+                "SELECT status, deleted_at, version, environment_id, prompt
+                 FROM bots WHERE id = ?1 AND account_id = ?2",
+                params![bot_id, session.account_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(StoreError::BotSessionInvalid)?;
+        if bot.1.is_some() || bot.0 == "deleted" {
+            return Err(StoreError::BotDeleted);
+        }
+        if bot.0 != "enabled" {
+            return Err(StoreError::BotDisabled);
+        }
+        if create_session && bot.2 != expected_version {
+            return Err(StoreError::BotSessionConflict);
+        }
+        if create_session && bot.3 != session.environment_id {
+            return Err(StoreError::BotSessionInvalid);
+        }
+        if snapshot_value
+            .get("prompt")
+            .and_then(|value| value.as_str())
+            .is_none()
+            || (create_session && snapshot_string("prompt") != bot.4)
+        {
+            return Err(StoreError::BotSessionInvalid);
+        }
+        let owned_active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM environments e
+             JOIN environment_identities i ON i.environment_id = e.id
+             WHERE e.id = ?1 AND i.status = 'active'
+               AND EXISTS (SELECT 1 FROM pairing_invitations p
+                           WHERE p.environment_id = e.id
+                             AND p.created_by_account_id = ?2
+                             AND p.status = 'consumed')",
+            params![session.environment_id, session.account_id],
+            |row| row.get(0),
+        )?;
+        if owned_active == 0 {
+            return Err(StoreError::EnvironmentNotFound);
+        }
+        if !create_session {
+            let existing: Option<(Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT bot_id, bot_snapshot FROM chat_sessions
+                     WHERE id = ?1 AND account_id = ?2",
+                    params![session.id, session.account_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if existing.as_ref().and_then(|value| value.0.as_deref()) != Some(bot_id)
+                || existing
+                    .as_ref()
+                    .and_then(|value| value.1.as_deref())
+                    .is_none()
+            {
+                return Err(StoreError::BotSessionInvalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_request_bot_lifecycle_tx(
+        tx: &rusqlite::Transaction<'_>,
+        request_id: &str,
+        account_id: i64,
+    ) -> Result<(), StoreError> {
+        let bot_state: Option<(Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT b.status, b.deleted_at
+                 FROM chat_requests r
+                 JOIN chat_sessions s ON s.id = r.session_id AND s.account_id = r.account_id
+                 LEFT JOIN bots b ON b.id = s.bot_id AND b.account_id = s.account_id
+                 WHERE r.request_id = ?1 AND r.account_id = ?2 AND s.bot_id IS NOT NULL",
+                params![request_id, account_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((status, deleted_at)) = bot_state {
+            let Some(status) = status else {
+                return Err(StoreError::BotSessionInvalid);
+            };
+            if deleted_at.is_some() || status == "deleted" {
+                return Err(StoreError::BotDeleted);
+            }
+            if status != "enabled" {
+                return Err(StoreError::BotDisabled);
+            }
+        }
+        Ok(())
+    }
+
     pub fn start_chat_request(
         &self,
         session: &ChatSessionRecord,
@@ -3595,6 +3809,7 @@ impl Store {
             authorization,
             request.updated_at,
         )?;
+        Self::validate_bot_session_tx(&tx, session, create_session)?;
         if let Some((client_key, fingerprint)) = idempotency {
             let mapped = tx
                 .query_row(
@@ -3627,8 +3842,8 @@ impl Store {
                 "INSERT INTO chat_sessions
                     (id, account_id, environment_id, instance_id, directory,
                      canonical_directory, provider_id, model_id, variant,
-                     created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     created_at, updated_at, bot_id, bot_snapshot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     session.id,
                     session.account_id,
@@ -3640,7 +3855,9 @@ impl Store {
                     session.model_id,
                     session.variant,
                     session.created_at,
-                    session.updated_at
+                    session.updated_at,
+                    session.bot_id,
+                    session.bot_snapshot
                 ],
             )?;
         } else {
@@ -3805,6 +4022,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
+        Self::validate_request_bot_lifecycle_tx(&tx, request_id, account_id)?;
         let changed = tx.execute(
             "UPDATE chat_requests
              SET state = 'uncertain', error = 'request_settlement_failed', updated_at = ?1
@@ -3832,6 +4050,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
+        Self::validate_request_bot_lifecycle_tx(&tx, request_id, account_id)?;
         let Some(mut existing) = Self::read_chat_request(&tx, request_id, Some(account_id))? else {
             tx.commit()?;
             return Ok(None);
@@ -3881,6 +4100,8 @@ impl Store {
             needs_verification: row.get::<_, i64>(14)? != 0,
             verification_reason: row.get(15)?,
             continuation_unavailable_reason: row.get(16)?,
+            bot_id: row.get(17)?,
+            bot_snapshot: row.get(18)?,
         })
     }
 
@@ -3893,7 +4114,8 @@ impl Store {
                  ORDER BY r.rowid LIMIT 1),
                 COALESCE(rec.needs_verification, 0),
                 rec.verification_reason,
-                rec.continuation_unavailable_reason
+                rec.continuation_unavailable_reason,
+                s.bot_id, s.bot_snapshot
          FROM chat_sessions s
          JOIN environments e ON e.id = s.environment_id
          LEFT JOIN environment_identities i ON i.environment_id = s.environment_id
@@ -3920,6 +4142,25 @@ impl Store {
             sessions.push(row?);
         }
         Ok(sessions)
+    }
+
+    pub fn list_bot_sessions_for_account(
+        &self,
+        bot_id: &str,
+        account_id: i64,
+    ) -> Result<Vec<ChatSessionRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let sql = format!(
+            "{} WHERE s.account_id = ?1 AND s.bot_id = ?2
+               AND EXISTS (SELECT 1 FROM chat_requests r
+                           WHERE r.session_id = s.id AND r.state != 'failed')
+               ORDER BY s.updated_at DESC, s.rowid DESC",
+            Self::CHAT_SESSION_SELECT
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        Ok(stmt
+            .query_map(params![account_id, bot_id], Self::read_chat_session_row)?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn find_chat_session_for_account(
@@ -5280,6 +5521,7 @@ mod chat_state_tests {
             authorization: Some(BearerControlAuth {
                 token_id: "tok_bot",
                 required: crate::token::Capability::Bot,
+                additional: None,
             }),
             ..new_bot("bot_revoked", 1, "revoked")
         });
@@ -5306,11 +5548,88 @@ mod chat_state_tests {
             authorization: Some(BearerControlAuth {
                 token_id: "tok_reduced",
                 required: crate::token::Capability::Bot,
+                additional: None,
             }),
             ..new_bot("bot_reduced", 1, "reduced")
         });
         assert!(matches!(reduced, Err(StoreError::TokenScopeExceeded)));
         assert!(store.list_bots_for_account(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bot_session_association_snapshot_and_owner_list_are_persisted_atomically() {
+        let (_dir, store) = bot_fixture();
+        let bot = store.create_bot(new_bot("bot_a", 1, "ops")).unwrap();
+        let session = ChatSessionRecord {
+            id: "ses_bot_a".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: Some(bot.id.clone()),
+            bot_snapshot: Some(
+                serde_json::json!({
+                    "bot_id": bot.id,
+                    "version": 1,
+                    "environment_id": bot.environment_id,
+                    "instance_id": bot.instance_id,
+                    "directory": bot.directory,
+                    "canonical_directory": bot.canonical_directory,
+                    "connection_generation": bot.connection_generation,
+                    "provider_id": bot.provider_id,
+                    "model_id": bot.model_id,
+                    "variant": bot.variant,
+                    "prompt": bot.prompt
+                })
+                .to_string(),
+            ),
+        };
+        let request = ChatRequestRecord {
+            request_id: "req_bot_a_00000001".into(),
+            session_id: session.id.clone(),
+            account_id: 1,
+            environment_id: session.environment_id.clone(),
+            instance_id: session.instance_id.clone(),
+            directory: session.directory.clone(),
+            canonical_directory: session.canonical_directory.clone(),
+            provider_id: session.provider_id.clone(),
+            model_id: session.model_id.clone(),
+            variant: session.variant.clone(),
+            text: "hello".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bot_a".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        store
+            .start_chat_request(&session, &request, true, None, None)
+            .unwrap();
+        let listed = store.list_bot_sessions_for_account(&bot.id, 1).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].bot_id.as_deref(), Some(bot.id.as_str()));
+        assert_eq!(
+            listed[0].bot_snapshot.as_deref(),
+            session.bot_snapshot.as_deref()
+        );
+        assert!(
+            store
+                .list_bot_sessions_for_account(&bot.id, 2)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -5366,6 +5685,76 @@ mod chat_state_tests {
         }
     }
 
+    #[test]
+    fn v6_database_missing_bot_session_index_is_rejected_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP INDEX idx_chat_sessions_bot;")
+            .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Store::open_initialized(&path),
+            Err(StoreError::InvalidSchema)
+        ));
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn v6_database_missing_bot_session_snapshot_column_is_rejected_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+             SET sql = replace(sql, '    bot_snapshot TEXT,\n', '')
+             WHERE name = 'chat_sessions';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Store::open_initialized(&path),
+            Err(StoreError::InvalidSchema)
+        ));
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn v6_database_missing_bot_session_id_column_is_rejected_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+             SET sql = replace(sql, '    bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,\n', '')
+             WHERE name = 'chat_sessions';
+             DELETE FROM sqlite_schema WHERE name = 'idx_chat_sessions_bot';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Store::open_initialized(&path),
+            Err(StoreError::InvalidSchema)
+        ));
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
     fn store_with_outdated_session() -> (tempfile::TempDir, Store, crate::db::ChatRequestRecord) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
@@ -5390,6 +5779,8 @@ mod chat_state_tests {
             needs_verification: false,
             verification_reason: None,
             continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
         };
         let request = ChatRequestRecord {
             request_id: "req_transition_0000001".into(),
@@ -5451,6 +5842,8 @@ mod chat_state_tests {
             needs_verification: false,
             verification_reason: None,
             continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
         };
         let bob_request = ChatRequestRecord {
             request_id: row.request_id.clone(),
@@ -5526,6 +5919,8 @@ mod chat_state_tests {
             needs_verification: false,
             verification_reason: None,
             continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
         };
         let bob = ChatRequestRecord {
             request_id: "req_bob_key_0000001".into(),
@@ -5839,6 +6234,8 @@ mod chat_state_tests {
             needs_verification: false,
             verification_reason: None,
             continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
         };
         assert!(matches!(
             store

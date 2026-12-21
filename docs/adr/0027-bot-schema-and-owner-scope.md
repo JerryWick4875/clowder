@@ -13,7 +13,7 @@
 
 v6 严格 schema 创建 `bots` 表，包含稳定 `id`、`account_id`、`name`、目标字段、`connection_generation`、模型字段、`prompt`、`status`、`version`、`deleted_at` 与时间字段。`prompt` 默认空字符串，`status` 初始为 `enabled`，允许值为 `enabled`、`disabled`、`deleted`，`version` 初始为 1 且必须为正数，`deleted_at` 初始为 null。`connection_generation` 必须为正数并使用显式整数转换。
 
-`idx_bots_account_name` 是 `(account_id, name)` 的全量唯一索引，软删除后仍占用名称。Bot ID 永不复用，历史记录保留。编辑、禁用、删除接口由 #89 交付，本票不实现。session 关联、snapshot、会话列表、choice 和首次直聊由 #137 交付，本票不实现。
+`idx_bots_account_name` 是 `(account_id, name)` 的全量唯一索引，软删除后仍占用名称。Bot ID 永不复用，历史记录保留。编辑、禁用、删除接口由 #89 交付。session 关联、snapshot、会话列表、choice 和首次直聊由 #137 交付。
 
 名称按 SQLite `BINARY` 精确匹配，长度为 1–128 个字符，拒绝首尾空白和控制字符。唯一性只在 owner 内生效，其他 owner 可以使用同名。
 
@@ -26,6 +26,10 @@ v6 严格 schema 创建 `bots` 表，包含稳定 `id`、`account_id`、`name`�
 ### Schema 兼容
 
 `bots` 表、列、外键和全部索引纳入 v6 严格校验。`idx_bots_account_name` 必须唯一且非 partial，`idx_bots_account` 必须非唯一且非 partial，禁止表达式、多余或 partial 索引。缺表、缺列或索引不匹配的旧库拒绝启动，检查使用只读连接并保持文件字节不变。当前没有迁移路径，需备份后以匹配版本重新初始化数据库。
+
+`chat_sessions` 同时保存可空的 `bot_id` 外键和 `bot_snapshot` 文本，并通过表级约束拒绝只有一半关联的行。`idx_chat_sessions_bot(account_id, bot_id, updated_at)` 支持 owner 过滤列表。新建 Bot 会话先复核默认目标，再在 `start_chat_request` 的同一事务中写入关联与 snapshot。事务内要求 snapshot 完整、Bot owner/status/version 与环境 owner/active 一致。snapshot 固化 Bot 版本、目标、代次、模型和 prompt。续聊只使用 snapshot，不重新读取 Bot 配置，但仍在事务内复核 Bot 未删除且 enabled。缺少任一列、索引或约束的旧 v6 数据库按严格校验拒绝启动且字节不变。
+
+会话读取权限仍沿用 `read_targets`。没有 `bot` scope 的 Bearer 可以读取自己有权读取的会话元数据，但响应会省略 `bot_id` 与 `bot_snapshot`，避免泄露 Bot prompt 和默认配置。Bot 会话提交则必须同时拥有 `write_sessions` 与 `bot` 的有效 scope，并在幂等、重传、恢复和重试事务内复核。
 
 ## 备选方案
 
