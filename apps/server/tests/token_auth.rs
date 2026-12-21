@@ -281,7 +281,7 @@ async fn bearer_cookie_conflict_and_browser_mutation_csrf_are_enforced() {
 }
 
 #[tokio::test]
-async fn capability_catalog_registers_reserved_names_without_granting_them() {
+async fn capability_catalog_registers_bot_scope_and_reserved_delegation() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let client = fixture.client();
@@ -303,6 +303,7 @@ async fn capability_catalog_registers_reserved_names_without_granting_them() {
         "control_stop",
         "manage_tokens",
         "files",
+        "bot",
     ] {
         assert!(
             entries
@@ -310,7 +311,38 @@ async fn capability_catalog_registers_reserved_names_without_granting_them() {
                 .any(|entry| { entry["name"] == name && entry["implemented"] == true })
         );
     }
-    for name in ["bot", "delegation"] {
+    let bot = create_token(&server, &client, &cookie, &csrf, json!(["bot"])).await;
+    assert_eq!(bot.status(), 201);
+    let explicit_all = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!([
+            "read_targets",
+            "write_sessions",
+            "control_interactions",
+            "control_stop",
+            "manage_tokens",
+            "files",
+            "bot"
+        ]),
+    )
+    .await;
+    assert_eq!(explicit_all.status(), 201);
+    let explicit_all = explicit_all.json::<Value>().await.unwrap();
+    assert_eq!(explicit_all["token"]["scopes"].as_array().unwrap().len(), 7);
+    let all = create_token(&server, &client, &cookie, &csrf, json!("all")).await;
+    assert_eq!(all.status(), 201);
+    let all = all.json::<Value>().await.unwrap();
+    assert!(
+        all["token"]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|scope| scope == "bot")
+    );
+    for name in ["delegation"] {
         assert!(
             entries
                 .iter()
@@ -338,6 +370,7 @@ async fn route_scopes_allow_and_deny_implemented_entries() {
         ("interaction", json!(["control_interactions"])),
         ("stop", json!(["control_stop"])),
         ("manage", json!(["manage_tokens"])),
+        ("bot", json!(["bot"])),
     ] {
         let created = create_token_ok(&server, &client, &cookie, &csrf, scopes).await;
         secrets.insert(key, created["secret"].as_str().unwrap().to_owned());
@@ -445,6 +478,15 @@ async fn route_scopes_allow_and_deny_implemented_entries() {
         send("GET", "/api/environments", "manage").await.status(),
         403
     );
+    assert_eq!(send("GET", "/api/bots", "bot").await.status(), 200);
+    assert_eq!(send("POST", "/api/bots", "bot").await.status(), 400);
+    assert_eq!(send("GET", "/api/bots/missing", "bot").await.status(), 404);
+    assert_eq!(send("GET", "/api/bots", "read").await.status(), 403);
+    assert_eq!(send("POST", "/api/bots", "read").await.status(), 403);
+    assert_eq!(send("GET", "/api/bots/missing", "read").await.status(), 403);
+    for path in ["/api/environments", "/api/sessions", "/api/tokens"] {
+        assert_eq!(send("GET", path, "bot").await.status(), 403, "GET {path}");
+    }
     assert_eq!(
         send("GET", "/api/not-registered", "manage").await.status(),
         403

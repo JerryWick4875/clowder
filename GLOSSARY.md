@@ -17,7 +17,7 @@
 | User Code | 用户设备码，与 Device Code 独立生成的易读短码；只用于登录 Web 查询待确认请求，不可兑换 Bearer token |
 | Device Flow | 设备绑定流程，CLI 创建 Device Code 并轮询，登录 Web 的 owner 查看 User Code 后确认或拒绝的一次性绑定流程 |
 | CLI Profile | CLI profile，保存 HTTPS Server origin、外部 token 和可选 CA 路径的本地 0600 JSON 记录；写入拒绝符号链接并采用原子替换 |
-| Capability Scope | 能力范围，外部 token 可调用的权限名称；当前已实现 `read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`、`files`，`bot`、`delegation` 仅保留注册名 |
+| Capability Scope | 能力范围，外部 token 可调用的权限名称；当前已实现 `read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`、`files`，`bot` 已实现，`delegation` 仅保留注册名 |
 | Common File Envelope | 公共文件信封，S3-1 定义并由后续文件/Git/Web 面板共用的统一 REST 响应结构，包含 `request_id`、`action`、`ok`、`binding`、`path`、`complete`/`truncated`/`truncation_reason`、`content_kind`、`nodes`/`content`/`size_bytes`、`digest` 与稳定 `error` |
 | Session File Binding | 会话文件绑定，由 Server 持久化会话与配对记录派生并在 Daemon 本地 `chat.sqlite` 双重核验的七维工作区上下文（`account`/`session_id`/`environment_id`/`instance_id`/`system_account`/`connection_generation`/`root`） |
 | Descriptor-Relative Read | 描述符相对读取，Daemon 在 Linux 上以逐段 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 固定工作区 root FD 后，所有目录枚举与文件打开均相对父 FD 执行并在同一打开 FD 上完成 `fstat` 与 `read` 的防 TOCTOU 读取原语 |
@@ -47,6 +47,7 @@
 | Session | 会话，承载一次任务的消息、执行过程和结果 |
 | SubAgent | 受另一个 Agent 委派、在子会话中完成部分工作的 Agent |
 | Bot | 拥有持久身份的机器人，用户可为其配置默认运行环境、Agent 工具、模型、提示词、技能、工具和跨会话记忆模式 |
+| Bot Scope | 外部 token 的 `bot` Capability Scope，允许 owner 代表自己访问 Bot 管理接口；每次授权仍与 owner 当前能力求交集 |
 | Memory Provider | 记忆服务接口，Clowder 通过它接入可替换的外部记忆服务，供获准的 Bot 存取跨会话记忆 |
 | Panel | 面板，工作台中的独立界面区域，如对话、文件预览或终端 |
 | Layout | 布局，可保存和复用的面板组合与排列方式 |
