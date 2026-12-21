@@ -458,6 +458,7 @@ async fn current_v6_schema_is_created_by_init_with_auth_chat_token_tables_indexe
         tables,
         vec![
             "accounts",
+            "bots",
             "chat_events",
             "chat_idempotency",
             "chat_interactions",
@@ -475,6 +476,8 @@ async fn current_v6_schema_is_created_by_init_with_auth_chat_token_tables_indexe
     assert_eq!(
         indexes,
         vec![
+            "idx_bots_account",
+            "idx_bots_account_name",
             "idx_chat_events_session_daemon_seq",
             "idx_chat_events_session_event_id",
             "idx_chat_idempotency_account",

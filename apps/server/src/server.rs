@@ -243,6 +243,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/environments/{id}/target/check",
             post(check_target_directory),
         )
+        .route("/api/bots", get(list_bots).post(create_bot))
+        .route("/api/bots/{id}", get(get_bot))
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/requests/{id}", get(get_chat_request_state))
@@ -1486,6 +1488,270 @@ fn target_error_response(err: TargetError) -> Response {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBotPayload {
+    name: String,
+    environment_id: String,
+    instance_id: String,
+    directory: String,
+    connection_generation: u64,
+    model: SendChatModel,
+    #[serde(default)]
+    prompt: String,
+}
+
+fn bot_json(bot: &crate::db::BotRecord) -> serde_json::Value {
+    json!({
+        "id": bot.id,
+        "name": bot.name,
+        "environment_id": bot.environment_id,
+        "instance_id": bot.instance_id,
+        "directory": bot.directory,
+        "canonical_directory": bot.canonical_directory,
+        "connection_generation": bot.connection_generation,
+        "model": {"provider_id": bot.provider_id, "id": bot.model_id, "variant": bot.variant},
+        "prompt": bot.prompt,
+        "status": bot.status,
+        "version": bot.version,
+        "deleted_at": bot.deleted_at,
+        "created_at": bot.created_at,
+        "updated_at": bot.updated_at,
+    })
+}
+
+async fn create_bot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<CreateBotPayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_bot");
+    };
+    if payload.name.is_empty()
+        || payload.name.trim() != payload.name
+        || payload.name.chars().count() > 128
+        || payload.name.chars().any(char::is_control)
+    {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name");
+    }
+    if payload.prompt.len() > 4096 || payload.prompt.contains('\0') {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_prompt");
+    }
+    match state
+        .store
+        .find_bot_for_account_by_name(context.account_id, &payload.name)
+    {
+        Ok(Some(_)) => return error_response(StatusCode::CONFLICT, "name_taken"),
+        Ok(None) => {}
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+    let (record, canonical, generation) = match probe_bot_target(&state, &context, &payload).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let now = auth::now_unix_secs();
+    let id = format!("bot_{}", &auth::generate_token()[..24]);
+    let bot = crate::db::NewBot {
+        id: &id,
+        account_id: context.account_id,
+        name: &payload.name,
+        environment_id: &record.id,
+        instance_id: &payload.instance_id,
+        directory: &payload.directory,
+        canonical_directory: &canonical,
+        connection_generation: generation,
+        provider_id: &payload.model.provider_id,
+        model_id: &payload.model.id,
+        variant: &payload.model.variant,
+        prompt: &payload.prompt,
+        authorization: context.control_authorization(crate::token::Capability::Bot),
+        now,
+    };
+    match state.store.create_bot(bot) {
+        Ok(bot) => (StatusCode::CREATED, Json(json!({"bot": bot_json(&bot)}))).into_response(),
+        Err(crate::db::StoreError::BotNameTaken) => {
+            error_response(StatusCode::CONFLICT, "name_taken")
+        }
+        Err(crate::db::StoreError::EnvironmentNotFound) => {
+            error_response(StatusCode::NOT_FOUND, "not_found")
+        }
+        Err(
+            error @ (crate::db::StoreError::TokenNotFound
+            | crate::db::StoreError::TokenScopeExceeded),
+        ) => token_store_error(error),
+        Err(_) => {
+            tracing::error!("bot creation failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn list_bots(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Response {
+    match state.store.list_bots_for_account(context.account_id) {
+        Ok(bots) => {
+            Json(json!({"bots": bots.iter().map(bot_json).collect::<Vec<_>>() })).into_response()
+        }
+        Err(_) => {
+            tracing::error!(account_id = context.account_id, "bot listing failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn get_bot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.store.find_bot_for_account(&id, context.account_id) {
+        Ok(Some(bot)) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!(account_id = context.account_id, bot_id = %id, "bot lookup failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+async fn probe_bot_target(
+    state: &AppState,
+    context: &AuthContext,
+    payload: &CreateBotPayload,
+) -> Result<(crate::db::DirectoryRecord, String, u64), Response> {
+    let input = TargetProbeInput {
+        environment_id: &payload.environment_id,
+        instance_id: &payload.instance_id,
+        directory: &payload.directory,
+        connection_generation: payload.connection_generation,
+        model: Some(&payload.model),
+    };
+    let result = probe_target_common(state, context, input).await?;
+    Ok((result.record, result.canonical_directory, result.generation))
+}
+
+struct TargetProbeInput<'a> {
+    environment_id: &'a str,
+    instance_id: &'a str,
+    directory: &'a str,
+    connection_generation: u64,
+    model: Option<&'a SendChatModel>,
+}
+
+struct TargetProbeResult {
+    record: crate::db::DirectoryRecord,
+    canonical_directory: String,
+    generation: u64,
+    response: TargetResponse,
+}
+
+fn target_response_error(response: &TargetResponse) -> Response {
+    let code = classify_target_error(response.error.as_deref());
+    let (status, body_code) = match code {
+        "invalid_directory" => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_directory"),
+        "instance_not_found" | "account_mismatch" => (StatusCode::NOT_FOUND, "instance_not_found"),
+        "not_installed" => (StatusCode::CONFLICT, "tool_not_installed"),
+        "tool_unavailable" => (StatusCode::CONFLICT, "tool_unavailable"),
+        "login_unavailable" => (StatusCode::CONFLICT, "login_unavailable"),
+        "execution_account_mismatch" => (StatusCode::CONFLICT, "execution_account_mismatch"),
+        "execution_account_unavailable" => (StatusCode::CONFLICT, "execution_account_unavailable"),
+        "rate_limited" => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+        _ => (StatusCode::BAD_GATEWAY, "query_failed"),
+    };
+    error_response(status, body_code)
+}
+
+async fn probe_target_common(
+    state: &AppState,
+    context: &AuthContext,
+    input: TargetProbeInput<'_>,
+) -> Result<TargetProbeResult, Response> {
+    if !is_valid_instance_id(input.instance_id) || input.connection_generation == 0 {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_target"));
+    }
+    if input.directory.trim().is_empty()
+        || input.directory.chars().count() > 4096
+        || input.directory.chars().any(char::is_control)
+    {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_directory",
+        ));
+    }
+    if let Some(model) = input.model
+        && (!valid_model_label(&model.provider_id, 256)
+            || !valid_model_label(&model.id, 256)
+            || !valid_model_label(&model.variant, 128))
+    {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_target"));
+    }
+    let record = target_environment(state, context, input.environment_id)?;
+    let (generation, response) = state
+        .targets
+        .check_directory(
+            &record.id,
+            input.instance_id,
+            input.directory,
+            input.connection_generation,
+            &record.system_account,
+        )
+        .await
+        .map_err(target_error_response)?;
+    ensure_current_generation(&state.presence, &record.id, generation)
+        .map_err(target_error_response)?;
+    if !response.ok {
+        return Err(target_response_error(&response));
+    }
+    let canonical_directory = response
+        .canonical_directory
+        .clone()
+        .filter(|value| valid_canonical_directory(value))
+        .ok_or_else(|| error_response(StatusCode::BAD_GATEWAY, "target_mismatch"))?;
+    validate_model_catalog(&response)
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "target_mismatch"))?;
+    if let Some(model) = input.model {
+        let available = response
+            .models
+            .iter()
+            .find(|item| item.provider_id == model.provider_id && item.id == model.id)
+            .is_some_and(|item| {
+                item.variants.is_empty() && model.variant == "default"
+                    || !item.variants.is_empty()
+                        && item
+                            .variants
+                            .iter()
+                            .any(|variant| variant == &model.variant)
+            });
+        if !available {
+            return Err(error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "model_unavailable",
+            ));
+        }
+    }
+    state.targets.set_capabilities(
+        &record.id,
+        generation,
+        input.instance_id,
+        response.interactions.clone(),
+        response.supports_interrupt,
+    );
+    Ok(TargetProbeResult {
+        record,
+        canonical_directory,
+        generation,
+        response,
+    })
+}
+
 fn ensure_current_generation(
     presence: &Presence,
     environment_id: &str,
@@ -1680,85 +1946,26 @@ async fn check_target_directory(
     {
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_directory");
     }
-    let record = match target_environment(&state, &context, &id) {
-        Ok(record) => record,
-        Err(response) => return response,
-    };
-    let (generation, response) = match state
-        .targets
-        .check_directory(
-            &id,
-            &instance_id,
-            &directory,
-            expected_generation,
-            &record.system_account,
-        )
-        .await
+    let result = match probe_target_common(
+        &state,
+        &context,
+        TargetProbeInput {
+            environment_id: &id,
+            instance_id: &instance_id,
+            directory: &directory,
+            connection_generation: expected_generation,
+            model: None,
+        },
+    )
+    .await
     {
         Ok(result) => result,
-        Err(err) => return target_error_response(err),
+        Err(response) => return response,
     };
-    if let Err(err) = ensure_current_generation(&state.presence, &record.id, generation) {
-        tracing::info!(
-            environment_id = %record.id,
-            request_id = %response.request_id,
-            "discarding stale directory result generation"
-        );
-        return target_error_response(err);
-    }
-    if !response.ok {
-        let code = classify_target_error(response.error.as_deref());
-        let (status, body_code) = match code {
-            "invalid_directory" => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_directory"),
-            "instance_not_found" | "account_mismatch" => {
-                (StatusCode::NOT_FOUND, "instance_not_found")
-            }
-            "not_installed" => (StatusCode::CONFLICT, "tool_not_installed"),
-            "tool_unavailable" => (StatusCode::CONFLICT, "tool_unavailable"),
-            "login_unavailable" => (StatusCode::CONFLICT, "login_unavailable"),
-            "execution_account_mismatch" => (StatusCode::CONFLICT, "execution_account_mismatch"),
-            "execution_account_unavailable" => {
-                (StatusCode::CONFLICT, "execution_account_unavailable")
-            }
-            "rate_limited" => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-            _ => (StatusCode::BAD_GATEWAY, "query_failed"),
-        };
-        tracing::info!(
-            environment_id = %record.id,
-            instance_id = %instance_id,
-            error = body_code,
-            "target directory check rejected"
-        );
-        return error_response(status, body_code);
-    }
-    let Some(canonical_directory) = response.canonical_directory.clone() else {
-        return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
-    };
-    if !valid_canonical_directory(&canonical_directory) {
-        tracing::warn!(
-            environment_id = %record.id,
-            request_id = %response.request_id,
-            error = "canonical_directory_invalid",
-            "canonical directory binding rejected"
-        );
-        return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
-    }
-    if let Err(code) = validate_model_catalog(&response) {
-        tracing::warn!(
-            environment_id = %record.id,
-            request_id = %response.request_id,
-            error = code,
-            "model catalog binding rejected"
-        );
-        return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
-    }
-    state.targets.set_capabilities(
-        &record.id,
-        generation,
-        &instance_id,
-        response.interactions.clone(),
-        response.supports_interrupt,
-    );
+    let record = result.record;
+    let generation = result.generation;
+    let canonical_directory = result.canonical_directory;
+    let response = result.response;
     Json(json!({
         "target": {
             "environment_id": record.id,
