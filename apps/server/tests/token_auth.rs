@@ -379,6 +379,10 @@ async fn route_scopes_allow_and_deny_implemented_entries() {
         404
     );
     assert_eq!(
+        send("GET", "/api/requests/missing", "read").await.status(),
+        404
+    );
+    assert_eq!(
         send("POST", "/api/environments/env/target/check", "read")
             .await
             .status(),
@@ -400,6 +404,10 @@ async fn route_scopes_allow_and_deny_implemented_entries() {
 
     assert_eq!(send("POST", "/api/sessions", "write").await.status(), 400);
     assert_eq!(send("GET", "/api/sessions", "write").await.status(), 403);
+    assert_eq!(
+        send("GET", "/api/requests/missing", "write").await.status(),
+        403
+    );
     assert_eq!(
         send(
             "POST",

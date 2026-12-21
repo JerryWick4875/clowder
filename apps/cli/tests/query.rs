@@ -30,6 +30,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_raw(self, status, data):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _handle(self):
         length = int(self.headers.get("Content-Length", "0") or "0")
         raw = self.rfile.read(length) if length else b""
@@ -58,6 +65,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(401, {"error": "unauthenticated"})
             return
         path = self.path.split("?", 1)[0]
+        if self.command == "POST" and path == "/api/sessions":
+            if mode == "disconnect":
+                self.close_connection = True
+                return
+            if mode == "non_json":
+                self._send_raw(200, b"accepted")
+            elif mode.startswith("status_"):
+                self._send(int(mode.split("_", 1)[1]), {"error": "fixture_error"})
+            else:
+                self._send(202, {"request": {"request_id": "req_fixture_00000001", "token": expected_token}, "state": "accepted"})
+            return
+        if self.command == "GET" and path == "/api/requests/req_demo":
+            self._send(200, {"request": {"request_id": "req_demo", "state": "accepted", "token": expected_token}, "session_id": "ses_demo", "connection_generation": 7, "needs_verification": False, "continuation_available": True})
+            return
         if self.command == "GET" and path == "/api/environments":
             self._send(200, {"environments": [{
                 "id": "env_demo",
@@ -786,4 +807,337 @@ fn query_usage_profile_auth_and_server_errors_have_stable_json_and_exit_codes() 
         assert_eq!(second.stdout, first.stdout);
         assert!(!String::from_utf8_lossy(&first.stdout).contains(token));
     }
+}
+
+#[test]
+fn submit_continue_contract_validates_locally_redacts_tokens_and_rejects_non_json() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_submit_fixture_secret";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let before = fs::read(&profile_path).unwrap();
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+    let valid = [
+        "chat",
+        "submit",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca,
+        "--environment",
+        "env_demo",
+        "--instance",
+        "main",
+        "--directory",
+        "/workspace/project",
+        "--canonical-directory",
+        "/workspace/project",
+        "--generation",
+        "7",
+        "--provider",
+        "fixture",
+        "--model",
+        "model-a",
+        "--text",
+        "hello",
+        "--key",
+        "turn-1",
+    ];
+    let output = run_cli(&valid);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let raw = String::from_utf8(output.stdout).unwrap();
+    assert!(!raw.contains(token));
+    assert!(raw.contains("[REDACTED]"));
+    assert_eq!(fs::read(&profile_path).unwrap(), before);
+    let logged_requests = requests(&fixture.log);
+    assert_eq!(logged_requests.len(), 1);
+    assert_eq!(logged_requests[0]["method"], "POST");
+    assert_eq!(logged_requests[0]["path"], "/api/sessions");
+    assert_eq!(logged_requests[0]["auth_ok"], true);
+
+    let invalid_key = [
+        "chat",
+        "continue",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca,
+        "--session",
+        "ses_demo",
+        "--generation",
+        "7",
+        "--text",
+        "hello",
+        "--key",
+        "中文",
+    ];
+    let output = run_cli(&invalid_key);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(json_line(&output)["error"], "invalid_idempotency_key");
+    assert_eq!(requests(&fixture.log).len(), 1);
+
+    let non_json_root = tempdir().unwrap();
+    let non_json = start_server(
+        non_json_root.path(),
+        "non_json",
+        token,
+        "/workspace/project",
+    );
+    let non_json_server = format!("https://localhost:{}", non_json.port);
+    let non_json_profile = save_profile(non_json_root.path(), &non_json_server, token);
+    let output = run_cli(&[
+        "chat",
+        "submit",
+        "--profile",
+        "work",
+        "--profile-file",
+        non_json_profile.to_str().unwrap(),
+        "--ca-cert",
+        non_json.ca_pem.to_str().unwrap(),
+        "--environment",
+        "env_demo",
+        "--instance",
+        "main",
+        "--directory",
+        "/workspace/project",
+        "--canonical-directory",
+        "/workspace/project",
+        "--generation",
+        "7",
+        "--provider",
+        "fixture",
+        "--model",
+        "model-a",
+        "--text",
+        "hello",
+    ]);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(json_line(&output)["error"], "invalid_response");
+
+    let expired_root = tempdir().unwrap();
+    let expired = start_server(expired_root.path(), "expired", token, "/workspace/project");
+    let expired_server = format!("https://localhost:{}", expired.port);
+    let expired_profile = save_profile(expired_root.path(), &expired_server, token);
+    let output = run_cli(&[
+        "chat",
+        "submit",
+        "--profile",
+        "work",
+        "--profile-file",
+        expired_profile.to_str().unwrap(),
+        "--ca-cert",
+        expired.ca_pem.to_str().unwrap(),
+        "--environment",
+        "env_demo",
+        "--instance",
+        "main",
+        "--directory",
+        "/workspace/project",
+        "--canonical-directory",
+        "/workspace/project",
+        "--generation",
+        "7",
+        "--provider",
+        "fixture",
+        "--model",
+        "model-a",
+        "--text",
+        "hello",
+    ]);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(json_line(&output)["error"], "unauthenticated");
+
+    for (mode, expected_code) in [
+        ("status_403", 5),
+        ("status_404", 5),
+        ("status_409", 5),
+        ("status_500", 5),
+    ] {
+        let root = tempdir().unwrap();
+        let fixture = start_server(root.path(), mode, token, "/workspace/project");
+        let profile = save_profile(
+            root.path(),
+            &format!("https://localhost:{}", fixture.port),
+            token,
+        );
+        let output = run_cli(&[
+            "chat",
+            "submit",
+            "--profile",
+            "work",
+            "--profile-file",
+            profile.to_str().unwrap(),
+            "--ca-cert",
+            fixture.ca_pem.to_str().unwrap(),
+            "--environment",
+            "env_demo",
+            "--instance",
+            "main",
+            "--directory",
+            "/workspace/project",
+            "--canonical-directory",
+            "/workspace/project",
+            "--generation",
+            "7",
+            "--provider",
+            "fixture",
+            "--model",
+            "model-a",
+            "--text",
+            "hello",
+        ]);
+        assert_eq!(output.status.code(), Some(expected_code));
+        assert_eq!(json_line(&output)["error"], "fixture_error");
+    }
+}
+
+#[test]
+fn submit_disconnect_continue_and_request_state_contracts_are_stable() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_submit_contract_fixture";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+    let before = fs::read(&profile_path).unwrap();
+    let submit_args = [
+        "chat",
+        "submit",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca,
+        "--environment",
+        "env_demo",
+        "--instance",
+        "main",
+        "--directory",
+        "/workspace/project",
+        "--canonical-directory",
+        "/workspace/project",
+        "--generation",
+        "7",
+        "--provider",
+        "fixture",
+        "--model",
+        "model-a",
+        "--text",
+        "hello",
+        "--request-id",
+        "req_contract_000001",
+        "--key",
+        "contract-key-1",
+    ];
+    let output = run_cli(&submit_args);
+    assert_eq!(output.status.code(), Some(0));
+    let continue_args = [
+        "chat",
+        "continue",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca,
+        "--session",
+        "ses_demo",
+        "--generation",
+        "7",
+        "--text",
+        "continue",
+        "--request-id",
+        "req_contract_000002",
+        "--key",
+        "contract-key-2",
+    ];
+    let output = run_cli(&continue_args);
+    assert_eq!(output.status.code(), Some(0));
+    let logged = requests(&fixture.log);
+    assert_eq!(logged.len(), 2);
+    assert_eq!(logged[0]["method"], "POST");
+    assert_eq!(logged[1]["method"], "POST");
+    assert_eq!(logged[1]["body"]["session_id"], "ses_demo");
+    assert_eq!(logged[1]["body"].get("environment_id"), None);
+    assert_eq!(logged[1]["body"].get("model"), None);
+    assert!(logged[1]["auth_ok"].as_bool().unwrap());
+    let state = run_cli(&[
+        "query",
+        "request-state",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca,
+        "--request",
+        "req_demo",
+    ]);
+    assert_eq!(state.status.code(), Some(0));
+    let raw = String::from_utf8(state.stdout.clone()).unwrap();
+    assert!(!raw.contains(token));
+    assert!(raw.contains("[REDACTED]"));
+    assert_eq!(json_line(&state)["request"]["request_id"], "req_demo");
+    assert_eq!(fs::read(&profile_path).unwrap(), before);
+
+    let disconnect_root = tempdir().unwrap();
+    let disconnect = start_server(
+        disconnect_root.path(),
+        "disconnect",
+        token,
+        "/workspace/project",
+    );
+    let disconnect_server = format!("https://localhost:{}", disconnect.port);
+    let disconnect_profile = save_profile(disconnect_root.path(), &disconnect_server, token);
+    let disconnect_before = fs::read(&disconnect_profile).unwrap();
+    let output = run_cli(&[
+        "chat",
+        "submit",
+        "--profile",
+        "work",
+        "--profile-file",
+        disconnect_profile.to_str().unwrap(),
+        "--ca-cert",
+        disconnect.ca_pem.to_str().unwrap(),
+        "--environment",
+        "env_demo",
+        "--instance",
+        "main",
+        "--directory",
+        "/workspace/project",
+        "--canonical-directory",
+        "/workspace/project",
+        "--generation",
+        "7",
+        "--provider",
+        "fixture",
+        "--model",
+        "model-a",
+        "--text",
+        "hello",
+        "--request-id",
+        "req_disconnect_000001",
+        "--key",
+        "disconnect-key-1",
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    let body = json_line(&output);
+    assert_eq!(body["error"], "network");
+    assert_eq!(body["state"], "uncertain");
+    assert_eq!(body["request_id"], "req_disconnect_000001");
+    assert_eq!(requests(&disconnect.log).len(), 1);
+    assert_eq!(fs::read(&disconnect_profile).unwrap(), disconnect_before);
 }
