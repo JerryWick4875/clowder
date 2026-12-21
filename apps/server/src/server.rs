@@ -194,6 +194,19 @@ impl AuthContext {
         self.bearer().map(|bearer| crate::db::BearerControlAuth {
             token_id: bearer.token_id.as_str(),
             required,
+            additional: None,
+        })
+    }
+
+    fn control_authorization_with(
+        &self,
+        required: crate::token::Capability,
+        additional: crate::token::Capability,
+    ) -> Option<crate::db::BearerControlAuth<'_>> {
+        self.bearer().map(|bearer| crate::db::BearerControlAuth {
+            token_id: bearer.token_id.as_str(),
+            required,
+            additional: Some(additional),
         })
     }
 }
@@ -244,6 +257,7 @@ pub fn build_router(state: AppState) -> Router {
             post(check_target_directory),
         )
         .route("/api/bots", get(list_bots).post(create_bot))
+        .route("/api/bots/{id}/sessions", get(list_bot_sessions))
         .route("/api/bots/{id}", get(get_bot))
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
@@ -1470,22 +1484,48 @@ struct TargetCheckRequest {
     connection_generation: u64,
 }
 
-fn target_error_response(err: TargetError) -> Response {
-    match err {
-        TargetError::Unavailable => {
-            error_response(StatusCode::SERVICE_UNAVAILABLE, "target_unavailable")
-        }
-        TargetError::Timeout => error_response(StatusCode::GATEWAY_TIMEOUT, "target_timeout"),
-        TargetError::GenerationMismatch => {
-            error_response(StatusCode::CONFLICT, "target_generation_mismatch")
-        }
-        TargetError::Mismatch | TargetError::InvalidResponse => {
-            error_response(StatusCode::BAD_GATEWAY, "target_mismatch")
-        }
-        TargetError::ConcurrencyLimit => {
-            error_response(StatusCode::TOO_MANY_REQUESTS, "concurrency_limit_exceeded")
+#[derive(Clone, Copy)]
+struct TargetProbeFailure {
+    status: StatusCode,
+    code: &'static str,
+}
+
+impl TargetProbeFailure {
+    fn response(self, state: Option<&'static str>) -> Response {
+        match state {
+            Some(state) => chat_error_with_state(self.status, self.code, state),
+            None => error_response(self.status, self.code),
         }
     }
+}
+
+fn target_error_failure(err: TargetError) -> TargetProbeFailure {
+    match err {
+        TargetError::Unavailable => TargetProbeFailure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "target_unavailable",
+        },
+        TargetError::Timeout => TargetProbeFailure {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: "target_timeout",
+        },
+        TargetError::GenerationMismatch => TargetProbeFailure {
+            status: StatusCode::CONFLICT,
+            code: "target_generation_mismatch",
+        },
+        TargetError::Mismatch | TargetError::InvalidResponse => TargetProbeFailure {
+            status: StatusCode::BAD_GATEWAY,
+            code: "target_mismatch",
+        },
+        TargetError::ConcurrencyLimit => TargetProbeFailure {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "concurrency_limit_exceeded",
+        },
+    }
+}
+
+fn target_error_response(err: TargetError) -> Response {
+    target_error_failure(err).response(None)
 }
 
 #[derive(serde::Deserialize)]
@@ -1607,6 +1647,33 @@ async fn list_bots(
     }
 }
 
+async fn list_bot_sessions(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.store.find_bot_for_account(&id, context.account_id) {
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!(account_id = context.account_id, bot_id = %id, "bot session owner lookup failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+        Ok(Some(_)) => match state
+            .store
+            .list_bot_sessions_for_account(&id, context.account_id)
+        {
+            Ok(sessions) => Json(json!({
+                "sessions": sessions.iter().map(chat_session_json).collect::<Vec<_>>()
+            }))
+            .into_response(),
+            Err(_) => {
+                tracing::error!(account_id = context.account_id, bot_id = %id, "bot session listing failed");
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+            }
+        },
+    }
+}
+
 async fn get_bot(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -1634,7 +1701,9 @@ async fn probe_bot_target(
         connection_generation: payload.connection_generation,
         model: Some(&payload.model),
     };
-    let result = probe_target_common(state, context, input).await?;
+    let result = probe_target_common(state, context, input)
+        .await
+        .map_err(|failure| failure.response(None))?;
     Ok((result.record, result.canonical_directory, result.generation))
 }
 
@@ -1653,7 +1722,7 @@ struct TargetProbeResult {
     response: TargetResponse,
 }
 
-fn target_response_error(response: &TargetResponse) -> Response {
+fn target_response_failure(response: &TargetResponse) -> TargetProbeFailure {
     let code = classify_target_error(response.error.as_deref());
     let (status, body_code) = match code {
         "invalid_directory" => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_directory"),
@@ -1666,34 +1735,48 @@ fn target_response_error(response: &TargetResponse) -> Response {
         "rate_limited" => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         _ => (StatusCode::BAD_GATEWAY, "query_failed"),
     };
-    error_response(status, body_code)
+    TargetProbeFailure {
+        status,
+        code: body_code,
+    }
 }
 
 async fn probe_target_common(
     state: &AppState,
     context: &AuthContext,
     input: TargetProbeInput<'_>,
-) -> Result<TargetProbeResult, Response> {
+) -> Result<TargetProbeResult, TargetProbeFailure> {
     if !is_valid_instance_id(input.instance_id) || input.connection_generation == 0 {
-        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_target"));
+        return Err(TargetProbeFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_target",
+        });
     }
     if input.directory.trim().is_empty()
         || input.directory.chars().count() > 4096
         || input.directory.chars().any(char::is_control)
     {
-        return Err(error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_directory",
-        ));
+        return Err(TargetProbeFailure {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid_directory",
+        });
     }
     if let Some(model) = input.model
         && (!valid_model_label(&model.provider_id, 256)
             || !valid_model_label(&model.id, 256)
             || !valid_model_label(&model.variant, 128))
     {
-        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_target"));
+        return Err(TargetProbeFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_target",
+        });
     }
-    let record = target_environment(state, context, input.environment_id)?;
+    let record = target_environment(state, context, input.environment_id).map_err(|response| {
+        TargetProbeFailure {
+            status: response.status,
+            code: response.code,
+        }
+    })?;
     let (generation, response) = state
         .targets
         .check_directory(
@@ -1704,19 +1787,24 @@ async fn probe_target_common(
             &record.system_account,
         )
         .await
-        .map_err(target_error_response)?;
+        .map_err(target_error_failure)?;
     ensure_current_generation(&state.presence, &record.id, generation)
-        .map_err(target_error_response)?;
+        .map_err(target_error_failure)?;
     if !response.ok {
-        return Err(target_response_error(&response));
+        return Err(target_response_failure(&response));
     }
     let canonical_directory = response
         .canonical_directory
         .clone()
         .filter(|value| valid_canonical_directory(value))
-        .ok_or_else(|| error_response(StatusCode::BAD_GATEWAY, "target_mismatch"))?;
-    validate_model_catalog(&response)
-        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "target_mismatch"))?;
+        .ok_or(TargetProbeFailure {
+            status: StatusCode::BAD_GATEWAY,
+            code: "target_mismatch",
+        })?;
+    validate_model_catalog(&response).map_err(|_| TargetProbeFailure {
+        status: StatusCode::BAD_GATEWAY,
+        code: "target_mismatch",
+    })?;
     if let Some(model) = input.model {
         let available = response
             .models
@@ -1731,10 +1819,10 @@ async fn probe_target_common(
                             .any(|variant| variant == &model.variant)
             });
         if !available {
-            return Err(error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "model_unavailable",
-            ));
+            return Err(TargetProbeFailure {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "model_unavailable",
+            });
         }
     }
     state.targets.set_capabilities(
@@ -1768,35 +1856,46 @@ fn target_environment(
     state: &AppState,
     context: &AuthContext,
     id: &str,
-) -> Result<crate::db::DirectoryRecord, Response> {
+) -> Result<crate::db::DirectoryRecord, TargetProbeFailure> {
     let record = match state
         .store
         .find_directory_for_account(id, context.account_id)
     {
         Ok(Some(record)) => record,
-        Ok(None) => return Err(error_response(StatusCode::NOT_FOUND, "not_found")),
+        Ok(None) => {
+            return Err(TargetProbeFailure {
+                status: StatusCode::NOT_FOUND,
+                code: "not_found",
+            });
+        }
         Err(_) => {
             tracing::error!("target environment lookup failed");
-            return Err(error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-            ));
+            return Err(TargetProbeFailure {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal_error",
+            });
         }
     };
     match record.identity_status.as_deref() {
         Some("active") => {}
         Some("revoked") => {
-            return Err(error_response(StatusCode::CONFLICT, "environment_revoked"));
+            return Err(TargetProbeFailure {
+                status: StatusCode::CONFLICT,
+                code: "environment_revoked",
+            });
         }
         _ => {
-            return Err(error_response(
-                StatusCode::CONFLICT,
-                "environment_unavailable",
-            ));
+            return Err(TargetProbeFailure {
+                status: StatusCode::CONFLICT,
+                code: "environment_unavailable",
+            });
         }
     }
     if !state.presence.is_online(&record.id) {
-        return Err(error_response(StatusCode::CONFLICT, "environment_offline"));
+        return Err(TargetProbeFailure {
+            status: StatusCode::CONFLICT,
+            code: "environment_offline",
+        });
     }
     Ok(record)
 }
@@ -1865,7 +1964,7 @@ async fn list_environment_instances(
 ) -> Response {
     let record = match target_environment(&state, &context, &id) {
         Ok(record) => record,
-        Err(response) => return response,
+        Err(failure) => return failure.response(None),
     };
     let (generation, response) = match state
         .targets
@@ -1960,7 +2059,7 @@ async fn check_target_directory(
     .await
     {
         Ok(result) => result,
-        Err(response) => return response,
+        Err(failure) => return failure.response(None),
     };
     let record = result.record;
     let generation = result.generation;
@@ -1996,7 +2095,34 @@ fn chat_session_json(session: &crate::db::ChatSessionRecord) -> serde_json::Valu
         "first_message": session.first_message,
         "needs_verification": session.needs_verification,
         "verification_reason": session.verification_reason,
+        "bot_id": session.bot_id,
+        "bot_snapshot": session.bot_snapshot.as_deref().map(|value| {
+            match serde_json::from_str::<BotSessionSnapshot>(value) {
+                Ok(snapshot) => serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null),
+                Err(_) => {
+                    tracing::error!(session_id = %session.id, "invalid bot session snapshot");
+                    serde_json::Value::Null
+                }
+            }
+        }),
     })
+}
+
+fn chat_session_json_for_context(
+    session: &crate::db::ChatSessionRecord,
+    context: &AuthContext,
+) -> serde_json::Value {
+    let mut value = chat_session_json(session);
+    if context.bearer().is_some_and(|bearer| {
+        !bearer
+            .effective_scope
+            .contains(&crate::token::Capability::Bot)
+    }) && let Some(object) = value.as_object_mut()
+    {
+        object.remove("bot_id");
+        object.remove("bot_snapshot");
+    }
+    value
 }
 
 fn chat_request_json(request: &crate::db::ChatRequestRecord) -> serde_json::Value {
@@ -2050,7 +2176,7 @@ async fn list_chat_sessions(
         .list_chat_sessions_for_account(context.account_id)
     {
         Ok(sessions) => Json(json!({
-            "sessions": sessions.iter().map(chat_session_json).collect::<Vec<_>>(),
+            "sessions": sessions.iter().map(|session| chat_session_json_for_context(session, &context)).collect::<Vec<_>>(),
         }))
         .into_response(),
         Err(_) => {
@@ -3051,7 +3177,7 @@ async fn get_chat_session(
         None => "unknown",
     };
     Json(json!({
-        "session": chat_session_json(&detail.session),
+        "session": chat_session_json_for_context(&detail.session, &context),
         "requests": detail.requests.iter().map(chat_request_json).collect::<Vec<_>>(),
         "events": events,
         "interactions": detail.interactions.iter().map(chat_interaction_json).collect::<Vec<_>>(),
@@ -3726,6 +3852,21 @@ struct SendChatModel {
     variant: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BotSessionSnapshot {
+    bot_id: String,
+    version: i64,
+    environment_id: String,
+    instance_id: String,
+    directory: String,
+    canonical_directory: String,
+    connection_generation: u64,
+    provider_id: String,
+    model_id: String,
+    variant: String,
+    prompt: String,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendChatPayload {
@@ -3744,11 +3885,42 @@ struct SendChatPayload {
     connection_generation: Option<u64>,
     #[serde(default)]
     model: Option<SendChatModel>,
+    #[serde(default)]
+    bot_id: Option<String>,
+    #[serde(default)]
+    choice: Option<String>,
     text: String,
 }
 
 fn new_chat_attempt_id() -> String {
     format!("att_{}", &auth::generate_token()[..24])
+}
+
+fn snapshot_connection_generation(
+    session: &crate::db::ChatSessionRecord,
+) -> Result<Option<u64>, &'static str> {
+    let Some(snapshot) = session.bot_snapshot.as_deref() else {
+        return Ok(None);
+    };
+    let snapshot = serde_json::from_str::<BotSessionSnapshot>(snapshot).map_err(|_| {
+        tracing::error!(session_id = %session.id, "invalid bot session snapshot");
+        "invalid_bot_snapshot"
+    })?;
+    if snapshot.connection_generation == 0 {
+        tracing::error!(session_id = %session.id, "invalid bot session snapshot generation");
+        return Err("invalid_bot_snapshot");
+    }
+    Ok(Some(snapshot.connection_generation))
+}
+
+fn resolve_chat_connection_generation(
+    payload_generation: Option<u64>,
+    session: &crate::db::ChatSessionRecord,
+) -> Result<u64, &'static str> {
+    payload_generation
+        .or(snapshot_connection_generation(session)?)
+        .filter(|generation| *generation > 0)
+        .ok_or("invalid_target")
 }
 
 fn valid_chat_request_id(value: &str) -> bool {
@@ -3760,6 +3932,45 @@ fn valid_chat_request_id(value: &str) -> bool {
 
 fn chat_error_with_state(status: StatusCode, code: &'static str, state: &str) -> Response {
     (status, Json(json!({ "error": code, "state": state }))).into_response()
+}
+
+fn bot_submission_error_with_state(
+    bot: &crate::db::BotRecord,
+    state: &'static str,
+) -> Option<Response> {
+    if bot.deleted_at.is_some() || bot.status == "deleted" {
+        Some(chat_error_with_state(
+            StatusCode::CONFLICT,
+            "bot_deleted",
+            state,
+        ))
+    } else if bot.status != "enabled" {
+        Some(chat_error_with_state(
+            StatusCode::CONFLICT,
+            "bot_disabled",
+            state,
+        ))
+    } else {
+        None
+    }
+}
+
+fn bot_submission_error(bot: &crate::db::BotRecord) -> Option<Response> {
+    bot_submission_error_with_state(bot, "failed")
+}
+
+fn chat_control_authorization<'a>(
+    context: &'a AuthContext,
+    bot_id: Option<&str>,
+) -> Option<crate::db::BearerControlAuth<'a>> {
+    if bot_id.is_some() {
+        context.control_authorization_with(
+            crate::token::Capability::WriteSessions,
+            crate::token::Capability::Bot,
+        )
+    } else {
+        context.control_authorization(crate::token::Capability::WriteSessions)
+    }
 }
 
 fn chat_daemon_error_response(code: &'static str, state: &'static str) -> Response {
@@ -3847,8 +4058,16 @@ fn payload_matches_binding(payload: &SendChatPayload, binding: &ChatTargetBindin
 fn chat_payload_matches_request(
     payload: &SendChatPayload,
     existing: &crate::db::ChatRequestRecord,
+    existing_bot_id: Option<&str>,
 ) -> bool {
+    let bot_matches = match (payload.bot_id.as_deref(), existing_bot_id) {
+        (Some(requested), Some(existing)) => requested == existing,
+        (Some(_), None) => false,
+        (None, None) => true,
+        (None, Some(_)) => payload.session_id.as_deref() == Some(existing.session_id.as_str()),
+    };
     payload.text == existing.text
+        && bot_matches
         && payload_matches_binding(
             payload,
             &ChatTargetBinding {
@@ -3877,6 +4096,8 @@ fn chat_payload_fingerprint(payload: &SendChatPayload) -> String {
             "id": model.id,
             "variant": model.variant,
         })),
+        "bot_id": payload.bot_id,
+        "choice": payload.choice,
         "text": payload.text,
     });
     let digest = auth::hash_token(&canonical.to_string());
@@ -3930,7 +4151,7 @@ async fn respond_existing_chat(
             (
                 StatusCode::ACCEPTED,
                 Json(json!({
-                    "session": chat_session_json(&session),
+                    "session": chat_session_json_for_context(&session, context),
                     "request": chat_request_json(&existing),
                 })),
             )
@@ -3996,12 +4217,30 @@ async fn respond_submitting_chat(
     if state.chat_attempts.is_active(&existing.attempt_id) {
         return respond_existing_chat(state, context, existing).await;
     }
+    let existing_session = match state
+        .store
+        .find_chat_session_for_account(&existing.session_id, context.account_id)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    if let Some(bot_id) = existing_session.bot_id.as_deref() {
+        let bot = match state.store.find_bot_for_account(bot_id, context.account_id) {
+            Ok(Some(bot)) => bot,
+            Ok(None) => return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "failed"),
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        if let Some(response) = bot_submission_error_with_state(&bot, "uncertain") {
+            return response;
+        }
+    }
     let now = auth::now_unix_secs();
     match state.store.recover_stale_chat_request(
         &existing.request_id,
         context.account_id,
         &existing.attempt_id,
-        context.control_authorization(crate::token::Capability::WriteSessions),
+        chat_control_authorization(context, existing_session.bot_id.as_deref()),
         now,
     ) {
         Ok(_) => {
@@ -4018,6 +4257,12 @@ async fn respond_submitting_chat(
         }
         Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
             token_store_error(err)
+        }
+        Err(StoreError::BotDeleted) => {
+            chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed")
+        }
+        Err(StoreError::BotDisabled) => {
+            chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed")
         }
         Err(_) => {
             tracing::error!(
@@ -4047,6 +4292,15 @@ async fn send_chat(
     let Ok(Json(payload)) = payload else {
         return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
     };
+    if payload.bot_id.is_some()
+        && context.bearer().is_some_and(|bearer| {
+            !bearer
+                .effective_scope
+                .contains(&crate::token::Capability::Bot)
+        })
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
     let idempotency_key = match parse_idempotency_key(&headers) {
         Ok(value) => value,
         Err(response) => return response,
@@ -4080,6 +4334,25 @@ async fn send_chat(
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                 }
             };
+            let existing_session = match state
+                .store
+                .find_chat_session_for_account(&existing.session_id, context.account_id)
+            {
+                Ok(Some(session)) => session,
+                Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            if existing_session.bot_id.is_some()
+                && context.bearer().is_some_and(|bearer| {
+                    !bearer
+                        .effective_scope
+                        .contains(&crate::token::Capability::Bot)
+                })
+            {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
             return respond_idempotent_chat(&state, &context, existing).await;
         }
     }
@@ -4101,7 +4374,24 @@ async fn send_chat(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     } {
-        if !chat_payload_matches_request(&payload, &existing) {
+        let existing_session = match state
+            .store
+            .find_chat_session_for_account(&existing.session_id, context.account_id)
+        {
+            Ok(Some(session)) => session,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        if existing_session.bot_id.is_some()
+            && context.bearer().is_some_and(|bearer| {
+                !bearer
+                    .effective_scope
+                    .contains(&crate::token::Capability::Bot)
+            })
+        {
+            return error_response(StatusCode::FORBIDDEN, "forbidden");
+        }
+        if !chat_payload_matches_request(&payload, &existing, existing_session.bot_id.as_deref()) {
             return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
         }
         if idempotency_key.is_some() {
@@ -4118,7 +4408,7 @@ async fn send_chat(
                 fingerprint,
                 &existing.request_id,
                 now,
-                context.control_authorization(crate::token::Capability::WriteSessions),
+                chat_control_authorization(&context, existing_session.bot_id.as_deref()),
             ) {
                 return match error {
                     StoreError::IdempotencyConflict => chat_error_with_state(
@@ -4158,7 +4448,180 @@ async fn send_chat(
         return respond_existing_chat(&state, &context, existing).await;
     }
 
-    let (session, create_session) = if let Some(session_id) = payload.session_id.as_deref() {
+    let (session, create_session) = if let Some(bot_id) = payload.bot_id.as_deref() {
+        let Some(choice) = payload.choice.as_deref() else {
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "choice_required", "failed");
+        };
+        if !matches!(choice, "recent_session" | "new_session") {
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_choice", "failed");
+        }
+        let bot = match state.store.find_bot_for_account(bot_id, context.account_id) {
+            Ok(Some(bot)) => bot,
+            Ok(None) => return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "failed"),
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        if let Some(response) = bot_submission_error(&bot) {
+            return response;
+        }
+        if choice == "recent_session" {
+            let (session_id, selected_from_visible_list) = if let Some(session_id) =
+                payload.session_id.as_deref()
+            {
+                (session_id.to_owned(), false)
+            } else {
+                let sessions = match state
+                    .store
+                    .list_bot_sessions_for_account(bot_id, context.account_id)
+                {
+                    Ok(sessions) => sessions,
+                    Err(_) => {
+                        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    }
+                };
+                match sessions.as_slice() {
+                    [session] => (session.id.clone(), true),
+                    [] => {
+                        return chat_error_with_state(StatusCode::CONFLICT, "no_session", "failed");
+                    }
+                    _ => {
+                        return chat_error_with_state(
+                            StatusCode::CONFLICT,
+                            "choice_required",
+                            "failed",
+                        );
+                    }
+                }
+            };
+            let session = match state
+                .store
+                .find_chat_session_for_account(&session_id, context.account_id)
+            {
+                Ok(Some(session)) if session.bot_id.as_deref() == Some(bot_id) => session,
+                Ok(Some(_)) => {
+                    return chat_error_with_state(
+                        StatusCode::CONFLICT,
+                        "request_conflict",
+                        "failed",
+                    );
+                }
+                Ok(None) => {
+                    return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "failed");
+                }
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            if !selected_from_visible_list
+                && !match state
+                    .store
+                    .list_bot_sessions_for_account(bot_id, context.account_id)
+                {
+                    Ok(sessions) => sessions.iter().any(|candidate| candidate.id == session.id),
+                    Err(_) => {
+                        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    }
+                }
+            {
+                return chat_error_with_state(StatusCode::CONFLICT, "no_session", "failed");
+            }
+            if !payload_matches_binding(
+                &payload,
+                &ChatTargetBinding {
+                    session_id: &session.id,
+                    environment_id: &session.environment_id,
+                    instance_id: &session.instance_id,
+                    directory: &session.directory,
+                    canonical_directory: &session.canonical_directory,
+                    provider_id: &session.provider_id,
+                    model_id: &session.model_id,
+                    variant: &session.variant,
+                },
+            ) {
+                return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+            }
+            (session, false)
+        } else {
+            if payload.session_id.is_some() {
+                return chat_error_with_state(StatusCode::CONFLICT, "choice_conflict", "failed");
+            }
+            if payload.environment_id.is_some()
+                || payload.instance_id.is_some()
+                || payload.directory.is_some()
+                || payload.canonical_directory.is_some()
+                || payload.connection_generation.is_some()
+                || payload.model.is_some()
+            {
+                return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+            }
+            let model = SendChatModel {
+                provider_id: bot.provider_id.clone(),
+                id: bot.model_id.clone(),
+                variant: bot.variant.clone(),
+            };
+            let probe = match probe_target_common(
+                &state,
+                &context,
+                TargetProbeInput {
+                    environment_id: &bot.environment_id,
+                    instance_id: &bot.instance_id,
+                    directory: &bot.directory,
+                    connection_generation: bot.connection_generation,
+                    model: Some(&model),
+                },
+            )
+            .await
+            {
+                Ok(probe) => probe,
+                Err(failure) => return failure.response(Some("failed")),
+            };
+            let snapshot = match serde_json::to_string(&BotSessionSnapshot {
+                bot_id: bot.id.clone(),
+                version: bot.version,
+                environment_id: probe.record.id.clone(),
+                instance_id: bot.instance_id.clone(),
+                directory: bot.directory.clone(),
+                canonical_directory: probe.canonical_directory.clone(),
+                connection_generation: probe.generation,
+                provider_id: bot.provider_id.clone(),
+                model_id: bot.model_id.clone(),
+                variant: bot.variant.clone(),
+                prompt: bot.prompt.clone(),
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    tracing::error!(bot_id = %bot.id, "bot session snapshot serialization failed");
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            let session_id = format!("ses_{}", &auth::generate_token()[..24]);
+            (
+                crate::db::ChatSessionRecord {
+                    id: session_id,
+                    account_id: context.account_id,
+                    environment_id: probe.record.id.clone(),
+                    instance_id: bot.instance_id,
+                    directory: bot.directory,
+                    canonical_directory: probe.canonical_directory,
+                    provider_id: bot.provider_id,
+                    model_id: bot.model_id,
+                    variant: bot.variant,
+                    created_at: now,
+                    updated_at: now,
+                    device_name: probe.record.device_name,
+                    system_account: probe.record.system_account,
+                    first_message: None,
+                    needs_verification: false,
+                    verification_reason: None,
+                    continuation_unavailable_reason: None,
+                    bot_id: Some(bot_id.to_owned()),
+                    bot_snapshot: Some(snapshot),
+                },
+                true,
+            )
+        }
+    } else if payload.choice.is_some() {
+        return chat_error_with_state(StatusCode::BAD_REQUEST, "choice_requires_bot", "failed");
+    } else if let Some(session_id) = payload.session_id.as_deref() {
         let session = match state
             .store
             .find_chat_session_for_account(session_id, context.account_id)
@@ -4172,6 +4635,27 @@ async fn send_chat(
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
             }
         };
+        if let Some(bot_id) = session.bot_id.as_deref() {
+            if context.bearer().is_some_and(|bearer| {
+                !bearer
+                    .effective_scope
+                    .contains(&crate::token::Capability::Bot)
+            }) {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            let bot = match state.store.find_bot_for_account(bot_id, context.account_id) {
+                Ok(Some(bot)) => bot,
+                Ok(None) => {
+                    return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "failed");
+                }
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            if let Some(response) = bot_submission_error(&bot) {
+                return response;
+            }
+        }
         if !payload_matches_binding(
             &payload,
             &ChatTargetBinding {
@@ -4238,15 +4722,27 @@ async fn send_chat(
                 needs_verification: false,
                 verification_reason: None,
                 continuation_unavailable_reason: None,
+                bot_id: None,
+                bot_snapshot: None,
             },
             true,
         )
     };
 
-    let generation = match payload.connection_generation {
-        Some(generation) if generation > 0 => generation,
-        _ => return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed"),
-    };
+    let generation =
+        match resolve_chat_connection_generation(payload.connection_generation, &session) {
+            Ok(generation) => generation,
+            Err("invalid_bot_snapshot") => {
+                return chat_error_with_state(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed",
+                );
+            }
+            Err(_) => {
+                return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed");
+            }
+        };
     if let Err((status, code)) = chat_environment_error(&state, &context, &session.environment_id) {
         return chat_error_with_state(status, code, "failed");
     }
@@ -4280,7 +4776,7 @@ async fn send_chat(
         &session,
         &request,
         create,
-        context.control_authorization(crate::token::Capability::WriteSessions),
+        chat_control_authorization(&context, session.bot_id.as_deref()),
         idempotency_key.as_deref().zip(fingerprint.as_deref()),
     ) {
         Ok(result) => result,
@@ -4301,6 +4797,30 @@ async fn send_chat(
             state.chat_attempts.finish(&attempt_id);
             return token_store_error(err);
         }
+        Err(StoreError::BotDeleted) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
+        }
+        Err(StoreError::BotDisabled) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
+        }
+        Err(StoreError::BotSessionConflict) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_version_conflict", "failed");
+        }
+        Err(StoreError::BotSessionInvalid) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_session_invalid", "failed");
+        }
+        Err(StoreError::EnvironmentNotFound) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(
+                StatusCode::CONFLICT,
+                "environment_unavailable",
+                "failed",
+            );
+        }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);
             tracing::error!("chat request creation failed");
@@ -4313,14 +4833,34 @@ async fn send_chat(
         }
         crate::db::StartChatRequestResult::IdempotencyHit(request) => {
             state.chat_attempts.finish(&attempt_id);
-            if !chat_payload_matches_request(&payload, &request) {
+            let bot_id = match state
+                .store
+                .find_chat_session_for_account(&request.session_id, context.account_id)
+            {
+                Ok(Some(session)) => session.bot_id,
+                Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            if !chat_payload_matches_request(&payload, &request, bot_id.as_deref()) {
                 return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
             respond_idempotent_chat(&state, &context, request).await
         }
         crate::db::StartChatRequestResult::RequestIdHit(request) => {
             state.chat_attempts.finish(&attempt_id);
-            if !chat_payload_matches_request(&payload, &request) {
+            let bot_id = match state
+                .store
+                .find_chat_session_for_account(&request.session_id, context.account_id)
+            {
+                Ok(Some(session)) => session.bot_id,
+                Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            };
+            if !chat_payload_matches_request(&payload, &request, bot_id.as_deref()) {
                 return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
             if idempotency_key.is_some() {
@@ -4337,7 +4877,7 @@ async fn send_chat(
                     fingerprint,
                     &request.request_id,
                     now,
-                    context.control_authorization(crate::token::Capability::WriteSessions),
+                    chat_control_authorization(&context, bot_id.as_deref()),
                 ) {
                     return match error {
                         StoreError::IdempotencyConflict => chat_error_with_state(
@@ -4385,9 +4925,30 @@ async fn resubmit_uncertain_chat(
         }
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    let generation = match connection_generation {
-        Some(generation) if generation > 0 => generation,
-        _ => return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "uncertain"),
+    if let Some(bot_id) = session.bot_id.as_deref() {
+        let bot = match state.store.find_bot_for_account(bot_id, context.account_id) {
+            Ok(Some(bot)) => bot,
+            Ok(None) => {
+                return chat_error_with_state(StatusCode::NOT_FOUND, "not_found", "uncertain");
+            }
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        if let Some(response) = bot_submission_error_with_state(&bot, "uncertain") {
+            return response;
+        }
+    }
+    let generation = match resolve_chat_connection_generation(connection_generation, &session) {
+        Ok(generation) => generation,
+        Err("invalid_bot_snapshot") => {
+            return chat_error_with_state(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "uncertain",
+            );
+        }
+        Err(_) => {
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "uncertain");
+        }
     };
     if let Err((status, code)) = chat_environment_error(state, context, &session.environment_id) {
         return chat_error_with_state(status, code, "uncertain");
@@ -4408,7 +4969,7 @@ async fn resubmit_uncertain_chat(
         &existing.request_id,
         context.account_id,
         &attempt_id,
-        context.control_authorization(crate::token::Capability::WriteSessions),
+        chat_control_authorization(context, session.bot_id.as_deref()),
         now,
     ) {
         Ok(Some((claimed, row))) => (claimed, row),
@@ -4419,6 +4980,14 @@ async fn resubmit_uncertain_chat(
         Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
             state.chat_attempts.finish(&attempt_id);
             return token_store_error(err);
+        }
+        Err(StoreError::BotDeleted) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
+        }
+        Err(StoreError::BotDisabled) => {
+            state.chat_attempts.finish(&attempt_id);
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
         }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);
@@ -4739,7 +5308,7 @@ async fn dispatch_chat_request_inner(
                         Ok(Some(updated)) => (
                             StatusCode::ACCEPTED,
                             Json(json!({
-                                "session": chat_session_json(&updated),
+                                "session": chat_session_json_for_context(&updated, context),
                                 "request": chat_request_json(&crate::db::ChatRequestRecord {
                                     state: "accepted".to_owned(),
                                     error: None,
@@ -8448,6 +9017,8 @@ mod chat_dispatch_guard_tests {
             needs_verification: false,
             verification_reason: None,
             continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
         };
         let request_id = "req_guard_0000000001".to_owned();
         let request = ChatRequestRecord {
@@ -8892,6 +9463,8 @@ mod daemon_connection_tests {
             needs_verification: false,
             verification_reason: None,
             continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
         };
         let request = ChatRequestRecord {
             request_id: request_id.clone(),
@@ -9275,6 +9848,8 @@ mod daemon_connection_tests {
             canonical_directory: None,
             connection_generation: Some(fixture.generation),
             model: None,
+            bot_id: None,
+            choice: None,
             text: "must not dispatch after revoke".into(),
         };
         let mut control = spawn_control(send_chat(
