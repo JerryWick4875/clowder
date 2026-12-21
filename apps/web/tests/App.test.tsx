@@ -232,6 +232,72 @@ test('device confirmation route keeps top navigation exits working', async () =>
   expect(await screen.findByText('Token 管理')).toBeTruthy()
 })
 
+test('Bot 管理导航挂载 /bots，直达与后退恢复视图并标记 aria-current', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, emptyEnvironments)
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    if (url === '/api/bots') {
+      expect(init?.credentials).toBe('same-origin')
+      return json(200, { bots: [] })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  // Earlier tests leave their route in the shared jsdom history.
+  window.history.replaceState(null, '', '/')
+  render(<App />)
+  await screen.findByText('暂无运行环境')
+  const nav = screen.getByRole('button', { name: 'Bot 管理' })
+  expect(nav.getAttribute('aria-current')).toBeNull()
+  expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/bots')).toBe(false)
+
+  await user.click(nav)
+  expect(await screen.findByRole('heading', { name: 'Bot 管理' })).toBeTruthy()
+  expect(await screen.findByText('暂无 Bot')).toBeTruthy()
+  expect(window.location.pathname).toBe('/bots')
+  expect(screen.queryByRole('button', { name: 'Bot 管理' })).toBeNull()
+  expect(screen.getByRole('button', { name: '返回对话' }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+  expect(screen.queryByRole('textbox', { name: '消息' })).toBeNull()
+  expect(screen.queryByRole('region', { name: '配对邀请' })).toBeNull()
+
+  await act(async () => {
+    window.history.back()
+  })
+  await waitFor(() => expect(window.location.pathname).toBe('/'))
+  expect(screen.getByRole('textbox', { name: '消息' })).toBeTruthy()
+  expect(screen.queryByText('暂无 Bot')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Bot 管理' }).getAttribute('aria-current')).toBeNull()
+
+  await act(async () => {
+    window.history.forward()
+  })
+  await waitFor(() => expect(window.location.pathname).toBe('/bots'))
+  expect(await screen.findByText('暂无 Bot')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '返回对话' }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+  await user.click(screen.getByRole('button', { name: '返回对话' }))
+  await waitFor(() => expect(window.location.pathname).toBe('/'))
+  expect(screen.queryByText('暂无 Bot')).toBeNull()
+
+  // Direct entry mounts the page without going through the navigation.
+  cleanup()
+  window.history.replaceState(null, '', '/bots')
+  render(<App />)
+  expect(await screen.findByRole('heading', { name: 'Bot 管理' })).toBeTruthy()
+  expect(await screen.findByText('暂无 Bot')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '返回对话' }).getAttribute('aria-current')).toBe(
+    'page',
+  )
+})
+
 test('初始检查遇到服务暂时不可用时显示系统故障而不是会话过期', async () => {
   const fetchMock = vi.fn(async () => {
     throw new TypeError('Failed to fetch')

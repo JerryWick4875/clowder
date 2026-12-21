@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
-import { KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
+import { Bot, KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
 import { Chat, type ChatEventMessage } from './Chat'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
 import { TokenManagement } from './TokenManagement'
+import { BotManagement } from './BotManagement'
 import { DeviceConfirmation } from './DeviceConfirmation'
 import { parseRoute, ROUTE_PATHS, type AppRoute } from './routes'
 import styles from './App.module.css'
@@ -872,6 +873,20 @@ function SecureApp({ location }: { location: AppLocation }) {
             {route === 'tokens' ? <MessagesSquare aria-hidden /> : <KeyRound aria-hidden />}
             {route === 'tokens' ? '返回对话' : 'Token 管理'}
           </Button>
+          <Button
+            variant="quiet"
+            aria-current={route === 'bots' ? 'page' : undefined}
+            onClick={() => {
+              if (route === 'bots') {
+                navigate('chat')
+              } else {
+                navigate('bots')
+              }
+            }}
+          >
+            {route === 'bots' ? <MessagesSquare aria-hidden /> : <Bot aria-hidden />}
+            {route === 'bots' ? '返回对话' : 'Bot 管理'}
+          </Button>
           {route === 'chat' && !managing && managementNotice && (
             <span className={styles.warning}>{managementNotice}</span>
           )}
@@ -1053,6 +1068,16 @@ function SecureApp({ location }: { location: AppLocation }) {
       {route === 'tokens' && (
         <main className={styles.content}>
           <TokenManagement csrfToken={csrfToken} onSessionExpired={expireSession} />
+        </main>
+      )}
+      {route === 'bots' && (
+        <main className={styles.content}>
+          <BotManagement
+            environments={environments}
+            csrfToken={csrfToken}
+            connection={connection}
+            onSessionExpired={expireSession}
+          />
         </main>
       )}
       {route === 'device' && (
