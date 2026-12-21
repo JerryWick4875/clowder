@@ -77,7 +77,96 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(202, {"request": {"request_id": "req_fixture_00000001", "token": expected_token}, "state": "accepted"})
             return
         if self.command == "GET" and path == "/api/requests/req_demo":
-            self._send(200, {"request": {"request_id": "req_demo", "state": "accepted", "token": expected_token}, "session_id": "ses_demo", "connection_generation": 7, "needs_verification": False, "continuation_available": True})
+            self._send(200, {
+                "request": {
+                    "request_id": "req_demo",
+                    "state": "accepted",
+                    "error": None,
+                    "session_id": "ses_demo",
+                    "token": expected_token,
+                },
+                "session_id": "ses_demo",
+                "environment_id": "env_demo",
+                "connection_generation": 7,
+                "needs_verification": False,
+                "verification_reason": None,
+                "continuation_available": True,
+                "continuation_unavailable_reason": None,
+            })
+            return
+        if self.command == "GET" and path == "/api/requests/req_offline":
+            self._send(200, {
+                "request": {
+                    "request_id": "req_offline",
+                    "state": "accepted",
+                    "error": None,
+                    "session_id": "ses_demo",
+                },
+                "session_id": "ses_demo",
+                "environment_id": "env_demo",
+                "connection_generation": None,
+                "needs_verification": False,
+                "verification_reason": None,
+                "continuation_available": True,
+                "continuation_unavailable_reason": None,
+            })
+            return
+        if self.command == "GET" and path == "/api/requests/req_generation":
+            self._send(200, {
+                "request": {
+                    "request_id": "req_generation",
+                    "state": "accepted",
+                    "error": None,
+                    "session_id": "ses_demo",
+                },
+                "session_id": "ses_demo",
+                "environment_id": "env_demo",
+                "connection_generation": 8,
+                "needs_verification": False,
+                "verification_reason": None,
+                "continuation_available": True,
+                "continuation_unavailable_reason": None,
+            })
+            return
+        if self.command == "GET" and path == "/api/requests/req_needs_verification":
+            self._send(200, {
+                "request": {
+                    "request_id": "req_needs_verification",
+                    "state": "accepted",
+                    "error": None,
+                    "session_id": "ses_demo",
+                },
+                "session_id": "ses_demo",
+                "environment_id": "env_demo",
+                "connection_generation": 7,
+                "needs_verification": True,
+                "verification_reason": "daemon_restarted",
+                "continuation_available": False,
+                "continuation_unavailable_reason": "session_mapping_missing",
+            })
+            return
+        if self.command == "GET" and path == "/api/requests/req_restart":
+            self._send(200, {
+                "request": {
+                    "request_id": "req_restart",
+                    "state": "uncertain",
+                    "error": "server_restarted",
+                    "session_id": "ses_demo",
+                },
+                "session_id": "ses_demo",
+                "environment_id": "env_demo",
+                "connection_generation": None,
+                "needs_verification": False,
+                "verification_reason": None,
+                "continuation_available": True,
+                "continuation_unavailable_reason": None,
+            })
+            return
+        if self.command == "GET" and path == "/api/requests/req_malformed":
+            self._send(200, {
+                "request": {"request_id": "req_malformed", "state": "accepted"},
+                "session_id": "ses_demo",
+            })
             return
         if self.command == "GET" and path == "/api/environments":
             self._send(200, {"environments": [{
@@ -408,6 +497,20 @@ fn query_args<'a>(
     ];
     args.extend_from_slice(extra);
     args
+}
+
+fn recovery_args<'a>(profile_file: &'a str, ca_pem: &'a str, request: &'a str) -> Vec<&'a str> {
+    vec![
+        "recovery",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile_file,
+        "--ca-cert",
+        ca_pem,
+        "--request",
+        request,
+    ]
 }
 
 fn requests(log: &Path) -> Vec<Value> {
@@ -1140,4 +1243,279 @@ fn submit_disconnect_continue_and_request_state_contracts_are_stable() {
     assert_eq!(body["request_id"], "req_disconnect_000001");
     assert_eq!(requests(&disconnect.log).len(), 1);
     assert_eq!(fs::read(&disconnect_profile).unwrap(), disconnect_before);
+}
+
+#[test]
+fn recovery_queries_are_read_only_and_report_authoritative_states_with_stable_exit_codes() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_recovery_fixture_secret";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_before = fs::read(&profile_path).unwrap();
+    let profile_entries = || {
+        let mut names: Vec<_> = fs::read_dir(profile_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let entries_before = profile_entries();
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+
+    let run_recovery = |request: &str, expected_code: i32| {
+        let args = recovery_args(profile_file, ca, request);
+        let first = run_cli(&args);
+        assert_eq!(
+            first.status.code(),
+            Some(expected_code),
+            "{request}: {}",
+            String::from_utf8_lossy(&first.stdout)
+        );
+        let value = json_line(&first);
+        let raw_stdout = first.stdout.clone();
+        let raw_stderr = first.stderr.clone();
+        let raw = String::from_utf8(raw_stdout.clone()).unwrap();
+        assert!(!raw.contains(token), "token leaked for {request}");
+        let second = run_cli(&args);
+        assert_eq!(
+            second.status.code(),
+            Some(expected_code),
+            "{request} repeat"
+        );
+        assert_eq!(second.stdout, raw_stdout, "{request} stable stdout bytes");
+        assert_eq!(second.stderr, raw_stderr, "{request} stable stderr bytes");
+        assert!(second.stderr.is_empty(), "unexpected stderr for {request}");
+        (value, raw)
+    };
+
+    let (demo, demo_raw) = run_recovery("req_demo", 0);
+    assert_eq!(demo["request"]["state"], "accepted");
+    assert_eq!(demo["request"]["request_id"], "req_demo");
+    assert_eq!(demo["connection_generation"], 7);
+    assert_eq!(demo["needs_verification"], false);
+    assert_eq!(demo["continuation_available"], true);
+    assert_eq!(demo.as_object().unwrap().len(), 8);
+    assert!(
+        demo_raw.contains("[REDACTED]"),
+        "recovery must redact echoed server token"
+    );
+
+    let (offline, _) = run_recovery("req_offline", 0);
+    assert_eq!(offline["connection_generation"], Value::Null);
+    assert_eq!(offline["request"]["state"], "accepted");
+
+    let (generation, _) = run_recovery("req_generation", 0);
+    assert_eq!(generation["connection_generation"], 8);
+
+    let (needs_verification, _) = run_recovery("req_needs_verification", 0);
+    assert_eq!(needs_verification["needs_verification"], true);
+    assert_eq!(
+        needs_verification["verification_reason"],
+        "daemon_restarted"
+    );
+    assert_eq!(needs_verification["continuation_available"], false);
+    assert_eq!(
+        needs_verification["continuation_unavailable_reason"],
+        "session_mapping_missing"
+    );
+    assert_eq!(needs_verification["request"]["state"], "accepted");
+
+    let (restart, _) = run_recovery("req_restart", 0);
+    assert_eq!(restart["request"]["state"], "uncertain");
+    assert_eq!(restart["request"]["error"], "server_restarted");
+    assert_eq!(restart["connection_generation"], Value::Null);
+
+    let (malformed, _) = run_recovery("req_malformed", 5);
+    assert_eq!(malformed, serde_json::json!({"error": "invalid_response"}));
+
+    let (missing, _) = run_recovery("req_missing", 5);
+    assert_eq!(missing, serde_json::json!({"error": "not_found"}));
+
+    let logged = requests(&fixture.log);
+    assert_eq!(logged.len(), 14);
+    for entry in &logged {
+        assert_eq!(entry["method"], "GET");
+        let path = entry["path"].as_str().unwrap();
+        assert!(
+            path.starts_with("/api/requests/"),
+            "unexpected route: {path}"
+        );
+        assert!(!path.contains("/reply"));
+        assert!(!path.contains("/stop"));
+        assert!(!path.contains("/tokens"));
+        assert!(!path.contains("/device"));
+        assert!(!path.contains("/sessions"));
+        assert_eq!(entry["auth_ok"], true);
+        assert_eq!(entry["token_in_path"], false);
+        assert_eq!(entry["token_in_body"], false);
+    }
+    assert_eq!(fs::read(&profile_path).unwrap(), profile_before);
+    assert_eq!(profile_entries(), entries_before);
+    assert_eq!(fs::read_to_string(&fixture.stderr).unwrap_or_default(), "");
+}
+
+#[test]
+fn recovery_with_expired_token_returns_stable_auth_error_exit_4_without_writes() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_recovery_expired_fixture";
+    let fixture = start_server(dir.path(), "expired", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_before = fs::read(&profile_path).unwrap();
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+    let args = recovery_args(profile_file, ca, "req_demo");
+
+    let first = run_cli(&args);
+    assert_eq!(first.status.code(), Some(4));
+    assert_eq!(
+        json_line(&first),
+        serde_json::json!({"error": "unauthenticated"})
+    );
+    assert!(!String::from_utf8_lossy(&first.stdout).contains(token));
+    let second = run_cli(&args);
+    assert_eq!(second.status.code(), Some(4));
+    assert_eq!(second.stdout, first.stdout);
+    assert_eq!(second.stderr, first.stderr);
+
+    let logged = requests(&fixture.log);
+    assert_eq!(logged.len(), 2);
+    assert!(logged.iter().all(|entry| {
+        entry["method"] == "GET"
+            && entry["path"] == "/api/requests/req_demo"
+            && entry["token_in_path"] == false
+            && entry["token_in_body"] == false
+    }));
+    assert_eq!(fs::read(&profile_path).unwrap(), profile_before);
+}
+
+#[test]
+fn recovery_validates_arguments_locally_and_maps_unreachable_server_to_exit_3() {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_recovery_args_fixture";
+    let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
+    let server = format!("https://localhost:{}", fixture.port);
+    let profile_path = save_profile(dir.path(), &server, token);
+    let profile_file = profile_path.to_str().unwrap();
+    let ca = fixture.ca_pem.to_str().unwrap();
+
+    let invalid_cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec![
+                "recovery",
+                "--profile",
+                "work",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                ca,
+                "--request",
+                "req_demo",
+                "extra",
+            ],
+            "invalid_arguments",
+        ),
+        (
+            vec![
+                "recovery",
+                "--profile",
+                "work",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                ca,
+            ],
+            "missing_request",
+        ),
+        (
+            vec![
+                "recovery",
+                "--profile",
+                "work",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                ca,
+                "--request",
+                "../escape",
+            ],
+            "invalid_request",
+        ),
+        (
+            vec![
+                "recovery",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                ca,
+                "--request",
+                "req_demo",
+            ],
+            "missing_profile",
+        ),
+        (
+            vec![
+                "recovery",
+                "--profile",
+                "work",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                ca,
+                "--request",
+                "req_demo",
+                "--session",
+                "ses_demo",
+            ],
+            "invalid_arguments",
+        ),
+        (
+            vec![
+                "recovery",
+                "--profile",
+                "work",
+                "--profile-file",
+                profile_file,
+                "--ca-cert",
+                ca,
+                "--request",
+                "req_demo",
+                "--request",
+                "req_demo",
+            ],
+            "invalid_arguments",
+        ),
+    ];
+    for (args, expected_error) in invalid_cases {
+        let output = run_cli(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            json_line(&output),
+            serde_json::json!({"error": expected_error}),
+            "{args:?}"
+        );
+    }
+    assert!(requests(&fixture.log).is_empty());
+
+    let unreachable_root = tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let unreachable_profile = save_profile(
+        unreachable_root.path(),
+        &format!("https://localhost:{port}"),
+        "clw_token_recovery_unreachable",
+    );
+    let args = recovery_args(unreachable_profile.to_str().unwrap(), ca, "req_demo");
+    let first = run_cli(&args);
+    assert_eq!(first.status.code(), Some(3));
+    assert_eq!(json_line(&first), serde_json::json!({"error": "network"}));
+    assert!(!String::from_utf8_lossy(&first.stdout).contains("clw_token_recovery_unreachable"));
+    let second = run_cli(&args);
+    assert_eq!(second.status.code(), Some(3));
+    assert_eq!(second.stdout, first.stdout);
+    assert_eq!(second.stderr, first.stderr);
 }
