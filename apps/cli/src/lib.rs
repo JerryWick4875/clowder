@@ -5,6 +5,7 @@ pub mod interaction;
 pub mod profile;
 pub mod query;
 pub mod recovery;
+pub mod stop;
 pub mod submit;
 
 pub const EXIT_OK: i32 = 0;

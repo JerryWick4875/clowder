@@ -18,6 +18,8 @@ cargo run --locked -p clowder-cli -- recovery --profile work --request REQUEST_I
 cargo run --locked -p clowder-cli -- interaction list --profile work --session SESSION_ID
 cargo run --locked -p clowder-cli -- interaction reply --profile work --session SESSION_ID --interaction permission:per_race --decision once
 cargo run --locked -p clowder-cli -- interaction reply --profile work --session SESSION_ID --interaction question:frm_race --decision reply --answer-json '{"color":"blue"}'
+cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7
+cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7 --wait 15
 ```
 
 ## profile 与 HTTPS
@@ -99,3 +101,33 @@ cargo run --locked -p clowder-cli -- interaction reply --profile work --session 
 `interaction reply` 必填 `--session`、`--interaction`、`--decision`（`once`/`reject`/`reply`/`cancel`）；`--answer-json` 为提问回答的 JSON 对象（值只能是字符串或字符串数组），`--message` 只随 `reject`/`cancel` 等允许的 Server 规则传递。缺少 `--profile`、`--session`、`--interaction` 或 `--decision` 分别返回 `missing_profile`/`missing_session`/`missing_interaction`/`missing_decision`；非法标识、未知或重复参数、非法决定、非法 `--answer-json` 或 `--message` 返回对应稳定错误码，均退出码 `2` 且不发请求。权限/提问种类、必填字段、选项、自定义回答与是否可取消仍由 Server 权威校验；Server 的 `409`（竞争输家、已认领、已结算、过期、旧代次或 `environment_offline`/`environment_revoked`/`environment_unavailable` 等环境类原因）和 `422`（`invalid_decision`、`invalid_answer`、`missing_required_answer`、`unsupported`、`not_cancellable` 等）原样输出结构化 JSON 并退出码 `5`，不会自动重发或改写决定。
 
 回复成功时 Server 返回 `202 {"state":"claimed"}`，CLI 原样输出并退出码 `0`；这只表示已认领，最终状态以再次执行 `interaction list` 或 `query session` 读到的权威 `state`/`decision`/`outcome` 为准。只读 scope（例如只有 `read_targets`）的 token 回复交互得到 Server `403 {"error":"forbidden"}`、退出码 `5`；过期或已撤销 token 返回 `401 {"error":"unauthenticated"}`、退出码 `4`。回复网络中断只返回 `{"error":"network"}`、退出码 `3` 且不自动重试；退出码 `5` 且 `error` 为 `invalid_response` 时同样表示认领结果未知（例如响应头已到但响应体读取失败或不是 JSON）。这两种情况都应先执行 `interaction list` 刷新权威状态再决定是否重试。token 仍只放 `Authorization` 请求头，输出前递归脱敏响应中意外出现的 `clw_token_` secret，profile 不会被修改。
+
+## 停止与五态终态核对
+
+`stop` 复用既有 `POST /api/sessions/{id}/stop` 与 `GET /api/sessions/{id}`（[ADR-0018](../../docs/adr/0018-stop-status.md)），不新增 Server 路由、状态机或查询栈。停止需要 `control_stop` scope；只有 `read_targets` 的只读 token 调用会得到 Server `403 {"error":"forbidden"}`，映射为 `{"state":"failed",...,"error":"forbidden"}`、退出码 `5`，且不落停止标记、不发送 `chat_stop`。
+
+```bash
+cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7
+cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7 --wait 15
+```
+
+`--profile`、`--session`、`--generation`（正整数）必填；可选 `--wait <秒>` 必须是 `1..=30` 的整数。缺少或非法参数在本地返回 `missing_profile` / `missing_session` / `invalid_session` / `invalid_generation` / `invalid_wait`，未知或重复参数、额外位置参数返回 `invalid_arguments`，均退出码 `2` 且不发任何请求；退出码 `2` 的本地校验错误只输出 `{"error":"<稳定错误码>"}`，不包含 `state`/`session_id`/`request_id`，进入 profile/客户端/网络阶段后才使用下表的 `state` 信封。`--profile-file`、`--ca-cert` 与 profile/HTTPS 规则同其它命令。
+
+每次 `stop` 调用只发送一次 `POST /api/sessions/{session}/stop`，body 只有 `{"connection_generation": <正整数>}`；token 只放 `Authorization: Bearer` 请求头，不出现在 URL、body、输出或日志，输出前仍递归把响应中出现的 `clw_token_` secret 替换为 `[REDACTED]`，profile 不会被修改。Server `202 {"state":"stop_requested","request_id":...}` 只表示停止请求已接受；CLI 不把 `accepted` 或 `chat_stop_ack` 当作 `interrupted`，不自动重试或重发 POST。重复执行同一停止在 Server 待确认期间幂等返回同一 `request_id`，CLI 每次调用仍只发出自己的那一次 POST，不追加重复标记或重复下发。
+
+`--wait` 冻结语义：不带 `--wait` 时，收到 `202` 后立即输出 `accepted` 并退出 `0`。带 `--wait N` 时，CLI 在接受后只读轮询 `GET /api/sessions/{session}`（每 `100ms` 一次，最长等待 `N` 秒，上限 `30` 秒），只投影该 `request_id` 的权威事件与顶层 `stop_pending`，不发送第二个 POST、不重发停止、不修改 Server 状态。`POST .../stop` 由 `control_stop` 授权，而轮询的会话详情沿用既有 `read_targets` scope，因此使用 `--wait` 的 token 必须同时具备 `read_targets` 与 `control_stop`；只有 `control_stop` 时 `POST` 可被接受，但首次详情读取返回 `403 forbidden`，CLI 输出 `uncertain`、`error: "forbidden"`、退出码 `5`，不会重发停止或伪造终态：
+
+| 结果 `state` | 条件 | JSON 字段 | 退出码 |
+|---|---|---|---:|
+| `accepted` | `POST` 返回有效 `202 stop_requested`，未带 `--wait` | `session_id`、`request_id` | `0` |
+| `unconfirmed` | `--wait` 到时仍未见到该请求的权威终态或 `stop_failed` | `session_id`、`request_id`、`stop_pending`（权威详情中的布尔值） | `0` |
+| `interrupted` | 权威详情出现该请求 `terminal(status="interrupted")` | `session_id`、`request_id`、`terminal_status: "interrupted"`、`error`（原因，如 `user`，缺失为 `null`） | `0` |
+| `failed`（终态先到） | 权威终态为 `failed` / `succeeded` / `incomplete`（停止未生效或自然完成先到） | `session_id`、`request_id`、`terminal_status`、`error`（终态安全类别或 `null`） | `5` |
+| `failed`（停止失败） | 权威详情出现该请求 `stop_failed` 且尚无终态 | `session_id`、`request_id`、`error`（如 `not_active` / `conflict`） | `5` |
+| `failed`（服务端拒绝） | `POST` 非 2xx 且响应含稳定 `error`，如 `interrupt_unsupported`（`422`）、`environment_offline`/`environment_revoked`（`409`）、`no_active_turn`（`409`）、`target_generation_mismatch`（`409`）、`forbidden`（`403`） | `session_id`、`request_id: null`、`error` | `5`（`401` 为 `4`，`error: "unauthenticated"`） |
+| `uncertain`（发送结果不明） | `POST` 网络/TLS 失败，或 `2xx` 响应体非 JSON/缺少合法 `stop_requested`/`request_id` | `session_id`、`request_id: null`、`error: "network"` 或 `"invalid_response"` | 网络 `3`；响应 `5` |
+| `uncertain`（等待核对失败） | `--wait` 期间的只读详情请求网络失败、认证失败、Server 拒绝或响应结构非法；此时 `request_id` 已知，但无法确认终态 | `session_id`、`request_id`、`error`（`network` / `unauthenticated` / 服务端稳定错误码 / `invalid_response`） | 网络 `3`；认证 `4`；其它 `5` |
+
+profile 不可用或客户端初始化失败发生在发出任何网络请求之前，分别输出 `{"state":"failed","session_id":...,"request_id":null,"error":"<profile错误码>"}`（退出码 `4`）或 `error: "client_init_failed"`（退出码 `3`），不伪造已接受停止。服务端结构化拒绝、`stop_failed`、非中断终态与等待超时均原样区分，不会被合并成 `interrupted`；只有轮到该 `request_id` 的权威 `terminal(status="interrupted")` 才输出 `interrupted`，调用方无需也不应把 `accepted` 推断为已中断。
+
+当 `--wait` 超时得到 `unconfirmed` 且 `stop_pending` 为 `false` 时，不代表停止已经解决或终态已确认：会话详情 `events` 只返回最新 200 条，若等待期间同一会话提交了新轮次或事件累积超过一页，目标请求的终态可能落在页外，顶层 `stop_pending` 也只反映当前活跃请求。CLI 不会据此伪造 `interrupted`；请先用 `query request-state --request REQUEST_ID` 与 `query session-events --session SESSION_ID` 按游标核对权威请求和事件，再决定是否手动操作。
