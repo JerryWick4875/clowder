@@ -112,4 +112,13 @@ set -a; . "$HOME/.config/litellm/client.env"; set +a
   Clowder 不会写入该配置。重新运行上面的 `connect` 命令并再次校验目录，再要求模型运行一个 `bash` 命令：真实 OpenCode 会进入等待授权，在第二个独立浏览器中应看到待办卡片，并明确点击「仅允许这一次」；Clowder 不会自动回复审批。验证后删除该文件并重启 `connect` 即恢复默认审批行为。
 - 正常退出时分别终止 `clowder-daemon` 与 `clowder-server`；需要清理时删除 `$HOME/clowder-self`（数据库、证书、Daemon 状态与临时工作目录），并把临时 CA 从浏览器/系统信任库移除。不要把 `clowder.db`、`identity.json`、密钥环境文件或邀请代码提交到仓库。
 
+## 双 Daemon 与第二台物理机验收环境
+
+跨设备场景可以在同一 Server 下同时接入多个 Daemon：
+
+- 本机双 Daemon：为每个 Daemon 使用独立的 `state-dir`、`instances.json`（实例根目录、允许目录）、模型凭据环境和不同 `--device`（如 `workstation` 与 `workstation-b`），分别完成一次配对和 `connect`。`--device` 是 Server 区分运行环境的依据（运行环境 = 设备 + 系统账号）；配对后的 `connect` 不再接受 `--device`，身份随各自 `state-dir`，因此同一个 `identity.json` 不能被两个进程共用。
+- 第二台物理机：只部署同版本 `clowder-daemon` 与 `ca.pem`，使用该机自己的 `instances.json`（绝对本地路径、真实 `opencode` 与该机系统账号）和模型凭据环境；不要复制 `ca.key`、`server.key`、数据库、Daemon 身份或 token。Server 证书的 SAN 需要包含第二台机器访问用的局域网地址，Daemon 的 `--server` 使用该地址。
+- 环境 smoke：所有 Daemon 启动后，Web「环境与配对」页（标题「运行环境」）应显示全部环境在线；在其中对每个环境执行一次目录校验，确认返回规范目录和真实模型目录。首次启动的 OpenCode 目录为空时稍等约 1 秒重试。
+- 清理时可分两层检查：先在各机停止并禁用 Server/Daemon（前台进程用 Ctrl-C 退出；若以用户级服务单元运行，用 `systemctl --user disable --now <单元名>`），再删除本次验收使用的运行目录（数据库、证书、状态目录、实例根和临时工作目录）并移除临时 CA 信任；不要把数据库、`identity.json`、密钥或邀请码提交到仓库。
+
 运行检查与脱敏验收记录见仓库 PR #49 评论；截图和证据只使用临时账号、临时目录与合成示例文件。
