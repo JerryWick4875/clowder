@@ -82,12 +82,20 @@ cargo run --locked -p clowder-server -- serve --help
 
 以下 REST 已就绪，供 Web TokenManagement 页面和 CLI device flow 使用。完整认证契约见 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)，device flow 见 [ADR-0025](../../docs/adr/0025-device-flow-cli.md)。
 
-- `GET /api/capabilities`：返回六个已实现 scope（含 `files`）与 `bot`、`delegation` 两个 `implemented:false` 注册名。reserved 名称不能授予，也没有可调用的 Bot/委派业务入口。
+- `GET /api/capabilities`：返回已实现 scope（含 `files`、`bot`）与 `delegation` 的注册名。Bot 相关接口按 owner 过滤，Bearer 请求需要 `bot` scope。
+
+### Bot 管理
+
+`POST /api/bots`、`GET /api/bots` 和 `GET /api/bots/{id}` 是 owner-scoped Bot 接口。浏览器请求需要登录和写请求 CSRF，外部 Bearer 请求需要 `bot` scope。所有结果按当前 owner 过滤，跨 owner 或未知 Bot 返回 `404 not_found`。
+
+创建请求字段为 `name`、`environment_id`、`instance_id`、`directory`、正整数 `connection_generation`、`model.provider_id`、`model.id`、`model.variant`，以及可选 `prompt`（最多 4096 字节，不能含控制字符）。响应的 `bot` DTO 返回 `id`、owner 目标字段、`canonical_directory`、模型、`prompt`、`status`、`version`、`deleted_at`、`created_at` 和 `updated_at`。名称为 1–128 个字符，拒绝首尾空白和控制字符，owner 内精确匹配且永久占用。`201` 创建成功，`400 invalid_bot`（含未知字段）、`401` 未认证、`403 forbidden`、`404 not_found`、`409 name_taken`/目标状态错误、`422 invalid_name`/`invalid_prompt`/`invalid_directory`/`model_unavailable` 和 `502 query_failed` 等错误按统一 error DTO 返回。
+
+创建前与写事务内都会复用 target check 在线校验环境归属、active 状态、代次、实例、目录、模型、variant 和能力。`variants` 为空时 variant 必须是 `default`，非空时必须命中目录。校验失败不会落库。schema v6 严格校验包含 `bots` 表及两个非 partial 索引，旧库缺少表、列或索引会拒绝启动且不改写原文件。#89 负责后续编辑/禁用/删除，#137 负责 session 关联和首次直聊，本节不预先实现这些接口。
 - `POST /api/tokens`：浏览器需要 Cookie、同源 Origin 与 CSRF；带 `manage_tokens` 的 Bearer 也可创建。body 为 `{"name":"...","scopes":["read_targets"]}` 或 `{"name":"...","scopes":"all"}`，`201` 返回最小 token DTO 与一次性 `secret`。默认 TTL 300 秒，每 owner 最多 8 个 active token；完整 secret 不在 SQLite、列表、URL、日志或错误体出现，数据库只保存 SHA-256 摘要。
 - `GET /api/tokens`：只列当前 owner 的 `id`、`name`、创建快照 `scopes`、`created_at`、`expires_at`、`revoked_at`，不返回 secret。有效权限始终为创建快照与 owner 当前能力的交集；全权选择也是创建时快照。Bearer 创建子 token 还不能超过调用 token 当前有效 scope。
 - `POST /api/tokens/{id}/revoke`：成功 `204`，未知/跨 owner `404 not_found`，重复撤销 `409 token_revoked`。撤销后下一次 Bearer 检查立即 `401`，不改写已 accepted 请求状态。Bearer 新发送/重试、stop 与交互回复还在各自权威控制写入的 `IMMEDIATE` 事务内复核撤销、TTL、owner 当前能力与所需 scope；撤销先提交时返回 `401`，不落控制状态也不向 Daemon 入队，控制状态先提交时允许该已建立操作完成既定出站与结算，不伪造 accepted 失败。
 - Bearer 与任何浏览器 Cookie 同时出现返回 `401 bearer_cookie_conflict`。Bearer 写操作不要求 Origin/CSRF，但不能访问配对、浏览器 WSS、device confirm 或 `/api/daemon/*`。创建/撤销/校验限流分别为 16 次/60 秒/owner、32 次/60 秒/owner、120 次/60 秒/来源 IP，超限返回 `429 too_many_attempts` 与 `Retry-After`。所有进入外部认证守卫且带 Authorization 的请求都在格式解析前计数，包括格式非法、非 Bearer 与 Bearer/Cookie 冲突，轮换 secret 或格式不能绕过。
-- 路由 scope：`manage_tokens` 管理 token；`read_targets` 读取环境/实例/目标并查询会话与事件；`write_sessions` 发起、续聊与重传会话请求；`control_interactions` 回复交互；`control_stop` 停止；`files` 读取会话绑定工作区文件树、文本文件与只读 Git status/diff。未登记路由对 Bearer 默认拒绝。
+- 路由 scope：`manage_tokens` 管理 token；`read_targets` 读取环境/实例/目标并查询会话与事件；`write_sessions` 发起、续聊与重传会话请求；`control_interactions` 回复交互；`control_stop` 停止；`files` 读取会话绑定工作区文件树、文本文件与只读 Git status/diff；`bot` 管理 owner-scoped Bot。未登记路由对 Bearer 默认拒绝。
 
 ### 邀请与运行环境目录（浏览器会话）
 

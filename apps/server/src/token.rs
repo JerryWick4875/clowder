@@ -7,7 +7,7 @@ use crate::auth;
 pub const TOKEN_TTL_SECS: i64 = 300;
 pub const MAX_ACTIVE_TOKENS_PER_OWNER: i64 = 8;
 pub const MAX_TOKEN_NAME_CHARS: usize = 64;
-pub const MAX_TOKEN_SCOPES: usize = 6;
+pub const MAX_TOKEN_SCOPES: usize = Capability::IMPLEMENTED.len();
 pub const TOKEN_CREATE_LIMIT: u32 = 16;
 pub const TOKEN_REVOKE_LIMIT: u32 = 32;
 pub const TOKEN_VALIDATION_LIMIT: u32 = 120;
@@ -23,18 +23,20 @@ pub enum Capability {
     ControlStop,
     ManageTokens,
     Files,
+    Bot,
 }
 
 impl Capability {
-    pub const IMPLEMENTED: [Self; 6] = [
+    pub const IMPLEMENTED: [Self; 7] = [
         Self::ReadTargets,
         Self::WriteSessions,
         Self::ControlInteractions,
         Self::ControlStop,
         Self::ManageTokens,
         Self::Files,
+        Self::Bot,
     ];
-    pub const RESERVED: [&'static str; 2] = ["bot", "delegation"];
+    pub const RESERVED: [&'static str; 1] = ["delegation"];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -44,6 +46,7 @@ impl Capability {
             Self::ControlStop => "control_stop",
             Self::ManageTokens => "manage_tokens",
             Self::Files => "files",
+            Self::Bot => "bot",
         }
     }
 
@@ -80,6 +83,16 @@ pub fn valid_token_name(name: &str) -> bool {
 pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
     if path == "/api/capabilities" && method == "GET" {
         return Some(Capability::ManageTokens);
+    }
+    if path == "/api/bots" && matches!(method, "GET" | "POST") {
+        return Some(Capability::Bot);
+    }
+    if let Some(rest) = path.strip_prefix("/api/bots/")
+        && method == "GET"
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
+        return Some(Capability::Bot);
     }
     if matches!(method, "GET" | "POST") && path == "/api/tokens" {
         return Some(Capability::ManageTokens);
@@ -218,6 +231,9 @@ mod tests {
                 Some(Capability::ManageTokens),
             ),
             ("GET", "/api/capabilities", Some(Capability::ManageTokens)),
+            ("GET", "/api/bots", Some(Capability::Bot)),
+            ("POST", "/api/bots", Some(Capability::Bot)),
+            ("GET", "/api/bots/bot_example", Some(Capability::Bot)),
             ("GET", "/api/pairing", None),
             ("POST", "/api/pairing/invitations", None),
             ("POST", "/api/pairing/pair_example/approve", None),
@@ -331,5 +347,27 @@ mod tests {
                 "fail-closed {method} {path}"
             );
         }
+    }
+
+    #[test]
+    fn bot_route_scope_policy_is_fail_closed_for_mutations_and_extra_segments() {
+        assert_eq!(
+            required_capability("POST", "/api/bots"),
+            Some(Capability::Bot)
+        );
+        assert_eq!(
+            required_capability("GET", "/api/bots"),
+            Some(Capability::Bot)
+        );
+        assert_eq!(
+            required_capability("GET", "/api/bots/bot_example"),
+            Some(Capability::Bot)
+        );
+        assert_eq!(required_capability("DELETE", "/api/bots/bot_example"), None);
+        assert_eq!(required_capability("GET", "/api/bots/"), None);
+        assert_eq!(
+            required_capability("GET", "/api/bots/bot_example/extra"),
+            None
+        );
     }
 }
