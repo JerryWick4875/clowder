@@ -333,9 +333,9 @@ pub(crate) fn profile_error_code(error: &str) -> &'static str {
     }
 }
 
-/// Result of one read-only query execution before JSON rendering. Recovery
-/// callers consume the same outcome so error mapping, exit codes, token
-/// redaction, and timeout/CA behavior stay in one implementation.
+/// Result of one HTTP execution before JSON rendering. Query, recovery, and
+/// interaction callers consume the same outcome so error mapping, exit codes,
+/// token redaction, and timeout/CA behavior stay in one implementation.
 pub(crate) struct Outcome {
     pub exit_code: i32,
     pub body: Value,
@@ -349,6 +349,36 @@ impl Outcome {
             body: json!({"error": code}),
             token: token.map(str::to_owned),
         }
+    }
+}
+
+/// Sends one prepared HTTPS request and maps transport, status, and JSON
+/// failures to the shared CLI outcome. Query, recovery, and interaction
+/// callers reuse this single implementation.
+pub(crate) async fn send(request: reqwest::RequestBuilder, token: &str) -> Outcome {
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status();
+            let parsed = match response.bytes().await {
+                Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+                Err(_) => None,
+            };
+            let invalid_response = parsed.is_none();
+            let body = parsed.unwrap_or_else(|| json!({"error":"invalid_response"}));
+            let exit_code = if status == StatusCode::UNAUTHORIZED {
+                EXIT_AUTH
+            } else if status.is_success() && !invalid_response {
+                EXIT_OK
+            } else {
+                EXIT_DEVICE
+            };
+            Outcome {
+                exit_code,
+                body,
+                token: Some(token.to_owned()),
+            }
+        }
+        Err(_) => Outcome::error(EXIT_NETWORK, "network", Some(token)),
     }
 }
 
@@ -382,30 +412,7 @@ async fn execute(command: &str, flags: &BTreeMap<String, String>) -> Outcome {
     if let Some(body) = prepared.body {
         request = request.json(&body);
     }
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status();
-            let parsed = match response.bytes().await {
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-                Err(_) => None,
-            };
-            let invalid_response = parsed.is_none();
-            let body = parsed.unwrap_or_else(|| json!({"error":"invalid_response"}));
-            let exit_code = if status == StatusCode::UNAUTHORIZED {
-                EXIT_AUTH
-            } else if status.is_success() && !invalid_response {
-                EXIT_OK
-            } else {
-                EXIT_DEVICE
-            };
-            Outcome {
-                exit_code,
-                body,
-                token: Some(profile.token),
-            }
-        }
-        Err(_) => Outcome::error(EXIT_NETWORK, "network", Some(&profile.token)),
-    }
+    send(request, &profile.token).await
 }
 
 /// Consumes S2-3a's authoritative read-only request-state query without adding
