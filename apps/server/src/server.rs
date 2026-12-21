@@ -55,6 +55,7 @@ use crate::tls;
 use crate::web::{self, WebState};
 
 const LOGIN_BODY_LIMIT: usize = 8 * 1024;
+const MAX_BOT_PROMPT_BYTES: usize = 4096;
 const RATE_LIMIT_ATTEMPTS: u32 = 5;
 const RATE_LIMIT_WINDOW_SECS: u64 = 60;
 const RATE_LIMIT_MAX_ENTRIES: usize = 1024;
@@ -258,7 +259,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/bots", get(list_bots).post(create_bot))
         .route("/api/bots/{id}/sessions", get(list_bot_sessions))
-        .route("/api/bots/{id}", get(get_bot))
+        .route("/api/bots/{id}/disable", post(disable_bot))
+        .route("/api/bots/{id}/enable", post(enable_bot))
+        .route(
+            "/api/bots/{id}",
+            get(get_bot).patch(update_bot).delete(delete_bot),
+        )
         .route("/api/sessions", get(list_chat_sessions).post(send_chat))
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/requests/{id}", get(get_chat_request_state))
@@ -1541,6 +1547,104 @@ struct CreateBotPayload {
     prompt: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBotPayload {
+    expected_version: u64,
+    name: String,
+    environment_id: String,
+    instance_id: String,
+    directory: String,
+    connection_generation: u64,
+    model: SendChatModel,
+    #[serde(default)]
+    prompt: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotLifecyclePayload {
+    expected_version: u64,
+}
+
+fn valid_bot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 128
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_bot_prompt(prompt: &str) -> bool {
+    prompt.len() <= MAX_BOT_PROMPT_BYTES && !prompt.contains('\0')
+}
+
+fn expected_bot_version(value: u64) -> Result<i64, Response> {
+    if value == 0 {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_bot"));
+    }
+    i64::try_from(value).map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid_bot"))
+}
+
+fn bot_store_error_kind(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::AlreadyInitialized => "already_initialized",
+        StoreError::Uninitialized => "uninitialized",
+        StoreError::ExistingEmptyFile => "existing_empty_file",
+        StoreError::UnsupportedSchema(_) => "unsupported_schema",
+        StoreError::WalMode => "wal_mode",
+        StoreError::ForeignObjects => "foreign_objects",
+        StoreError::InvalidSchema => "invalid_schema",
+        StoreError::UnsafePath(_) => "unsafe_path",
+        StoreError::InvitationNotFound => "invitation_not_found",
+        StoreError::InvitationUnavailable => "invitation_unavailable",
+        StoreError::InvitationExpired => "invitation_expired",
+        StoreError::InvitationConsumed => "invitation_consumed",
+        StoreError::EnvironmentNotFound => "environment_not_found",
+        StoreError::RequestConflict => "request_conflict",
+        StoreError::TokenLimitReached => "token_limit_reached",
+        StoreError::TokenScopeExceeded => "token_scope_exceeded",
+        StoreError::TokenInvalidScope => "token_invalid_scope",
+        StoreError::TokenNotFound => "token_not_found",
+        StoreError::TokenAlreadyRevoked => "token_already_revoked",
+        StoreError::IdempotencyConflict => "idempotency_conflict",
+        StoreError::DeviceCodeLimitReached => "device_code_limit_reached",
+        StoreError::BotNameTaken => "bot_name_taken",
+        StoreError::BotNotFound => "bot_not_found",
+        StoreError::BotVersionConflict => "bot_version_conflict",
+        StoreError::BotSessionInvalid => "bot_session_invalid",
+        StoreError::BotSessionConflict => "bot_session_conflict",
+        StoreError::BotDisabled => "bot_disabled",
+        StoreError::BotDeleted => "bot_deleted",
+        StoreError::Sqlite(_) => "sqlite",
+        StoreError::Io(_) => "io",
+    }
+}
+
+fn bot_lifecycle_store_error(err: StoreError, account_id: i64, bot_id: &str) -> Response {
+    match err {
+        StoreError::BotNotFound => error_response(StatusCode::NOT_FOUND, "not_found"),
+        StoreError::BotDeleted => error_response(StatusCode::CONFLICT, "bot_deleted"),
+        StoreError::BotVersionConflict => {
+            error_response(StatusCode::CONFLICT, "bot_version_conflict")
+        }
+        StoreError::BotDisabled => error_response(StatusCode::CONFLICT, "bot_disabled"),
+        StoreError::BotNameTaken => error_response(StatusCode::CONFLICT, "name_taken"),
+        StoreError::EnvironmentNotFound => error_response(StatusCode::NOT_FOUND, "not_found"),
+        error @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded) => {
+            token_store_error(error)
+        }
+        other => {
+            tracing::error!(
+                account_id,
+                bot_id = %bot_id,
+                error_kind = bot_store_error_kind(&other),
+                "bot lifecycle operation failed"
+            );
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
 fn bot_json(bot: &crate::db::BotRecord) -> serde_json::Value {
     json!({
         "id": bot.id,
@@ -1573,14 +1677,10 @@ async fn create_bot(
     let Ok(Json(payload)) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_bot");
     };
-    if payload.name.is_empty()
-        || payload.name.trim() != payload.name
-        || payload.name.chars().count() > 128
-        || payload.name.chars().any(char::is_control)
-    {
+    if !valid_bot_name(&payload.name) {
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name");
     }
-    if payload.prompt.len() > 4096 || payload.prompt.contains('\0') {
+    if !valid_bot_prompt(&payload.prompt) {
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_prompt");
     }
     match state
@@ -1591,7 +1691,17 @@ async fn create_bot(
         Ok(None) => {}
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
-    let (record, canonical, generation) = match probe_bot_target(&state, &context, &payload).await {
+    let (record, canonical, generation) = match probe_bot_target(
+        &state,
+        &context,
+        &payload.environment_id,
+        &payload.instance_id,
+        &payload.directory,
+        payload.connection_generation,
+        &payload.model,
+    )
+    .await
+    {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1689,17 +1799,192 @@ async fn get_bot(
     }
 }
 
+async fn update_bot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<UpdateBotPayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_bot");
+    };
+    let expected_version = match expected_bot_version(payload.expected_version) {
+        Ok(version) => version,
+        Err(response) => return response,
+    };
+    if !valid_bot_name(&payload.name) {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_name");
+    }
+    if !valid_bot_prompt(&payload.prompt) {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_prompt");
+    }
+    let current = match state.store.find_bot_for_account(&id, context.account_id) {
+        Ok(Some(bot)) => bot,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => {
+            tracing::error!(account_id = context.account_id, bot_id = %id, "bot lookup failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        }
+    };
+    if current.deleted_at.is_some() || current.status == "deleted" {
+        return error_response(StatusCode::CONFLICT, "bot_deleted");
+    }
+    if current.version != expected_version {
+        return error_response(StatusCode::CONFLICT, "bot_version_conflict");
+    }
+    match state
+        .store
+        .find_bot_for_account_by_name(context.account_id, &payload.name)
+    {
+        Ok(Some(existing)) if existing != id => {
+            return error_response(StatusCode::CONFLICT, "name_taken");
+        }
+        Ok(_) => {}
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+    let (record, canonical, generation) = match probe_bot_target(
+        &state,
+        &context,
+        &payload.environment_id,
+        &payload.instance_id,
+        &payload.directory,
+        payload.connection_generation,
+        &payload.model,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let now = auth::now_unix_secs();
+    let update = crate::db::UpdateBot {
+        id: &id,
+        account_id: context.account_id,
+        expected_version,
+        name: &payload.name,
+        environment_id: &record.id,
+        instance_id: &payload.instance_id,
+        directory: &payload.directory,
+        canonical_directory: &canonical,
+        connection_generation: generation,
+        provider_id: &payload.model.provider_id,
+        model_id: &payload.model.id,
+        variant: &payload.model.variant,
+        prompt: &payload.prompt,
+        authorization: context.control_authorization(crate::token::Capability::Bot),
+        now,
+    };
+    match state.store.update_bot(update) {
+        Ok(bot) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Err(error) => bot_lifecycle_store_error(error, context.account_id, &id),
+    }
+}
+
+async fn disable_bot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<BotLifecyclePayload>, JsonRejection>,
+) -> Response {
+    change_bot_status(state, context, id, headers, uri, payload, false).await
+}
+
+async fn enable_bot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<BotLifecyclePayload>, JsonRejection>,
+) -> Response {
+    change_bot_status(state, context, id, headers, uri, payload, true).await
+}
+
+async fn change_bot_status(
+    state: AppState,
+    context: AuthContext,
+    id: String,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<BotLifecyclePayload>, JsonRejection>,
+    enable: bool,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_bot");
+    };
+    let expected_version = match expected_bot_version(payload.expected_version) {
+        Ok(version) => version,
+        Err(response) => return response,
+    };
+    let lifecycle = crate::db::BotLifecycle {
+        id: &id,
+        account_id: context.account_id,
+        expected_version,
+        authorization: context.control_authorization(crate::token::Capability::Bot),
+        now: auth::now_unix_secs(),
+    };
+    match state.store.set_bot_status(lifecycle, enable) {
+        Ok(bot) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Err(error) => bot_lifecycle_store_error(error, context.account_id, &id),
+    }
+}
+
+async fn delete_bot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<BotLifecyclePayload>, JsonRejection>,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(payload)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_bot");
+    };
+    let expected_version = match expected_bot_version(payload.expected_version) {
+        Ok(version) => version,
+        Err(response) => return response,
+    };
+    let lifecycle = crate::db::BotLifecycle {
+        id: &id,
+        account_id: context.account_id,
+        expected_version,
+        authorization: context.control_authorization(crate::token::Capability::Bot),
+        now: auth::now_unix_secs(),
+    };
+    match state.store.soft_delete_bot(lifecycle) {
+        Ok(bot) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Err(error) => bot_lifecycle_store_error(error, context.account_id, &id),
+    }
+}
+
 async fn probe_bot_target(
     state: &AppState,
     context: &AuthContext,
-    payload: &CreateBotPayload,
+    environment_id: &str,
+    instance_id: &str,
+    directory: &str,
+    connection_generation: u64,
+    model: &SendChatModel,
 ) -> Result<(crate::db::DirectoryRecord, String, u64), Response> {
     let input = TargetProbeInput {
-        environment_id: &payload.environment_id,
-        instance_id: &payload.instance_id,
-        directory: &payload.directory,
-        connection_generation: payload.connection_generation,
-        model: Some(&payload.model),
+        environment_id,
+        instance_id,
+        directory,
+        connection_generation,
+        model: Some(model),
     };
     let result = probe_target_common(state, context, input)
         .await
