@@ -364,6 +364,8 @@ pub enum StoreError {
     IdempotencyConflict,
     DeviceCodeLimitReached,
     BotNameTaken,
+    BotNotFound,
+    BotVersionConflict,
     BotSessionInvalid,
     BotSessionConflict,
     BotDisabled,
@@ -406,6 +408,8 @@ impl std::fmt::Display for StoreError {
             }
             Self::DeviceCodeLimitReached => f.write_str("pending device code limit reached"),
             Self::BotNameTaken => f.write_str("bot name already exists for this owner"),
+            Self::BotNotFound => f.write_str("bot not found"),
+            Self::BotVersionConflict => f.write_str("bot version does not match"),
             Self::BotSessionInvalid => f.write_str("bot session association is invalid"),
             Self::BotSessionConflict => {
                 f.write_str("bot session snapshot conflicts with current version")
@@ -716,6 +720,32 @@ pub struct NewBot<'a> {
     pub model_id: &'a str,
     pub variant: &'a str,
     pub prompt: &'a str,
+    pub authorization: Option<BearerControlAuth<'a>>,
+    pub now: i64,
+}
+
+pub struct UpdateBot<'a> {
+    pub id: &'a str,
+    pub account_id: i64,
+    pub expected_version: i64,
+    pub name: &'a str,
+    pub environment_id: &'a str,
+    pub instance_id: &'a str,
+    pub directory: &'a str,
+    pub canonical_directory: &'a str,
+    pub connection_generation: u64,
+    pub provider_id: &'a str,
+    pub model_id: &'a str,
+    pub variant: &'a str,
+    pub prompt: &'a str,
+    pub authorization: Option<BearerControlAuth<'a>>,
+    pub now: i64,
+}
+
+pub struct BotLifecycle<'a> {
+    pub id: &'a str,
+    pub account_id: i64,
+    pub expected_version: i64,
     pub authorization: Option<BearerControlAuth<'a>>,
     pub now: i64,
 }
@@ -2735,11 +2765,12 @@ impl Store {
         })
     }
 
-    pub fn create_bot(&self, bot: NewBot<'_>) -> Result<BotRecord, StoreError> {
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::authorize_bearer_control_tx(&tx, bot.account_id, bot.authorization, bot.now)?;
-        let environment_owned: i64 = tx.query_row(
+    fn bot_environment_active_owned_tx(
+        tx: &rusqlite::Connection,
+        environment_id: &str,
+        account_id: i64,
+    ) -> Result<bool, StoreError> {
+        let owned: i64 = tx.query_row(
             "SELECT COUNT(*) FROM environments e
              JOIN environment_identities i ON i.environment_id = e.id
              WHERE e.id = ?1 AND i.status = 'active'
@@ -2747,10 +2778,33 @@ impl Store {
                            WHERE p.environment_id = e.id
                              AND p.created_by_account_id = ?2
                              AND p.status = 'consumed')",
-            params![bot.environment_id, bot.account_id],
+            params![environment_id, account_id],
             |row| row.get(0),
         )?;
-        if environment_owned == 0 {
+        Ok(owned > 0)
+    }
+
+    fn read_bot_by_id_tx(
+        tx: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<Option<BotRecord>, StoreError> {
+        Ok(tx
+            .query_row(
+                "SELECT id, account_id, name, environment_id, instance_id, directory,
+                        canonical_directory, connection_generation, provider_id, model_id,
+                        variant, prompt, status, version, deleted_at, created_at, updated_at
+                 FROM bots WHERE id = ?1",
+                params![id],
+                Self::read_bot,
+            )
+            .optional()?)
+    }
+
+    pub fn create_bot(&self, bot: NewBot<'_>) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, bot.account_id, bot.authorization, bot.now)?;
+        if !Self::bot_environment_active_owned_tx(&tx, bot.environment_id, bot.account_id)? {
             return Err(StoreError::EnvironmentNotFound);
         }
         let exists: i64 = tx.query_row(
@@ -2807,6 +2861,199 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(bot)
+    }
+
+    /// Replace one non-deleted Bot's configuration with optimistic concurrency.
+    ///
+    /// Enabled and disabled Bots are both editable and keep their current
+    /// lifecycle status; version always advances. The caller probes the target
+    /// online before calling; this transaction rechecks bearer authority,
+    /// owner, version, lifecycle state, environment ownership and name
+    /// uniqueness so a probe-time race never overwrites a newer configuration.
+    pub fn update_bot(&self, update: UpdateBot<'_>) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(
+            &tx,
+            update.account_id,
+            update.authorization,
+            update.now,
+        )?;
+        let current = tx
+            .query_row(
+                "SELECT id, account_id, name, environment_id, instance_id, directory,
+                        canonical_directory, connection_generation, provider_id, model_id,
+                        variant, prompt, status, version, deleted_at, created_at, updated_at
+                 FROM bots WHERE id = ?1 AND account_id = ?2",
+                params![update.id, update.account_id],
+                Self::read_bot,
+            )
+            .optional()?
+            .ok_or(StoreError::BotNotFound)?;
+        if current.deleted_at.is_some() || current.status == "deleted" {
+            return Err(StoreError::BotDeleted);
+        }
+        if current.version != update.expected_version {
+            return Err(StoreError::BotVersionConflict);
+        }
+        if !matches!(current.status.as_str(), "enabled" | "disabled") {
+            return Err(StoreError::BotDisabled);
+        }
+        if !Self::bot_environment_active_owned_tx(&tx, update.environment_id, update.account_id)? {
+            return Err(StoreError::EnvironmentNotFound);
+        }
+        let name_owner: Option<String> = tx
+            .query_row(
+                "SELECT id FROM bots WHERE account_id = ?1 AND name = ?2",
+                params![update.account_id, update.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if name_owner.is_some_and(|owner| owner != update.id) {
+            return Err(StoreError::BotNameTaken);
+        }
+        let generation =
+            i64::try_from(update.connection_generation).map_err(|_| StoreError::InvalidSchema)?;
+        let changed = tx.execute(
+            "UPDATE bots
+             SET name = ?1, environment_id = ?2, instance_id = ?3,
+                 directory = ?4, canonical_directory = ?5,
+                 connection_generation = ?6, provider_id = ?7, model_id = ?8,
+                 variant = ?9, prompt = ?10, version = version + 1, updated_at = ?11
+             WHERE id = ?12 AND account_id = ?13 AND version = ?14
+               AND status IN ('enabled', 'disabled') AND deleted_at IS NULL",
+            params![
+                update.name,
+                update.environment_id,
+                update.instance_id,
+                update.directory,
+                update.canonical_directory,
+                generation,
+                update.provider_id,
+                update.model_id,
+                update.variant,
+                update.prompt,
+                update.now,
+                update.id,
+                update.account_id,
+                update.expected_version
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::BotVersionConflict);
+        }
+        let updated = Self::read_bot_by_id_tx(&tx, update.id)?.ok_or(StoreError::BotNotFound)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Transition an owner's Bot between `enabled` and `disabled`.
+    ///
+    /// Repeating the same target state with the current version is a no-op so
+    /// retries stay idempotent; a state change advances the version. Deleted
+    /// Bots are never revived.
+    pub fn set_bot_status(
+        &self,
+        lifecycle: BotLifecycle<'_>,
+        enable: bool,
+    ) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(
+            &tx,
+            lifecycle.account_id,
+            lifecycle.authorization,
+            lifecycle.now,
+        )?;
+        let current = tx
+            .query_row(
+                "SELECT id, account_id, name, environment_id, instance_id, directory,
+                        canonical_directory, connection_generation, provider_id, model_id,
+                        variant, prompt, status, version, deleted_at, created_at, updated_at
+                 FROM bots WHERE id = ?1 AND account_id = ?2",
+                params![lifecycle.id, lifecycle.account_id],
+                Self::read_bot,
+            )
+            .optional()?
+            .ok_or(StoreError::BotNotFound)?;
+        if current.deleted_at.is_some() || current.status == "deleted" {
+            return Err(StoreError::BotDeleted);
+        }
+        if current.version != lifecycle.expected_version {
+            return Err(StoreError::BotVersionConflict);
+        }
+        let target = if enable { "enabled" } else { "disabled" };
+        if current.status == target {
+            tx.commit()?;
+            return Ok(current);
+        }
+        let changed = tx.execute(
+            "UPDATE bots
+             SET status = ?1, version = version + 1, updated_at = ?2
+             WHERE id = ?3 AND account_id = ?4 AND version = ?5
+               AND status != 'deleted' AND deleted_at IS NULL",
+            params![
+                target,
+                lifecycle.now,
+                lifecycle.id,
+                lifecycle.account_id,
+                lifecycle.expected_version
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::BotVersionConflict);
+        }
+        let updated = Self::read_bot_by_id_tx(&tx, lifecycle.id)?.ok_or(StoreError::BotNotFound)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Soft-delete an owner's Bot and permanently reserve its ID and name.
+    /// Historical sessions remain linked; no row is physically deleted.
+    pub fn soft_delete_bot(&self, lifecycle: BotLifecycle<'_>) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(
+            &tx,
+            lifecycle.account_id,
+            lifecycle.authorization,
+            lifecycle.now,
+        )?;
+        let current = tx
+            .query_row(
+                "SELECT id, account_id, name, environment_id, instance_id, directory,
+                        canonical_directory, connection_generation, provider_id, model_id,
+                        variant, prompt, status, version, deleted_at, created_at, updated_at
+                 FROM bots WHERE id = ?1 AND account_id = ?2",
+                params![lifecycle.id, lifecycle.account_id],
+                Self::read_bot,
+            )
+            .optional()?
+            .ok_or(StoreError::BotNotFound)?;
+        if current.deleted_at.is_some() || current.status == "deleted" {
+            return Err(StoreError::BotDeleted);
+        }
+        if current.version != lifecycle.expected_version {
+            return Err(StoreError::BotVersionConflict);
+        }
+        let changed = tx.execute(
+            "UPDATE bots
+             SET status = 'deleted', deleted_at = ?1, version = version + 1, updated_at = ?1
+             WHERE id = ?2 AND account_id = ?3 AND version = ?4
+               AND status != 'deleted' AND deleted_at IS NULL",
+            params![
+                lifecycle.now,
+                lifecycle.id,
+                lifecycle.account_id,
+                lifecycle.expected_version
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::BotVersionConflict);
+        }
+        let updated = Self::read_bot_by_id_tx(&tx, lifecycle.id)?.ok_or(StoreError::BotNotFound)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn find_bot_for_account(
