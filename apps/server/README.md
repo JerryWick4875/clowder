@@ -90,7 +90,13 @@ cargo run --locked -p clowder-server -- serve --help
 
 创建请求字段为 `name`、`environment_id`、`instance_id`、`directory`、正整数 `connection_generation`、`model.provider_id`、`model.id`、`model.variant`，以及可选 `prompt`（最多 4096 字节，不能含控制字符）。响应的 `bot` DTO 返回 `id`、owner 目标字段、`canonical_directory`、模型、`prompt`、`status`、`version`、`deleted_at`、`created_at` 和 `updated_at`。名称为 1–128 个字符，拒绝首尾空白和控制字符，owner 内精确匹配且永久占用。`201` 创建成功，`400 invalid_bot`（含未知字段）、`401` 未认证、`403 forbidden`、`404 not_found`、`409 name_taken`/目标状态错误、`422 invalid_name`/`invalid_prompt`/`invalid_directory`/`model_unavailable` 和 `502 query_failed` 等错误按统一 error DTO 返回。
 
-创建前与写事务内都会复用 target check 在线校验环境归属、active 状态、代次、实例、目录、模型、variant 和能力。`variants` 为空时 variant 必须是 `default`，非空时必须命中目录。校验失败不会落库。schema v6 严格校验包含 `bots` 表、`chat_sessions.bot_id`、`chat_sessions.bot_snapshot` 及 Bot 会话索引，旧库缺少表、列或索引会拒绝启动且不改写原文件。#89 负责后续编辑/禁用/删除。
+创建前与写事务内都会复用 target check 在线校验环境归属、active 状态、代次、实例、目录、模型、variant 和能力。`variants` 为空时 variant 必须是 `default`，非空时必须命中目录。校验失败不会落库。schema v6 严格校验包含 `bots` 表、`chat_sessions.bot_id`、`chat_sessions.bot_snapshot` 及 Bot 会话索引，旧库缺少表、列或索引会拒绝启动且不改写原文件。
+
+生命周期写接口（owner + 外部 Bearer `bot` scope；浏览器写请求要求同源 Origin 与 CSRF）：
+
+- `PATCH /api/bots/{id}`：全量替换编辑 Bot。请求体与创建相同，另必填正整数 `expected_version`；省略 `prompt` 等同发送空字符串并清空原值，后续 S4-2 客户端必须始终回传 `prompt`。`enabled` 与 `disabled` Bot 均可编辑且编辑保持原状态（不改变 `status`），成功原子递增 `version` 返回 `200 {"bot": ...}`。Server 先在线重查目标/目录/模型/能力，再在 `IMMEDIATE` 事务中复核 Bearer 撤销/过期/owner 能力、owner、版本、未删除状态（`enabled` 或 `disabled`）、环境 active 归属与 owner 内名称唯一。版本不匹配返回 `409 bot_version_conflict` 且保留较新配置；已删除返回 `409 bot_deleted`。离线、撤销、代次漂移、目标/模型校验失败、缺 scope 或未授权都不落库，原配置与版本保持不变。禁用 Bot 编辑成功后仍保持 `disabled`，仍禁止新提交但历史会话保持可读。`400 invalid_bot`（非法 JSON/未知字段或 `expected_version` 为 0）、`422 invalid_name`/`invalid_prompt` 沿用创建校验。
+- `POST /api/bots/{id}/disable` 与 `POST /api/bots/{id}/enable`：请求体 `{"expected_version": <正整数>}`。分别把状态迁移为 `disabled` / `enabled` 并递增版本，返回 `200 {"bot": ...}`；已是目标状态且版本匹配时幂等返回原记录不递增版本。版本不匹配返回 `409 bot_version_conflict`，已删除返回 `409 bot_deleted`。禁用阻止所有新提交（`new_session`、`recent_session`、仅 `session_id` 续聊等，均返回 `409 bot_disabled` 且 `state: "failed"`），但不取消已 `accepted`/运行中的轮次、不改历史 session；启用后可恢复提交且历史 snapshot 仍不漂移。
+- `DELETE /api/bots/{id}`：请求体 `{"expected_version": <正整数>}`。只标记软删除（`status: "deleted"`、设置 `deleted_at`、递增版本），不物理删除行、不级联历史会话，返回 `200 {"bot": ...}`。Bot ID 与名称永久占用、不可复用（同 owner 新建同名返回 `409 name_taken`，其他 owner 仍可用同名）；删除后新提交返回 `409 bot_deleted` 且 `state: "failed"`。已删除 Bot 仍保留为 owner 可读记录：`GET /api/bots`、`GET /api/bots/{id}`、`GET /api/bots/{id}/sessions` 和历史会话读取均返回 `200`（DTO 携带 `status: "deleted"` 与 `deleted_at`），但编辑/禁用/启用/再次删除均返回 `409 bot_deleted`。跨 owner 或未知 Bot 一律 `404 not_found`。
 
 ### Bot 会话与首次直聊
 

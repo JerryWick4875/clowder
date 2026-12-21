@@ -87,14 +87,27 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
     if path == "/api/bots" && matches!(method, "GET" | "POST") {
         return Some(Capability::Bot);
     }
-    if let Some(rest) = path.strip_prefix("/api/bots/")
-        && method == "GET"
-        && (!rest.is_empty() && !rest.contains('/')
-            || rest
+    if let Some(rest) = path.strip_prefix("/api/bots/") {
+        if !rest.is_empty() && !rest.contains('/') && matches!(method, "GET" | "PATCH" | "DELETE") {
+            return Some(Capability::Bot);
+        }
+        if method == "GET"
+            && rest
                 .strip_suffix("/sessions")
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
-    {
-        return Some(Capability::Bot);
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Bot);
+        }
+        if method == "POST"
+            && (rest
+                .strip_suffix("/disable")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                || rest
+                    .strip_suffix("/enable")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+        {
+            return Some(Capability::Bot);
+        }
     }
     if matches!(method, "GET" | "POST") && path == "/api/tokens" {
         return Some(Capability::ManageTokens);
@@ -236,6 +249,18 @@ mod tests {
             ("GET", "/api/bots", Some(Capability::Bot)),
             ("POST", "/api/bots", Some(Capability::Bot)),
             ("GET", "/api/bots/bot_example", Some(Capability::Bot)),
+            ("PATCH", "/api/bots/bot_example", Some(Capability::Bot)),
+            ("DELETE", "/api/bots/bot_example", Some(Capability::Bot)),
+            (
+                "POST",
+                "/api/bots/bot_example/disable",
+                Some(Capability::Bot),
+            ),
+            (
+                "POST",
+                "/api/bots/bot_example/enable",
+                Some(Capability::Bot),
+            ),
             (
                 "GET",
                 "/api/bots/bot_example/sessions",
@@ -374,11 +399,42 @@ mod tests {
             required_capability("GET", "/api/bots/bot_example/sessions"),
             Some(Capability::Bot)
         );
-        assert_eq!(required_capability("DELETE", "/api/bots/bot_example"), None);
-        assert_eq!(required_capability("GET", "/api/bots/"), None);
         assert_eq!(
-            required_capability("GET", "/api/bots/bot_example/extra"),
-            None
+            required_capability("PATCH", "/api/bots/bot_example"),
+            Some(Capability::Bot)
         );
+        assert_eq!(
+            required_capability("DELETE", "/api/bots/bot_example"),
+            Some(Capability::Bot)
+        );
+        assert_eq!(
+            required_capability("POST", "/api/bots/bot_example/disable"),
+            Some(Capability::Bot)
+        );
+        assert_eq!(
+            required_capability("POST", "/api/bots/bot_example/enable"),
+            Some(Capability::Bot)
+        );
+        for (method, path) in [
+            ("PUT", "/api/bots/bot_example"),
+            ("POST", "/api/bots/bot_example"),
+            ("GET", "/api/bots/"),
+            ("GET", "/api/bots/bot_example/extra"),
+            ("PATCH", "/api/bots/bot_example/extra"),
+            ("GET", "/api/bots/bot_example/disable"),
+            ("GET", "/api/bots/bot_example/enable"),
+            ("POST", "/api/bots//disable"),
+            ("POST", "/api/bots//enable"),
+            ("POST", "/api/bots/bot_example/disable/extra"),
+            ("POST", "/api/bots/bot_example/enable/extra"),
+            ("DELETE", "/api/bots/"),
+            ("DELETE", "/api/bots/bot_example/sessions"),
+        ] {
+            assert_eq!(
+                required_capability(method, path),
+                None,
+                "fail-closed {method} {path}"
+            );
+        }
     }
 }

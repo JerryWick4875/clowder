@@ -23,6 +23,13 @@ v6 严格 schema 创建 `bots` 表，包含稳定 `id`、`account_id`、`name`�
 
 创建前复用既有 target check 校验栈，验证环境 owner、active 状态、当前连接代次、实例、目录、规范目录、模型、variant 和能力。`variants` 为空时只接受字面量 `default`，非空时必须命中目录中的 variant。校验失败不写入 Bot。创建落库在 `IMMEDIATE` 事务中再次复核 Bearer 撤销、过期、owner 能力和环境 active/owner，唯一冲突返回 `409 name_taken`。
 
+### 生命周期与软删除
+
+- 编辑由 `PATCH /api/bots/{id}` 全量提交配置并携带 `expected_version`；省略 `prompt` 等同发送空字符串并清空原值，后续 Web 客户端必须始终回传 `prompt`。`enabled` 与 `disabled` Bot 均可编辑，编辑保持原生命周期状态（不改变 `status`），成功后 `version = version + 1` 并更新 `updated_at`。在线 target check 与写事务分开：事务内再次复核 Bearer 撤销/过期、owner 当前 `bot` 能力、owner、版本、未删除状态（`enabled` 或 `disabled`）、环境 active 归属和 owner 内名称唯一。版本不匹配返回 `409 bot_version_conflict` 且不覆盖较新配置；已删除返回 `409 bot_deleted`；禁用 Bot 编辑后仍保持 `disabled`，仍不可提交新会话。目标离线、撤销、代次漂移、模型/能力失败或未授权时整笔不落库，原配置和版本不变。
+- `POST /api/bots/{id}/disable` 与 `/enable` 携带 `expected_version`，在同一 `IMMEDIATE` 事务中复核权限、owner、版本和未删除状态后迁移 `enabled`/`disabled` 并递增版本；目标状态已达成且版本一致时为幂等 no-op。禁用后所有新提交（`new_session`、`recent_session`、仅 `session_id` 续聊）返回 `409 bot_disabled` 且 `state: "failed"`，但不改动已 `accepted` 轮次或历史 session；启用恢复后历史 snapshot 仍不漂移。
+- `DELETE /api/bots/{id}` 携带 `expected_version`，只写 `status = 'deleted'`、`deleted_at` 并递增版本，不物理删除行、不级联删除 session/request。Bot ID 永不复用；`idx_bots_account_name` 覆盖全量行，软删除后的名称继续占用且不可复用（同 owner 新建同名 `409 name_taken`），其他 owner 仍可用同名。已删除 Bot 对 owner 保持只读可见（列表、单条、Bot 会话列表与历史会话可读，DTO 暴露 `status: "deleted"` 与 `deleted_at`），但编辑/禁用/启用/再次删除均返回 `409 bot_deleted`；删除后新提交返回 `409 bot_deleted` 且 `state: "failed"`。跨 owner 或未知 Bot 一律 `404 not_found`。
+- 生命周期接口沿用既有错误码，不新增第二套错误名：`409 bot_version_conflict`、`409 bot_disabled`、`409 bot_deleted`、`409 name_taken`、`404 not_found`、`403 forbidden`、`401 unauthenticated`、`400 invalid_bot`、`422 invalid_name`/`invalid_prompt` 及 target check 既有错误映射。禁用和软删除只影响新提交与生命周期变更，既有 `accepted` 轮次和历史读取不受影响。
+
 ### Schema 兼容
 
 `bots` 表、列、外键和全部索引纳入 v6 严格校验。`idx_bots_account_name` 必须唯一且非 partial，`idx_bots_account` 必须非唯一且非 partial，禁止表达式、多余或 partial 索引。缺表、缺列或索引不匹配的旧库拒绝启动，检查使用只读连接并保持文件字节不变。当前没有迁移路径，需备份后以匹配版本重新初始化数据库。
