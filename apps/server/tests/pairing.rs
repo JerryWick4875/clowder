@@ -485,6 +485,7 @@ async fn current_v6_schema_is_created_by_init_with_auth_chat_token_tables_indexe
             "idx_chat_interactions_session_state",
             "idx_chat_requests_session",
             "idx_chat_sessions_account",
+            "idx_chat_sessions_bot",
             "idx_device_codes_expires",
             "idx_environment_identities_credential",
             "idx_external_tokens_account",

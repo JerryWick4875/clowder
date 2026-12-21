@@ -89,8 +89,10 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
     }
     if let Some(rest) = path.strip_prefix("/api/bots/")
         && method == "GET"
-        && !rest.is_empty()
-        && !rest.contains('/')
+        && (!rest.is_empty() && !rest.contains('/')
+            || rest
+                .strip_suffix("/sessions")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
     {
         return Some(Capability::Bot);
     }
@@ -234,6 +236,11 @@ mod tests {
             ("GET", "/api/bots", Some(Capability::Bot)),
             ("POST", "/api/bots", Some(Capability::Bot)),
             ("GET", "/api/bots/bot_example", Some(Capability::Bot)),
+            (
+                "GET",
+                "/api/bots/bot_example/sessions",
+                Some(Capability::Bot),
+            ),
             ("GET", "/api/pairing", None),
             ("POST", "/api/pairing/invitations", None),
             ("POST", "/api/pairing/pair_example/approve", None),
@@ -361,6 +368,10 @@ mod tests {
         );
         assert_eq!(
             required_capability("GET", "/api/bots/bot_example"),
+            Some(Capability::Bot)
+        );
+        assert_eq!(
+            required_capability("GET", "/api/bots/bot_example/sessions"),
             Some(Capability::Bot)
         );
         assert_eq!(required_capability("DELETE", "/api/bots/bot_example"), None);
