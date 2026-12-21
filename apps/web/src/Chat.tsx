@@ -45,7 +45,45 @@ export interface ChatEventMessage {
   data: unknown
 }
 
-interface ChatSession {
+/**
+ * Flat Bot session snapshot persisted by the Server when a Bot session is
+ * created. It is deliberately not the Bot DTO: `bot_json` nests the model as
+ * `{provider_id, id, variant}` while the snapshot stores `provider_id`,
+ * `model_id` and `variant` at the top level, so the two need separate parsers.
+ */
+export interface BotSessionSnapshot {
+  bot_id: string
+  version: number
+  environment_id: string
+  instance_id: string
+  directory: string
+  canonical_directory: string
+  connection_generation: number
+  provider_id: string
+  model_id: string
+  variant: string
+  prompt: string
+}
+
+export type BotSessionChoice = 'new_session' | 'recent_session'
+
+/** The explicit choice a Bot entry submits with the first message. */
+export type BotChatSelection =
+  | { botId: string; choice: 'new_session' }
+  | { botId: string; choice: 'recent_session'; sessionId: string }
+
+/**
+ * Bot entry state owned by the App and mounted into the chat composer:
+ * `normal` shows the regular target selection, `picking` shows the Bot
+ * session picker without a complete choice yet, `ready` carries the explicit
+ * choice the next first message is submitted with.
+ */
+export type BotChatEntry =
+  | { mode: 'normal' }
+  | { mode: 'picking' }
+  | { mode: 'ready'; selection: BotChatSelection }
+
+export interface ChatSession {
   id: string
   environment_id: string
   device_name: string
@@ -61,6 +99,10 @@ interface ChatSession {
   first_message: string | null
   needs_verification: boolean
   verification_reason: string | null
+  /** Null for regular sessions and for older Servers that omit the field. */
+  bot_id: string | null
+  /** Null for regular sessions; a malformed snapshot is never guessed. */
+  bot_snapshot: BotSessionSnapshot | null
 }
 
 interface ChatRequest {
@@ -304,8 +346,55 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function parseSession(value: unknown): ChatSession | null {
+function parseBotSnapshot(value: unknown): BotSessionSnapshot | null {
   if (!isRecord(value)) return null
+  // Only the flat persisted shape is accepted. A Bot DTO object (whose model
+  // lives under a nested `model` key) fails these checks and stays null.
+  const strings = [
+    'bot_id',
+    'environment_id',
+    'instance_id',
+    'directory',
+    'canonical_directory',
+    'provider_id',
+    'model_id',
+    'variant',
+    'prompt',
+  ]
+  if (strings.some((key) => typeof value[key] !== 'string')) return null
+  if (
+    typeof value.version !== 'number' ||
+    !Number.isSafeInteger(value.version) ||
+    value.version <= 0
+  ) {
+    return null
+  }
+  if (
+    typeof value.connection_generation !== 'number' ||
+    !Number.isSafeInteger(value.connection_generation) ||
+    value.connection_generation <= 0
+  ) {
+    return null
+  }
+  return {
+    bot_id: value.bot_id as string,
+    version: value.version,
+    environment_id: value.environment_id as string,
+    instance_id: value.instance_id as string,
+    directory: value.directory as string,
+    canonical_directory: value.canonical_directory as string,
+    connection_generation: value.connection_generation,
+    provider_id: value.provider_id as string,
+    model_id: value.model_id as string,
+    variant: value.variant as string,
+    prompt: value.prompt as string,
+  }
+}
+
+export function parseSession(value: unknown): ChatSession | null {
+  if (!isRecord(value)) return null
+  // `bot_id` / `bot_snapshot` are optional: regular sessions and responses
+  // from Bearer contexts without the Bot scope omit them.
   const required = [
     'id',
     'environment_id',
@@ -338,6 +427,8 @@ function parseSession(value: unknown): ChatSession | null {
       typeof value.verification_reason === 'string' && value.verification_reason.length > 0
         ? value.verification_reason
         : null,
+    bot_id: typeof value.bot_id === 'string' && value.bot_id.length > 0 ? value.bot_id : null,
+    bot_snapshot: parseBotSnapshot(value.bot_snapshot),
   }
 }
 
@@ -1310,6 +1401,25 @@ function chatErrorReason(code: string): string {
       return '目标响应与当前发送绑定不一致。'
     case 'invalid_target':
       return '目标或目录校验信息无效。'
+    // Bot entry: the Server reports these with `state: "failed"`; the Web maps
+    // the error code, never the HTTP status (choice_required is 400 without a
+    // choice and 409 when recent_session cannot pick a session).
+    case 'choice_required':
+      return '请明确选择新建会话或继续最近的会话；有多个历史会话时不会自动选择。'
+    case 'invalid_choice':
+      return '会话选择无效，只能选择新建会话或继续最近会话。'
+    case 'choice_requires_bot':
+      return '会话选择需要同时指定 Bot。'
+    case 'no_session':
+      return '该 Bot 没有可继续的历史会话，请改为新建会话。'
+    case 'choice_conflict':
+      return '新建会话不能再指定历史会话，请重新选择。'
+    case 'bot_disabled':
+      return '该 Bot 已禁用，不能用于新会话；请先在 Bot 管理中启用。'
+    case 'bot_deleted':
+      return '该 Bot 已删除，不能用于新会话；历史会话仍可查看。'
+    case 'not_found':
+      return 'Bot 或会话不存在，或不属于当前账号。'
     default:
       return '提交请求失败。'
   }
@@ -1339,6 +1449,17 @@ function targetBindingKey(target: ChatTarget | null): string {
     directory: target.directory,
     canonicalDirectory: target.canonicalDirectory,
     model: target.model,
+  })
+}
+
+// A Bot choice is its own composer binding: drafts survive switching between
+// Bots or choices, while submit feedback and retry records stay attached to
+// the exact Bot/choice/session they were produced for.
+function botSelectionBindingKey(selection: BotChatSelection): string {
+  return JSON.stringify({
+    botId: selection.botId,
+    choice: selection.choice,
+    sessionId: selection.choice === 'recent_session' ? selection.sessionId : null,
   })
 }
 
@@ -1750,11 +1871,14 @@ function useHistoryScroll(sessionId: string | null) {
 function TargetHeader({
   session,
   target,
+  botMode = false,
   children,
   pending,
 }: {
   session: ChatSession | null
   target: ChatTarget | null
+  /** Labels the new-session composer while the Bot entry replaces the target selection. */
+  botMode?: boolean
   children: ReactNode
   pending: boolean
 }) {
@@ -1769,12 +1893,14 @@ function TargetHeader({
     <header className={styles.chatHeader} tabIndex={0} aria-label="当前目标">
       <div className={styles.targetInfo}>
         <h1>
-          {device ? <Monitor aria-hidden /> : <MessagesSquare aria-hidden />}
+          {device ? <Monitor aria-hidden /> : botMode ? <Bot aria-hidden /> : <MessagesSquare aria-hidden />}
           {device
             ? `${device} · ${account} · ${instance}`
             : pending
               ? '正在核对会话目标…'
-              : '新会话'}
+              : botMode
+                ? 'Bot 会话'
+                : '新会话'}
         </h1>
         {directory && (
           <div className={styles.targetLine}>
@@ -1795,6 +1921,14 @@ function TargetHeader({
             <code>会话　{session.id}</code>
             <code>环境　{session.environment_id}</code>
             <span>{`模型：${session.provider_id} / ${session.model_id} / ${session.variant}`}</span>
+            {session.bot_id && <code>Bot　{session.bot_id}</code>}
+            {session.bot_id && (
+              <span>
+                {session.bot_snapshot
+                  ? `Bot 快照：v${session.bot_snapshot.version} · ${session.bot_snapshot.provider_id} / ${session.bot_snapshot.model_id} / ${session.bot_snapshot.variant}`
+                  : 'Bot 快照：服务端未提供'}
+              </span>
+            )}
           </details>
         )}
       </div>
@@ -2560,6 +2694,9 @@ export function Chat({
   connection,
   target,
   targetPanel,
+  botEntry,
+  botPanel,
+  onBotEntryChange,
   chatEvents,
   chatResync,
   onChatEventsConsumed,
@@ -2570,6 +2707,11 @@ export function Chat({
   connection: 'connecting' | 'connected' | 'reconnecting'
   target: ChatTarget | null
   targetPanel?: ReactNode
+  /** Bot entry state; omitted entirely keeps the classic target-only composer. */
+  botEntry?: BotChatEntry
+  /** The Bot session picker mounted in place of `targetPanel` while the entry is active. */
+  botPanel?: ReactNode
+  onBotEntryChange?: (next: BotChatEntry) => void
   chatEvents: ChatEventMessage[]
   chatResync: number
   onChatEventsConsumed?: (throughNonce: number) => void
@@ -2627,7 +2769,13 @@ export function Chat({
   const announcedVerification = useRef(new Set<string>())
 
   const hasEnvironments = environments !== null && environments.length > 0
-  const bindingKey = targetBindingKey(target)
+  // The Bot entry replaces the normal target selection for the new-session
+  // composer. Its explicit choice bypasses the target requirement: the Bot
+  // payload never carries target fields and the Server re-validates the Bot.
+  const botMode = botEntry !== undefined && botEntry.mode !== 'normal'
+  const botSelection =
+    !activeSessionId && botEntry?.mode === 'ready' ? botEntry.selection : null
+  const bindingKey = botSelection ? botSelectionBindingKey(botSelection) : targetBindingKey(target)
   const draftKey = activeSessionId ?? 'new'
   const submissionKey = activeSessionId
     ? `session:${activeSessionId}`
@@ -3382,7 +3530,9 @@ export function Chat({
           typeof activeEnvironment.connection_generation === 'number' &&
           activeEnvironment.connection_generation > 0,
         )
-      : Boolean(target))
+      : botMode
+        ? botSelection !== null
+        : Boolean(target))
 
   async function submitMessage(manualRetry?: {
     requestId: string
@@ -3466,6 +3616,19 @@ export function Chat({
           connection_generation: activeEnvironment?.connection_generation ?? null,
           text,
         }
+      } else if (botSelection) {
+        // Bot submissions carry only the explicit choice. The Server probes
+        // the Bot's default target for new_session and the persisted snapshot
+        // for recent_session; target/model overrides are rejected there.
+        body = {
+          request_id: requestId,
+          bot_id: botSelection.botId,
+          choice: botSelection.choice,
+          ...(botSelection.choice === 'recent_session'
+            ? { session_id: botSelection.sessionId }
+            : {}),
+          text,
+        }
       } else {
         if (!target) {
           report('请先完成目标和目录校验，再发送消息。')
@@ -3514,6 +3677,10 @@ export function Chat({
           activeSessionIdRef.current === null &&
           startEpoch === selectionEpoch.current
         confirmSubmission(requestId, session.id)
+        // The explicit Bot choice only applies to this first message. Later
+        // turns continue through the regular session_id path on the persisted
+        // snapshot, so the entry returns to the normal composer.
+        if (botSelection && startSessionId === null) onBotEntryChange?.({ mode: 'normal' })
         locallyConfirmedSessions.current.set(session.id, listRequestSeq.current)
         setSessions((current) => {
           const list = current ?? []
@@ -3669,7 +3836,10 @@ export function Chat({
     if (continuationUnavailable) return '该会话无法继续原生上下文，历史已保留为只读；请新建会话。'
     if (connection === 'connecting') return '实时连接建立中，请稍候再发送；历史与草稿会保留。'
     if (connection === 'reconnecting') return '实时连接已断开，恢复后再发送；历史与草稿会保留。'
-    if (!activeSessionId && !target) return '可以先写草稿，选好目标并校验目录后再发送。'
+    if (!activeSessionId && botMode && !botSelection) {
+      return '请先选择 Bot，并明确新建会话或继续最近会话后再发送。'
+    }
+    if (!activeSessionId && !botMode && !target) return '可以先写草稿，选好目标并校验目录后再发送。'
     if (activeSessionId && activeEnvironment && activeEnvironment.status !== 'online')
       return `运行环境当前${ENVIRONMENT_STATUS_LABEL[activeEnvironment.status]}，不能发送新消息，历史仍可查看。`
     if (activeSessionId && visibleDetail?.requests[0]?.state === 'failed')
@@ -4068,7 +4238,7 @@ export function Chat({
           </p>
         ) : sessions.length === 0 ? (
           <Empty title="暂无会话">
-            <span>选好目标并发送第一条消息后会创建一条 Clowder 会话。</span>
+            <span>选好目标或 Bot 后发送第一条消息，会创建一条 Clowder 会话。</span>
           </Empty>
         ) : (
           <ul className={styles.sessionItems}>
@@ -4108,6 +4278,7 @@ export function Chat({
           pending={Boolean(activeSessionId)}
           session={activeSession}
           target={activeSessionId ? null : target}
+          botMode={botMode}
         >
           {visibleDetail && stopTargetRequest && supportsInterrupt && (
             <div className={styles.stopControl}>
@@ -4173,7 +4344,18 @@ export function Chat({
               {ENVIRONMENT_STATUS_LABEL[activeEnvironment.status]}
             </span>
           )}
-          {!activeSessionId && target && targetPanel && (
+          {!activeSessionId && !botMode && botPanel && onBotEntryChange && (
+            <Button
+              onClick={() => {
+                setNotice('')
+                onBotEntryChange({ mode: 'picking' })
+              }}
+            >
+              <Bot aria-hidden />
+              用 Bot 开始
+            </Button>
+          )}
+          {!activeSessionId && !botMode && target && targetPanel && (
             <Button aria-expanded={showSetup} onClick={() => setCollapsed(!collapsed)}>
               {showSetup ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
               {showSetup ? '收起设置' : '修改目标'}
@@ -4312,7 +4494,7 @@ export function Chat({
           tabIndex={0}
         >
           <div ref={thread} className={styles.thread}>
-            <div hidden={!showSetup}>{targetPanel}</div>
+            <div hidden={!showSetup}>{botMode ? botPanel : targetPanel}</div>
             {activeSessionId && detailLoading && !visibleDetail ? (
               <p role="status" className={styles.note}>
                 正在加载会话历史…
@@ -4575,7 +4757,7 @@ export function Chat({
                   </article>
                 )
               })
-            ) : detailError || (showSetup && targetPanel) ? null : (
+            ) : detailError || (showSetup && (botMode ? Boolean(botPanel) : Boolean(targetPanel))) ? null : (
               <div className={styles.emptyChat}>
                 <MessagesSquare aria-hidden />
                 {!activeSessionId && (sending || activeError) ? (
@@ -4593,7 +4775,11 @@ export function Chat({
                   <>
                     <strong>{activeSessionId ? '该会话还没有消息。' : '发送第一条消息'}</strong>
                     <span>
-                      {activeSessionId ? '在下方输入消息。' : '核对上方目标后，在下方输入消息。'}
+                      {activeSessionId
+                        ? '在下方输入消息。'
+                        : botMode
+                          ? '选择 Bot 会话后，在下方输入消息。'
+                          : '核对上方目标后，在下方输入消息。'}
                     </span>
                   </>
                 )}
@@ -4617,7 +4803,7 @@ export function Chat({
             rows={3}
             placeholder="输入消息…"
             onFocus={() => {
-              if (!activeSessionId && target) setCollapsed(true)
+              if (!activeSessionId && !botMode && target) setCollapsed(true)
             }}
             value={draft}
             onChange={(event) => {
