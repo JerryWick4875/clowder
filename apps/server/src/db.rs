@@ -7,8 +7,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 ///
 /// Version 6 is the single current schema: it contains the accounts, owner
 /// capabilities, external tokens, login sessions, environments, environment
-/// identities, pairing invitations, persisted chat state and deduplication
-/// indexes. Databases with any other version are rejected as-is; there is no
+/// identities, pairing invitations, owner-scoped bots, persisted chat state
+/// and deduplication indexes. Databases with any other version are rejected as-is; there is no
 /// migration or rollback path between schema versions.
 pub const SCHEMA_VERSION: i64 = 6;
 
@@ -18,7 +18,7 @@ const V1_SCHEMA_SQL: &str = "
         username TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\",\"files\"]'
+        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\",\"files\",\"bot\"]'
     );
     CREATE TABLE IF NOT EXISTS login_sessions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,6 +165,27 @@ const V5_SCHEMA_SQL: &str = "
 ";
 
 const V6_SCHEMA_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS bots (
+        id TEXT PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        environment_id TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        canonical_directory TEXT NOT NULL,
+        connection_generation INTEGER NOT NULL CHECK (connection_generation > 0),
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'enabled' CHECK (status IN ('enabled', 'disabled', 'deleted')),
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        deleted_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_account_name ON bots(account_id, name);
+    CREATE INDEX IF NOT EXISTS idx_bots_account ON bots(account_id, created_at);
     CREATE TABLE IF NOT EXISTS external_tokens (
         id TEXT PRIMARY KEY,
         token_hash BLOB NOT NULL UNIQUE,
@@ -284,6 +305,25 @@ const CHAT_IDEMPOTENCY_TABLE_DEF: &str = "CREATE TABLE chat_idempotency (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, client_key)
 )";
+const BOTS_TABLE_DEF: &str = "CREATE TABLE bots (
+    id TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    environment_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    canonical_directory TEXT NOT NULL,
+    connection_generation INTEGER NOT NULL CHECK (connection_generation > 0),
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'enabled' CHECK (status IN ('enabled', 'disabled', 'deleted')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    deleted_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+)";
 
 #[derive(Debug)]
 pub enum StartChatRequestResult {
@@ -315,6 +355,7 @@ pub enum StoreError {
     TokenAlreadyRevoked,
     IdempotencyConflict,
     DeviceCodeLimitReached,
+    BotNameTaken,
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
 }
@@ -352,6 +393,7 @@ impl std::fmt::Display for StoreError {
                 f.write_str("client idempotency key fingerprint conflicts")
             }
             Self::DeviceCodeLimitReached => f.write_str("pending device code limit reached"),
+            Self::BotNameTaken => f.write_str("bot name already exists for this owner"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -617,6 +659,44 @@ pub struct ChatSessionRecord {
     pub needs_verification: bool,
     pub verification_reason: Option<String>,
     pub continuation_unavailable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotRecord {
+    pub id: String,
+    pub account_id: i64,
+    pub name: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+    pub canonical_directory: String,
+    pub connection_generation: u64,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub prompt: String,
+    pub status: String,
+    pub version: i64,
+    pub deleted_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct NewBot<'a> {
+    pub id: &'a str,
+    pub account_id: i64,
+    pub name: &'a str,
+    pub environment_id: &'a str,
+    pub instance_id: &'a str,
+    pub directory: &'a str,
+    pub canonical_directory: &'a str,
+    pub connection_generation: u64,
+    pub provider_id: &'a str,
+    pub model_id: &'a str,
+    pub variant: &'a str,
+    pub prompt: &'a str,
+    pub authorization: Option<BearerControlAuth<'a>>,
+    pub now: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1011,6 +1091,9 @@ impl Store {
                 "chat_idempotency",
                 "idx_chat_idempotency_account",
                 "idx_chat_idempotency_request",
+                "bots",
+                "idx_bots_account_name",
+                "idx_bots_account",
                 "external_tokens",
                 "idx_external_tokens_account",
                 "device_codes",
@@ -1019,6 +1102,54 @@ impl Store {
         )?;
         Self::validate_core_schema(conn)?;
         Self::validate_external_token_schema(conn)?;
+        let bots = [
+            ("id", "TEXT", false, false, 1),
+            ("account_id", "INTEGER", true, false, 0),
+            ("name", "TEXT", true, false, 0),
+            ("environment_id", "TEXT", true, false, 0),
+            ("instance_id", "TEXT", true, false, 0),
+            ("directory", "TEXT", true, false, 0),
+            ("canonical_directory", "TEXT", true, false, 0),
+            ("connection_generation", "INTEGER", true, false, 0),
+            ("provider_id", "TEXT", true, false, 0),
+            ("model_id", "TEXT", true, false, 0),
+            ("variant", "TEXT", true, false, 0),
+            ("prompt", "TEXT", true, true, 0),
+            ("status", "TEXT", true, true, 0),
+            ("version", "INTEGER", true, true, 0),
+            ("deleted_at", "INTEGER", false, false, 0),
+            ("created_at", "INTEGER", true, false, 0),
+            ("updated_at", "INTEGER", true, false, 0),
+        ];
+        Self::check_table(conn, "bots", &bots)?;
+        Self::check_foreign_keys(conn, "bots", &[("accounts", "account_id", "id", "CASCADE")])?;
+        Self::validate_chat_indexes(
+            conn,
+            "bots",
+            &["id"],
+            &[
+                (
+                    "idx_bots_account_name",
+                    &["account_id", "name"],
+                    true,
+                    false,
+                ),
+                (
+                    "idx_bots_account",
+                    &["account_id", "created_at"],
+                    false,
+                    false,
+                ),
+            ],
+        )?;
+        let actual: String = conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'bots'",
+            [],
+            |row| row.get(0),
+        )?;
+        if Self::normalize_chat_sql(&actual) != Self::normalize_chat_sql(BOTS_TABLE_DEF) {
+            return Err(StoreError::InvalidSchema);
+        }
         let device_codes = [
             ("code_hash", "BLOB", false, false, 1),
             ("user_code", "TEXT", true, false, 0),
@@ -2533,6 +2664,156 @@ impl Store {
             records.push(row?);
         }
         Ok(records)
+    }
+
+    fn read_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
+        let generation: i64 = row.get(7)?;
+        let connection_generation = u64::try_from(generation).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Integer,
+                Box::new(error),
+            )
+        })?;
+        Ok(BotRecord {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            name: row.get(2)?,
+            environment_id: row.get(3)?,
+            instance_id: row.get(4)?,
+            directory: row.get(5)?,
+            canonical_directory: row.get(6)?,
+            connection_generation,
+            provider_id: row.get(8)?,
+            model_id: row.get(9)?,
+            variant: row.get(10)?,
+            prompt: row.get(11)?,
+            status: row.get(12)?,
+            version: row.get(13)?,
+            deleted_at: row.get(14)?,
+            created_at: row.get(15)?,
+            updated_at: row.get(16)?,
+        })
+    }
+
+    pub fn create_bot(&self, bot: NewBot<'_>) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::authorize_bearer_control_tx(&tx, bot.account_id, bot.authorization, bot.now)?;
+        let environment_owned: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM environments e
+             JOIN environment_identities i ON i.environment_id = e.id
+             WHERE e.id = ?1 AND i.status = 'active'
+               AND EXISTS (SELECT 1 FROM pairing_invitations p
+                           WHERE p.environment_id = e.id
+                             AND p.created_by_account_id = ?2
+                             AND p.status = 'consumed')",
+            params![bot.environment_id, bot.account_id],
+            |row| row.get(0),
+        )?;
+        if environment_owned == 0 {
+            return Err(StoreError::EnvironmentNotFound);
+        }
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM bots WHERE account_id=?1 AND name=?2",
+            params![bot.account_id, bot.name],
+            |row| row.get(0),
+        )?;
+        if exists > 0 {
+            return Err(StoreError::BotNameTaken);
+        }
+        let generation =
+            i64::try_from(bot.connection_generation).map_err(|_| StoreError::InvalidSchema)?;
+        let inserted = tx.execute(
+            "INSERT INTO bots
+                (id, account_id, name, environment_id, instance_id, directory,
+                 canonical_directory, connection_generation, provider_id, model_id,
+                 variant, prompt, status, version, deleted_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                     'enabled', 1, NULL, ?13, ?13)",
+            params![
+                bot.id,
+                bot.account_id,
+                bot.name,
+                bot.environment_id,
+                bot.instance_id,
+                bot.directory,
+                bot.canonical_directory,
+                generation,
+                bot.provider_id,
+                bot.model_id,
+                bot.variant,
+                bot.prompt,
+                bot.now
+            ],
+        );
+        if let Err(error) = inserted {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bots WHERE account_id = ?1 AND name = ?2",
+                params![bot.account_id, bot.name],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                return Err(StoreError::BotNameTaken);
+            }
+            return Err(StoreError::Sqlite(error));
+        }
+        let bot = tx.query_row(
+            "SELECT id, account_id, name, environment_id, instance_id, directory,
+                    canonical_directory, connection_generation, provider_id, model_id,
+                    variant, prompt, status, version, deleted_at, created_at, updated_at
+             FROM bots WHERE id = ?1",
+            params![bot.id],
+            Self::read_bot,
+        )?;
+        tx.commit()?;
+        Ok(bot)
+    }
+
+    pub fn find_bot_for_account(
+        &self,
+        id: &str,
+        account_id: i64,
+    ) -> Result<Option<BotRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.query_row(
+            "SELECT id, account_id, name, environment_id, instance_id, directory,
+                    canonical_directory, connection_generation, provider_id, model_id,
+                    variant, prompt, status, version, deleted_at, created_at, updated_at
+             FROM bots WHERE id = ?1 AND account_id = ?2",
+            params![id, account_id],
+            Self::read_bot,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn find_bot_for_account_by_name(
+        &self,
+        account_id: i64,
+        name: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.query_row(
+            "SELECT id FROM bots WHERE account_id = ?1 AND name = ?2",
+            params![account_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_bots_for_account(&self, account_id: i64) -> Result<Vec<BotRecord>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, name, environment_id, instance_id, directory,
+                    canonical_directory, connection_generation, provider_id, model_id,
+                    variant, prompt, status, version, deleted_at, created_at, updated_at
+             FROM bots WHERE account_id = ?1 ORDER BY created_at, id",
+        )?;
+        Ok(stmt
+            .query_map(params![account_id], Self::read_bot)?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Look up an environment only when the given login account created the
@@ -4892,6 +5173,198 @@ impl Store {
 #[cfg(test)]
 mod chat_state_tests {
     use super::*;
+
+    fn bot_fixture() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO accounts (username, password_hash, created_at) VALUES ('bob', 'hash', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO environments (id, name, created_at) VALUES
+                    ('env', 'alice-env', 1), ('env_b', 'bob-env', 1);
+                 INSERT INTO environment_identities
+                    (environment_id, device_name, system_account, status,
+                     credential_hash, credential_issued_at, created_at)
+                 VALUES
+                    ('env', 'alice-device', 'alice-os', 'active', X'01', 1, 1),
+                    ('env_b', 'bob-device', 'bob-os', 'active', X'02', 1, 1);
+                 INSERT INTO pairing_invitations
+                    (id, token_hash, created_by_account_id, created_at, expires_at,
+                     status, environment_id, consumed_at)
+                 VALUES
+                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1),
+                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1);",
+            )
+            .unwrap();
+        }
+        (dir, store)
+    }
+
+    fn new_bot<'a>(id: &'a str, account_id: i64, name: &'a str) -> NewBot<'a> {
+        NewBot {
+            id,
+            account_id,
+            name,
+            environment_id: if account_id == 1 { "env" } else { "env_b" },
+            instance_id: "opencode-work",
+            directory: "/work",
+            canonical_directory: "/work",
+            connection_generation: 1,
+            provider_id: "openai",
+            model_id: "gpt",
+            variant: "default",
+            prompt: "",
+            authorization: None,
+            now: 1,
+        }
+    }
+
+    #[test]
+    fn bot_owner_isolation_and_name_uniqueness() {
+        let (_dir, store) = bot_fixture();
+        let first = store.create_bot(new_bot("bot_a", 1, "ops")).unwrap();
+        assert_eq!(store.list_bots_for_account(1).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .find_bot_for_account(&first.id, 1)
+                .unwrap()
+                .unwrap()
+                .name,
+            "ops"
+        );
+        assert!(store.find_bot_for_account(&first.id, 2).unwrap().is_none());
+        assert!(store.list_bots_for_account(2).unwrap().is_empty());
+        assert!(matches!(
+            store.create_bot(new_bot("bot_b", 1, "ops")),
+            Err(StoreError::BotNameTaken)
+        ));
+        let bob = store.create_bot(new_bot("bot_bob", 2, "ops")).unwrap();
+        assert_eq!(store.list_bots_for_account(1).unwrap().len(), 1);
+        assert_eq!(store.list_bots_for_account(2).unwrap().len(), 1);
+        assert!(store.find_bot_for_account(&bob.id, 1).unwrap().is_none());
+        assert_eq!(
+            store
+                .find_bot_for_account(&bob.id, 2)
+                .unwrap()
+                .unwrap()
+                .name,
+            "ops"
+        );
+    }
+
+    #[test]
+    fn bot_create_rechecks_bearer_revocation_and_owner_capability_in_write_transaction() {
+        let (_dir, store) = bot_fixture();
+        let scopes = std::collections::BTreeSet::from([crate::token::Capability::Bot]);
+        let hash = [7u8; 32];
+        store
+            .create_external_token(NewExternalToken {
+                id: "tok_bot",
+                token_hash: &hash,
+                account_id: 1,
+                name: "bot token",
+                selection: &crate::token::ScopeSelection::Explicit(scopes.clone()),
+                caller_token_id: None,
+                now: 1,
+            })
+            .unwrap();
+        store.revoke_external_token("tok_bot", 1, 2).unwrap();
+        let revoked = store.create_bot(NewBot {
+            authorization: Some(BearerControlAuth {
+                token_id: "tok_bot",
+                required: crate::token::Capability::Bot,
+            }),
+            ..new_bot("bot_revoked", 1, "revoked")
+        });
+        assert!(matches!(revoked, Err(StoreError::TokenNotFound)));
+
+        let hash = [8u8; 32];
+        store
+            .create_external_token(NewExternalToken {
+                id: "tok_reduced",
+                token_hash: &hash,
+                account_id: 1,
+                name: "reduced token",
+                selection: &crate::token::ScopeSelection::Explicit(scopes),
+                caller_token_id: None,
+                now: 1,
+            })
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE accounts SET capabilities = '[]' WHERE id = 1", [])
+                .unwrap();
+        }
+        let reduced = store.create_bot(NewBot {
+            authorization: Some(BearerControlAuth {
+                token_id: "tok_reduced",
+                required: crate::token::Capability::Bot,
+            }),
+            ..new_bot("bot_reduced", 1, "reduced")
+        });
+        assert!(matches!(reduced, Err(StoreError::TokenScopeExceeded)));
+        assert!(store.list_bots_for_account(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v6_database_missing_bots_table_is_rejected_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let (store, _) = Store::open_for_init(&path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE bots;").unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Store::open_initialized(&path),
+            Err(StoreError::InvalidSchema)
+        ));
+        assert!(matches!(
+            Store::open_for_init(&path),
+            Err(StoreError::InvalidSchema)
+        ));
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn v6_database_rejects_invalid_bot_indexes_without_mutation() {
+        for replacement in [
+            "DROP INDEX idx_bots_account_name;",
+            "DROP INDEX idx_bots_account_name; CREATE INDEX idx_bots_account_name ON bots(account_id, name);",
+            "DROP INDEX idx_bots_account_name; CREATE UNIQUE INDEX idx_bots_account_name ON bots(account_id, name) WHERE name <> '';",
+            "DROP INDEX idx_bots_account;",
+            "DROP INDEX idx_bots_account; CREATE UNIQUE INDEX idx_bots_account ON bots(account_id, created_at);",
+            "DROP INDEX idx_bots_account; CREATE INDEX idx_bots_account ON bots(account_id, created_at) WHERE account_id > 0;",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db.sqlite");
+            let (store, _) = Store::open_for_init(&path).unwrap();
+            store.create_initial_account("alice", "hash", 1).unwrap();
+            drop(store);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(replacement).unwrap();
+            drop(conn);
+            let before = std::fs::read(&path).unwrap();
+            assert!(matches!(
+                Store::open_initialized(&path),
+                Err(StoreError::InvalidSchema)
+            ));
+            assert!(matches!(
+                Store::open_for_init(&path),
+                Err(StoreError::InvalidSchema)
+            ));
+            assert_eq!(before, std::fs::read(&path).unwrap());
+        }
+    }
 
     fn store_with_outdated_session() -> (tempfile::TempDir, Store, crate::db::ChatRequestRecord) {
         let dir = tempfile::tempdir().unwrap();

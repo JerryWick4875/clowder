@@ -230,6 +230,40 @@ async fn target_endpoints_require_login_active_online_environment_and_csrf() {
     let server = fixture.start();
     let client = fixture.client();
     let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let invalid_name = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({"name":" ","environment_id":"missing","instance_id":"opencode-work","directory":"/work","connection_generation":1,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_name.status(), 422);
+    assert_eq!(
+        invalid_name.json::<Value>().await.unwrap()["error"],
+        "invalid_name"
+    );
+    let unknown_field = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({"name":"unknown","environment_id":"missing","instance_id":"opencode-work","directory":"/work","connection_generation":1,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"},"extra":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_field.status(), 400);
+    let unknown_environment = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({"name":"unknown-env","environment_id":"missing","instance_id":"opencode-work","directory":"/work","connection_generation":1,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_environment.status(), 404);
     let (env_id, credential) =
         pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
 
@@ -381,6 +415,176 @@ async fn target_endpoints_require_login_active_online_environment_and_csrf() {
     assert_eq!(after_revoke.status(), 409);
     let after_revoke: Value = after_revoke.json().await.unwrap();
     assert_eq!(after_revoke["error"], json!("environment_revoked"));
+}
+
+#[tokio::test]
+async fn bot_create_revalidates_target_and_only_persists_success() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    let body = json!({"name":"ops","environment_id":env_id,"instance_id":"opencode-work","directory":"/work","connection_generation":generation,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"}});
+    let request_client = client.clone();
+    let url = server.url("/api/bots");
+    let cookie_copy = cookie.clone();
+    let csrf_copy = csrf.clone();
+    let origin = server.origin();
+    let body_copy = body.clone();
+    let pending = tokio::spawn(async move {
+        request_client
+            .post(url)
+            .header("Cookie", cookie_copy)
+            .header("X-CSRF-Token", csrf_copy)
+            .header("Origin", origin)
+            .json(&body_copy)
+            .send()
+            .await
+            .unwrap()
+    });
+    let request = next_target_request(&mut daemon).await;
+    send_frame(&mut daemon, json!({"type":"target_response","request_id":request["request_id"],"environment_id":env_id,"action":"check_directory","ok":true,"instance_id":"opencode-work","directory":"/work","canonical_directory":"/real/work","models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":["low"],"tools":true}],"interactions":[],"supports_interrupt":false})).await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 201);
+    let created: Value = response.json().await.unwrap();
+    let bot_id = created["bot"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["bot"]["prompt"], json!(""));
+    assert_eq!(created["bot"]["status"], json!("enabled"));
+    assert_eq!(created["bot"]["version"], json!(1));
+    assert_eq!(created["bot"]["deleted_at"], Value::Null);
+    assert_eq!(created["bot"]["canonical_directory"], json!("/real/work"));
+    let detail = client
+        .get(server.url(&format!("/api/bots/{bot_id}")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), 200);
+    assert_eq!(detail.json::<Value>().await.unwrap()["bot"]["id"], bot_id);
+    let duplicate = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), 409);
+    assert_eq!(
+        duplicate.json::<Value>().await.unwrap()["error"],
+        "name_taken"
+    );
+    let listed = client
+        .get(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 200);
+    assert_eq!(
+        listed.json::<Value>().await.unwrap()["bots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let default_body = json!({"name":"default-variant","environment_id":env_id,"instance_id":"opencode-work","directory":"/work","connection_generation":generation,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"}});
+    let default_client = client.clone();
+    let default_url = server.url("/api/bots");
+    let default_cookie = cookie.clone();
+    let default_csrf = csrf.clone();
+    let default_origin = server.origin();
+    let default_pending = tokio::spawn(async move {
+        default_client
+            .post(default_url)
+            .header("Cookie", default_cookie)
+            .header("X-CSRF-Token", default_csrf)
+            .header("Origin", default_origin)
+            .json(&default_body)
+            .send()
+            .await
+            .unwrap()
+    });
+    let request = next_target_request(&mut daemon).await;
+    send_frame(&mut daemon, json!({"type":"target_response","request_id":request["request_id"],"environment_id":env_id,"action":"check_directory","ok":true,"instance_id":"opencode-work","directory":"/work","canonical_directory":"/real/work","models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":[],"tools":true}]})).await;
+    assert_eq!(default_pending.await.unwrap().status(), 201);
+
+    let invalid_variant = json!({"name":"invalid-variant","environment_id":env_id,"instance_id":"opencode-work","directory":"/work","connection_generation":generation,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"}});
+    let invalid_client = client.clone();
+    let invalid_url = server.url("/api/bots");
+    let invalid_cookie = cookie.clone();
+    let invalid_csrf = csrf.clone();
+    let invalid_origin = server.origin();
+    let invalid_pending = tokio::spawn(async move {
+        invalid_client
+            .post(invalid_url)
+            .header("Cookie", invalid_cookie)
+            .header("X-CSRF-Token", invalid_csrf)
+            .header("Origin", invalid_origin)
+            .json(&invalid_variant)
+            .send()
+            .await
+            .unwrap()
+    });
+    let request = next_target_request(&mut daemon).await;
+    send_frame(&mut daemon, json!({"type":"target_response","request_id":request["request_id"],"environment_id":env_id,"action":"check_directory","ok":true,"instance_id":"opencode-work","directory":"/work","canonical_directory":"/real/work","models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":[],"tools":true}]})).await;
+    let invalid_response = invalid_pending.await.unwrap();
+    assert_eq!(invalid_response.status(), 422);
+    assert_eq!(
+        invalid_response.json::<Value>().await.unwrap()["error"],
+        "model_unavailable"
+    );
+
+    let bad = client.post(server.url("/api/bots")).header("Cookie", &cookie).header("X-CSRF-Token", &csrf).header("Origin", server.origin()).json(&json!({"name":"bad","environment_id":env_id,"instance_id":"opencode-work","directory":"/work","connection_generation":generation,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"}})).send();
+    let bad = tokio::spawn(async move { bad.await.unwrap() });
+    let request = next_target_request(&mut daemon).await;
+    send_frame(&mut daemon, json!({"type":"target_response","request_id":request["request_id"],"environment_id":env_id,"action":"check_directory","ok":false,"instance_id":"opencode-work","directory":"/work","error":"invalid_directory"})).await;
+    assert_eq!(bad.await.unwrap().status(), 422);
+    let listed = client
+        .get(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.json::<Value>().await.unwrap()["bots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let revoked = client
+        .post(server.url(&format!("/api/environments/{env_id}/revoke")))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 200);
+    let rejected_after_revoke = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({"name":"revoked-env","environment_id":env_id,"instance_id":"opencode-work","directory":"/work","connection_generation":generation,"model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected_after_revoke.status(), 409);
+    assert_eq!(
+        rejected_after_revoke.json::<Value>().await.unwrap()["error"],
+        "environment_revoked"
+    );
 }
 
 #[tokio::test]
