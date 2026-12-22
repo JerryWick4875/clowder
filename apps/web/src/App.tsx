@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
 import { Bot, KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
-import { Chat, type ChatEventMessage } from './Chat'
+import { Chat, type BotChatEntry, type BotChatSelection, type ChatEventMessage } from './Chat'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
 import { TokenManagement } from './TokenManagement'
 import { BotManagement } from './BotManagement'
+import { BotSessionPicker } from './BotSessionPicker'
 import { DeviceConfirmation } from './DeviceConfirmation'
 import { parseRoute, ROUTE_PATHS, type AppRoute } from './routes'
 import styles from './App.module.css'
@@ -261,6 +262,7 @@ function SecureApp({ location }: { location: AppLocation }) {
   const [revokingId, setRevokingId] = useState<string | null>(null)
   const [connection, setConnection] = useState<Connection>('connecting')
   const [chatTarget, setChatTarget] = useState<ChatTarget | null>(null)
+  const [botEntry, setBotEntry] = useState<BotChatEntry>({ mode: 'normal' })
   const [chatEvents, setChatEvents] = useState<ChatEventMessage[]>([])
   const chatEventNonce = useRef(0)
   const [chatResync, setChatResync] = useState(0)
@@ -321,6 +323,7 @@ function SecureApp({ location }: { location: AppLocation }) {
     setRevokingId(null)
     setConnection('connecting')
     setChatTarget(null)
+    setBotEntry({ mode: 'normal' })
     setChatEvents([])
     chatEventNonce.current = 0
     setChatResync(0)
@@ -331,6 +334,19 @@ function SecureApp({ location }: { location: AppLocation }) {
     clearSessionState()
     setNotice(SESSION_EXPIRED)
   }, [clearSessionState])
+
+  // The Bot entry replaces the normal target selection. A previously validated
+  // target is dropped on entry so a stale selection can neither bypass the
+  // explicit Bot choice nor leak into the Bot payload (which never carries
+  // target fields).
+  const changeBotEntry = useCallback((next: BotChatEntry) => {
+    setBotEntry(next)
+    if (next.mode !== 'normal') setChatTarget(null)
+  }, [])
+
+  const changeBotSelection = useCallback((selection: BotChatSelection | null) => {
+    setBotEntry(selection ? { mode: 'ready', selection } : { mode: 'picking' })
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -918,6 +934,17 @@ function SecureApp({ location }: { location: AppLocation }) {
               onTargetChange={setChatTarget}
             />
           }
+          botEntry={botEntry}
+          botPanel={
+            <BotSessionPicker
+              connection={connection}
+              environments={environments}
+              onSelectionChange={changeBotSelection}
+              onExit={() => changeBotEntry({ mode: 'normal' })}
+              onSessionExpired={expireSession}
+            />
+          }
+          onBotEntryChange={changeBotEntry}
           chatEvents={chatEvents}
           chatResync={chatResync}
           onChatEventsConsumed={consumeChatEvents}

@@ -1,0 +1,214 @@
+/* Mirrors the target selection panel: a bounded setup block inside the
+   message history, using only shared theme variables. */
+.root {
+  max-width: 42rem;
+  margin: var(--space-6) auto;
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.header h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--size-title);
+  font-weight: 600;
+}
+
+.note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-caption);
+  line-height: 1.6;
+}
+
+.notice {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  background: var(--highlight);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.error {
+  margin: 0;
+  color: var(--danger);
+}
+
+.inlineStatus {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-caption);
+}
+
+.loadFailure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+}
+
+.rowActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.group {
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.group > legend {
+  padding: 0 var(--space-2);
+  font-size: var(--size-caption);
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.options {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.optionRow {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--divider);
+  border-left: var(--space-1) solid var(--control-edge);
+  border-radius: var(--radius);
+  background: var(--surface);
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    border-color var(--fast) var(--ease),
+    background-color var(--fast) var(--ease);
+}
+
+.optionRow:hover {
+  background: var(--canvas);
+}
+
+.optionRow:has(input:checked) {
+  border-left-color: var(--accent);
+  background: var(--highlight);
+}
+
+.optionRow:has(input:disabled) {
+  cursor: not-allowed;
+  border-left-color: var(--muted);
+}
+
+.optionRow:has(input:disabled) .optionTitle strong {
+  color: var(--muted);
+}
+
+.optionRow:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.optionRow[data-status='disabled'] {
+  border-left-color: var(--warning);
+}
+
+.optionRow[data-status='deleted'] {
+  border-left-color: var(--muted);
+}
+
+.optionRow input {
+  width: 16px;
+  height: 16px;
+  margin: calc((var(--size-body) * 1.6 - 16px) / 2) 0 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.optionBody {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1;
+}
+
+.optionTitle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  line-height: 1.6;
+}
+
+.optionTitle strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.optionMeta {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-caption);
+  min-width: 0;
+}
+
+.optionMeta > span {
+  overflow-wrap: anywhere;
+}
+
+.optionMeta code {
+  font-family: var(--font-code);
+  color: var(--muted);
+  font-size: var(--size-caption);
+  overflow-wrap: anywhere;
+}
+
+.optionReason {
+  display: block;
+  margin: 0;
+  color: var(--warning);
+  font-size: var(--size-caption);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .optionRow {
+    transition: none;
+  }
+}
+
+@media (max-width: 52rem) {
+  .root {
+    margin: var(--space-4) auto;
+  }
+
+  .group {
+    padding: var(--space-3);
+  }
+
+  .optionRow {
+    padding: var(--space-2);
+  }
+}

@@ -298,6 +298,212 @@ test('Bot 管理导航挂载 /bots，直达与后退恢复视图并标记 aria-c
   )
 })
 
+test('Bot 入口在对话页挂载选择器、隐藏普通目标选择并只提交 Bot payload', async () => {
+  const user = userEvent.setup()
+  const botRecord = {
+    id: 'bot_ops',
+    name: '运维助手',
+    environment_id: 'env_laptop_alice',
+    instance_id: 'opencode-work',
+    directory: '/work/ops',
+    canonical_directory: '/work/ops',
+    connection_generation: 7,
+    model: { provider_id: 'litellm', id: 'glm--glm-5.4', variant: 'default' },
+    prompt: '先看日志再动手',
+    status: 'enabled',
+    version: 1,
+    deleted_at: null,
+    created_at: 1700000000,
+    updated_at: 1700000001,
+  }
+  const botSessionRecord = {
+    id: 'clw_ses_bot',
+    environment_id: 'env_laptop_alice',
+    device_name: 'laptop',
+    system_account: 'alice',
+    instance_id: 'opencode-work',
+    directory: '/work/ops',
+    canonical_directory: '/work/ops',
+    provider_id: 'litellm',
+    model_id: 'glm--glm-5.4',
+    variant: 'default',
+    created_at: 1,
+    updated_at: 1,
+    first_message: '从 Bot 开始',
+    needs_verification: false,
+    verification_reason: null,
+    bot_id: 'bot_ops',
+    bot_snapshot: {
+      bot_id: 'bot_ops',
+      version: 1,
+      environment_id: 'env_laptop_alice',
+      instance_id: 'opencode-work',
+      directory: '/work/ops',
+      canonical_directory: '/work/ops',
+      connection_generation: 7,
+      provider_id: 'litellm',
+      model_id: 'glm--glm-5.4',
+      variant: 'default',
+      prompt: '先看日志再动手',
+    },
+  }
+  const posts: Array<Record<string, unknown>> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/auth/session') return json(401, { error: 'unauthenticated' })
+    if (url === '/api/auth/login' && init?.method === 'POST') return json(200, session)
+    if (url === '/api/environments') {
+      return json(200, {
+        environments: [
+          {
+            id: 'env_laptop_alice',
+            name: 'laptop',
+            device_name: 'laptop',
+            system_account: 'alice',
+            status: 'online',
+            schedulable: true,
+            connection_generation: 7,
+          },
+        ],
+      })
+    }
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      expect(init.credentials).toBe('same-origin')
+      expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf-token-123')
+      posts.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      const requestId = posts.at(-1)!.request_id as string
+      return json(202, {
+        session: botSessionRecord,
+        request: {
+          request_id: requestId,
+          session_id: 'clw_ses_bot',
+          text: '从 Bot 开始',
+          state: 'accepted',
+          error: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      })
+    }
+    if (url === '/api/sessions') {
+      return json(200, { sessions: posts.length ? [botSessionRecord] : [] })
+    }
+    if (url === '/api/sessions/clw_ses_bot') {
+      return json(200, {
+        session: botSessionRecord,
+        requests: posts.map((body) => ({
+          request_id: body.request_id,
+          session_id: 'clw_ses_bot',
+          text: body.text,
+          state: 'accepted',
+          error: null,
+          created_at: 1,
+          updated_at: 1,
+        })),
+        events: [],
+      })
+    }
+    if (url === '/api/bots') return json(200, { bots: [botRecord] })
+    if (url === '/api/environments/env_laptop_alice/instances') {
+      return json(200, {
+        environment: { id: 'env_laptop_alice', connection_generation: 7 },
+        instances: [
+          {
+            id: 'opencode-work',
+            tool: 'opencode',
+            tool_label: 'OpenCode',
+            system_account: 'alice',
+            status: 'available',
+          },
+        ],
+      })
+    }
+    if (url === '/api/environments/env_laptop_alice/target/check' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { instance_id: string; directory: string }
+      return json(200, {
+        target: {
+          environment_id: 'env_laptop_alice',
+          instance_id: body.instance_id,
+          directory: body.directory,
+          canonical_directory: `/real${body.directory}`,
+          connection_generation: 7,
+        },
+        models: [
+          { provider_id: 'litellm', id: 'glm--glm-5.4', name: 'GLM 5.4', variants: [], tools: true },
+        ],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  window.history.replaceState(null, '', '/')
+  render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '账号' }), 'alice')
+  await user.type(screen.getByLabelText('密码'), 'correct horse battery')
+  await user.click(screen.getByRole('button', { name: '登录' }))
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+  FakeWebSocket.instances[0]!.open()
+  await screen.findByText('实时连接正常')
+
+  // Validate a normal target first so the entry provably replaces it.
+  const target = within(screen.getByRole('region', { name: '发送前目标选择' }))
+  await user.click(target.getByRole('combobox', { name: '运行环境' }))
+  await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+  await user.click(await target.findByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.type(target.getByLabelText('工作目录'), '/work/project')
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  await target.findByText('实际目录：「/real/work/project」', undefined, { timeout: 5000 })
+  await user.click(target.getByRole('combobox', { name: '模型' }))
+  await user.click(await screen.findByRole('option', { name: /GLM 5\.4.*glm--glm-5\.4/ }))
+  await screen.findByRole('button', { name: '收起设置' })
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '从 Bot 开始')
+  await waitFor(() =>
+    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(false),
+  )
+  // Focusing the composer collapses the validated target behind this toggle.
+  expect(screen.getByRole('button', { name: '修改目标' })).toBeTruthy()
+
+  // Entering the Bot entry hides the normal target selection and its toggle.
+  await user.click(screen.getByRole('button', { name: '用 Bot 开始' }))
+  const picker = screen.getByRole('region', { name: 'Bot 会话' })
+  expect(screen.queryByRole('region', { name: '发送前目标选择' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '收起设置' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '修改目标' })).toBeNull()
+  expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByText('请先选择 Bot，并明确新建会话或继续最近会话后再发送。')).toBeTruthy()
+
+  // Only the explicit choice enables sending, and the request is the Bot
+  // payload: no session_id and none of the six target/model fields.
+  await user.click(await within(picker).findByRole('radio', { name: /运维助手/ }))
+  expect(screen.getByRole('radio', { name: /新建会话/ })).toHaveProperty('checked', false)
+  await user.click(screen.getByRole('radio', { name: /新建会话/ }))
+  await waitFor(() =>
+    expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(false),
+  )
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toStrictEqual({
+    request_id: expect.any(String),
+    bot_id: 'bot_ops',
+    choice: 'new_session',
+    text: '从 Bot 开始',
+  })
+  await waitFor(() => expect(screen.queryByRole('region', { name: 'Bot 会话' })).toBeNull())
+  const identifiers = screen.getByText('会话详情').closest('details')!
+  expect(within(identifiers).getByText('Bot bot_ops')).toBeTruthy()
+
+  // A fresh new session is back on the normal entry; nothing was sent as a
+  // target payload at any point.
+  await user.click(screen.getByRole('button', { name: '新会话' }))
+  expect(screen.getByRole('region', { name: '发送前目标选择' })).toBeTruthy()
+  expect((screen.getByRole('button', { name: '发送' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(posts).toHaveLength(1)
+  expect(posts[0]).not.toHaveProperty('environment_id')
+  expect(posts[0]).not.toHaveProperty('session_id')
+}, 20000)
+
 test('初始检查遇到服务暂时不可用时显示系统故障而不是会话过期', async () => {
   const fetchMock = vi.fn(async () => {
     throw new TypeError('Failed to fetch')
