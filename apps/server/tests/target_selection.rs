@@ -1997,3 +1997,1857 @@ async fn cross_account_revoke_is_denied_and_owner_revoke_cancels_requests() {
     assert_eq!(after.status(), 409);
     drop(daemon_a);
 }
+
+fn spawn_post_session(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    body: Value,
+) -> tokio::task::JoinHandle<reqwest::Response> {
+    let url = server.url("/api/sessions");
+    let origin = server.origin();
+    let client = client.clone();
+    let cookie = cookie.to_owned();
+    let csrf = csrf.to_owned();
+    tokio::spawn(async move {
+        client
+            .post(url)
+            .header("Cookie", cookie)
+            .header("X-CSRF-Token", csrf)
+            .header("Origin", origin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    })
+}
+
+async fn next_chat_submit(daemon: &mut WsStream) -> Value {
+    loop {
+        let value = timeout(Duration::from_secs(3), ws_receive_json(daemon))
+            .await
+            .expect("chat submit timeout");
+        if value["type"] == json!("chat_submit") {
+            return value;
+        }
+    }
+}
+
+fn capability_entry(state: &str, source: &str) -> Value {
+    json!({"state": state, "source": source})
+}
+
+fn capability_projection_json(
+    tool: &str,
+    instance_id: &str,
+    generation: u64,
+    interrupt_supported: bool,
+    permission_supported: bool,
+) -> Value {
+    json!({
+        "tool": tool,
+        "instance_id": instance_id,
+        "connection_generation": generation,
+        "interactions": {
+            "permission": if permission_supported {
+                capability_entry("supported", "probe")
+            } else {
+                capability_entry("blocked", "unknown")
+            },
+            "question": capability_entry("blocked", "unknown"),
+        },
+        "supports_interrupt": if interrupt_supported {
+            capability_entry("supported", "probe")
+        } else {
+            capability_entry("blocked", "unknown")
+        },
+        "supports_history_replay": capability_entry("supported", "adapter_projection"),
+        "supports_permission_reject_message": capability_entry("supported", "probe"),
+        "supports_steer": capability_entry("unsupported", "adapter_projection"),
+        "supports_tool_injection": capability_entry("supported", "probe"),
+        "supports_config_options": capability_entry("unsupported", "adapter_projection"),
+        "config_options": [],
+    })
+}
+
+async fn session_detail(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    session_id: &str,
+) -> Value {
+    client
+        .get(server.url(&format!("/api/sessions/{session_id}")))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+
+    // The shared `(tool, tool_label)` table accepts every built-in pair.
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(
+        &mut daemon,
+        &request,
+        json!([
+            instance("oc-demo", "alice"),
+            {
+                "id": "cx-demo",
+                "tool": "codex",
+                "tool_label": "Codex",
+                "system_account": "alice",
+                "status": "not_installed",
+            },
+            {
+                "id": "hm-demo",
+                "tool": "hermes",
+                "tool_label": "Hermes",
+                "system_account": "alice",
+                "status": "not_installed",
+            },
+        ]),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let listed: Value = response.json().await.unwrap();
+    let pairs: Vec<(&str, &str)> = listed["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["tool"].as_str().unwrap(),
+                item["tool_label"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("opencode", "OpenCode"),
+            ("codex", "Codex"),
+            ("hermes", "Hermes")
+        ]
+    );
+    // A mismatched pair (codex/OpenCode) or unknown tool is rejected.
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(
+        &mut daemon,
+        &request,
+        json!([{
+            "id": "bad-pair",
+            "tool": "codex",
+            "tool_label": "OpenCode",
+            "system_account": "alice",
+            "status": "available",
+        }]),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(
+        &mut daemon,
+        &request,
+        json!([{
+            "id": "unknown-tool",
+            "tool": "shell",
+            "tool_label": "Shell",
+            "system_account": "alice",
+            "status": "available",
+        }]),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().status(), 502);
+
+    // 1. Create a session with an ack that omits capabilities: the session
+    // detail projects `null`/unknown until a record exists.
+    let first_request_id = "req_capability_000001";
+    let first_body = json!({
+        "request_id": first_request_id,
+        "environment_id": env_id,
+        "instance_id": "oc-demo",
+        "directory": "/workspace/demo",
+        "canonical_directory": "/workspace/demo",
+        "connection_generation": generation,
+        "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"},
+        "text": "hello capabilities",
+    });
+    let pending = spawn_post_session(&server, &client, &cookie, &csrf, first_body);
+    let submit = next_chat_submit(&mut daemon).await;
+    let session_id = submit["session_id"].as_str().unwrap().to_owned();
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": first_request_id,
+            "environment_id": env_id,
+            "session_id": session_id,
+            "ok": true,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 202);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    // A successful ack always records the compat interrupt declaration (false
+    // here, ADR-0018); no projection arrived, so the nested projection is all
+    // `blocked` and the session falls back to the instance-level record.
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unsupported")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(detail["target_capabilities"]["interactions"], json!([]));
+    let blocked_projection = &detail["target_capabilities"]["capabilities"];
+    assert_eq!(blocked_projection["tool"], json!("opencode"));
+    assert_eq!(blocked_projection["instance_id"], json!("oc-demo"));
+    assert_eq!(
+        blocked_projection["connection_generation"],
+        json!(generation)
+    );
+    assert_eq!(
+        blocked_projection["supports_interrupt"],
+        json!({"state": "blocked", "source": "unknown"})
+    );
+    assert_eq!(
+        blocked_projection["supports_tool_injection"],
+        json!({"state": "blocked", "source": "unknown"})
+    );
+    assert_eq!(
+        blocked_projection["interactions"],
+        json!({
+            "permission": {"state": "blocked", "source": "unknown"},
+            "question": {"state": "blocked", "source": "unknown"},
+        })
+    );
+    assert_eq!(blocked_projection["config_options"], json!([]));
+    assert_eq!(detail["session"]["provider_id"], json!("opencode"));
+    assert_eq!(detail["session"]["model_id"], json!("model-demo"));
+    assert_eq!(detail["session"]["variant"], json!("default"));
+
+    // 2. A confirmed `target/check` response projects the tri-state DTO in
+    // `target_capabilities.capabilities` without flattening fields.
+    let projection = capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [{
+                "provider_id": "opencode",
+                "id": "model-demo",
+                "name": "Model Demo",
+                "variants": ["default"],
+                "tools": false,
+            }],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": projection,
+        }),
+    )
+    .await;
+    let response = check_future.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert!(
+        body.get("capabilities").is_none(),
+        "no top-level flattening"
+    );
+    assert!(body["target_capabilities"].get("tool").is_none());
+    assert_eq!(body["models"][0]["variants"], json!(["default"]));
+    assert_eq!(
+        body["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        body["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        body["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+    let mut expected_projection = projection.clone();
+    expected_projection["supports_tool_injection"]["source"] = json!("probe");
+    assert_eq!(
+        body["target_capabilities"]["capabilities"],
+        expected_projection
+    );
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["config_options"],
+        json!([])
+    );
+    assert!(
+        body["target_capabilities"]["capabilities"]
+            .get("provider_id")
+            .is_none()
+    );
+    assert!(
+        body["target_capabilities"]["capabilities"]
+            .get("model_id")
+            .is_none()
+    );
+    assert!(
+        body["target_capabilities"]["capabilities"]
+            .get("variant")
+            .is_none()
+    );
+
+    // The session detail falls back to the instance-level projection.
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"],
+        expected_projection
+    );
+
+    // 3. A session-level projection from a chat ack can only narrow the
+    // instance-level projection.
+    let second_request_id = "req_capability_000002";
+    let second_body = json!({
+        "request_id": second_request_id,
+        "session_id": session_id,
+        "connection_generation": generation,
+        "text": "hello capabilities again",
+    });
+    let pending = spawn_post_session(&server, &client, &cookie, &csrf, second_body);
+    let submit = next_chat_submit(&mut daemon).await;
+    assert_eq!(submit["allow_create_session"], json!(false));
+    assert_eq!(submit["session_id"], json!(session_id));
+    let narrowed = capability_projection_json("opencode", "oc-demo", generation, false, true);
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": second_request_id,
+            "environment_id": env_id,
+            "session_id": session_id,
+            "ok": true,
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": narrowed,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 202);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["interactions"]["permission"]["state"],
+        json!("supported")
+    );
+    // Compat fields are narrowed by the session projection too: a `Blocked`
+    // interrupt state maps to `unknown` (not `unsupported`) per S-07.
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+
+    // 4. A stale-generation projection fails the whole frame closed: the HTTP
+    // view projects all `blocked` instead of trusting compat fields.
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    let stale = capability_projection_json("opencode", "oc-demo", generation + 1, true, true);
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "capabilities": stale,
+        }),
+    )
+    .await;
+    let response = check_future.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let blocked = &body["target_capabilities"]["capabilities"];
+    assert_eq!(blocked["tool"], json!("opencode"));
+    assert_eq!(blocked["instance_id"], json!("oc-demo"));
+    assert_eq!(blocked["connection_generation"], json!(generation));
+    for field in [
+        "supports_interrupt",
+        "supports_history_replay",
+        "supports_permission_reject_message",
+        "supports_steer",
+        "supports_tool_injection",
+        "supports_config_options",
+    ] {
+        assert_eq!(
+            blocked[field],
+            json!({"state": "blocked", "source": "unknown"}),
+            "{field} must fail closed"
+        );
+    }
+    assert_eq!(
+        blocked["interactions"],
+        json!({
+            "permission": {"state": "blocked", "source": "unknown"},
+            "question": {"state": "blocked", "source": "unknown"},
+        })
+    );
+    assert_eq!(blocked["config_options"], json!([]));
+
+    // 5. Reconnecting starts a new generation: the old records are gone, so the
+    // session detail is `null`/unknown again and a late write for the old
+    // generation is ignored.
+    let mut reconnected = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut reconnected).await["type"],
+        json!("daemon_ready")
+    );
+    let new_generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    assert!(new_generation > generation);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert!(detail["target_capabilities"]["capabilities"].is_null());
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(detail["target_capabilities"]["interactions"], json!([]));
+    drop(daemon);
+
+    // A new check in the new generation with a valid projection stores it again.
+    let fresh = capability_projection_json("opencode", "oc-demo", new_generation, false, false);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": new_generation}),
+    );
+    let request = next_target_request(&mut reconnected).await;
+    send_frame(
+        &mut reconnected,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": [],
+            "supports_interrupt": false,
+            "capabilities": fresh,
+        }),
+    )
+    .await;
+    let response = check_future.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["connection_generation"],
+        json!(new_generation)
+    );
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["interactions"]["permission"]["state"],
+        json!("blocked")
+    );
+    // The stale third generation is still not current.
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["connection_generation"],
+        json!(new_generation)
+    );
+}
+
+#[test]
+fn s6_1b_preserves_sqlite_schema_versions_without_migration() {
+    // Server schema stays at v6; #92 adds no capability/MCP table, column or
+    // migration.
+    assert_eq!(clowder_server::db::SCHEMA_VERSION, 6);
+    let fixture = Fixture::new();
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        version,
+        clowder_server::db::SCHEMA_VERSION,
+        "fresh Server database must report the unchanged schema version"
+    );
+    let mut objects = db
+        .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+        .unwrap();
+    let names: Vec<(String, String)> = objects
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!names.is_empty());
+    for (object_type, name) in &names {
+        let lowered = name.to_ascii_lowercase();
+        assert!(
+            !lowered.contains("capabilit") && !lowered.contains("mcp"),
+            "no capability or MCP schema object may be added: {object_type} {name}"
+        );
+        if object_type == "table" {
+            let mut columns = db
+                .prepare(&format!("PRAGMA table_info(\"{name}\")"))
+                .unwrap();
+            let column_names: Vec<String> = columns
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for column in column_names {
+                let lowered = column.to_ascii_lowercase();
+                // `accounts.capabilities` predates #92 (External Token
+                // `Capability Scope`); every other capability/MCP-looking
+                // column would be a new schema addition.
+                if name == "accounts" && column == "capabilities" {
+                    continue;
+                }
+                assert!(
+                    !lowered.contains("capabilit") && !lowered.contains("mcp"),
+                    "no capability or MCP column may be added: {name}.{column}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn server_sync_done_narrows_per_session_without_clearing_other_sessions() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let gen1 = environment_generation(&server, &client, &cookie, &env_id).await;
+
+    // Two Clowder sessions bound to the same instance.
+    let mut sessions = Vec::new();
+    for (request_id, text) in [
+        ("req_sync_cap_000001", "first session"),
+        ("req_sync_cap_000002", "second session"),
+    ] {
+        let body = json!({
+            "request_id": request_id,
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "connection_generation": gen1,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"},
+            "text": text,
+        });
+        let pending = spawn_post_session(&server, &client, &cookie, &csrf, body);
+        let submit = next_chat_submit(&mut daemon).await;
+        let session_id = submit["session_id"].as_str().unwrap().to_owned();
+        send_frame(
+            &mut daemon,
+            json!({
+                "type": "chat_ack",
+                "request_id": request_id,
+                "environment_id": env_id,
+                "session_id": session_id,
+                "ok": true,
+            }),
+        )
+        .await;
+        assert_eq!(pending.await.unwrap().status(), 202);
+        sessions.push(session_id);
+    }
+    let (session_one, session_two) = (sessions[0].clone(), sessions[1].clone());
+    assert_ne!(session_one, session_two);
+
+    // Reconnect: a new connection generation clears the Server's capability
+    // caches; then an instance-level check confirms the full instance matrix.
+    let mut synced = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut synced).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    assert!(generation > gen1);
+    let instance_projection =
+        capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut synced).await;
+    send_frame(
+        &mut synced,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": instance_projection,
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+
+    // One sync batch with two sessions of the same instance, each narrowed in
+    // a different field: session one has interrupt blocked, session two has
+    // tool injection blocked. Both differ from the instance-level projection so
+    // the test can observe that each record was stored independently.
+    let narrowed = capability_projection_json("opencode", "oc-demo", generation, false, true);
+    let mut second_projection = instance_projection.clone();
+    second_projection["supports_tool_injection"] = json!({"state": "blocked", "source": "unknown"});
+    open_sync_done(
+        &mut synced,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [
+                {
+                    "session_id": session_one,
+                    "state": "synced",
+                    "active_interactions": [],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                    "capabilities": narrowed,
+                },
+                {
+                    "session_id": session_two,
+                    "state": "synced",
+                    "active_interactions": [],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                    "capabilities": second_projection,
+                },
+            ],
+        }),
+    )
+    .await;
+
+    // Both session records are applied: the second session's projection must
+    // not overwrite the first session's narrowing (no last-writer-wins).
+    let mut second_detail = Value::Null;
+    for _ in 0..100 {
+        second_detail = session_detail(&server, &client, &cookie, &session_two).await;
+        if second_detail["target_capabilities"]["capabilities"]["supports_tool_injection"]["state"]
+            == json!("blocked")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        second_detail["target_capabilities"]["capabilities"]["supports_tool_injection"]["state"],
+        json!("blocked")
+    );
+    assert_eq!(
+        second_detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+    let first_detail = session_detail(&server, &client, &cookie, &session_one).await;
+    assert_eq!(
+        first_detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "session one's narrowing must survive the sync batch"
+    );
+    assert_eq!(
+        first_detail["target_capabilities"]["capabilities"]["supports_tool_injection"]["state"],
+        json!("supported")
+    );
+    assert_eq!(
+        first_detail["target_capabilities"]["capabilities"]["interactions"]["permission"]["state"],
+        json!("supported")
+    );
+    assert_eq!(
+        first_detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        first_detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        first_detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        second_detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        second_detail["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+
+    // A later `NeedsVerification` sync status fails closed for session one
+    // only; the instance record and session two keep their records.
+    open_sync_done(
+        &mut synced,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": session_one,
+                "state": "needs_verification",
+                "reason": "history_incomplete",
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+            }],
+        }),
+    )
+    .await;
+    let mut first_cleared = Value::Null;
+    for _ in 0..100 {
+        first_cleared = session_detail(&server, &client, &cookie, &session_one).await;
+        if first_cleared["target_capabilities"]["capabilities"]["supports_interrupt"]["state"]
+            == json!("blocked")
+            && first_cleared["target_capabilities"]["interrupt_capability"] == json!("unknown")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        first_cleared["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "NeedsVerification must fail closed for session one"
+    );
+    assert_eq!(
+        first_cleared["target_capabilities"]["capabilities"]["interactions"]["permission"]["state"],
+        json!("blocked")
+    );
+    assert_eq!(
+        first_cleared["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        first_cleared["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        first_cleared["target_capabilities"]["interactions"],
+        json!([])
+    );
+    let second_after = session_detail(&server, &client, &cookie, &session_two).await;
+    assert_eq!(
+        second_after["target_capabilities"]["capabilities"]["supports_tool_injection"]["state"],
+        json!("blocked"),
+        "session two's record must not be cleared by session one's NeedsVerification"
+    );
+    assert_eq!(
+        second_after["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+    assert_eq!(
+        second_after["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+}
+
+async fn open_sync_done(daemon: &mut WsStream, frame: Value) {
+    send_frame(daemon, frame).await;
+}
+
+async fn next_daemon_frame(daemon: &mut WsStream, expected_type: &str) -> Value {
+    loop {
+        let value = timeout(Duration::from_secs(3), ws_receive_json(daemon))
+            .await
+            .expect("daemon frame timeout");
+        if value["type"] == json!(expected_type) {
+            return value;
+        }
+    }
+}
+
+fn spawn_browser_post(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    path: &str,
+    body: Value,
+) -> tokio::task::JoinHandle<reqwest::Response> {
+    let url = server.url(path);
+    let origin = server.origin();
+    let client = client.clone();
+    let cookie = cookie.to_owned();
+    let csrf = csrf.to_owned();
+    tokio::spawn(async move {
+        client
+            .post(url)
+            .header("Cookie", cookie)
+            .header("X-CSRF-Token", csrf)
+            .header("Origin", origin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    })
+}
+
+fn permission_event_json(item_id: &str) -> Value {
+    json!({
+        "kind": "permission",
+        "permission_id": item_id,
+        "action": "write",
+        "resources": [{
+            "raw": "allowed.txt",
+            "resolved": "/workspace/demo/allowed.txt",
+            "outside_workspace": false,
+        }],
+        "message": "Write the requested file",
+        "source_tool": "call_1",
+        "working_directory": "/workspace/demo",
+        "options": ["once", "reject"],
+    })
+}
+
+async fn create_legacy_sessions(
+    daemon: &mut WsStream,
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    env_id: &str,
+    generation: u64,
+) -> Vec<String> {
+    let mut sessions = Vec::new();
+    for index in 0..2 {
+        let request_id = format!("req_gate_cap_{index:06}");
+        let body = json!({
+            "request_id": request_id,
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"},
+            "text": format!("session {index}"),
+        });
+        let pending = spawn_post_session(server, client, cookie, csrf, body);
+        let submit = next_chat_submit(daemon).await;
+        let session_id = submit["session_id"].as_str().unwrap().to_owned();
+        send_frame(
+            daemon,
+            json!({
+                "type": "chat_ack",
+                "request_id": request_id,
+                "environment_id": env_id,
+                "session_id": session_id,
+                "ok": true,
+            }),
+        )
+        .await;
+        assert_eq!(pending.await.unwrap().status(), 202);
+        sessions.push(session_id);
+    }
+    sessions
+}
+
+async fn announce_instance_catalog(
+    daemon: &mut WsStream,
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    env_id: &str,
+) {
+    let pending = spawn_get_instances(server, client, cookie, env_id);
+    let request = next_target_request(daemon).await;
+    send_instances_response(daemon, &request, json!([instance("oc-demo", "alice")])).await;
+    assert_eq!(pending.await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn session_capability_narrowing_gates_stop_and_interaction_reply() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let gen1 = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions =
+        create_legacy_sessions(&mut daemon, &server, &client, &cookie, &csrf, &env_id, gen1).await;
+    let (session_one, session_two) = (sessions[0].clone(), sessions[1].clone());
+
+    // Reconnect, confirm the full instance matrix, then sync session one as
+    // fully narrowed (permission + interrupt blocked) and session two as full.
+    let mut synced = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut synced).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    assert!(generation > gen1);
+    let full_projection = capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut synced).await;
+    send_frame(
+        &mut synced,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": full_projection,
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+
+    let narrowed_projection =
+        capability_projection_json("opencode", "oc-demo", generation, false, false);
+    open_sync_done(
+        &mut synced,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [
+                {
+                    "session_id": session_one,
+                    "state": "synced",
+                    "active_interactions": [],
+                    "interactions": [],
+                    "supports_interrupt": false,
+                    "capabilities": narrowed_projection,
+                },
+                {
+                    "session_id": session_two,
+                    "state": "synced",
+                    "active_interactions": [],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                    "capabilities": full_projection,
+                },
+            ],
+        }),
+    )
+    .await;
+    let mut first_detail = Value::Null;
+    for _ in 0..100 {
+        first_detail = session_detail(&server, &client, &cookie, &session_one).await;
+        if first_detail["target_capabilities"]["interrupt_capability"] == json!("unknown")
+            && first_detail["target_capabilities"]["interactions"] == json!([])
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        first_detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    // S-07/N-01 tri-state: a session-level Blocked projection must project
+    // `"unknown"` even though the wire compat boolean is `false`.
+    assert_eq!(
+        first_detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        first_detail["target_capabilities"]["interactions"],
+        json!([])
+    );
+    let second_detail = session_detail(&server, &client, &cookie, &session_two).await;
+    assert_eq!(
+        second_detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        second_detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+
+    // Stop gate (S-02): the narrowed session is rejected before touching the
+    // Daemon; the un-narrowed session's stop is forwarded and accepted.
+    let denied_stop = spawn_browser_post(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &format!("/api/sessions/{session_one}/stop"),
+        json!({"connection_generation": generation}),
+    );
+    let response = denied_stop.await.unwrap();
+    assert_eq!(response.status(), 422);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("interrupt_unsupported")
+    );
+
+    let allowed_stop = spawn_browser_post(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &format!("/api/sessions/{session_two}/stop"),
+        json!({"connection_generation": generation}),
+    );
+    let stop = next_daemon_frame(&mut synced, "chat_stop").await;
+    assert_eq!(stop["session_id"], json!(session_two));
+    send_frame(
+        &mut synced,
+        json!({
+            "type": "chat_stop_ack",
+            "request_id": stop["request_id"],
+            "session_id": session_two,
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "ok": true,
+            "outcome": "accepted",
+        }),
+    )
+    .await;
+    assert_eq!(allowed_stop.await.unwrap().status(), 202);
+
+    // Interaction reply gate (S-02): pending permission interactions exist on
+    // both sessions; only the un-narrowed session's reply reaches the Daemon.
+    for (session_id, request_id, item_id) in [
+        (&session_one, "req_gate_cap_000000", "per_s1"),
+        (&session_two, "req_gate_cap_000001", "per_s2"),
+    ] {
+        send_frame(
+            &mut synced,
+            json!({
+                "type": "chat_event",
+                "request_id": request_id,
+                "environment_id": env_id,
+                "session_id": session_id,
+                "event": permission_event_json(item_id),
+            }),
+        )
+        .await;
+    }
+    let mut first_pending = Value::Null;
+    for _ in 0..100 {
+        first_pending = session_detail(&server, &client, &cookie, &session_one).await;
+        if first_pending["interactions"]
+            .as_array()
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["interaction_id"] == json!("permission:per_s1"))
+            })
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first_pending_state = first_pending["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_s1"))
+        .unwrap()["state"]
+        .clone();
+    assert_eq!(first_pending_state, json!("pending"));
+
+    let denied_reply = spawn_browser_post(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &format!("/api/sessions/{session_one}/interactions/permission:per_s1/reply"),
+        json!({"decision": "once"}),
+    );
+    let response = denied_reply.await.unwrap();
+    assert_eq!(response.status(), 422);
+    let denied_body: Value = response.json().await.unwrap();
+    assert_eq!(denied_body["error"], json!("unsupported"));
+
+    let allowed_reply = spawn_browser_post(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &format!("/api/sessions/{session_two}/interactions/permission:per_s2/reply"),
+        json!({"decision": "once"}),
+    );
+    let reply = next_daemon_frame(&mut synced, "chat_interaction_reply").await;
+    assert_eq!(
+        reply["interaction_id"],
+        json!("permission:per_s2"),
+        "the narrowed session reply must never be forwarded"
+    );
+    assert_eq!(reply["session_id"], json!(session_two));
+    send_frame(
+        &mut synced,
+        json!({
+            "type": "chat_interaction_ack",
+            "interaction_id": "permission:per_s2",
+            "request_id": reply["request_id"],
+            "session_id": session_two,
+            "environment_id": env_id,
+            "expected_system_account": "alice",
+            "kind": "permission",
+            "decision": "once",
+            "ok": true,
+            "outcome": "applied",
+        }),
+    )
+    .await;
+    assert_eq!(allowed_reply.await.unwrap().status(), 202);
+
+    // S-07/N-01 tri-state completeness: a session-level Unsupported interrupt
+    // projection projects `"unsupported"`, distinct from Blocked's `"unknown"`.
+    let mut unsupported_projection =
+        capability_projection_json("opencode", "oc-demo", generation, true, true);
+    unsupported_projection["supports_interrupt"] =
+        json!({"state": "unsupported", "source": "adapter_projection"});
+    open_sync_done(
+        &mut synced,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": session_one,
+                "state": "synced",
+                "active_interactions": [],
+                "interactions": ["permission"],
+                "supports_interrupt": false,
+                "capabilities": unsupported_projection,
+            }],
+        }),
+    )
+    .await;
+    let mut unsupported_detail = Value::Null;
+    for _ in 0..100 {
+        unsupported_detail = session_detail(&server, &client, &cookie, &session_one).await;
+        if unsupported_detail["target_capabilities"]["interrupt_capability"] == json!("unsupported")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        unsupported_detail["target_capabilities"]["interrupt_capability"],
+        json!("unsupported")
+    );
+    assert_eq!(
+        unsupported_detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn probe_failure_clears_server_capability_cache() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+
+    // 1. Successful check projects supported capabilities.
+    let projection = capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": projection,
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+
+    // 2. A later failed probe on the same generation clears the Server cache:
+    // the view fails closed and the stop gate rejects.
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": false,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "error": "query_failed",
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 502);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert!(detail["target_capabilities"]["capabilities"].is_null());
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(detail["target_capabilities"]["interactions"], json!([]));
+    let stop = spawn_browser_post(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &format!("/api/sessions/{session_id}/stop"),
+        json!({"connection_generation": generation}),
+    );
+    let response = stop.await.unwrap();
+    assert_eq!(response.status(), 422);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("interrupt_unsupported")
+    );
+
+    // 2b. N-02: the probe failure above preserved the catalog-registered tool
+    // (`opencode`), so a later check response claiming a different tool is
+    // still rejected fail-closed and the tool is not overwritten.
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": capability_projection_json("codex", "oc-demo", generation, true, true),
+        }),
+    )
+    .await;
+    let response = check_future.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+    assert_eq!(
+        body["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        body["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(body["target_capabilities"]["interactions"], json!([]));
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+
+    // 3. Restore a supported record, then an invalid model catalog also clears
+    // the cache fail-closed (target_mismatch).
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": capability_projection_json("opencode", "oc-demo", generation, true, true),
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [{
+                "provider_id": "opencode",
+                "id": "model-demo",
+                "name": "bad\nmodel",
+                "variants": [],
+                "tools": false,
+            }],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": capability_projection_json("opencode", "oc-demo", generation, true, true),
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 502);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(detail["target_capabilities"]["interactions"], json!([]));
+
+    // 4. An invalid directory response is not a capability failure and does
+    // not clear the previous valid record.
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": capability_projection_json("opencode", "oc-demo", generation, true, true),
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": false,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "error": "invalid_directory",
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 422);
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+}
+
+#[tokio::test]
+async fn malformed_projection_or_tool_mismatch_fails_closed() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let (session_one, session_two) = (sessions[0].clone(), sessions[1].clone());
+
+    // Case A: a capabilities-carrying check response with an invalid (stale
+    // generation) projection fails the whole frame closed even though compat
+    // fields claim full support.
+    let stale = capability_projection_json("opencode", "oc-demo", generation + 1, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": stale,
+        }),
+    )
+    .await;
+    let response = check_future.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(body["target_capabilities"]["interactions"], json!([]));
+    assert_eq!(
+        body["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["supports_interrupt"],
+        json!({"state": "blocked", "source": "unknown"})
+    );
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    let detail = session_detail(&server, &client, &cookie, &session_one).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(detail["target_capabilities"]["interactions"], json!([]));
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+
+    // Case B: a projection claiming a different tool than the catalog-recorded
+    // instance tool is rejected fail-closed without overwriting the tool.
+    let mismatched = capability_projection_json("codex", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": mismatched,
+        }),
+    )
+    .await;
+    let response = check_future.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        body["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+    assert_eq!(
+        body["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(body["target_capabilities"]["interactions"], json!([]));
+
+    // Case C: restore a valid instance record, then a new-style chat ack with
+    // an invalid projection fails closed for that session only; the instance
+    // record and the other session stay supported.
+    let full_projection = capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({"instance_id": "oc-demo", "directory": "/workspace/demo", "connection_generation": generation}),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": full_projection,
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+    let detail = session_detail(&server, &client, &cookie, &session_one).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+
+    let bad_ack_request = "req_gate_cap_bad_ack1";
+    let pending = spawn_post_session(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "request_id": bad_ack_request,
+            "session_id": session_one,
+            "connection_generation": generation,
+            "text": "malformed ack projection",
+        }),
+    );
+    let submit = next_chat_submit(&mut daemon).await;
+    assert_eq!(submit["session_id"], json!(session_one));
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": bad_ack_request,
+            "environment_id": env_id,
+            "session_id": session_one,
+            "ok": true,
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": stale,
+        }),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().status(), 202);
+    let detail = session_detail(&server, &client, &cookie, &session_one).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(detail["target_capabilities"]["interactions"], json!([]));
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+    // The other session and the instance-level record are untouched.
+    let second_detail = session_detail(&server, &client, &cookie, &session_two).await;
+    assert_eq!(
+        second_detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        second_detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+
+    // Case D: a legacy ack (no capabilities) with an empty interaction list
+    // clears the instance-level compat record (no skipped empty update).
+    let legacy_request = "req_gate_cap_empty_1";
+    let pending = spawn_post_session(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "request_id": legacy_request,
+            "session_id": session_two,
+            "connection_generation": generation,
+            "text": "legacy empty interactions",
+        }),
+    );
+    let submit = next_chat_submit(&mut daemon).await;
+    assert_eq!(submit["session_id"], json!(session_two));
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": legacy_request,
+            "environment_id": env_id,
+            "session_id": session_two,
+            "ok": true,
+        }),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().status(), 202);
+    let second_detail = session_detail(&server, &client, &cookie, &session_two).await;
+    // A legacy ack (no capabilities field) keeps the pre-#92 instance-level
+    // compat semantics: an empty interaction list does not erase the
+    // previously confirmed instance interactions.
+    assert_eq!(
+        second_detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        second_detail["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+}

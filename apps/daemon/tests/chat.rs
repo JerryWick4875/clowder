@@ -116,6 +116,9 @@ async fn start_chat_full(
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -1406,6 +1409,9 @@ async fn first_create_rechecks_directory_after_adapter_launch_rejects_symlink_sw
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -1565,6 +1571,9 @@ async fn adapter_launches_are_serialized_per_key_and_parallel_across_keys() {
         InstanceDef {
             id: "inst-a".into(),
             tool: "opencode".into(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             binary: bin_a,
             root: work.path().join("root-a"),
             allowed_directories: vec![work.path().to_path_buf()],
@@ -1574,6 +1583,9 @@ async fn adapter_launches_are_serialized_per_key_and_parallel_across_keys() {
         InstanceDef {
             id: "inst-b".into(),
             tool: "opencode".into(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             binary: bin_b,
             root: work.path().join("root-b"),
             allowed_directories: vec![work.path().to_path_buf()],

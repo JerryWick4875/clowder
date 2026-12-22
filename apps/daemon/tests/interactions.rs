@@ -51,6 +51,9 @@ async fn start_turn(fake: &FakeHandle, work: &TempDir) -> Running {
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],

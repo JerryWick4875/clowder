@@ -85,6 +85,9 @@ impl DaemonFileFixture {
         let definitions = vec![InstanceDef {
             id: instance_id.clone(),
             tool: "opencode".to_owned(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             binary: spy_binary,
             root: instance_root,
             allowed_directories: vec![allowed_dir.clone()],
@@ -589,6 +592,9 @@ async fn serialized_response_limit_is_enforced() {
         vec![InstanceDef {
             id: fx.instance_id.clone(),
             tool: "opencode".into(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             binary: fx.workspace.join("unused"),
             root: fx.workspace.clone(),
             allowed_directories: vec![fx.allowed_dir.clone()],
@@ -914,6 +920,9 @@ async fn timeout_retains_session_and_global_permits_until_worker_exits() {
             vec![InstanceDef {
                 id: fx.instance_id.clone(),
                 tool: "opencode".into(),
+                args: Vec::new(),
+                env_allowlist: Vec::new(),
+                config_sources: Vec::new(),
                 binary: fx.workspace.join("unused"),
                 root: fx.workspace.clone(),
                 allowed_directories: vec![fx.allowed_dir.clone()],

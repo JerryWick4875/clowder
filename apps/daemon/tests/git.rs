@@ -180,6 +180,9 @@ impl DaemonGitFixture {
         let definitions = vec![InstanceDef {
             id: instance_id.clone(),
             tool: "opencode".to_owned(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             binary: spy_binary,
             root: instance_root,
             allowed_directories: vec![allowed_dir.clone()],

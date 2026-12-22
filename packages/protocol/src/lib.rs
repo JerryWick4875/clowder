@@ -93,6 +93,27 @@ pub fn is_valid_instance_id(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
+/// Built-in Agent tool identifiers shared by Daemon, Server and Web (#92).
+pub const TOOL_OPENCODE: &str = "opencode";
+pub const TOOL_CODEX: &str = "codex";
+pub const TOOL_HERMES: &str = "hermes";
+
+/// The single `(tool, tool_label)` table every instance catalog, adapter
+/// factory and HTTP projection must use. Unknown tools return `None` so
+/// callers fail closed instead of scheduling by guesswork.
+pub fn tool_label(tool: &str) -> Option<&'static str> {
+    match tool {
+        TOOL_OPENCODE => Some("OpenCode"),
+        TOOL_CODEX => Some("Codex"),
+        TOOL_HERMES => Some("Hermes"),
+        _ => None,
+    }
+}
+
+pub fn is_known_tool(tool: &str) -> bool {
+    tool_label(tool).is_some()
+}
+
 /// Server -> Daemon target directory request. Every frame names the
 /// environment, action and (when applicable) instance and directory so a
 /// response can only satisfy the exact target it was bound to.
@@ -139,6 +160,299 @@ pub struct TargetModelView {
     pub tools: bool,
 }
 
+/// Hard limits of the tri-state capability projection. Additive to
+/// `PROTOCOL_VERSION = 1`; every breach collapses the projection to `blocked`.
+pub const MAX_CAPABILITY_STRING_CHARS: usize = 128;
+pub const MAX_CONFIG_VALUE_CHARS: usize = 512;
+pub const MAX_CONFIG_OPTIONS: usize = 32;
+pub const MAX_CONFIG_OPTION_CHOICES: usize = 64;
+pub const MAX_CONFIG_OPTION_LABEL_CHARS: usize = 128;
+pub const MAX_CONFIG_OPTION_DESCRIPTION_CHARS: usize = 512;
+/// Interaction kinds a projection can describe: `permission` and `question`.
+pub const MAX_INTERACTION_CAPABILITIES: usize = 2;
+
+/// Tri-state capability. `Blocked` means missing evidence, a failed probe or a
+/// stale connection generation; consumers must hide or refuse the control.
+/// Unknown wire values deserialize to `Blocked` so a newer Daemon can never
+/// widen what this Server accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityState {
+    Supported,
+    Unsupported,
+    #[serde(other)]
+    Blocked,
+}
+
+impl CapabilityState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::Unsupported => "unsupported",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    /// Map a confirmed boolean capability bit onto the tri-state.
+    pub fn from_confirmed(confirmed: bool) -> Self {
+        if confirmed {
+            Self::Supported
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
+/// Where a capability state's evidence came from. Unknown wire values
+/// deserialize to `Unknown`, which can only accompany a `Blocked` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySource {
+    Probe,
+    AdapterProjection,
+    #[serde(other)]
+    Unknown,
+}
+
+impl CapabilitySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::AdapterProjection => "adapter_projection",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigOptionSource {
+    Native,
+    AdapterProjection,
+}
+
+/// One tri-state capability entry. Generation lives on the projection, never
+/// on the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityEntry {
+    pub state: CapabilityState,
+    pub source: CapabilitySource,
+}
+
+impl Default for CapabilityEntry {
+    fn default() -> Self {
+        Self::BLOCKED
+    }
+}
+
+impl CapabilityEntry {
+    pub const BLOCKED: Self = Self {
+        state: CapabilityState::Blocked,
+        source: CapabilitySource::Unknown,
+    };
+
+    /// Confirmed by a live probe or projected by the adapter.
+    pub fn confirmed(confirmed: bool, source: CapabilitySource) -> Self {
+        Self {
+            state: CapabilityState::from_confirmed(confirmed),
+            source,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigOptionChoiceProjection {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigOptionProjection {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_value: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<ConfigOptionChoiceProjection>,
+    pub source: ConfigOptionSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionCapabilityEntries {
+    pub permission: CapabilityEntry,
+    pub question: CapabilityEntry,
+}
+
+impl InteractionCapabilityEntries {
+    pub const BLOCKED: Self = Self {
+        permission: CapabilityEntry::BLOCKED,
+        question: CapabilityEntry::BLOCKED,
+    };
+
+    /// Supported interaction kinds in the stable wire order.
+    pub fn supported_kinds(&self) -> Vec<String> {
+        let mut kinds = Vec::with_capacity(MAX_INTERACTION_CAPABILITIES);
+        if self.permission.state == CapabilityState::Supported {
+            kinds.push("permission".to_owned());
+        }
+        if self.question.state == CapabilityState::Supported {
+            kinds.push("question".to_owned());
+        }
+        kinds
+    }
+}
+
+/// Tool-neutral capability projection shared by `TargetResponse`, `ChatAck`
+/// and `ChatSyncSessionStatus`. Carries no native IDs, stderr, raw payloads,
+/// URLs or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetCapabilityProjection {
+    pub tool: String,
+    pub instance_id: String,
+    pub connection_generation: u64,
+    pub interactions: InteractionCapabilityEntries,
+    pub supports_interrupt: CapabilityEntry,
+    pub supports_history_replay: CapabilityEntry,
+    pub supports_permission_reject_message: CapabilityEntry,
+    pub supports_steer: CapabilityEntry,
+    pub supports_tool_injection: CapabilityEntry,
+    pub supports_config_options: CapabilityEntry,
+    #[serde(default)]
+    pub config_options: Vec<ConfigOptionProjection>,
+}
+
+impl TargetCapabilityProjection {
+    /// All-blocked projection for unknown, failed, stale or unprobed targets.
+    pub fn blocked(tool: &str, instance_id: &str, connection_generation: u64) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            instance_id: instance_id.to_owned(),
+            connection_generation,
+            interactions: InteractionCapabilityEntries::BLOCKED,
+            supports_interrupt: CapabilityEntry::BLOCKED,
+            supports_history_replay: CapabilityEntry::BLOCKED,
+            supports_permission_reject_message: CapabilityEntry::BLOCKED,
+            supports_steer: CapabilityEntry::BLOCKED,
+            supports_tool_injection: CapabilityEntry::BLOCKED,
+            supports_config_options: CapabilityEntry::BLOCKED,
+            config_options: Vec::new(),
+        }
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        *self == Self::blocked(&self.tool, &self.instance_id, self.connection_generation)
+    }
+
+    /// True only when every entry carries a definitive state with evidence.
+    pub fn is_fully_confirmed(&self) -> bool {
+        let definitive = |entry: &CapabilityEntry| {
+            matches!(
+                entry.state,
+                CapabilityState::Supported | CapabilityState::Unsupported
+            ) && entry.source != CapabilitySource::Unknown
+        };
+        definitive(&self.interactions.permission)
+            && definitive(&self.interactions.question)
+            && definitive(&self.supports_interrupt)
+            && definitive(&self.supports_history_replay)
+            && definitive(&self.supports_permission_reject_message)
+            && definitive(&self.supports_steer)
+            && definitive(&self.supports_tool_injection)
+            && definitive(&self.supports_config_options)
+    }
+}
+
+fn valid_capability_string(value: &str, max_chars: usize) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= max_chars
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_capability_entry(entry: &CapabilityEntry) -> bool {
+    match entry.state {
+        // A definitive state needs evidence; `unknown` cannot back a claim.
+        CapabilityState::Supported | CapabilityState::Unsupported => {
+            entry.source != CapabilitySource::Unknown
+        }
+        CapabilityState::Blocked => true,
+    }
+}
+
+/// Structural validation of a projection received on the wire, bound to the
+/// frame it travels in. Array limits, duplicate ids/choices, invalid enums
+/// (already folded to `Blocked`/`Unknown`) and generation or instance
+/// mismatch all fail closed.
+pub fn validate_target_capability_projection(
+    projection: &TargetCapabilityProjection,
+    expected_instance_id: &str,
+    expected_generation: u64,
+) -> bool {
+    if !is_known_tool(&projection.tool)
+        || !is_valid_instance_id(&projection.instance_id)
+        || projection.instance_id != expected_instance_id
+        || projection.connection_generation == 0
+        || projection.connection_generation != expected_generation
+        || !valid_capability_entry(&projection.interactions.permission)
+        || !valid_capability_entry(&projection.interactions.question)
+        || !valid_capability_entry(&projection.supports_interrupt)
+        || !valid_capability_entry(&projection.supports_history_replay)
+        || !valid_capability_entry(&projection.supports_permission_reject_message)
+        || !valid_capability_entry(&projection.supports_steer)
+        || !valid_capability_entry(&projection.supports_tool_injection)
+        || !valid_capability_entry(&projection.supports_config_options)
+        || projection.config_options.len() > MAX_CONFIG_OPTIONS
+        || (projection.supports_config_options.state != CapabilityState::Supported
+            && !projection.config_options.is_empty())
+    {
+        return false;
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    for option in &projection.config_options {
+        if !valid_capability_string(&option.id, MAX_CAPABILITY_STRING_CHARS)
+            || !seen_ids.insert(option.id.as_str())
+            || !valid_capability_string(&option.label, MAX_CONFIG_OPTION_LABEL_CHARS)
+            || !valid_capability_string(&option.kind, MAX_CAPABILITY_STRING_CHARS)
+            || option
+                .current_value
+                .as_deref()
+                .is_some_and(|value| !valid_capability_string(value, MAX_CONFIG_VALUE_CHARS))
+            || option.choices.len() > MAX_CONFIG_OPTION_CHOICES
+        {
+            return false;
+        }
+        let mut seen_values = std::collections::HashSet::new();
+        for choice in &option.choices {
+            if !valid_capability_string(&choice.value, MAX_CAPABILITY_STRING_CHARS)
+                || !seen_values.insert(choice.value.as_str())
+                || !valid_capability_string(&choice.label, MAX_CAPABILITY_STRING_CHARS)
+                || choice.description.chars().count() > MAX_CONFIG_OPTION_DESCRIPTION_CHARS
+                || choice.description.trim() != choice.description
+                || choice.description.chars().any(char::is_control)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Deserialize the optional projection field tolerantly: a malformed or
+/// newer-shaped projection becomes `None` (and therefore `blocked`) instead of
+/// failing the whole frame. Everything else on the frame stays usable.
+fn deserialize_optional_capability_projection<'de, D>(
+    deserializer: D,
+) -> Result<Option<TargetCapabilityProjection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
 /// Daemon response echoes JSON `type` (Rust `message_type`), request_id, environment_id, action, ok, instances,
 /// instance_id, directory, canonical_directory, models, interactions and error. The request's
 /// `expected_system_account` is intentionally not part of this response shape.
@@ -168,8 +482,24 @@ pub struct TargetResponse {
     /// Older Daemons omit this field and therefore remain fail-closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_interrupt: bool,
+    /// Tri-state capability projection for `check_directory`. Omitted by older
+    /// Daemons and by every `!ok` response; consumers project `blocked`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_capability_projection"
+    )]
+    pub capabilities: Option<TargetCapabilityProjection>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl TargetResponse {
+    /// Projection visible to consumers: `None` for every `!ok` response so a
+    /// failed probe can never advertise capabilities.
+    pub fn effective_capabilities(&self) -> Option<&TargetCapabilityProjection> {
+        self.ok.then_some(self.capabilities.as_ref()).flatten()
+    }
 }
 
 /// Chat delivery frames shared by Server and Daemon. The browser never sends
@@ -223,6 +553,21 @@ pub struct ChatAck {
     /// Whether the active Daemon instance supports active turn interruption.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_interrupt: bool,
+    /// Tri-state projection of the bound instance/session. Only present on an
+    /// `ok` acknowledgement; `!ok` frames omit it so consumers project `blocked`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_capability_projection"
+    )]
+    pub capabilities: Option<TargetCapabilityProjection>,
+}
+
+impl ChatAck {
+    /// Projection visible to consumers: `None` for every `!ok` acknowledgement.
+    pub fn effective_capabilities(&self) -> Option<&TargetCapabilityProjection> {
+        self.ok.then_some(self.capabilities.as_ref()).flatten()
+    }
 }
 
 pub const MAX_INTERACTION_STRING_BYTES: usize = 8 * 1024;
@@ -960,6 +1305,25 @@ pub struct ChatSyncSessionStatus {
     /// Whether this session's instance supports active turn interruption.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_interrupt: bool,
+    /// Tri-state projection of this session's instance. Its
+    /// `connection_generation` must equal the enclosing frame's generation and
+    /// only `Synced` sessions may carry it; `NeedsVerification` omits it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_capability_projection"
+    )]
+    pub capabilities: Option<TargetCapabilityProjection>,
+}
+
+impl ChatSyncSessionStatus {
+    /// Projection visible to consumers: only a `Synced` session may carry one;
+    /// `NeedsVerification` always projects `blocked`.
+    pub fn effective_capabilities(&self) -> Option<&TargetCapabilityProjection> {
+        matches!(self.state, ChatSyncSessionState::Synced)
+            .then_some(self.capabilities.as_ref())
+            .flatten()
+    }
 }
 
 /// Daemon -> Server reconnect sync completion frame.
@@ -1026,6 +1390,9 @@ fn valid_sync_header(
 }
 
 fn valid_sync_capabilities(capabilities: &[String]) -> bool {
+    if capabilities.len() > MAX_INTERACTION_CAPABILITIES {
+        return false;
+    }
     let mut seen = std::collections::HashSet::new();
     capabilities.iter().all(|capability| {
         matches!(capability.as_str(), "permission" | "question") && seen.insert(capability.as_str())
@@ -1280,6 +1647,21 @@ pub fn validate_chat_sync_done(done: &ChatSyncDone) -> bool {
             if !valid_interaction_id(interaction_id)
                 || !valid_prefix
                 || !seen_interactions.insert(interaction_id.as_str())
+            {
+                return false;
+            }
+        }
+        // A projection must belong to the frame's generation and may only
+        // travel on a `Synced` status; `NeedsVerification` fails closed. The
+        // instance binding is checked against the Server's session record.
+        if let Some(projection) = status.capabilities.as_ref() {
+            let bound_instance = projection.instance_id.clone();
+            if status.state != ChatSyncSessionState::Synced
+                || !validate_target_capability_projection(
+                    projection,
+                    &bound_instance,
+                    done.connection_generation,
+                )
             {
                 return false;
             }
@@ -2673,6 +3055,7 @@ mod interaction_tests {
                     active_interactions: vec!["permission:per_1".into()],
                     interactions: vec!["permission".into(), "question".into()],
                     supports_interrupt: true,
+                    capabilities: None,
                 },
                 ChatSyncSessionStatus {
                     session_id: "ses_verify".into(),
@@ -2682,6 +3065,7 @@ mod interaction_tests {
                     active_interactions: Vec::new(),
                     interactions: Vec::new(),
                     supports_interrupt: false,
+                    capabilities: None,
                 },
             ],
         };
@@ -3142,5 +3526,389 @@ mod interaction_tests {
         let mut raw_stderr_err = err_resp;
         raw_stderr_err.error = Some("fatal: raw stderr leaked".into());
         assert!(!validate_git_response(&raw_stderr_err));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    fn confirmed_projection() -> TargetCapabilityProjection {
+        TargetCapabilityProjection {
+            tool: TOOL_OPENCODE.into(),
+            instance_id: "oc-demo".into(),
+            connection_generation: 7,
+            interactions: InteractionCapabilityEntries {
+                permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+            },
+            supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_history_replay: CapabilityEntry::confirmed(
+                true,
+                CapabilitySource::AdapterProjection,
+            ),
+            supports_permission_reject_message: CapabilityEntry::confirmed(
+                true,
+                CapabilitySource::Probe,
+            ),
+            supports_steer: CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection),
+            supports_tool_injection: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_config_options: CapabilityEntry::confirmed(
+                true,
+                CapabilitySource::AdapterProjection,
+            ),
+            config_options: vec![ConfigOptionProjection {
+                id: "reasoning_effort".into(),
+                label: "Reasoning Effort".into(),
+                kind: "select".into(),
+                current_value: Some("medium".into()),
+                choices: vec![
+                    ConfigOptionChoiceProjection {
+                        value: "medium".into(),
+                        label: "Medium".into(),
+                        description: String::new(),
+                    },
+                    ConfigOptionChoiceProjection {
+                        value: "high".into(),
+                        label: "High".into(),
+                        description: "Deeper analysis".into(),
+                    },
+                ],
+                source: ConfigOptionSource::Native,
+            }],
+        }
+    }
+
+    #[test]
+    fn capability_frames_project_tri_state_and_fail_closed() {
+        // Tri-state wire names and `#[serde(other)]` folding of unknown states.
+        for (state, name) in [
+            (CapabilityState::Supported, "supported"),
+            (CapabilityState::Unsupported, "unsupported"),
+            (CapabilityState::Blocked, "blocked"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+        }
+        assert_eq!(
+            serde_json::from_str::<CapabilityState>("\"totally-new\"").unwrap(),
+            CapabilityState::Blocked
+        );
+        assert_eq!(
+            serde_json::from_str::<CapabilitySource>("\"mystery\"").unwrap(),
+            CapabilitySource::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<InteractionCapabilityEntries>(
+                r#"{"permission":{"state":"supported","source":"probe"},"question":{"state":"brand-new","source":"probe"}}"#
+            )
+            .unwrap()
+            .supported_kinds(),
+            vec!["permission".to_owned()]
+        );
+
+        let projection = confirmed_projection();
+        assert!(validate_target_capability_projection(
+            &projection,
+            "oc-demo",
+            7
+        ));
+        assert!(projection.is_fully_confirmed());
+        assert!(!projection.is_blocked());
+        let blocked = TargetCapabilityProjection::blocked(TOOL_CODEX, "cx-demo", 3);
+        assert!(blocked.is_blocked());
+        assert!(!blocked.is_fully_confirmed());
+        assert!(validate_target_capability_projection(
+            &blocked, "cx-demo", 3
+        ));
+        assert_eq!(blocked.interactions.supported_kinds(), Vec::<String>::new());
+
+        // Validation fails closed on binding, evidence and limit breaches.
+        assert!(!validate_target_capability_projection(
+            &projection,
+            "other",
+            7
+        ));
+        assert!(!validate_target_capability_projection(
+            &projection,
+            "oc-demo",
+            8
+        ));
+        let mut unknown_tool = projection.clone();
+        unknown_tool.tool = "shell".into();
+        assert!(!validate_target_capability_projection(
+            &unknown_tool,
+            "oc-demo",
+            7
+        ));
+        let mut unsupported_evidence = projection.clone();
+        unsupported_evidence.supports_interrupt = CapabilityEntry::BLOCKED;
+        assert!(validate_target_capability_projection(
+            &unsupported_evidence,
+            "oc-demo",
+            7
+        ));
+        let mut claimed_without_evidence = projection.clone();
+        claimed_without_evidence.supports_interrupt.source = CapabilitySource::Unknown;
+        assert!(!validate_target_capability_projection(
+            &claimed_without_evidence,
+            "oc-demo",
+            7
+        ));
+        let mut options_without_support = projection.clone();
+        options_without_support.supports_config_options.state = CapabilityState::Unsupported;
+        assert!(!validate_target_capability_projection(
+            &options_without_support,
+            "oc-demo",
+            7
+        ));
+        options_without_support.config_options.clear();
+        assert!(validate_target_capability_projection(
+            &options_without_support,
+            "oc-demo",
+            7
+        ));
+        let mut duplicate_ids = projection.clone();
+        duplicate_ids.config_options = vec![
+            projection.config_options[0].clone(),
+            projection.config_options[0].clone(),
+        ];
+        assert!(!validate_target_capability_projection(
+            &duplicate_ids,
+            "oc-demo",
+            7
+        ));
+        let mut duplicate_choice = projection.clone();
+        duplicate_choice.config_options[0].choices[1].value = "medium".into();
+        assert!(!validate_target_capability_projection(
+            &duplicate_choice,
+            "oc-demo",
+            7
+        ));
+        let mut too_many_options = projection.clone();
+        too_many_options.config_options = (0..=MAX_CONFIG_OPTIONS)
+            .map(|index| ConfigOptionProjection {
+                id: format!("option-{index}"),
+                ..projection.config_options[0].clone()
+            })
+            .collect();
+        assert!(!validate_target_capability_projection(
+            &too_many_options,
+            "oc-demo",
+            7
+        ));
+        let mut too_many_choices = projection.clone();
+        too_many_choices.config_options[0].choices = (0..=MAX_CONFIG_OPTION_CHOICES)
+            .map(|index| ConfigOptionChoiceProjection {
+                value: format!("choice-{index}"),
+                ..projection.config_options[0].choices[0].clone()
+            })
+            .collect();
+        assert!(!validate_target_capability_projection(
+            &too_many_choices,
+            "oc-demo",
+            7
+        ));
+        for bad in [" padded", "line\nbreak", "tab\tchar"] {
+            let mut bad_string = projection.clone();
+            bad_string.config_options[0].label = bad.into();
+            assert!(!validate_target_capability_projection(
+                &bad_string,
+                "oc-demo",
+                7
+            ));
+        }
+        let mut zero_generation = projection.clone();
+        zero_generation.connection_generation = 0;
+        assert!(!validate_target_capability_projection(
+            &zero_generation,
+            "oc-demo",
+            0
+        ));
+
+        // TargetResponse: additive optional field, omitted when absent or !ok.
+        let mut response = TargetResponse {
+            message_type: TARGET_RESPONSE_TYPE.into(),
+            request_id: "tgt_abc".into(),
+            environment_id: "env-demo".into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            ok: true,
+            instances: Vec::new(),
+            instance_id: Some("oc-demo".into()),
+            directory: Some("/workspace/demo".into()),
+            canonical_directory: Some("/workspace/demo".into()),
+            models: Vec::new(),
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            capabilities: Some(projection.clone()),
+            error: None,
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["capabilities"]["connection_generation"], 7);
+        assert_eq!(
+            wire["capabilities"]["supports_config_options"]["state"],
+            "supported"
+        );
+        assert_eq!(
+            wire["capabilities"]["config_options"][0]["choices"][0]["description"],
+            ""
+        );
+        assert!(
+            wire.get("config_options").is_none(),
+            "projection must not be flattened"
+        );
+        assert_eq!(
+            serde_json::from_value::<TargetResponse>(wire)
+                .unwrap()
+                .capabilities,
+            Some(projection.clone())
+        );
+        assert_eq!(
+            response
+                .effective_capabilities()
+                .map(|value| value.tool.as_str()),
+            Some(TOOL_OPENCODE)
+        );
+        response.ok = false;
+        assert!(response.effective_capabilities().is_none());
+        response.capabilities = None;
+        let legacy = serde_json::to_value(&response).unwrap();
+        assert!(legacy.get("capabilities").is_none());
+        let mut legacy_json = legacy.clone();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_interrupt");
+        legacy_json.as_object_mut().unwrap().remove("interactions");
+        let legacy_response: TargetResponse = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_response.capabilities.is_none());
+        assert!(!legacy_response.supports_interrupt);
+
+        // A malformed or newer-shaped projection never breaks the frame.
+        let mut malformed = serde_json::to_value(&TargetResponse {
+            capabilities: Some(projection.clone()),
+            ok: true,
+            ..response.clone()
+        })
+        .unwrap();
+        malformed["capabilities"] = serde_json::json!({
+            "tool": "opencode",
+            "instance_id": "oc-demo",
+            "connection_generation": "7",
+            "supports_interrupt": {"state": "supported"},
+            "brand_new_field": true
+        });
+        let tolerant: TargetResponse = serde_json::from_value(malformed).unwrap();
+        assert!(tolerant.capabilities.is_none());
+        let mut newer_state = serde_json::to_value(&TargetResponse {
+            capabilities: Some(projection.clone()),
+            ok: true,
+            ..response.clone()
+        })
+        .unwrap();
+        newer_state["capabilities"]["supports_steer"]["state"] = serde_json::json!("someday");
+        let folded: TargetResponse = serde_json::from_value(newer_state).unwrap();
+        assert_eq!(
+            folded
+                .capabilities
+                .as_ref()
+                .map(|value| value.supports_steer.state),
+            Some(CapabilityState::Blocked)
+        );
+
+        // ChatAck carries the projection only for the bound instance/session.
+        let mut ack = ChatAck {
+            message_type: CHAT_ACK_TYPE.into(),
+            request_id: "req_capability_0001".into(),
+            environment_id: "env-demo".into(),
+            session_id: "ses_demo".into(),
+            ok: true,
+            error: None,
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            capabilities: Some(projection.clone()),
+        };
+        assert_eq!(ack.effective_capabilities(), Some(&projection));
+        let ack_wire = serde_json::to_value(&ack).unwrap();
+        assert_eq!(ack_wire["capabilities"]["instance_id"], "oc-demo");
+        let mut failed = ack.clone();
+        failed.ok = false;
+        failed.error = Some("query_failed".into());
+        assert!(failed.effective_capabilities().is_none());
+        let mut legacy_ack = serde_json::to_value(&ChatAck {
+            capabilities: None,
+            ..ack.clone()
+        })
+        .unwrap();
+        legacy_ack.as_object_mut().unwrap().remove("interactions");
+        legacy_ack
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_interrupt");
+        let legacy_ack: ChatAck = serde_json::from_value(legacy_ack).unwrap();
+        assert!(legacy_ack.capabilities.is_none());
+        ack.capabilities = None;
+        assert!(
+            serde_json::to_value(&ack)
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
+
+        // ChatSyncSessionStatus: projection bound to the frame generation and
+        // only allowed on `Synced`.
+        let status = ChatSyncSessionStatus {
+            session_id: "ses_sync".into(),
+            state: ChatSyncSessionState::Synced,
+            reason: None,
+            unverified_request_id: None,
+            active_interactions: Vec::new(),
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            capabilities: Some(projection.clone()),
+        };
+        let mut done = ChatSyncDone {
+            message_type: CHAT_SYNC_DONE_TYPE.into(),
+            environment_id: "env-demo".into(),
+            connection_generation: 7,
+            expected_system_account: "alice".into(),
+            sessions: vec![status.clone()],
+        };
+        assert!(validate_chat_sync_done(&done));
+        assert_eq!(status.effective_capabilities(), Some(&projection));
+        done.sessions[0].state = ChatSyncSessionState::NeedsVerification;
+        done.sessions[0].reason = Some("history_incomplete".into());
+        assert!(!validate_chat_sync_done(&done));
+        assert!(done.sessions[0].effective_capabilities().is_none());
+        done.sessions[0].capabilities = None;
+        assert!(validate_chat_sync_done(&done));
+        done.sessions[0] = status.clone();
+        done.connection_generation = 8;
+        assert!(!validate_chat_sync_done(&done));
+        done.connection_generation = 7;
+        let mut cross_instance = status.clone();
+        cross_instance.capabilities = Some(TargetCapabilityProjection {
+            instance_id: "../escape".into(),
+            ..projection.clone()
+        });
+        done.sessions[0] = cross_instance;
+        assert!(!validate_chat_sync_done(&done));
+        done.sessions[0] = status;
+        let status_wire = serde_json::to_value(&done).unwrap();
+        assert_eq!(
+            status_wire["sessions"][0]["capabilities"]["tool"],
+            "opencode"
+        );
+        let mut stale_generation = serde_json::to_value(&done).unwrap();
+        stale_generation["sessions"][0]["capabilities"]["connection_generation"] =
+            serde_json::json!(6);
+        let stale: ChatSyncDone = serde_json::from_value(stale_generation).unwrap();
+        assert_eq!(
+            stale.sessions[0]
+                .capabilities
+                .as_ref()
+                .map(|value| value.connection_generation),
+            Some(6)
+        );
+        assert!(!validate_chat_sync_done(&stale));
     }
 }

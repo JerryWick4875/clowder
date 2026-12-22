@@ -1,5 +1,7 @@
 //! Unified Daemon-side Agent Adapter seam, factory/registry, generation-scoped
-//! capability cache, and bounded stdio process lifecycle.
+//! capability cache, capability projection onto protocol v1 frames, bounded
+//! stdio process lifecycle, the shared stdio/JSON-RPC helper, and the
+//! credential-free MCP injection launcher (S6-1b).
 //!
 //! `ChatService` and `TargetRegistry` talk to tool implementations exclusively
 //! through `AdapterRegistry` -> `AdapterFactory` -> `AgentAdapter` /
@@ -9,13 +11,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use clowder_protocol::{
+    CapabilityEntry, CapabilitySource, ConfigOptionChoiceProjection, ConfigOptionProjection,
+    ConfigOptionSource, InteractionCapabilityEntries, MAX_CAPABILITY_STRING_CHARS,
+    MAX_CONFIG_OPTION_CHOICES, MAX_CONFIG_OPTION_DESCRIPTION_CHARS, MAX_CONFIG_OPTION_LABEL_CHARS,
+    MAX_CONFIG_OPTIONS, MAX_CONFIG_VALUE_CHARS, TOOL_CODEX, TOOL_HERMES,
+    TargetCapabilityProjection,
+};
+use serde::Serialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::opencode::{
     AdapterError, AdapterEvent, FormDetail, ModelOption, ModelSelection, PermissionDecision,
@@ -83,14 +94,89 @@ pub struct ConfigOptionOverride {
     pub value: String,
 }
 
-/// Opaque MCP / tool injection slot reserved for S5 delegation and S6-1b V04
-/// probe results. Contains no OpenCode-specific parameters and redacts its
-/// payload in `Debug` output so tokens or local paths never enter logs.
+/// MCP / tool injection request scoped to one **location** (canonical working
+/// directory). OpenCode 2.5.1 has no session-level MCP (V04): every session
+/// bound to the same location shares one MCP set, so this object must never
+/// claim session isolation.
+///
+/// `opaque_payload` is an in-memory, Clowder-owned launch spec
+/// (`{"command": [...], "env": {...}, "startup_timeout_ms": N}`) consumed only
+/// by the controlled launcher. It is never logged, persisted or summarized into
+/// something executable; `Debug` always prints `<redacted>`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpInjection {
     pub server_id: String,
     pub transport_kind: String,
     pub opaque_payload: Value,
+}
+
+impl McpInjection {
+    pub const MAX_SERVER_ID_CHARS: usize = 64;
+
+    pub fn new(
+        server_id: impl Into<String>,
+        transport_kind: impl Into<String>,
+        opaque_payload: Value,
+    ) -> Self {
+        Self {
+            server_id: server_id.into(),
+            transport_kind: transport_kind.into(),
+            opaque_payload,
+        }
+    }
+
+    /// Server names follow the instance-id rules: one path-safe component.
+    pub fn is_valid_server_id(&self) -> bool {
+        clowder_protocol::is_valid_instance_id(&self.server_id)
+    }
+
+    /// Stable SHA-256 fingerprint of the canonical request. Only the hex
+    /// digest is kept in summaries; it cannot be turned back into a payload.
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.transport_kind.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.server_id.as_bytes());
+        hasher.update(b"\0");
+        // serde_json preserves insertion order for objects owned by the
+        // caller; canonicalize through sorted maps so equal payloads that were
+        // built differently still share one fingerprint.
+        hasher.update(
+            serde_json::to_string(&canonical_json(&self.opaque_payload))
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        hex(&hasher.finalize())
+    }
+
+    /// Build the credential-free local launch plan for this injection. The
+    /// resulting argv is what OpenCode spawns: `[env, "-i", NAME=VALUE..., server argv...]`.
+    pub fn local_launch_plan(
+        &self,
+        context: &McpLaunchContext,
+    ) -> Result<McpLocalLaunchPlan, McpInjectionError> {
+        build_mcp_launch_plan(self, context)
+    }
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), canonical_json(&map[key])))
+                    .collect::<Map<String, Value>>(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl std::fmt::Debug for McpInjection {
@@ -101,6 +187,557 @@ impl std::fmt::Debug for McpInjection {
             .field("opaque_payload", &"<redacted>")
             .finish()
     }
+}
+
+/// Only transport #92 can launch: a local stdio server behind the
+/// credential-free `env -i` wrapper. `remote` and anything else fail closed.
+pub const MCP_TRANSPORT_LOCAL: &str = "local";
+
+/// Launcher-owned environment names that attribute MCP processes to a Clowder
+/// instance, canonical location and server so the whole tree can be cleaned up
+/// even after reparenting, scoped by the `(instance_id, canonical_location,
+/// server_id)` key. They never carry credentials and cannot be supplied by a
+/// payload (`CLOWDER_` is denied by `mcp_env_name_denied`).
+pub const MCP_MARKER_INSTANCE_ENV: &str = "CLOWDER_MCP_INSTANCE";
+pub const MCP_MARKER_LOCATION_ENV: &str = "CLOWDER_MCP_LOCATION";
+pub const MCP_MARKER_SERVER_ENV: &str = "CLOWDER_MCP_SERVER";
+
+/// Stable location marker derived from the canonical location path. The child
+/// only sees the SHA-256 hex digest, so the marker is bounded and contains no
+/// path characters.
+pub fn mcp_location_marker(canonical_location: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_location.as_bytes());
+    hex(&hasher.finalize())
+}
+
+pub const MCP_MAX_COMMAND_ITEMS: usize = 64;
+pub const MCP_MAX_COMMAND_ITEM_BYTES: usize = 1024;
+pub const MCP_MAX_ENV_ENTRIES: usize = 64;
+pub const MCP_MAX_ENV_VALUE_BYTES: usize = 4096;
+pub const MCP_DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5_000;
+pub const MCP_MIN_STARTUP_TIMEOUT_MS: u64 = 1_000;
+pub const MCP_MAX_STARTUP_TIMEOUT_MS: u64 = 30_000;
+
+/// Entry-point basenames that must never be an MCP server command or an
+/// `InstanceDef.binary`: shells, code-string interpreters and wrappers that can
+/// re-enter a shell or signal a whole process group.
+pub const MCP_REJECTED_ENTRY_BASENAMES: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "env",
+    "xargs",
+    "eval",
+    "exec",
+    "nohup",
+    "busybox",
+    "setsid",
+    "script",
+    "timeout",
+    "nice",
+    "stdbuf",
+    "unshare",
+    "nsenter",
+    "strace",
+    "find",
+];
+
+/// True when `name` is a rejected entry-point basename (also covers the
+/// dynamic-loader family `ld-linux*`, which can start arbitrary binaries).
+pub fn rejected_entry_basename(name: &str) -> bool {
+    MCP_REJECTED_ENTRY_BASENAMES.contains(&name) || name.starts_with("ld-linux")
+}
+
+/// True when `item` is a normalized absolute path string: rooted, no empty
+/// segment (double/trailing slash), no `.` or `..` segment. String-level so
+/// `env` receives the exact argv item that was validated.
+fn normalized_absolute_entry(item: &str) -> bool {
+    item.starts_with('/')
+        && item.len() > 1
+        && item
+            .split('/')
+            .skip(1)
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// True when `path` is a normalized absolute path: rooted, made only of plain
+/// components, without `.`/`..`/prefix/root repetitions.
+pub fn normalized_absolute_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+}
+
+/// True when `path` or, if it resolves, its canonical target has a rejected
+/// entry-point basename. A symlink `/opt/x -> /bin/bash` is caught by the
+/// canonical check; a missing path keeps the declared-name result so existing
+/// load semantics (unknown binary = not installed at launch) stay unchanged.
+pub fn rejected_entry_path(path: &Path) -> bool {
+    let declared = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(rejected_entry_basename);
+    if declared {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|canonical| {
+            canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(rejected_entry_basename)
+        })
+        .unwrap_or(false)
+}
+
+/// True when an argv item switches an interpreter/wrapper into inline
+/// command or eval mode. Matching is ASCII case-insensitive and covers
+/// GNU/PowerShell long forms and attached short options (`-cCODE`, `-e...`).
+///
+/// Windows `cmd`-style switches `/c`, `/e` and `/k` match only exactly or as
+/// `:`-suffixed forms (`/c:...`); a Linux absolute path such as `/etc/...`,
+/// `/cache/...` or `/custom/...` is never treated as a switch. The command
+/// entry (`argv[0]`) is validated separately as an absolute path.
+pub fn rejected_command_flag(item: &str) -> bool {
+    let lower = item.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const EXACT: &[&str] = &[
+        "-c",
+        "-e",
+        "-k",
+        "-lc",
+        "-ec",
+        "-ic",
+        "-xc",
+        "/c",
+        "/e",
+        "/k",
+        "--eval",
+        "-eval",
+        "--command",
+        "-command",
+        "--encodedcommand",
+        "-encodedcommand",
+        "-enc",
+        "--enc",
+    ];
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    if ["/c", "/e", "/k"].iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(':'))
+    }) {
+        return true;
+    }
+    [
+        "-c",
+        "-e",
+        "--eval",
+        "--command",
+        "--encodedcommand",
+        "-command",
+        "-encodedcommand",
+        "-enc",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Substrings that only make sense when a shell would interpret the argument:
+/// command substitution, redirection, pipes and shell conjunctions.
+pub const MCP_SHELL_METACHARACTERS: &[&str] = &["`", "$(", ">", "<", "|", ";", "&&", "||"];
+
+/// Private diagnostics for a rejected or failed injection. These names never
+/// enter the public protocol; `public_target_error` folds them into the
+/// existing `classify_target_error` whitelist (§4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpInjectionError {
+    /// `mcp_invalid_command`
+    InvalidCommand,
+    /// `mcp_env_policy_denied`
+    EnvPolicyDenied,
+    UnsupportedTransport,
+    WrapperUnavailable,
+    /// `mcp_start_timeout`
+    StartTimeout,
+    /// `mcp_protocol_error`
+    Protocol,
+    NeedsAuth,
+    /// `process_residual`: something survived SIGKILL
+    ResidualProcess,
+}
+
+impl McpInjectionError {
+    /// Public projection used for chat acknowledgements and target errors.
+    pub fn public_target_error(self) -> &'static str {
+        match self {
+            Self::NeedsAuth => "login_unavailable",
+            Self::Protocol | Self::ResidualProcess => "query_failed",
+            Self::InvalidCommand
+            | Self::EnvPolicyDenied
+            | Self::UnsupportedTransport
+            | Self::WrapperUnavailable
+            | Self::StartTimeout => "tool_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for McpInjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::InvalidCommand => "mcp command array is invalid",
+            Self::EnvPolicyDenied => "mcp environment is not permitted",
+            Self::UnsupportedTransport => "mcp transport kind is not supported",
+            Self::WrapperUnavailable => "mcp credential-free wrapper is unavailable",
+            Self::StartTimeout => "mcp server did not start before the deadline",
+            Self::Protocol => "mcp server status could not be reconciled",
+            Self::NeedsAuth => "mcp server requires authentication",
+            Self::ResidualProcess => "mcp process tree still has residual processes",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for McpInjectionError {}
+
+/// Reconciliation status of one injection. `Connected` is only reported after
+/// `GET /api/mcp` and `mcp.status.changed` agreed; `Pending` is the lazy
+/// first start; `Failed` is an upstream failure; `Incomplete` means the
+/// process tree could not be proven clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpInjectionStatus {
+    Pending,
+    Connected,
+    Failed,
+    Incomplete,
+}
+
+/// Bookkeeping record kept for replay and reconciliation. Deliberately holds
+/// only the location, names, fingerprint, time and safe status: no payload,
+/// no command, no environment, no session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpInjectionSummary {
+    pub canonical_location: String,
+    pub server_id: String,
+    pub transport_kind: String,
+    pub injection_fingerprint: String,
+    pub updated_at_unix: u64,
+    pub status: McpInjectionStatus,
+}
+
+/// Launcher-provided context for a credential-free MCP launch.
+#[derive(Debug, Clone)]
+pub struct McpLaunchContext {
+    pub instance_id: String,
+    /// Canonical location (working directory) of the session that triggered
+    /// the injection. Registered as the launcher-owned `CLOWDER_MCP_LOCATION`
+    /// marker so cleanup stays scoped to `(instance_id, canonical_location,
+    /// server_id)`.
+    pub canonical_location: String,
+    /// Isolated scratch directory the launcher owns (`HOME`/`TMPDIR` for the child).
+    pub scratch_dir: PathBuf,
+    /// Launcher `PATH`; never inherited by the child implicitly.
+    pub path: std::ffi::OsString,
+    /// Absolute path of the `env` wrapper that performs `env -i`.
+    pub env_wrapper: PathBuf,
+}
+
+/// Validated local launch: the exact argv OpenCode will spawn and the explicit
+/// upstream startup timeout. Contains no OpenCode credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpLocalLaunchPlan {
+    pub server_id: String,
+    pub command: Vec<String>,
+    pub startup_timeout_ms: u64,
+}
+
+impl std::fmt::Debug for McpLocalLaunchPlan {
+    /// Redacted: the command carries payload env values and server arguments,
+    /// so only its length is printable.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpLocalLaunchPlan")
+            .field("server_id", &self.server_id)
+            .field("command_len", &self.command.len())
+            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .finish()
+    }
+}
+
+fn valid_mcp_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && name.len() <= 64
+        && chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+/// Names no MCP payload may set: shells and loaders that would re-introduce
+/// host control, the launcher's own reserved variables, and every credential
+/// or provider naming pattern Clowder knows about.
+pub fn mcp_env_name_denied(name: &str) -> bool {
+    const DENIED_EXACT: &[&str] = &[
+        "HOME",
+        "PATH",
+        "SHELL",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "PWD",
+        "OLDPWD",
+        "USER",
+        "LOGNAME",
+        "CODEX_HOME",
+        "HERMES_HOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PERL5LIB",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "RUBYLIB",
+        "GIT_SSH_COMMAND",
+        "SSH_AUTH_SOCK",
+    ];
+    const DENIED_PREFIXES: &[&str] = &[
+        "XDG_",
+        "OPENCODE_",
+        "LITELLM_",
+        "CLOWDER_",
+        "HERMES_",
+        "CODEX_",
+    ];
+    const DENIED_SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+        "_PRIVATE_KEY",
+    ];
+    DENIED_EXACT.contains(&name)
+        || DENIED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || DENIED_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || name == "API_KEY"
+        || name == "TOKEN"
+}
+
+fn valid_mcp_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+/// Validate a payload `command` array: bounded, absolute entry point, never a
+/// shell, never a command-string flag, never shell metacharacter semantics.
+pub fn validate_mcp_command(command: &[String]) -> Result<(), McpInjectionError> {
+    if command.is_empty() || command.len() > MCP_MAX_COMMAND_ITEMS {
+        return Err(McpInjectionError::InvalidCommand);
+    }
+    for (index, item) in command.iter().enumerate() {
+        // `argv[0]` is validated as an absolute path below, not as a flag (its
+        // path may legitimately start with `/c...` or `/e...`).
+        if !valid_mcp_text(item, MCP_MAX_COMMAND_ITEM_BYTES)
+            || (index > 0 && rejected_command_flag(item))
+            || MCP_SHELL_METACHARACTERS
+                .iter()
+                .any(|marker| item.contains(marker))
+        {
+            return Err(McpInjectionError::InvalidCommand);
+        }
+        if index == 0 {
+            let path = Path::new(item);
+            // `env -i` parses every leading `NAME=VALUE` operand (even one
+            // starting with `/`) as an environment assignment, and options
+            // start with `-`. The command entry must be an unambiguous
+            // normalized absolute path with no `=` and no leading `-`, so it
+            // can never inject env assignments, spoof the CLOWDER markers or
+            // bypass the entry-point blacklist.
+            if item.contains('=')
+                || item.starts_with('-')
+                || !path.is_absolute()
+                || !normalized_absolute_entry(item)
+                || path.file_name().is_none()
+                || rejected_entry_path(path)
+            {
+                return Err(McpInjectionError::InvalidCommand);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a payload `env` object against the MCP environment policy.
+pub fn validate_mcp_env(
+    env: &Map<String, Value>,
+) -> Result<Vec<(String, String)>, McpInjectionError> {
+    if env.len() > MCP_MAX_ENV_ENTRIES {
+        return Err(McpInjectionError::EnvPolicyDenied);
+    }
+    let mut entries = Vec::with_capacity(env.len());
+    for (name, value) in env {
+        if !valid_mcp_env_name(name) || mcp_env_name_denied(name) {
+            return Err(McpInjectionError::EnvPolicyDenied);
+        }
+        let Value::String(value) = value else {
+            return Err(McpInjectionError::EnvPolicyDenied);
+        };
+        if value.len() > MCP_MAX_ENV_VALUE_BYTES
+            || value
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\t'))
+        {
+            return Err(McpInjectionError::EnvPolicyDenied);
+        }
+        entries.push((name.clone(), value.clone()));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+/// Locate the `env` wrapper used for `env -i`. Checked, not searched, so a
+/// polluted `PATH` cannot substitute another binary.
+pub fn mcp_env_wrapper_path() -> Option<PathBuf> {
+    ["/usr/bin/env", "/bin/env"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| executable_present(path))
+}
+
+fn build_mcp_launch_plan(
+    injection: &McpInjection,
+    context: &McpLaunchContext,
+) -> Result<McpLocalLaunchPlan, McpInjectionError> {
+    if !injection.is_valid_server_id() {
+        return Err(McpInjectionError::InvalidCommand);
+    }
+    if injection.transport_kind != MCP_TRANSPORT_LOCAL {
+        return Err(McpInjectionError::UnsupportedTransport);
+    }
+    let Value::Object(payload) = &injection.opaque_payload else {
+        return Err(McpInjectionError::InvalidCommand);
+    };
+    const ALLOWED_KEYS: &[&str] = &["command", "env", "startup_timeout_ms"];
+    if payload
+        .keys()
+        .any(|key| !ALLOWED_KEYS.contains(&key.as_str()))
+    {
+        return Err(McpInjectionError::InvalidCommand);
+    }
+    let Some(command_value) = payload.get("command") else {
+        return Err(McpInjectionError::InvalidCommand);
+    };
+    let Some(command) = command_value.as_array() else {
+        return Err(McpInjectionError::InvalidCommand);
+    };
+    let mut argv = Vec::with_capacity(command.len());
+    for item in command {
+        let Some(item) = item.as_str() else {
+            return Err(McpInjectionError::InvalidCommand);
+        };
+        argv.push(item.to_owned());
+    }
+    validate_mcp_command(&argv)?;
+    let mut env = match payload.get("env") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(env)) => validate_mcp_env(env)?,
+        Some(_) => return Err(McpInjectionError::EnvPolicyDenied),
+    };
+    let startup_timeout_ms = match payload.get("startup_timeout_ms") {
+        None | Some(Value::Null) => MCP_DEFAULT_STARTUP_TIMEOUT_MS,
+        Some(Value::Number(number)) => {
+            let Some(value) = number.as_u64() else {
+                return Err(McpInjectionError::InvalidCommand);
+            };
+            if (MCP_MIN_STARTUP_TIMEOUT_MS..=MCP_MAX_STARTUP_TIMEOUT_MS).contains(&value) {
+                value
+            } else {
+                return Err(McpInjectionError::InvalidCommand);
+            }
+        }
+        Some(_) => return Err(McpInjectionError::InvalidCommand),
+    };
+    if !context.env_wrapper.is_absolute() || !executable_present(&context.env_wrapper) {
+        return Err(McpInjectionError::WrapperUnavailable);
+    }
+    if !context.scratch_dir.is_absolute() {
+        return Err(McpInjectionError::WrapperUnavailable);
+    }
+    if context.canonical_location.is_empty()
+        || context.canonical_location.chars().any(char::is_control)
+    {
+        return Err(McpInjectionError::InvalidCommand);
+    }
+    let mut command = Vec::with_capacity(env.len() + argv.len() + 12);
+    command.push(context.env_wrapper.to_string_lossy().into_owned());
+    command.push("-i".to_owned());
+    // `--` ends `env` option parsing as defense in depth; the primary guard is
+    // that `validate_mcp_command` already rejected `=` in `command[0]`.
+    command.push("--".to_owned());
+    // Payload env first, then launcher-owned values and attribution markers
+    // last, so a payload assignment can never override the launcher's `PATH`,
+    // `HOME`, `TMPDIR`, `LANG` or `CLOWDER_MCP_*` markers (`CLOWDER_` names are
+    // also denied by `mcp_env_name_denied`).
+    for (name, value) in env.drain(..) {
+        command.push(format!("{name}={value}"));
+    }
+    let fixed = [
+        (
+            "PATH".to_owned(),
+            context.path.to_string_lossy().into_owned(),
+        ),
+        (
+            "HOME".to_owned(),
+            context.scratch_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "TMPDIR".to_owned(),
+            context.scratch_dir.to_string_lossy().into_owned(),
+        ),
+        ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        (
+            MCP_MARKER_INSTANCE_ENV.to_owned(),
+            context.instance_id.clone(),
+        ),
+        (
+            MCP_MARKER_LOCATION_ENV.to_owned(),
+            mcp_location_marker(&context.canonical_location),
+        ),
+        (
+            MCP_MARKER_SERVER_ENV.to_owned(),
+            injection.server_id.clone(),
+        ),
+    ];
+    for (name, value) in fixed {
+        command.push(format!("{name}={value}"));
+    }
+    command.extend(argv);
+    Ok(McpLocalLaunchPlan {
+        server_id: injection.server_id.clone(),
+        command,
+        startup_timeout_ms,
+    })
 }
 
 /// Explicit, fail-closed capability matrix for an adapter instance or session.
@@ -189,6 +826,120 @@ impl AdapterCapabilities {
     }
 }
 
+/// Project a confirmed capability matrix onto the protocol-v1 tri-state DTO.
+///
+/// `source` records where the evidence came from: `Probe` for the live
+/// instance probe returned by `probe_directory`, `AdapterProjection` for
+/// session-level re-confirmation returned by `create_session` /
+/// `adopt_session`. Consumers that have no confirmed record project
+/// `TargetCapabilityProjection::blocked` with source `unknown`.
+///
+/// Config options that would breach a protocol limit fold
+/// `supports_config_options` to `blocked` with an empty list instead of
+/// publishing a truncated catalog.
+pub fn project_capabilities(
+    tool: &str,
+    instance_id: &str,
+    connection_generation: u64,
+    capabilities: &AdapterCapabilities,
+    source: CapabilitySource,
+) -> TargetCapabilityProjection {
+    let entry = |confirmed: bool| CapabilityEntry::confirmed(confirmed, source);
+    let (supports_config_options, config_options) = if !capabilities.supports_config_options {
+        (entry(false), Vec::new())
+    } else {
+        match project_config_options(&capabilities.config_options) {
+            Some(options) => (entry(true), options),
+            None => (CapabilityEntry::BLOCKED, Vec::new()),
+        }
+    };
+    TargetCapabilityProjection {
+        tool: tool.to_owned(),
+        instance_id: instance_id.to_owned(),
+        connection_generation,
+        interactions: InteractionCapabilityEntries {
+            permission: entry(
+                capabilities
+                    .interactions
+                    .iter()
+                    .any(|kind| kind == "permission"),
+            ),
+            question: entry(
+                capabilities
+                    .interactions
+                    .iter()
+                    .any(|kind| kind == "question"),
+            ),
+        },
+        supports_interrupt: entry(capabilities.supports_interrupt),
+        supports_history_replay: entry(capabilities.supports_history_replay),
+        supports_permission_reject_message: entry(capabilities.supports_permission_reject_message),
+        supports_steer: entry(capabilities.supports_steer),
+        supports_tool_injection: entry(capabilities.supports_tool_injection),
+        supports_config_options,
+        config_options,
+    }
+}
+
+fn projected_string_valid(value: &str, max_chars: usize) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= max_chars
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn project_config_options(options: &[ConfigOptionSpec]) -> Option<Vec<ConfigOptionProjection>> {
+    if options.len() > MAX_CONFIG_OPTIONS {
+        return None;
+    }
+    let mut seen_ids = HashSet::new();
+    let mut projected = Vec::with_capacity(options.len());
+    for option in options {
+        if !projected_string_valid(&option.id, MAX_CAPABILITY_STRING_CHARS)
+            || !seen_ids.insert(option.id.as_str())
+            || !projected_string_valid(&option.label, MAX_CONFIG_OPTION_LABEL_CHARS)
+            || !projected_string_valid(&option.kind, MAX_CAPABILITY_STRING_CHARS)
+            || option.choices.len() > MAX_CONFIG_OPTION_CHOICES
+            || option
+                .current_value
+                .as_deref()
+                .is_some_and(|value| !projected_string_valid(value, MAX_CONFIG_VALUE_CHARS))
+        {
+            return None;
+        }
+        let mut seen_values = HashSet::new();
+        let mut choices = Vec::with_capacity(option.choices.len());
+        for choice in &option.choices {
+            let description = choice.description.clone().unwrap_or_default();
+            if !projected_string_valid(&choice.value, MAX_CAPABILITY_STRING_CHARS)
+                || !seen_values.insert(choice.value.as_str())
+                || !projected_string_valid(&choice.label, MAX_CAPABILITY_STRING_CHARS)
+                || description.chars().count() > MAX_CONFIG_OPTION_DESCRIPTION_CHARS
+                || description.trim() != description
+                || description.chars().any(char::is_control)
+            {
+                return None;
+            }
+            choices.push(ConfigOptionChoiceProjection {
+                value: choice.value.clone(),
+                label: choice.label.clone(),
+                description,
+            });
+        }
+        projected.push(ConfigOptionProjection {
+            id: option.id.clone(),
+            label: option.label.clone(),
+            kind: option.kind.clone(),
+            current_value: option.current_value.clone(),
+            choices,
+            // Daemon adapters project their own declarative catalogs; no
+            // adapter forwards a native option wire in #92.
+            source: ConfigOptionSource::AdapterProjection,
+        });
+    }
+    Some(projected)
+}
+
 /// Result of a live directory probe through `AgentAdapter::probe_directory`.
 /// `capabilities` is `None` whenever the adapter cannot confirm capabilities;
 /// callers must clear cached capabilities and fail closed.
@@ -213,6 +964,9 @@ pub struct CapabilitiesCache {
 #[derive(Debug, Default)]
 struct CapabilitiesCacheState {
     active_generation: u64,
+    /// Server-assigned `connection_generation` of the active handshake, when
+    /// the Server announced one. Projections are only emitted while known.
+    server_generation: Option<u64>,
     instances: HashMap<(u64, String), AdapterCapabilities>,
     sessions: HashMap<(u64, String, String), AdapterCapabilities>,
 }
@@ -238,6 +992,23 @@ impl CapabilitiesCache {
             .active_generation
     }
 
+    /// Server-assigned connection generation of the active handshake, if any.
+    pub fn server_generation(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .server_generation
+    }
+
+    /// Record the Server-assigned connection generation announced for the
+    /// active handshake. `None` means the Server did not announce one.
+    pub fn set_server_generation(&self, generation: Option<u64>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .server_generation = generation.filter(|value| *value > 0);
+    }
+
     /// Activate a new connection generation and clear all capabilities cached
     /// for previous generations.
     pub fn activate_generation(&self, generation: u64) {
@@ -246,6 +1017,7 @@ impl CapabilitiesCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.active_generation = generation;
+        state.server_generation = None;
         state.instances.clear();
         state.sessions.clear();
     }
@@ -258,6 +1030,7 @@ impl CapabilitiesCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.active_generation == generation {
+            state.server_generation = None;
             state.instances.clear();
             state.sessions.clear();
         }
@@ -705,28 +1478,61 @@ impl AdapterRegistry {
         }
     }
 
-    /// Default production registry containing the built-in OpenCode v2 adapter.
+    /// Default production registry containing the built-in OpenCode v2 adapter
+    /// plus the fail-closed Codex / Hermes stub factories. The stubs report
+    /// `is_available() == false` and reject every adapter method, so an
+    /// instance configured for them lists as `not_installed` until #96 / #97
+    /// replace them.
+    pub fn with_builtin_tools() -> Self {
+        let mut registry = Self::with_default_opencode();
+        registry.register(Arc::new(crate::codex::CodexStubFactory));
+        registry.register(Arc::new(crate::acp::HermesStubFactory));
+        registry
+    }
+
+    /// Registry containing only the built-in OpenCode v2 adapter.
     pub fn with_default_opencode() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(crate::opencode::OpenCodeAdapterFactory));
         registry
     }
 
-    /// Register or replace a factory by its `tool_id()`.
-    pub fn register(&mut self, factory: Arc<dyn AdapterFactory>) {
+    /// Register or replace a factory by its `tool_id()`. Returns `false` and
+    /// registers nothing when a known tool's factory label disagrees with the
+    /// shared `(tool, tool_label)` table (fail closed; the tool stays
+    /// unavailable instead of being projected under a wrong label).
+    pub fn register(&mut self, factory: Arc<dyn AdapterFactory>) -> bool {
+        if !factory_label_matches_table(factory.as_ref()) {
+            return false;
+        }
         self.factories.insert(factory.tool_id().to_owned(), factory);
+        true
     }
 
     pub fn get(&self, tool_id: &str) -> Option<Arc<dyn AdapterFactory>> {
         self.factories.get(tool_id).cloned()
     }
 
+    /// Label from the shared `(tool, tool_label)` table. Only a tool outside
+    /// the table (custom test seam) falls back to its factory label.
     pub fn tool_label(&self, tool_id: &str) -> String {
-        self.factories
-            .get(tool_id)
-            .map(|factory| factory.tool_label().to_owned())
+        clowder_protocol::tool_label(tool_id)
+            .map(str::to_owned)
+            .or_else(|| {
+                self.factories
+                    .get(tool_id)
+                    .map(|factory| factory.tool_label().to_owned())
+            })
             .unwrap_or_else(|| tool_id.to_owned())
     }
+}
+
+/// True when `factory`'s label matches the shared `(tool, tool_label)` table.
+/// A custom tool id outside the table (Daemon test seams only; production
+/// catalogs reject unknown tools) is accepted by its own factory label.
+pub fn factory_label_matches_table(factory: &dyn AdapterFactory) -> bool {
+    clowder_protocol::tool_label(factory.tool_id())
+        .is_none_or(|label| label == factory.tool_label())
 }
 
 /// Validate that `path` is an existing absolute directory whose canonical path
@@ -1139,6 +1945,571 @@ fn shutdown_stdio_inner(
         exited_cleanly_after_eof: false,
         escalated_to_sigterm: true,
         escalated_to_sigkill: true,
+        elapsed: start.elapsed(),
+    }
+}
+
+/// Stable `(provider_id, model_id, variant)` mapping per tool (§4.2).
+///
+/// OpenCode keeps its native provider/model ids. Codex and Hermes fold onto
+/// the stable `codex` / `hermes` provider ids so the same model name from two
+/// tools never collides in the Web matrix.
+pub const PROVIDER_ID_CODEX: &str = "codex";
+pub const PROVIDER_ID_HERMES: &str = "hermes";
+
+/// Native catalog fields a tool adapter extracted from its own wire. Only the
+/// fields the tool actually advertises are populated; nothing is inferred.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeModelEntry<'a> {
+    /// OpenCode `providerID`. Ignored for Codex/Hermes.
+    pub provider_id: Option<&'a str>,
+    /// OpenCode `id`, Codex `model/list[].id`, Hermes `models.availableModels[].modelId`.
+    pub model_id: Option<&'a str>,
+    pub name: Option<&'a str>,
+    /// OpenCode `variants`, Codex `supportedReasoningEfforts`, Hermes
+    /// `reasoning_effort`. `None` means the field is absent upstream.
+    pub variants: Option<Vec<String>>,
+    pub tools: bool,
+}
+
+pub const MAX_MODEL_LABEL_CHARS: usize = 256;
+pub const MAX_MODEL_VARIANT_CHARS: usize = 128;
+
+fn valid_model_label(value: &str, max_chars: usize) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= max_chars
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+/// Normalize native variants: absent or empty → no selectable variant (the
+/// catalog's `default` applies, matching `probe_target_common` and
+/// `TurnRequest.effort`); any empty, duplicate or malformed entry fails closed
+/// for the whole model.
+pub fn project_model_variants(variants: Option<&[String]>) -> Option<Vec<String>> {
+    let Some(variants) = variants else {
+        return Some(Vec::new());
+    };
+    let mut seen = HashSet::new();
+    let mut projected = Vec::with_capacity(variants.len());
+    for variant in variants {
+        if !valid_model_label(variant, MAX_MODEL_VARIANT_CHARS) || !seen.insert(variant.as_str()) {
+            return None;
+        }
+        projected.push(variant.clone());
+    }
+    Some(projected)
+}
+
+/// Project one native catalog entry onto the stable wire view for `tool`.
+/// Returns `None` (fail-closed) for an unknown tool, a missing provider or
+/// model id, or an invalid variant list.
+pub fn project_model_for_tool(
+    tool: &str,
+    entry: &NativeModelEntry<'_>,
+) -> Option<clowder_protocol::TargetModelView> {
+    let provider_id = match tool {
+        crate::opencode::TOOL_OPENCODE => entry.provider_id?,
+        TOOL_CODEX => PROVIDER_ID_CODEX,
+        TOOL_HERMES => PROVIDER_ID_HERMES,
+        // Unknown tools keep their native ids. Production catalogs never carry
+        // one (`load_instances` and `validate_instance_list` both reject them);
+        // this branch only serves custom test seams registered in the Daemon.
+        _ => entry.provider_id?,
+    };
+    let model_id = entry.model_id?;
+    if !valid_model_label(provider_id, MAX_MODEL_LABEL_CHARS)
+        || !valid_model_label(model_id, MAX_MODEL_LABEL_CHARS)
+    {
+        return None;
+    }
+    let name = match entry.name {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => model_id.to_owned(),
+    };
+    if !valid_model_label(&name, MAX_MODEL_LABEL_CHARS) {
+        return None;
+    }
+    Some(clowder_protocol::TargetModelView {
+        provider_id: provider_id.to_owned(),
+        id: model_id.to_owned(),
+        name,
+        variants: project_model_variants(entry.variants.as_deref())?,
+        tools: entry.tools,
+    })
+}
+
+/// Maximum single NDJSON frame the shared stdio/JSON-RPC helper accepts
+/// before failing closed as `FrameTooLarge`.
+pub const MAX_STDIO_RPC_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Redacted failure classes of the shared stdio/JSON-RPC helper. `Display`
+/// never includes frame payload, stderr or native ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioRpcError {
+    FrameTooLarge,
+    NonObjectFrame,
+    MalformedFrame,
+    ProtocolVersion,
+    PeerClosed,
+    WriteFailed,
+    StaleGeneration,
+    UnknownRequestId,
+    Timeout,
+}
+
+impl std::fmt::Display for StdioRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::FrameTooLarge => "stdio frame exceeded the bounded limit",
+            Self::NonObjectFrame => "stdio frame was not a JSON object",
+            Self::MalformedFrame => "stdio frame was malformed",
+            Self::ProtocolVersion => "stdio peer negotiated an unsupported protocol version",
+            Self::PeerClosed => "stdio peer closed the connection",
+            Self::WriteFailed => "stdio write failed",
+            Self::StaleGeneration => "stdio frame belongs to a stale connection generation",
+            Self::UnknownRequestId => "stdio response id does not match a pending request",
+            Self::Timeout => "stdio request timed out",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for StdioRpcError {}
+
+/// Maximum consecutive empty lines `BoundedFrameReader::next_json` skips in
+/// one call before failing closed as `MalformedFrame`.
+pub const MAX_CONSECUTIVE_EMPTY_FRAMES: usize = 64;
+
+/// Bounded NDJSON frame reader over a child's stdout. Frames are split on
+/// bytes and only then decoded strictly as UTF-8; oversized frames fail closed
+/// instead of growing memory.
+pub struct BoundedFrameReader {
+    stdout: ChildStdout,
+    buffer: Vec<u8>,
+    max_frame_bytes: usize,
+}
+
+impl BoundedFrameReader {
+    pub fn new(stdout: ChildStdout, max_frame_bytes: usize) -> Self {
+        Self {
+            stdout,
+            buffer: Vec::new(),
+            max_frame_bytes,
+        }
+    }
+
+    /// Blocking read of the next frame (call via `spawn_blocking`). Returns
+    /// `Ok(None)` at EOF once the buffer is drained.
+    pub fn read_frame(&mut self) -> Result<Option<Vec<u8>>, StdioRpcError> {
+        loop {
+            if let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                if index > self.max_frame_bytes {
+                    return Err(StdioRpcError::FrameTooLarge);
+                }
+                let mut frame: Vec<u8> = self.buffer.drain(..=index).collect();
+                frame.pop();
+                if frame.last() == Some(&b'\r') {
+                    frame.pop();
+                }
+                return Ok(Some(frame));
+            }
+            if self.buffer.len() > self.max_frame_bytes {
+                return Err(StdioRpcError::FrameTooLarge);
+            }
+            let mut chunk = [0u8; 8192];
+            let read = self
+                .stdout
+                .read(&mut chunk)
+                .map_err(|_| StdioRpcError::PeerClosed)?;
+            if read == 0 {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = std::mem::take(&mut self.buffer);
+                return Ok(Some(frame));
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Next frame parsed as a JSON object. Non-object JSON and malformed
+    /// frames are safe `Incomplete` failures, never success. Empty lines are
+    /// skipped in a loop with a bounded consecutive count so an empty-line
+    /// flood fails closed instead of recursing or spinning forever.
+    pub fn next_json(&mut self) -> Result<Option<Value>, StdioRpcError> {
+        let mut empty_frames = 0usize;
+        loop {
+            let Some(frame) = self.read_frame()? else {
+                return Ok(None);
+            };
+            if frame.is_empty() {
+                empty_frames += 1;
+                if empty_frames > MAX_CONSECUTIVE_EMPTY_FRAMES {
+                    return Err(StdioRpcError::MalformedFrame);
+                }
+                continue;
+            }
+            let text = std::str::from_utf8(&frame).map_err(|_| StdioRpcError::MalformedFrame)?;
+            let value: Value =
+                serde_json::from_str(text).map_err(|_| StdioRpcError::MalformedFrame)?;
+            if !value.is_object() {
+                return Err(StdioRpcError::NonObjectFrame);
+            }
+            return Ok(Some(value));
+        }
+    }
+}
+
+/// Per-request id binding for one connection generation. Every outgoing
+/// request receives a fresh numeric id; a response is accepted only when its
+/// id is still pending and the generation is current. Late frames from a
+/// replaced generation are dropped.
+#[derive(Debug)]
+pub struct RequestIdBinder {
+    generation: u64,
+    next_id: u64,
+    pending: HashSet<u64>,
+}
+
+impl RequestIdBinder {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            next_id: 1,
+            pending: HashSet::new(),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Allocate the id for the next request written on `generation`.
+    pub fn bind(&mut self, generation: u64) -> Result<u64, StdioRpcError> {
+        if generation != self.generation {
+            return Err(StdioRpcError::StaleGeneration);
+        }
+        let id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(StdioRpcError::UnknownRequestId)?;
+        self.next_id = id;
+        self.pending.insert(id);
+        Ok(id)
+    }
+
+    /// Match a response id against the pending set for `generation`.
+    pub fn resolve(&mut self, id: &Value, generation: u64) -> Result<u64, StdioRpcError> {
+        if generation != self.generation {
+            return Err(StdioRpcError::StaleGeneration);
+        }
+        let id = id.as_u64().ok_or(StdioRpcError::UnknownRequestId)?;
+        if self.pending.remove(&id) {
+            Ok(id)
+        } else {
+            Err(StdioRpcError::UnknownRequestId)
+        }
+    }
+
+    /// Drop every pending binding (disconnect or generation switch).
+    pub fn invalidate(&mut self) {
+        self.pending.clear();
+    }
+}
+
+/// Fail closed unless the peer negotiated one of the explicitly supported
+/// protocol versions.
+pub fn require_protocol_version(
+    supported: &[&str],
+    found: Option<&str>,
+) -> Result<(), StdioRpcError> {
+    match found {
+        Some(found) if supported.contains(&found) => Ok(()),
+        _ => Err(StdioRpcError::ProtocolVersion),
+    }
+}
+
+/// Result of a full-tree MCP cleanup. `residual` lists processes still alive
+/// after SIGKILL; callers map a non-empty list to `Incomplete`.
+/// `platform_supported` is `false` off Linux, where `/proc` attribution does
+/// not exist: callers must treat that as fail-closed instead of a clean sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpProcessCleanupReport {
+    pub matched: Vec<u32>,
+    pub sigterm_sent: usize,
+    pub sigkill_sent: usize,
+    pub residual: Vec<u32>,
+    pub platform_supported: bool,
+    pub elapsed: Duration,
+}
+
+#[cfg(target_os = "linux")]
+fn proc_environ_markers(pid: u32) -> Option<Vec<Vec<u8>>> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(
+        environ
+            .split(|byte| *byte == 0)
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_environ_markers(_pid: u32) -> Option<Vec<Vec<u8>>> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn proc_stat_fields(pid: u32) -> Option<(libc::pid_t, libc::pid_t, u8)> {
+    // Fields after the `(comm)` token: state is field 3, pgrp field 5 and
+    // ppid field 4; `comm` may contain spaces and parentheses.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.as_bytes().first().copied()?;
+    let ppid: libc::pid_t = fields.next()?.parse().ok()?;
+    let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
+    Some((ppid, pgrp, state))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_stat_fields(_pid: u32) -> Option<(libc::pid_t, libc::pid_t, u8)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn list_proc_pids() -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn list_proc_pids() -> Vec<u32> {
+    Vec::new()
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match proc_stat_fields(pid) {
+            // Zombies are already dead; they only wait to be reaped by their parent.
+            Some((_, _, state)) => state != b'Z',
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+}
+
+/// Pids whose environment carries this instance's marker plus the location
+/// marker (when `canonical_location` is given) and the server marker (when
+/// `server_id` is given), plus every descendant still reachable through the
+/// `/proc` ppid chain.
+///
+/// A server-scoped scan always requires a location: `(instance_id,
+/// canonical_location, server_id)` is the replacement key, and a server name
+/// alone would match the same-named server of every location. The invalid
+/// `(location=None, server=Some)` combination therefore matches nothing
+/// (fail closed); `(None, None)` is the whole-instance sweep used on shutdown.
+pub(crate) fn find_mcp_process_tree(
+    instance_id: &str,
+    canonical_location: Option<&str>,
+    server_id: Option<&str>,
+) -> Vec<u32> {
+    if server_id.is_some() && canonical_location.is_none() {
+        return Vec::new();
+    }
+    let instance_marker = format!("{MCP_MARKER_INSTANCE_ENV}={instance_id}").into_bytes();
+    let location_marker = canonical_location.map(|location| {
+        format!(
+            "{MCP_MARKER_LOCATION_ENV}={}",
+            mcp_location_marker(location)
+        )
+        .into_bytes()
+    });
+    let server_marker =
+        server_id.map(|server| format!("{MCP_MARKER_SERVER_ENV}={server}").into_bytes());
+    let own_pid = std::process::id();
+    let pids = list_proc_pids();
+    let marked: HashSet<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| *pid != own_pid)
+        .filter(|pid| {
+            let Some(entries) = proc_environ_markers(*pid) else {
+                return false;
+            };
+            entries.contains(&instance_marker)
+                && location_marker
+                    .as_ref()
+                    .is_none_or(|marker| entries.contains(marker))
+                && server_marker
+                    .as_ref()
+                    .is_none_or(|marker| entries.contains(marker))
+        })
+        .collect();
+    if marked.is_empty() {
+        return Vec::new();
+    }
+    let mut tree = marked.clone();
+    loop {
+        let mut grew = false;
+        for pid in &pids {
+            if tree.contains(pid) {
+                continue;
+            }
+            if let Some((ppid, _, _)) = proc_stat_fields(*pid)
+                && ppid > 0
+                && tree.contains(&(ppid as u32))
+            {
+                tree.insert(*pid);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut result: Vec<u32> = tree.into_iter().collect();
+    result.sort_unstable();
+    result
+}
+
+fn signal_mcp_tree(tree: &[u32], signal: libc::c_int) -> usize {
+    let own_pgid = unsafe { libc::getpgrp() };
+    let mut signalled = 0usize;
+    let mut groups = HashSet::new();
+    for pid in tree {
+        // Only signal a process group when its leader is itself part of the
+        // matched tree. If an MCP child inherited a pgid whose leader is not
+        // matched (e.g. `opencode serve`), group-signalling would kill the
+        // whole server group instead of just the attributed pid.
+        #[cfg(target_os = "linux")]
+        if let Some((_, pgrp, _)) = proc_stat_fields(*pid)
+            && pgrp > 1
+            && pgrp != own_pgid
+            && tree.contains(&(pgrp as u32))
+        {
+            groups.insert(pgrp);
+        }
+        unsafe {
+            libc::kill(*pid as libc::pid_t, signal);
+        }
+        signalled += 1;
+    }
+    for group in groups {
+        unsafe {
+            libc::kill(-group, signal);
+        }
+    }
+    signalled
+}
+
+/// Terminate every process attributed to `instance_id`, optionally scoped to
+/// one `(canonical_location, server_id)` pair: SIGTERM the whole tree including
+/// independent process groups whose leader is in the tree, wait up to
+/// `term_grace`, then SIGKILL and rescan. Blocking; call through
+/// `spawn_blocking`. Never signals Clowder's own process group.
+#[cfg(not(target_os = "linux"))]
+pub fn cleanup_mcp_processes(
+    instance_id: &str,
+    canonical_location: Option<&str>,
+    server_id: Option<&str>,
+    term_grace: Duration,
+) -> McpProcessCleanupReport {
+    // Without `/proc` there is no marker attribution: report explicitly that
+    // the platform is unsupported so callers fail closed instead of claiming a
+    // clean sweep.
+    let _ = (instance_id, canonical_location, server_id, term_grace);
+    McpProcessCleanupReport {
+        matched: Vec::new(),
+        sigterm_sent: 0,
+        sigkill_sent: 0,
+        residual: Vec::new(),
+        platform_supported: false,
+        elapsed: Duration::ZERO,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn cleanup_mcp_processes(
+    instance_id: &str,
+    canonical_location: Option<&str>,
+    server_id: Option<&str>,
+    term_grace: Duration,
+) -> McpProcessCleanupReport {
+    let start = Instant::now();
+    let matched = find_mcp_process_tree(instance_id, canonical_location, server_id);
+    if matched.is_empty() {
+        return McpProcessCleanupReport {
+            matched,
+            sigterm_sent: 0,
+            sigkill_sent: 0,
+            residual: Vec::new(),
+            platform_supported: true,
+            elapsed: start.elapsed(),
+        };
+    }
+    let sigterm_sent = signal_mcp_tree(&matched, libc::SIGTERM);
+    let deadline = Instant::now() + term_grace;
+    let mut remaining: Vec<u32> = matched
+        .iter()
+        .copied()
+        .filter(|pid| process_alive(*pid))
+        .collect();
+    while !remaining.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        remaining.retain(|pid| process_alive(*pid));
+    }
+    // Re-scan right before SIGKILL: a process can fork a descendant inside its
+    // SIGTERM handler and exit; the union ensures the new descendant is also
+    // killed instead of escaping into `residual`.
+    let mut kill_targets: HashSet<u32> = remaining.into_iter().collect();
+    kill_targets.extend(
+        find_mcp_process_tree(instance_id, canonical_location, server_id)
+            .into_iter()
+            .filter(|pid| process_alive(*pid)),
+    );
+    let mut kill_list: Vec<u32> = kill_targets.into_iter().collect();
+    kill_list.sort_unstable();
+    let sigkill_sent = if kill_list.is_empty() {
+        0
+    } else {
+        signal_mcp_tree(&kill_list, libc::SIGKILL)
+    };
+    if sigkill_sent > 0 {
+        // Give the kernel a moment to reap SIGKILL before the final scan.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let residual = find_mcp_process_tree(instance_id, canonical_location, server_id)
+        .into_iter()
+        .filter(|pid| process_alive(*pid))
+        .collect();
+    McpProcessCleanupReport {
+        matched,
+        sigterm_sent,
+        sigkill_sent,
+        residual,
+        platform_supported: true,
         elapsed: start.elapsed(),
     }
 }

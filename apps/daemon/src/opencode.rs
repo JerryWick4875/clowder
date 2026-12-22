@@ -8,9 +8,10 @@
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -18,11 +19,15 @@ use std::time::{Duration, Instant};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, NativeTurnHandle,
-    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
-    TurnRequest, configure_isolated_process_group, spawn_bounded_stderr_drain, stop_managed_child,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, McpInjection,
+    McpInjectionError, McpInjectionStatus, McpInjectionSummary, McpLaunchContext,
+    McpLocalLaunchPlan, McpProcessCleanupReport, NativeTurnHandle, ProcessLifecyclePolicy,
+    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, TurnRequest,
+    cleanup_mcp_processes, configure_isolated_process_group, mcp_env_wrapper_path,
+    rejected_entry_path, spawn_bounded_stderr_drain, stop_managed_child,
     validate_allowed_directory,
 };
+use crate::targets::{ConfigSource, ConfigSourceKind, opencode_static_config_allowed};
 
 pub const TOOL_OPENCODE: &str = "opencode";
 pub const TOOL_LABEL_OPENCODE: &str = "OpenCode";
@@ -33,11 +38,19 @@ pub const TOOL_LABEL_OPENCODE: &str = "OpenCode";
 pub enum AdapterError {
     NotInstalled,
     StartFailed(String),
-    VersionUnsupported { found: String },
+    VersionUnsupported {
+        found: String,
+    },
     LoginUnavailable(String),
     RateLimited,
-    ModelUnavailable { model: String, detail: String },
-    InvalidModelSelection { model: String, detail: String },
+    ModelUnavailable {
+        model: String,
+        detail: String,
+    },
+    InvalidModelSelection {
+        model: String,
+        detail: String,
+    },
     InvalidDirectory(String),
     SessionNotOwned(String),
     SessionBindingChanged(String),
@@ -45,6 +58,9 @@ pub enum AdapterError {
     Unsupported(String),
     Protocol(String),
     Unknown(String),
+    /// Location-scoped MCP injection was rejected or could not be reconciled.
+    /// Carries only the private diagnostic class, never upstream stderr.
+    McpInjection(McpInjectionError),
 }
 
 impl std::fmt::Display for AdapterError {
@@ -72,6 +88,7 @@ impl std::fmt::Display for AdapterError {
             Self::Unsupported(d) => write!(f, "adapter capability unsupported: {d}"),
             Self::Protocol(d) => write!(f, "upstream protocol error: {d}"),
             Self::Unknown(d) => write!(f, "opencode state could not be verified: {d}"),
+            Self::McpInjection(error) => write!(f, "mcp injection rejected: {error}"),
         }
     }
 }
@@ -113,8 +130,22 @@ pub struct InstanceConfig {
     pub binary: PathBuf,
     /// Root for isolated XDG config/data/cache/state; never the user's global OpenCode data.
     pub instance_root: PathBuf,
+    /// Instance `root` declared by `InstanceDef`; `opencode_project` paths are
+    /// relative to this root, not to a per-model isolated directory.
+    pub source_root: PathBuf,
     /// Canonical directories this instance may bind sessions to.
     pub allowed_directories: Vec<PathBuf>,
+    /// Controlled launch arguments appended after the fixed `serve` argv. They
+    /// were validated shell-free by `InstanceDef` and never pass through a shell.
+    pub launch_args: Vec<String>,
+    /// Launcher-provided environment names the instance opted into. Values are
+    /// produced by the launcher (`launcher_env_value`), never copied from the
+    /// host environment.
+    pub env_allowlist: Vec<String>,
+    /// Read-only configuration sources: `opencode_project` is exposed through
+    /// `OPENCODE_CONFIG`, `opencode_global` through a read-only symlink in the
+    /// generated XDG config directory.
+    pub config_sources: Vec<ConfigSource>,
     pub model: ModelSelection,
     pub model_discovery_timeout: Duration,
     /// Deadline for ordinary control-plane HTTP requests (GET/POST/replies).
@@ -126,6 +157,12 @@ pub struct InstanceConfig {
     /// Deadline for the launched child to report its loopback listening URL.
     pub launch_timeout: Duration,
     pub turn_timeout: Duration,
+    /// Deadline for reconciling `GET /api/mcp` and `mcp.status.changed` after a
+    /// runtime MCP PUT returned. Only a reconciled `connected` is reported.
+    pub mcp_reconcile_timeout: Duration,
+    /// Fallback polling slice between `GET /api/mcp` reads while waiting for
+    /// `mcp.status.changed`. The event wakes the reconcile immediately.
+    pub mcp_reconcile_poll_interval: Duration,
 }
 
 impl InstanceConfig {
@@ -136,11 +173,16 @@ impl InstanceConfig {
         allowed_directories: Vec<PathBuf>,
         model: ModelSelection,
     ) -> Self {
+        let instance_root: PathBuf = instance_root.into();
         Self {
             instance_id: instance_id.into(),
             binary: binary.into(),
-            instance_root: instance_root.into(),
+            source_root: instance_root.clone(),
+            instance_root,
             allowed_directories,
+            launch_args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             model,
             model_discovery_timeout: Duration::from_secs(10),
             http_timeout: Duration::from_secs(10),
@@ -148,8 +190,31 @@ impl InstanceConfig {
             sse_ready_timeout: Duration::from_secs(10),
             launch_timeout: Duration::from_secs(30),
             turn_timeout: Duration::from_secs(180),
+            mcp_reconcile_timeout: Duration::from_secs(3),
+            mcp_reconcile_poll_interval: Duration::from_millis(250),
         }
     }
+}
+
+/// Value the controlled launcher produces for an allowlisted OpenCode
+/// environment name. `None` means the launcher has no value for it (the name
+/// is not in the tool table) and nothing is set.
+fn launcher_env_value(name: &str, root: &Path) -> Option<OsString> {
+    match name {
+        "LANG" => Some(OsString::from("C.UTF-8")),
+        "TMPDIR" => Some(root.join("tmp").into_os_string()),
+        "OPENCODE_DISABLE_AUTOUPDATE"
+        | "OPENCODE_DISABLE_DEFAULT_PLUGINS"
+        | "OPENCODE_DISABLE_MODELS_FETCH" => Some(OsString::from("1")),
+        _ => None,
+    }
+}
+
+/// Daemon-side deadline for the synchronous runtime MCP PUT. Strictly shorter
+/// than the upstream `timeout.startup` we send, so the Daemon gives up first
+/// and never reports `Connected` for a PUT it did not see complete.
+pub fn mcp_put_deadline(startup_timeout_ms: u64) -> Duration {
+    Duration::from_millis(startup_timeout_ms.saturating_sub(500).max(500))
 }
 
 /// Explicitly configured loopback endpoint of a trusted existing instance.
@@ -190,6 +255,27 @@ struct ServerInfoCapabilities {
     supports_permission: bool,
     supports_question: bool,
     supports_interrupt: bool,
+}
+
+/// Redacted upstream state of one MCP server entry as reported by
+/// `GET /api/mcp`. The raw `status.error` (child stderr) is folded into a
+/// private diagnostic class and never kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpUpstreamState {
+    Connected,
+    Pending,
+    Disabled,
+    NeedsAuth,
+    Failed(McpInjectionError),
+    Unknown,
+    Absent,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// A catalog model entry as actually advertised by upstream. `variants` is copied verbatim;
@@ -571,11 +657,14 @@ impl TurnResult {
 }
 
 /// SSE envelope as defined by the v2 event schema: `{type, data, id, ...}`.
+/// Some v2 events (notably `mcp.status.changed`) carry `location` at the top
+/// level, outside `data`; it is preserved separately for location filtering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WireEvent {
     pub id: Option<Value>,
     pub event_type: String,
     pub data: Value,
+    pub location: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -609,6 +698,12 @@ pub struct OpenCodeAdapter {
     client: reqwest::Client,
     owned_sessions: Mutex<BTreeMap<String, SessionBinding>>,
     active_sessions: Arc<Mutex<HashSet<String>>>,
+    /// Reconciliation records keyed by `(canonical_location, server_id)`.
+    /// Summaries only: no payload, no command, no environment, no session.
+    mcp_injections: Mutex<HashMap<(String, String), McpInjectionSummary>>,
+    /// Serializes injections per instance so a replacement always stops the
+    /// old child before the new one starts.
+    mcp_lock: tokio::sync::Mutex<()>,
 }
 
 impl OpenCodeAdapter {
@@ -627,6 +722,8 @@ impl OpenCodeAdapter {
             client,
             owned_sessions: Mutex::new(BTreeMap::new()),
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            mcp_injections: Mutex::new(HashMap::new()),
+            mcp_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -662,6 +759,13 @@ impl OpenCodeAdapter {
     /// Launch an isolated `opencode serve` child bound to loopback with isolated XDG roots,
     /// a temporary password and only the authorized model environment passed through.
     pub async fn launch(self) -> Result<Self, AdapterError> {
+        // Re-check the entry point at launch time: a binary path validated at
+        // config load may have been replaced by a shell/wrapper symlink.
+        if rejected_entry_path(&self.cfg.binary) {
+            return Err(AdapterError::StartFailed(
+                "instance binary is a rejected shell or wrapper entry point".into(),
+            ));
+        }
         // Re-launching or replacing an instance must stop any prior child and clear old ownership.
         let has_prior = self
             .child
@@ -691,6 +795,10 @@ impl OpenCodeAdapter {
         let password = random_token()?;
         let mut cmd = Command::new(&self.cfg.binary);
         cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+            // Controlled `InstanceDef.args`: validated shell-free, passed to
+            // execve item by item. The loopback binding above is verified again
+            // from the child's reported listening URL.
+            .args(&self.cfg.launch_args)
             .env_clear()
             .env(
                 "PATH",
@@ -710,6 +818,14 @@ impl OpenCodeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let process_group = configure_isolated_process_group(&mut cmd);
+        // Allowlisted names only ever receive launcher-produced values; the
+        // host environment is never the source of an allowlisted variable.
+        for name in &self.cfg.env_allowlist {
+            if let Some(value) = launcher_env_value(name, root) {
+                cmd.env(name, value);
+            }
+        }
+        self.apply_config_sources(root, &mut cmd)?;
         // Only the authorized model variables are passed through; never copy user OpenCode config.
         for key in ["LITELLM_API_KEY", "LITELLM_BASE_URL"] {
             if let Some(value) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
@@ -883,6 +999,614 @@ impl OpenCodeAdapter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.mcp_injections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        // MCP children live in their own process groups (V04) and can be
+        // reparented when the server is SIGKILLed; clean the whole attributed
+        // tree after the server itself is gone. Shutdown is best-effort: the
+        // trait `shutdown()` has no result channel, so a residual tree is only
+        // reported (as `Incomplete`/`ResidualProcess`) on the injection paths
+        // that do return a result.
+        let _ = self.cleanup_mcp_tree(None, None).await;
+        // Static-config snapshots are per-instance copies; remove them on
+        // stop so a stopped adapter leaves no stale workspace config behind.
+        cleanup_config_snapshots(&self.cfg.instance_root);
+    }
+
+    /// Blocking full-tree cleanup of MCP processes attributed to this instance,
+    /// optionally scoped to one `(canonical_location, server_id)` pair. A
+    /// server-scoped cleanup requires the location so same-named servers in
+    /// other locations are never touched. Residuals after SIGKILL are returned
+    /// to the caller as `AdapterError::McpInjection(ResidualProcess)`.
+    async fn cleanup_mcp_tree(
+        &self,
+        canonical_location: Option<&str>,
+        server_id: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        let instance_id = self.cfg.instance_id.clone();
+        let canonical_location = canonical_location.map(str::to_owned);
+        let server_id = server_id.map(str::to_owned);
+        let report = tokio::task::spawn_blocking(move || {
+            cleanup_mcp_processes(
+                &instance_id,
+                canonical_location.as_deref(),
+                server_id.as_deref(),
+                Duration::from_secs(2),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            // The blocking task still ran to completion even if this future was
+            // cancelled while waiting; without its report nothing can be proven.
+            McpProcessCleanupReport {
+                matched: Vec::new(),
+                sigterm_sent: 0,
+                sigkill_sent: 0,
+                residual: vec![0],
+                platform_supported: false,
+                elapsed: Duration::ZERO,
+            }
+        });
+        cleanup_report_result(report)
+    }
+
+    /// Bind read-only configuration sources into the generated environment.
+    /// Both `opencode_project` (`OPENCODE_CONFIG`) and `opencode_global`
+    /// (read-only symlink in the isolated XDG config directory) point at a
+    /// per-instance controlled snapshot under `<instance_root>/config-snapshots`,
+    /// never at the original workspace/host file: OpenCode 2.5.1 hot-reloads
+    /// its live config path, so a runtime edit of the declared source must not
+    /// be able to inject `mcp` outside the D1 `env -i` wrapper. Each launch
+    /// re-validates the original file and refreshes the snapshot.
+    /// `OPENCODE_CONFIG_CONTENT` is never used because it leaks into MCP
+    /// children.
+    fn apply_config_sources(&self, root: &Path, cmd: &mut Command) -> Result<(), AdapterError> {
+        let mut current_snapshots: HashSet<String> = HashSet::new();
+        let mut snapshot_root: Option<PathBuf> = None;
+        let mut project_snapshot: Option<PathBuf> = None;
+        let mut global_snapshot: Option<PathBuf> = None;
+        for source in &self.cfg.config_sources {
+            match source.kind {
+                ConfigSourceKind::OpencodeProject => {
+                    let Some(path) = source.path.as_deref() else {
+                        continue;
+                    };
+                    // Re-validate at launch: the project file can change between
+                    // config load and (re-)launch. The path is relative to the
+                    // declared `InstanceDef.root`, never the per-model root.
+                    let Ok(canonical_root) = std::fs::canonicalize(&self.cfg.source_root) else {
+                        return Err(AdapterError::StartFailed(
+                            "opencode project config root is unavailable".into(),
+                        ));
+                    };
+                    let Ok(canonical) = std::fs::canonicalize(canonical_root.join(path)) else {
+                        return Err(AdapterError::StartFailed(
+                            "opencode project config source is unavailable".into(),
+                        ));
+                    };
+                    if !canonical.starts_with(&canonical_root)
+                        || !canonical.is_file()
+                        || canonical.file_name().and_then(|name| name.to_str())
+                            != Some("opencode.json")
+                        || !opencode_static_config_allowed(&canonical)
+                    {
+                        return Err(AdapterError::StartFailed(
+                            "opencode project config source is invalid".into(),
+                        ));
+                    }
+                    let Some(bytes) = read_static_config_bytes(&canonical) else {
+                        return Err(AdapterError::StartFailed(
+                            "opencode project config source is invalid".into(),
+                        ));
+                    };
+                    let (snapshots, snapshot) =
+                        write_config_snapshot(root, &bytes).map_err(|_| {
+                            AdapterError::StartFailed(
+                                "opencode project config source is invalid".into(),
+                            )
+                        })?;
+                    current_snapshots.insert(config_snapshot_hash(&bytes));
+                    snapshot_root = Some(snapshots);
+                    project_snapshot = Some(snapshot);
+                }
+                ConfigSourceKind::OpencodeGlobal => {
+                    let Some(path) = source.path.as_deref() else {
+                        continue;
+                    };
+                    // Re-validate the declared absolute normalized path at launch:
+                    // no symlink substitution, regular file, no top-level `mcp`.
+                    let Ok(canonical) = std::fs::canonicalize(path) else {
+                        return Err(AdapterError::StartFailed(
+                            "opencode global config source is unavailable".into(),
+                        ));
+                    };
+                    if canonical != path
+                        || !canonical.is_file()
+                        || canonical.file_name().and_then(|name| name.to_str())
+                            != Some("opencode.json")
+                        || !opencode_static_config_allowed(&canonical)
+                    {
+                        return Err(AdapterError::StartFailed(
+                            "opencode global config source is invalid".into(),
+                        ));
+                    }
+                    let Some(bytes) = read_static_config_bytes(&canonical) else {
+                        return Err(AdapterError::StartFailed(
+                            "opencode global config source is invalid".into(),
+                        ));
+                    };
+                    let (snapshots, snapshot) =
+                        write_config_snapshot(root, &bytes).map_err(|_| {
+                            AdapterError::StartFailed(
+                                "opencode global config source is invalid".into(),
+                            )
+                        })?;
+                    current_snapshots.insert(config_snapshot_hash(&bytes));
+                    snapshot_root = Some(snapshots);
+                    global_snapshot = Some(snapshot);
+                }
+                _ => {}
+            }
+        }
+        // Remove older per-instance snapshot directories only after every
+        // declared source has been written, so concurrent project+global
+        // snapshots are both kept for this launch.
+        if let Some(snapshot_root) = &snapshot_root {
+            cleanup_stale_config_snapshots(snapshot_root, &current_snapshots);
+        }
+        if let Some(snapshot) = project_snapshot {
+            cmd.env("OPENCODE_CONFIG", snapshot);
+        }
+        if let Some(snapshot) = global_snapshot {
+            let dir = root.join("config").join("opencode");
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                AdapterError::StartFailed(format!(
+                    "cannot create instance config directory: {}",
+                    e.kind()
+                ))
+            })?;
+            let link = dir.join("opencode.json");
+            match std::fs::symlink_metadata(&link) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let _ = std::fs::remove_file(&link);
+                }
+                Ok(_) => {
+                    return Err(AdapterError::StartFailed(
+                        "instance global config link target is not a symlink".into(),
+                    ));
+                }
+                Err(_) => {}
+            }
+            let linked = create_symlink(&snapshot, &link);
+            linked.map_err(|e| {
+                AdapterError::StartFailed(format!("cannot link global config: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn mcp_launch_context(&self, canonical_location: &str) -> McpLaunchContext {
+        let scratch = self.cfg.instance_root.join("tmp").join("mcp-home");
+        let _ = std::fs::create_dir_all(&scratch);
+        McpLaunchContext {
+            instance_id: self.cfg.instance_id.clone(),
+            canonical_location: canonical_location.to_owned(),
+            scratch_dir: scratch,
+            path: std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")),
+            env_wrapper: mcp_env_wrapper_path().unwrap_or_else(|| PathBuf::from("/usr/bin/env")),
+        }
+    }
+
+    /// Reconciliation records kept for replay; summaries only.
+    pub fn mcp_injection_summaries(&self) -> Vec<McpInjectionSummary> {
+        let mut summaries: Vec<McpInjectionSummary> = self
+            .mcp_injections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        summaries.sort_by(|a, b| {
+            (&a.canonical_location, &a.server_id).cmp(&(&b.canonical_location, &b.server_id))
+        });
+        summaries
+    }
+
+    fn record_mcp_injection(
+        &self,
+        key: &(String, String),
+        transport_kind: &str,
+        fingerprint: &str,
+        status: McpInjectionStatus,
+    ) {
+        self.mcp_injections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                key.clone(),
+                McpInjectionSummary {
+                    canonical_location: key.0.clone(),
+                    server_id: key.1.clone(),
+                    transport_kind: transport_kind.to_owned(),
+                    injection_fingerprint: fingerprint.to_owned(),
+                    updated_at_unix: unix_now_secs(),
+                    status,
+                },
+            );
+    }
+
+    fn location_query(directory: &str) -> String {
+        format!("?location%5Bdirectory%5D={}", url_encode(directory))
+    }
+
+    async fn mcp_upstream_state(
+        &self,
+        directory: &str,
+        server_id: &str,
+    ) -> Result<McpUpstreamState, AdapterError> {
+        let value = self
+            .get_json(&format!("/api/mcp{}", Self::location_query(directory)))
+            .await
+            .map_err(|error| match error {
+                AdapterError::LoginUnavailable(inner) => AdapterError::LoginUnavailable(inner),
+                AdapterError::RateLimited => AdapterError::RateLimited,
+                _ => AdapterError::McpInjection(McpInjectionError::Protocol),
+            })?;
+        let entries = value
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| value.as_array())
+            .ok_or(AdapterError::McpInjection(McpInjectionError::Protocol))?;
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(server_id))
+        else {
+            return Ok(McpUpstreamState::Absent);
+        };
+        let status = entry.get("status");
+        // `status.error` carries raw child stderr (V04). It is only peeked at
+        // to pick a private diagnostic class and is never stored or returned.
+        let error_text = status
+            .and_then(|status| status.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let state = match status
+            .and_then(|status| status.get("status"))
+            .and_then(Value::as_str)
+        {
+            Some("connected") => McpUpstreamState::Connected,
+            Some("pending") => McpUpstreamState::Pending,
+            Some("failed") => {
+                let upper = error_text.to_ascii_lowercase();
+                if upper.contains("timed out") || upper.contains("timeout") {
+                    McpUpstreamState::Failed(McpInjectionError::StartTimeout)
+                } else if upper.contains("version negotiation") {
+                    McpUpstreamState::Failed(McpInjectionError::Protocol)
+                } else if upper.contains("command is empty") || upper.contains("childprocess.spawn")
+                {
+                    McpUpstreamState::Failed(McpInjectionError::InvalidCommand)
+                } else {
+                    McpUpstreamState::Failed(McpInjectionError::Protocol)
+                }
+            }
+            Some("needs_auth") => McpUpstreamState::NeedsAuth,
+            Some("disabled") => McpUpstreamState::Disabled,
+            _ => McpUpstreamState::Unknown,
+        };
+        Ok(state)
+    }
+
+    /// Synchronous runtime `PUT /api/experimental/mcp/{server}` with the
+    /// explicit upstream `timeout.startup` embedded in the config. The Daemon
+    /// deadline is strictly shorter; a PUT it did not see complete is a
+    /// `StartTimeout`, never a success.
+    async fn put_mcp_server(
+        &self,
+        directory: &str,
+        plan: &McpLocalLaunchPlan,
+    ) -> Result<(), AdapterError> {
+        let path = format!(
+            "/api/experimental/mcp/{}{}",
+            url_encode_segment(&plan.server_id),
+            Self::location_query(directory)
+        );
+        let config = serde_json::json!({
+            // Canonical `mcp.servers.<name>` shape via the runtime API; the
+            // deprecated `mcp.<name>` shape is never generated. No
+            // `environment` field: OpenCode 2.5.1 cannot whitelist env, the
+            // `env -i` wrapper inside `command` is what scrubs credentials.
+            "type": "local",
+            "command": plan.command,
+            "timeout": {"startup": plan.startup_timeout_ms},
+        });
+        let deadline = mcp_put_deadline(plan.startup_timeout_ms);
+        let (status, _text) = self
+            .send_raw_with_timeout(
+                reqwest::Method::PUT,
+                &path,
+                Some(serde_json::json!({"config": config})),
+                deadline,
+            )
+            .await
+            .map_err(|error| match error {
+                AdapterError::LoginUnavailable(inner) => AdapterError::LoginUnavailable(inner),
+                AdapterError::RateLimited => AdapterError::RateLimited,
+                AdapterError::Unknown(_) => {
+                    AdapterError::McpInjection(McpInjectionError::StartTimeout)
+                }
+                other => other,
+            })?;
+        match status {
+            200..=204 => Ok(()),
+            400 => Err(AdapterError::McpInjection(
+                McpInjectionError::InvalidCommand,
+            )),
+            401 | 403 => Err(AdapterError::LoginUnavailable(
+                "instance rejected credentials".into(),
+            )),
+            _ => Err(AdapterError::McpInjection(McpInjectionError::Protocol)),
+        }
+    }
+
+    /// `DELETE /api/experimental/mcp/{server}` for the same location: stops the
+    /// old child before a different fingerprint replaces it.
+    async fn remove_mcp_server(
+        &self,
+        directory: &str,
+        server_id: &str,
+    ) -> Result<(), AdapterError> {
+        let path = format!(
+            "/api/experimental/mcp/{}{}",
+            url_encode_segment(server_id),
+            Self::location_query(directory)
+        );
+        // Cleanup DELETE is bounded shorter than ordinary control requests so a
+        // stalled upstream cannot delay fail-closed teardown.
+        let timeout = self.cfg.http_timeout.min(Duration::from_secs(2));
+        let (status, _text) = self
+            .send_raw_with_timeout(reqwest::Method::DELETE, &path, None, timeout)
+            .await
+            .map_err(|_| AdapterError::McpInjection(McpInjectionError::Protocol))?;
+        match status {
+            200..=204 | 404 => Ok(()),
+            _ => Err(AdapterError::McpInjection(McpInjectionError::Protocol)),
+        }
+    }
+
+    /// Wait for `mcp.status.changed` of `server_id` at `directory` on the
+    /// global event stream. The event carries no status, so callers re-read
+    /// `GET /api/mcp` afterwards. Errors opening the stream degrade to polling.
+    async fn wait_mcp_status_changed(
+        &self,
+        directory: &str,
+        server_id: &str,
+        stream: &mut Option<EventStream>,
+        max_wait: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + max_wait;
+        let poll = self.cfg.mcp_reconcile_poll_interval;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if stream.is_none() {
+                *stream = self.open_event_stream_inner().await.ok();
+                if stream.is_none() {
+                    tokio::time::sleep(remaining.min(poll)).await;
+                    continue;
+                }
+            }
+            let Some(current) = stream.as_mut() else {
+                return false;
+            };
+            match tokio::time::timeout(remaining, current.next_wire()).await {
+                Ok(Ok(Some(event))) => {
+                    if event.event_type != "mcp.status.changed" {
+                        continue;
+                    }
+                    // Real v2.5.1 emits `location` at the envelope top level
+                    // (`data` only carries `server`, without status). Match
+                    // this exact location so another location's same-named
+                    // server never wakes this reconcile.
+                    let event_location = event
+                        .location
+                        .as_ref()
+                        .and_then(|location| location.get("directory"))
+                        .and_then(Value::as_str);
+                    let matches = event_location == Some(directory)
+                        && event.data.get("server").and_then(Value::as_str) == Some(server_id);
+                    if matches {
+                        return true;
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    // Stream ended, failed or the slice timed out: fall back to
+                    // polling for the remainder of the deadline.
+                    *stream = None;
+                    tokio::time::sleep(remaining.min(poll)).await;
+                }
+            }
+        }
+    }
+
+    /// Reconcile `GET /api/mcp?location[directory]` with `mcp.status.changed`
+    /// until a definitive state or the deadline. Only `Connected` here may be
+    /// reported as connected.
+    async fn reconcile_mcp_state(
+        &self,
+        directory: &str,
+        server_id: &str,
+        deadline: Duration,
+    ) -> McpUpstreamState {
+        let end = Instant::now() + deadline;
+        let mut stream: Option<EventStream> = None;
+        loop {
+            match self.mcp_upstream_state(directory, server_id).await {
+                Ok(
+                    state @ (McpUpstreamState::Connected
+                    | McpUpstreamState::Failed(_)
+                    | McpUpstreamState::NeedsAuth
+                    | McpUpstreamState::Disabled),
+                ) => return state,
+                Ok(_) => {}
+                Err(_) => return McpUpstreamState::Unknown,
+            }
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self
+                    .mcp_upstream_state(directory, server_id)
+                    .await
+                    .unwrap_or(McpUpstreamState::Unknown);
+            }
+            // One polling slice: a matching `mcp.status.changed` returns early,
+            // otherwise the slice elapses and `GET /api/mcp` is read again.
+            self.wait_mcp_status_changed(
+                directory,
+                server_id,
+                &mut stream,
+                remaining.min(self.cfg.mcp_reconcile_poll_interval),
+            )
+            .await;
+        }
+    }
+
+    /// Ensure `injection` is live at `directory`. Location-scoped: every
+    /// session bound to the same canonical directory shares this MCP set.
+    ///
+    /// Flow (D6): reconcile `GET /api/mcp` → stop a differing old child →
+    /// synchronous `PUT` with explicit `timeout.startup` and a shorter Daemon
+    /// deadline → reconcile `GET /api/mcp` + `mcp.status.changed` →
+    /// `Connected`. Reload, restart and evict all show the server as absent,
+    /// so the same call replays the PUT from the kept summary's fingerprint.
+    pub async fn ensure_mcp_injection(
+        &self,
+        directory: &Path,
+        injection: &McpInjection,
+    ) -> Result<McpInjectionStatus, AdapterError> {
+        let canonical = self.validate_directory(directory)?;
+        let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
+            return Err(AdapterError::McpInjection(
+                McpInjectionError::InvalidCommand,
+            ));
+        };
+        let context = self.mcp_launch_context(&directory_text);
+        let plan = injection
+            .local_launch_plan(&context)
+            .map_err(AdapterError::McpInjection)?;
+        let fingerprint = injection.fingerprint();
+        let key = (directory_text.clone(), plan.server_id.clone());
+        let _guard = self.mcp_lock.lock().await;
+        let previous = self
+            .mcp_injections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned();
+        match self
+            .mcp_upstream_state(&directory_text, &plan.server_id)
+            .await?
+        {
+            McpUpstreamState::Connected
+                if previous
+                    .as_ref()
+                    .is_some_and(|summary| summary.injection_fingerprint == fingerprint) =>
+            {
+                // Still live with our fingerprint: the volatile PUT survived.
+                return Ok(McpInjectionStatus::Connected);
+            }
+            McpUpstreamState::Connected => {
+                // Live but not provably ours (different fingerprint or a
+                // foreign entry under our name): stop the old child first.
+                self.remove_mcp_server(&directory_text, &plan.server_id)
+                    .await?;
+                self.cleanup_mcp_tree(Some(&directory_text), Some(&plan.server_id))
+                    .await?;
+            }
+            McpUpstreamState::Absent => {}
+            _ => {
+                // A failed, half-started or foreign-state entry may still own
+                // processes in the startup window (V04); unbind it best-effort
+                // and sweep before replacing.
+                let _ = self
+                    .remove_mcp_server(&directory_text, &plan.server_id)
+                    .await;
+                self.cleanup_mcp_tree(Some(&directory_text), Some(&plan.server_id))
+                    .await?;
+            }
+        }
+        self.record_mcp_injection(
+            &key,
+            &injection.transport_kind,
+            &fingerprint,
+            McpInjectionStatus::Pending,
+        );
+        if let Err(error) = self.put_mcp_server(&directory_text, &plan).await {
+            let primary_status = matches!(
+                &error,
+                AdapterError::McpInjection(McpInjectionError::StartTimeout)
+            )
+            .then_some(McpInjectionStatus::Incomplete)
+            .unwrap_or(McpInjectionStatus::Failed);
+            // The synchronous upstream PUT may still be running or may just
+            // have registered the server: unbind best-effort first, then sweep
+            // the attributed process tree.
+            let _ = self
+                .remove_mcp_server(&directory_text, &plan.server_id)
+                .await;
+            let cleanup = self
+                .cleanup_mcp_tree(Some(&directory_text), Some(&plan.server_id))
+                .await;
+            let (status, returned) = failed_injection_outcome(primary_status, error, cleanup);
+            self.record_mcp_injection(&key, &injection.transport_kind, &fingerprint, status);
+            return Err(returned);
+        }
+        let state = self
+            .reconcile_mcp_state(
+                &directory_text,
+                &plan.server_id,
+                self.cfg.mcp_reconcile_timeout,
+            )
+            .await;
+        let (status, result) = match state {
+            McpUpstreamState::Connected => (McpInjectionStatus::Connected, Ok(())),
+            McpUpstreamState::Failed(error) => (McpInjectionStatus::Failed, Err(error)),
+            McpUpstreamState::NeedsAuth => (
+                McpInjectionStatus::Failed,
+                Err(McpInjectionError::NeedsAuth),
+            ),
+            McpUpstreamState::Disabled | McpUpstreamState::Unknown => (
+                McpInjectionStatus::Incomplete,
+                Err(McpInjectionError::Protocol),
+            ),
+            McpUpstreamState::Pending | McpUpstreamState::Absent => (
+                McpInjectionStatus::Incomplete,
+                Err(McpInjectionError::StartTimeout),
+            ),
+        };
+        self.record_mcp_injection(&key, &injection.transport_kind, &fingerprint, status);
+        match result {
+            Ok(()) => Ok(McpInjectionStatus::Connected),
+            Err(error) => {
+                let _ = self
+                    .remove_mcp_server(&directory_text, &plan.server_id)
+                    .await;
+                let cleanup = self
+                    .cleanup_mcp_tree(Some(&directory_text), Some(&plan.server_id))
+                    .await;
+                let (final_status, returned) =
+                    failed_injection_outcome(status, AdapterError::McpInjection(error), cleanup);
+                self.record_mcp_injection(
+                    &key,
+                    &injection.transport_kind,
+                    &fingerprint,
+                    final_status,
+                );
+                Err(returned)
+            }
+        }
     }
 
     /// True when this adapter launched a child process that has already exited.
@@ -1170,7 +1894,10 @@ impl OpenCodeAdapter {
             supports_permission_reject_message,
             supports_history_replay: true,
             supports_steer: false,
-            supports_tool_injection: false,
+            // Location-scoped runtime MCP injection through
+            // `PUT /api/experimental/mcp/{server}` (V04, D1/D6): the verified
+            // v2 instance exposes the endpoint and the adapter reconciles it.
+            supports_tool_injection: true,
             supports_config_options: false,
             config_options: Vec::new(),
         })
@@ -2022,6 +2749,12 @@ impl AgentAdapter for OpenCodeAdapter {
         request: SessionCreateRequest,
     ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
         Box::pin(async move {
+            // MCP injection is location-scoped: it is reconciled against the
+            // canonical session directory before any session is created there.
+            if let Some(injection) = request.mcp_injection.as_ref() {
+                self.ensure_mcp_injection(&request.directory, injection)
+                    .await?;
+            }
             let info = OpenCodeAdapter::create_session(self, &request.directory).await?;
             Ok(SessionCreateOutcome {
                 info,
@@ -2035,6 +2768,10 @@ impl AgentAdapter for OpenCodeAdapter {
         request: SessionAdoptRequest,
     ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
         Box::pin(async move {
+            if let Some(injection) = request.mcp_injection.as_ref() {
+                self.ensure_mcp_injection(&request.directory, injection)
+                    .await?;
+            }
             OpenCodeAdapter::adopt_session(
                 self,
                 &request.native_session_id,
@@ -2178,7 +2915,7 @@ pub struct OpenCodeAdapterFactory;
 impl OpenCodeAdapterFactory {
     fn build_config(request: &AdapterLaunchRequest<'_>) -> InstanceConfig {
         let def = request.def;
-        match request.purpose {
+        let mut cfg = match request.purpose {
             AdapterPurpose::Probe => {
                 // Target selection probes live models and capabilities without dispatching work.
                 let placeholder =
@@ -2208,7 +2945,14 @@ impl OpenCodeAdapterFactory {
                     model,
                 )
             }
-        }
+        };
+        // Controlled-launch inputs validated by `load_instances`; copied
+        // verbatim so the launcher applies exactly what was declared.
+        cfg.source_root = def.root.clone();
+        cfg.launch_args = def.args.clone();
+        cfg.env_allowlist = def.env_allowlist.clone();
+        cfg.config_sources = def.config_sources.clone();
+        cfg
     }
 }
 
@@ -2534,6 +3278,7 @@ pub fn parse_wire_envelope(value: &Value) -> Result<WireEvent, AdapterError> {
         id: object.get("id").cloned(),
         event_type,
         data,
+        location: object.get("location").cloned(),
     })
 }
 
@@ -3949,4 +4694,292 @@ fn url_encode(input: &str) -> String {
 
 fn url_encode_segment(input: &str) -> String {
     url_encode(input)
+}
+
+const CONFIG_SNAPSHOT_DIR: &str = "config-snapshots";
+const CONFIG_SNAPSHOT_FILE: &str = "opencode.json";
+
+fn config_snapshot_hash(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hash.push(HEX[(byte >> 4) as usize] as char);
+        hash.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    hash
+}
+
+fn static_config_bytes_allowed(bytes: &[u8]) -> bool {
+    bytes.len() as u64 <= crate::targets::MAX_OPENCODE_STATIC_CONFIG_BYTES
+        && matches!(
+            serde_json::from_slice::<Value>(bytes),
+            Ok(Value::Object(ref object)) if !object.contains_key("mcp")
+        )
+}
+
+/// Read a static OpenCode config through one file descriptor, bounded to the
+/// same size limit, and validate the bytes before they are copied.
+fn read_static_config_bytes(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > crate::targets::MAX_OPENCODE_STATIC_CONFIG_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(crate::targets::MAX_OPENCODE_STATIC_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    static_config_bytes_allowed(&bytes).then_some(bytes)
+}
+
+#[cfg(unix)]
+fn set_snapshot_mode(path: &Path, mode: u32) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_snapshot_mode(_path: &Path, _mode: u32) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+fn create_snapshot_dir(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
+/// Write `bytes` as a content-addressed per-instance snapshot under
+/// `<instance_root>/config-snapshots/<sha256>/opencode.json`. The snapshot
+/// root and hash directory are `0700`, the file is `0444`, writes use
+/// `create_new`, symlinked directories/files are rejected, and the result is
+/// verified to stay inside the canonical instance root.
+fn write_config_snapshot(root: &Path, bytes: &[u8]) -> Result<(PathBuf, PathBuf), ()> {
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| ())?;
+    let snapshot_root = root.join(CONFIG_SNAPSHOT_DIR);
+    match std::fs::symlink_metadata(&snapshot_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_snapshot_dir(&snapshot_root).map_err(|_| ())?;
+        }
+        Err(_) => return Err(()),
+    }
+    set_snapshot_mode(&snapshot_root, 0o700).map_err(|_| ())?;
+    let canonical_snapshot_root = std::fs::canonicalize(&snapshot_root).map_err(|_| ())?;
+    if canonical_snapshot_root != canonical_root.join(CONFIG_SNAPSHOT_DIR) {
+        return Err(());
+    }
+
+    let hash = config_snapshot_hash(bytes);
+    let snapshot_dir = snapshot_root.join(&hash);
+    match std::fs::symlink_metadata(&snapshot_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_snapshot_dir(&snapshot_dir).map_err(|_| ())?;
+        }
+        Err(_) => return Err(()),
+    }
+    set_snapshot_mode(&snapshot_dir, 0o700).map_err(|_| ())?;
+    let canonical_dir = std::fs::canonicalize(&snapshot_dir).map_err(|_| ())?;
+    if !canonical_dir.starts_with(&canonical_snapshot_root) {
+        return Err(());
+    }
+
+    let snapshot_path = snapshot_dir.join(CONFIG_SNAPSHOT_FILE);
+    let existed = match std::fs::symlink_metadata(&snapshot_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(());
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(()),
+    };
+    if existed {
+        std::fs::remove_file(&snapshot_path).map_err(|_| ())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&snapshot_path).map_err(|_| ())?;
+    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&snapshot_path);
+        return Err(());
+    }
+    drop(file);
+    if set_snapshot_mode(&snapshot_path, 0o444).is_err() {
+        let _ = std::fs::remove_file(&snapshot_path);
+        return Err(());
+    }
+    let canonical_path = match std::fs::canonicalize(&snapshot_path) {
+        Ok(path) => path,
+        Err(_) => {
+            let _ = std::fs::remove_file(&snapshot_path);
+            return Err(());
+        }
+    };
+    if !canonical_path.starts_with(&canonical_dir)
+        || !opencode_static_config_allowed(&canonical_path)
+    {
+        let _ = std::fs::remove_file(&snapshot_path);
+        return Err(());
+    }
+    Ok((snapshot_root, snapshot_path))
+}
+
+/// Remove older content-addressed snapshot directories after a launch has
+/// written all current snapshots. Only real directories inside the owned
+/// snapshot root are removed; symlinks are never followed.
+fn cleanup_stale_config_snapshots(snapshot_root: &Path, keep: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(snapshot_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if keep.contains(name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn cleanup_config_snapshots(root: &Path) {
+    let snapshot_root = root.join(CONFIG_SNAPSHOT_DIR);
+    let Ok(meta) = std::fs::symlink_metadata(&snapshot_root) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        let _ = std::fs::remove_file(&snapshot_root);
+    } else if meta.is_dir() {
+        let _ = std::fs::remove_dir_all(&snapshot_root);
+    }
+}
+
+/// Read-only symlink to a declared configuration source. Reports only the
+/// error kind so paths never reach error text.
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> Result<(), std::io::ErrorKind> {
+    std::os::unix::fs::symlink(target, link).map_err(|error| error.kind())
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &Path, _link: &Path) -> Result<(), std::io::ErrorKind> {
+    Err(std::io::ErrorKind::Unsupported)
+}
+
+/// Map a cleanup report to its fail-closed result: a platform without `/proc`
+/// attribution or any residual process after SIGKILL is `ResidualProcess`.
+fn cleanup_report_result(report: McpProcessCleanupReport) -> Result<(), AdapterError> {
+    if report.platform_supported && report.residual.is_empty() {
+        Ok(())
+    } else {
+        Err(AdapterError::McpInjection(
+            McpInjectionError::ResidualProcess,
+        ))
+    }
+}
+
+/// Decide the summary status and returned error of a failed injection attempt
+/// after cleanup ran: a residual tree always forces `Incomplete` and surfaces
+/// `ResidualProcess` instead of being swallowed by the primary failure.
+fn failed_injection_outcome(
+    primary_status: McpInjectionStatus,
+    primary_error: AdapterError,
+    cleanup: Result<(), AdapterError>,
+) -> (McpInjectionStatus, AdapterError) {
+    if cleanup.is_err() {
+        (
+            McpInjectionStatus::Incomplete,
+            AdapterError::McpInjection(McpInjectionError::ResidualProcess),
+        )
+    } else {
+        (primary_status, primary_error)
+    }
+}
+
+#[cfg(test)]
+mod mcp_cleanup_tests {
+    use super::*;
+
+    fn report(residual: Vec<u32>, platform_supported: bool) -> McpProcessCleanupReport {
+        McpProcessCleanupReport {
+            matched: Vec::new(),
+            sigterm_sent: 0,
+            sigkill_sent: 0,
+            residual,
+            platform_supported,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn residual_cleanup_forces_incomplete_and_surfaces_residual_process() {
+        let cleanup = cleanup_report_result(report(vec![4242], true));
+        assert_eq!(
+            cleanup,
+            Err(AdapterError::McpInjection(
+                McpInjectionError::ResidualProcess
+            ))
+        );
+        let (status, error) = failed_injection_outcome(
+            McpInjectionStatus::Failed,
+            AdapterError::McpInjection(McpInjectionError::Protocol),
+            cleanup,
+        );
+        assert_eq!(status, McpInjectionStatus::Incomplete);
+        assert_eq!(
+            error,
+            AdapterError::McpInjection(McpInjectionError::ResidualProcess)
+        );
+
+        // Timeout primary failure with a clean sweep keeps its own projection.
+        let (status, error) = failed_injection_outcome(
+            McpInjectionStatus::Incomplete,
+            AdapterError::McpInjection(McpInjectionError::StartTimeout),
+            cleanup_report_result(report(Vec::new(), true)),
+        );
+        assert_eq!(status, McpInjectionStatus::Incomplete);
+        assert_eq!(
+            error,
+            AdapterError::McpInjection(McpInjectionError::StartTimeout)
+        );
+
+        // A platform without process attribution never claims a clean sweep.
+        assert_eq!(
+            cleanup_report_result(report(Vec::new(), false)),
+            Err(AdapterError::McpInjection(
+                McpInjectionError::ResidualProcess
+            ))
+        );
+        assert_eq!(cleanup_report_result(report(Vec::new(), true)), Ok(()));
+    }
 }

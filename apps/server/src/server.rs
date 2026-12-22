@@ -30,7 +30,7 @@ use clowder_protocol::{
     MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse,
     is_valid_daemon_event_identity, is_valid_instance_id, validate_chat_sync_batch,
     validate_chat_sync_done, validate_interaction_event, validate_interaction_reply,
-    validate_relative_file_path,
+    validate_relative_file_path, validate_target_capability_projection,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rand::{RngCore, rngs::OsRng};
@@ -48,8 +48,8 @@ use crate::limiter::{LoginRateLimiter, RateLimitDecision, RateLimiter};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
-    ChatOutbound, FileOutbound, GitOutbound, InteractionOutbound, StopOutbound, TargetBroker,
-    TargetError, TargetOutbound, classify_target_error,
+    ChatOutbound, FileOutbound, GitOutbound, InteractionOutbound, SessionCapabilityUpdate,
+    StopOutbound, TargetBroker, TargetError, TargetOutbound, classify_target_error,
 };
 use crate::tls;
 use crate::web::{self, WebState};
@@ -2062,7 +2062,7 @@ async fn probe_target_common(
             code: response.code,
         }
     })?;
-    let (generation, response) = state
+    let (generation, response, capabilities_rejected) = match state
         .targets
         .check_directory(
             &record.id,
@@ -2072,24 +2072,60 @@ async fn probe_target_common(
             &record.system_account,
         )
         .await
-        .map_err(target_error_failure)?;
-    ensure_current_generation(&state.presence, &record.id, generation)
-        .map_err(target_error_failure)?;
+    {
+        Ok(result) => result,
+        Err(error) => {
+            // Probe timeout / transport mismatch / invalid response clears the
+            // Server-side instance and session cache fail-closed.
+            state.targets.clear_instance_capabilities(
+                &record.id,
+                input.connection_generation,
+                input.instance_id,
+            );
+            return Err(target_error_failure(error));
+        }
+    };
+    if let Err(error) = ensure_current_generation(&state.presence, &record.id, generation) {
+        state
+            .targets
+            .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        return Err(target_error_failure(error));
+    }
     if !response.ok {
+        // An invalid directory says nothing about capabilities; every other
+        // probe failure clears the cached capabilities fail-closed.
+        if classify_target_error(response.error.as_deref()) != "invalid_directory" {
+            state
+                .targets
+                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        }
         return Err(target_response_failure(&response));
     }
-    let canonical_directory = response
+    let canonical_directory = match response
         .canonical_directory
         .clone()
         .filter(|value| valid_canonical_directory(value))
-        .ok_or(TargetProbeFailure {
+    {
+        Some(value) => value,
+        None => {
+            state
+                .targets
+                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            return Err(TargetProbeFailure {
+                status: StatusCode::BAD_GATEWAY,
+                code: "target_mismatch",
+            });
+        }
+    };
+    if validate_model_catalog(&response).is_err() {
+        state
+            .targets
+            .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        return Err(TargetProbeFailure {
             status: StatusCode::BAD_GATEWAY,
             code: "target_mismatch",
-        })?;
-    validate_model_catalog(&response).map_err(|_| TargetProbeFailure {
-        status: StatusCode::BAD_GATEWAY,
-        code: "target_mismatch",
-    })?;
+        });
+    }
     if let Some(model) = input.model {
         let available = response
             .models
@@ -2104,19 +2140,31 @@ async fn probe_target_common(
                             .any(|variant| variant == &model.variant)
             });
         if !available {
+            state
+                .targets
+                .clear_instance_capabilities(&record.id, generation, input.instance_id);
             return Err(TargetProbeFailure {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 code: "model_unavailable",
             });
         }
     }
-    state.targets.set_capabilities(
-        &record.id,
-        generation,
-        input.instance_id,
-        response.interactions.clone(),
-        response.supports_interrupt,
-    );
+    if capabilities_rejected {
+        // Capabilities were present but failed validation: the whole frame is
+        // fail-closed (blocked projection, empty compat, unknown interrupt).
+        state
+            .targets
+            .set_instance_capabilities_blocked(&record.id, generation, input.instance_id);
+    } else {
+        state.targets.set_instance_capabilities(
+            &record.id,
+            generation,
+            input.instance_id,
+            response.interactions.clone(),
+            response.supports_interrupt,
+            response.capabilities.clone(),
+        );
+    }
     Ok(TargetProbeResult {
         record,
         canonical_directory,
@@ -2191,11 +2239,11 @@ fn validate_instance_list(
 ) -> Result<Vec<clowder_protocol::TargetInstanceView>, &'static str> {
     let mut seen = std::collections::HashSet::new();
     for item in &response.instances {
-        if !is_valid_instance_id(&item.id) || !seen.insert(item.id.as_str()) {
-            return Err("instance_catalog_invalid");
-        }
-        if item.tool != "opencode"
-            || item.tool_label != "OpenCode"
+        // `(tool, tool_label)` must be one of the pairs in the shared protocol
+        // table; the Daemon factory, this check and the Web all read one table.
+        if !is_valid_instance_id(&item.id)
+            || !seen.insert(item.id.as_str())
+            || clowder_protocol::tool_label(&item.tool) != Some(item.tool_label.as_str())
             || item.system_account != expected_account
             || !matches!(
                 item.status.as_str(),
@@ -2292,6 +2340,13 @@ async fn list_environment_instances(
             return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
         }
     };
+    // Remember each instance's tool for this generation so capability
+    // projections can name it even while still all `blocked`.
+    for instance in &instances {
+        state
+            .targets
+            .set_instance_tool(&record.id, generation, &instance.id, &instance.tool);
+    }
     Json(json!({
         "environment": {
             "id": record.id,
@@ -2350,6 +2405,10 @@ async fn check_target_directory(
     let generation = result.generation;
     let canonical_directory = result.canonical_directory;
     let response = result.response;
+    let target_capabilities =
+        state
+            .targets
+            .target_capabilities_view(&record.id, generation, &instance_id);
     Json(json!({
         "target": {
             "environment_id": record.id,
@@ -2359,6 +2418,9 @@ async fn check_target_directory(
             "connection_generation": generation,
         },
         "models": response.models,
+        // Compat fields plus the nested tri-state projection; the projection is
+        // all `blocked` when nothing is confirmed for this generation.
+        "target_capabilities": target_capabilities,
     }))
     .into_response()
 }
@@ -3437,30 +3499,30 @@ async fn get_chat_session(
         }
     };
     let events = chat_events_json(detail.events);
-    let (capabilities, interrupt_capability) = state
+    let generation = state
         .presence
-        .current_generation(&detail.session.environment_id)
+        .current_generation(&detail.session.environment_id);
+    let (capabilities, supports_interrupt, interrupt_capability, projection) = generation
         .map(|generation| {
+            let view = state.targets.session_capabilities_view(
+                &detail.session.environment_id,
+                generation,
+                &detail.session.instance_id,
+                Some(&detail.session.id),
+            );
+            let has_record = state.targets.has_instance_capabilities(
+                &detail.session.environment_id,
+                generation,
+                &detail.session.instance_id,
+            );
             (
-                state.targets.interaction_capabilities(
-                    &detail.session.environment_id,
-                    generation,
-                    &detail.session.instance_id,
-                ),
-                state.targets.interrupt_capability(
-                    &detail.session.environment_id,
-                    generation,
-                    &detail.session.instance_id,
-                ),
+                view.interactions,
+                view.supports_interrupt,
+                view.interrupt_capability,
+                has_record.then_some(view.capabilities),
             )
         })
-        .unwrap_or_default();
-    let supports_interrupt = interrupt_capability == Some(true);
-    let interrupt_capability = match interrupt_capability {
-        Some(true) => "supported",
-        Some(false) => "unsupported",
-        None => "unknown",
-    };
+        .unwrap_or((Vec::new(), false, "unknown", None));
     Json(json!({
         "session": chat_session_json_for_context(&detail.session, &context),
         "requests": detail.requests.iter().map(chat_request_json).collect::<Vec<_>>(),
@@ -3477,10 +3539,13 @@ async fn get_chat_session(
         "verification_reason": detail.verification_reason,
         "continuation_available": detail.continuation_available,
         "continuation_unavailable_reason": detail.continuation_unavailable_reason,
+        // Compat fields unchanged; the nested projection is `null` until an
+        // instance-level record exists for the current generation.
         "target_capabilities": {
             "interactions": capabilities,
             "supports_interrupt": supports_interrupt,
             "interrupt_capability": interrupt_capability,
+            "capabilities": projection,
         },
     }))
     .into_response()
@@ -3582,10 +3647,11 @@ async fn stop_chat(
     {
         return chat_error_with_state(StatusCode::CONFLICT, "target_generation_mismatch", "failed");
     }
-    if !state.targets.supports_interrupt(
+    if !state.targets.supports_interrupt_for_session(
         &session.environment_id,
         payload.connection_generation,
         &session.instance_id,
+        Some(&session.id),
     ) {
         return chat_error_with_state(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3930,10 +3996,11 @@ async fn reply_chat_interaction(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    if !state.targets.supports_interaction(
+    if !state.targets.supports_interaction_for_session(
         &interaction.environment_id,
         interaction.connection_generation,
         &instance_id,
+        Some(&session_id),
         kind,
     ) {
         return interaction_error(
@@ -6630,7 +6697,7 @@ fn handle_chat_sync_done(
         state
             .targets
             .with_generation_current(connection_environment_id, generation, || {
-                let mut updates: Vec<(String, Vec<String>, bool)> = Vec::new();
+                let mut updates: Vec<SyncCapabilityUpdate> = Vec::new();
                 for status in done.sessions {
                     let needs_verification =
                         matches!(status.state, ChatSyncSessionState::NeedsVerification)
@@ -6649,15 +6716,59 @@ fn handle_chat_sync_done(
                         now,
                     ) {
                         Ok(Some(applied)) => {
-                            // Always refresh cached capabilities for every applied session,
-                            // including empty capabilities and `supports_interrupt: false`,
-                            // so stale capabilities from earlier probes never linger
-                            // (fail-closed per ADR-0020).
-                            updates.push((
-                                applied.instance_id,
-                                status.interactions,
-                                status.supports_interrupt,
-                            ));
+                            // Every capability update is scoped to
+                            // `status.session_id`:
+                            // - `NeedsVerification` fails closed for that
+                            //   session only and never pollutes the instance or
+                            //   other sessions;
+                            // - a capabilities-carrying `Synced` status stores
+                            //   the session-effective compat view + narrowing
+                            //   projection at the session layer (a malformed
+                            //   projection fails closed for that session);
+                            // - a legacy `Synced` status without `capabilities`
+                            //   refreshes the instance-level compat record.
+                            let update = match status.state {
+                                ChatSyncSessionState::NeedsVerification => {
+                                    SyncCapabilityUpdate::Session {
+                                        instance_id: applied.instance_id.clone(),
+                                        session_id: status.session_id.clone(),
+                                        update: SessionCapabilityUpdate::Blocked,
+                                    }
+                                }
+                                ChatSyncSessionState::Synced => match status.capabilities.clone()
+                                {
+                                    Some(projection) => {
+                                        let update = if validate_target_capability_projection(
+                                            &projection,
+                                            &applied.instance_id,
+                                            generation,
+                                        ) {
+                                            SessionCapabilityUpdate::Scoped {
+                                                interactions: status.interactions.clone(),
+                                                supports_interrupt: status.supports_interrupt,
+                                                projection: Some(projection),
+                                            }
+                                        } else {
+                                            tracing::warn!(
+                                                environment_id = %connection_environment_id,
+                                                "chat sync capability projection rejected: fail-closed session"
+                                            );
+                                            SessionCapabilityUpdate::Blocked
+                                        };
+                                        SyncCapabilityUpdate::Session {
+                                            instance_id: applied.instance_id.clone(),
+                                            session_id: status.session_id.clone(),
+                                            update,
+                                        }
+                                    }
+                                    None => SyncCapabilityUpdate::LegacyInstanceCompat {
+                                        instance_id: applied.instance_id.clone(),
+                                        interactions: status.interactions.clone(),
+                                        supports_interrupt: status.supports_interrupt,
+                                    },
+                                },
+                            };
+                            updates.push(update);
                             for event in applied.events {
                                 broadcast_chat_record(state, applied.account_id, event);
                             }
@@ -6685,15 +6796,55 @@ fn handle_chat_sync_done(
         );
         return;
     };
-    for (instance_id, interactions, supports_interrupt) in capabilities_updates {
-        state.targets.set_capabilities(
-            connection_environment_id,
-            generation,
-            &instance_id,
-            interactions,
-            supports_interrupt,
-        );
+    for update in capabilities_updates {
+        match update {
+            SyncCapabilityUpdate::LegacyInstanceCompat {
+                instance_id,
+                interactions,
+                supports_interrupt,
+            } => {
+                state.targets.set_capabilities(
+                    connection_environment_id,
+                    generation,
+                    &instance_id,
+                    interactions,
+                    supports_interrupt,
+                );
+            }
+            SyncCapabilityUpdate::Session {
+                instance_id,
+                session_id,
+                update,
+            } => {
+                state.targets.set_session_capabilities(
+                    connection_environment_id,
+                    generation,
+                    &instance_id,
+                    &session_id,
+                    update,
+                );
+            }
+        }
     }
+}
+
+/// One applied sync session's capability refresh. Compatibility fields update
+/// the instance record; the Daemon-reported projection is stored at the
+/// session layer so it only narrows that session.
+enum SyncCapabilityUpdate {
+    /// Legacy Daemon (no `capabilities` field): compat refreshes the instance
+    /// record exactly as before #92.
+    LegacyInstanceCompat {
+        instance_id: String,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+    },
+    /// Current Daemon or `NeedsVerification`: update scoped to one session.
+    Session {
+        instance_id: String,
+        session_id: String,
+        update: SessionCapabilityUpdate,
+    },
 }
 
 enum DaemonSocketControl {
@@ -8014,6 +8165,7 @@ mod target_dispatch_tests {
             models: Vec::new(),
             interactions: Vec::new(),
             supports_interrupt: false,
+            capabilities: None,
             error: None,
         }
     }
@@ -9539,6 +9691,7 @@ mod chat_outbound_cancel_tests {
                 error: None,
                 interactions: Vec::new(),
                 supports_interrupt: false,
+                capabilities: None,
             }
         ));
         let a_result = a_waiter.await.unwrap().expect("A ack on same connection");
@@ -10162,6 +10315,7 @@ mod daemon_connection_tests {
                         error: None,
                         interactions: Vec::new(),
                         supports_interrupt: true,
+                        capabilities: None,
                     },
                 ));
                 control.await.unwrap()
