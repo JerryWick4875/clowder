@@ -138,6 +138,9 @@ async fn chat_service_opencode_non_default_variant_completes_a_turn() {
     let def = InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary,
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],

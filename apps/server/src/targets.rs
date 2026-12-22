@@ -10,16 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, ChatAck,
-    ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
+    CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, CapabilityState,
+    ChatAck, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
     FILE_MAX_CONCURRENT_PER_SESSION, FILE_REQUEST_TIMEOUT_SECS, FILE_REQUEST_TYPE,
     FILE_RESPONSE_MAX_BYTES, FILE_RESPONSE_TYPE, FileRequest, FileResponse,
     GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS, GIT_REQUEST_TYPE,
     GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GitRequest, GitResponse,
     TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
-    TARGET_RESPONSE_TYPE, TargetRequest, TargetResponse, validate_chat_stop,
-    validate_chat_stop_ack, validate_file_request, validate_file_response, validate_git_request,
-    validate_git_response, validate_interaction_ack, validate_interaction_reply,
+    TARGET_RESPONSE_TYPE, TargetCapabilityProjection, TargetRequest, TargetResponse,
+    validate_chat_stop, validate_chat_stop_ack, validate_file_request, validate_file_response,
+    validate_git_request, validate_git_response, validate_interaction_ack,
+    validate_interaction_reply, validate_target_capability_projection,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -246,10 +247,231 @@ pub struct TargetConnection {
     pub generation: u64,
 }
 
+/// HTTP view of the compat fields plus the nested tri-state projection.
+/// `interrupt_capability` keeps the ADR-0018 `unknown` string for a new
+/// generation whose interrupt capability has not been confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionTargetCapabilitiesView {
+    pub interactions: Vec<String>,
+    pub supports_interrupt: bool,
+    pub interrupt_capability: &'static str,
+    pub capabilities: TargetCapabilityProjection,
+}
+
+fn interrupt_capability_label(supports_interrupt: Option<bool>) -> &'static str {
+    match supports_interrupt {
+        Some(true) => "supported",
+        Some(false) => "unsupported",
+        None => "unknown",
+    }
+}
+
+/// Per-instance, generation-scoped record. The compat fields are the
+/// historical `interactions`/`supports_interrupt`; `projection` is the
+/// instance-level tri-state projection. Reads always intersect both so a
+/// stale or malformed projection can only narrow, never widen. `blocked`
+/// records an explicit fail-closed answer (malformed projection, tool/catalog
+/// mismatch).
 #[derive(Clone, Default)]
 struct InstanceCapabilities {
     interactions: Vec<String>,
     supports_interrupt: Option<bool>,
+    tool: Option<String>,
+    projection: Option<TargetCapabilityProjection>,
+    blocked: bool,
+}
+
+impl InstanceCapabilities {
+    fn is_confirmed(&self) -> bool {
+        self.blocked || self.supports_interrupt.is_some() || self.projection.is_some()
+    }
+
+    /// Combine the instance record with an optional session record.
+    ///
+    /// Fail-closed rules: a `blocked` record yields empty interactions and
+    /// `None` (unknown). The tri-state projection maps `Supported` to the
+    /// compat declaration, `Unsupported` to `Some(false)` and `Blocked` to
+    /// `None` ("unknown", `supports_interrupt: false`). Session records only
+    /// narrow: they can drop interaction kinds and turn interrupt off/unknown,
+    /// never enable anything the instance record does not allow.
+    fn session_effective(
+        &self,
+        session: Option<&SessionCapabilities>,
+    ) -> (Vec<String>, Option<bool>) {
+        if self.blocked {
+            return (Vec::new(), None);
+        }
+        let instance_kinds = self
+            .projection
+            .as_ref()
+            .map(|projection| projection.interactions.supported_kinds());
+        let mut interactions: Vec<String> = self
+            .interactions
+            .iter()
+            .filter(|kind| {
+                instance_kinds
+                    .as_ref()
+                    .is_none_or(|kinds| kinds.iter().any(|item| item == *kind))
+            })
+            .cloned()
+            .collect();
+        let instance_state = self
+            .projection
+            .as_ref()
+            .map(|projection| projection.supports_interrupt.state)
+            .unwrap_or(CapabilityState::Supported);
+        let base_interrupt = match instance_state {
+            CapabilityState::Supported => self.supports_interrupt,
+            CapabilityState::Unsupported => Some(false),
+            CapabilityState::Blocked => None,
+        };
+        let Some(session) = session else {
+            return (interactions, base_interrupt);
+        };
+        if session.blocked {
+            return (Vec::new(), None);
+        }
+        if let Some(session_kinds) = session
+            .projection
+            .as_ref()
+            .map(|projection| projection.interactions.supported_kinds())
+        {
+            interactions.retain(|kind| session_kinds.iter().any(|item| item == kind));
+        }
+        if let Some(session_interactions) = &session.interactions {
+            interactions.retain(|kind| session_interactions.iter().any(|item| item == kind));
+        }
+        let session_state = session
+            .projection
+            .as_ref()
+            .map(|projection| projection.supports_interrupt.state)
+            .unwrap_or(CapabilityState::Supported);
+        let effective_state = narrow(instance_state, session_state);
+        let mut supports_interrupt = match effective_state {
+            CapabilityState::Supported => base_interrupt,
+            CapabilityState::Unsupported => Some(false),
+            CapabilityState::Blocked => None,
+        };
+        // Only a Supported effective state may be downgraded by the session
+        // compat declaration; Blocked must stay `None` ("unknown") even when
+        // the wire compat boolean is `false` (real Daemons always send false
+        // alongside a blocked interrupt capability).
+        if effective_state == CapabilityState::Supported
+            && session.supports_interrupt == Some(false)
+        {
+            supports_interrupt = Some(false);
+        }
+        (interactions, supports_interrupt)
+    }
+
+    /// Effective projection, further narrowed by an optional session record.
+    fn effective_projection(
+        &self,
+        instance_id: &str,
+        generation: u64,
+        session: Option<&SessionCapabilities>,
+    ) -> TargetCapabilityProjection {
+        let tool = self.tool.as_deref().unwrap_or("unknown");
+        if self.blocked {
+            return TargetCapabilityProjection::blocked(tool, instance_id, generation);
+        }
+        let Some(instance) = &self.projection else {
+            return TargetCapabilityProjection::blocked(tool, instance_id, generation);
+        };
+        if session.is_some_and(|session| session.blocked) {
+            return TargetCapabilityProjection::blocked(tool, instance_id, generation);
+        }
+        let mut effective = instance.clone();
+        if let Some(session) = session.and_then(|session| session.projection.as_ref()) {
+            // A session may only narrow the instance-level projection.
+            effective.interactions.permission.state = narrow(
+                effective.interactions.permission.state,
+                session.interactions.permission.state,
+            );
+            effective.interactions.question.state = narrow(
+                effective.interactions.question.state,
+                session.interactions.question.state,
+            );
+            effective.supports_interrupt.state = narrow(
+                effective.supports_interrupt.state,
+                session.supports_interrupt.state,
+            );
+            effective.supports_history_replay.state = narrow(
+                effective.supports_history_replay.state,
+                session.supports_history_replay.state,
+            );
+            effective.supports_permission_reject_message.state = narrow(
+                effective.supports_permission_reject_message.state,
+                session.supports_permission_reject_message.state,
+            );
+            effective.supports_steer.state =
+                narrow(effective.supports_steer.state, session.supports_steer.state);
+            effective.supports_tool_injection.state = narrow(
+                effective.supports_tool_injection.state,
+                session.supports_tool_injection.state,
+            );
+            effective.supports_config_options.state = narrow(
+                effective.supports_config_options.state,
+                session.supports_config_options.state,
+            );
+            if effective.supports_config_options.state != CapabilityState::Supported {
+                effective.config_options.clear();
+            }
+        }
+        effective.connection_generation = generation;
+        effective
+    }
+}
+
+/// Session-level capability record keyed by `(instance_id, session_id)`. It
+/// carries the session-effective compat view plus the narrowing projection,
+/// or an explicit fail-closed `blocked` marker.
+#[derive(Clone, Default)]
+struct SessionCapabilities {
+    interactions: Option<Vec<String>>,
+    supports_interrupt: Option<bool>,
+    projection: Option<TargetCapabilityProjection>,
+    blocked: bool,
+}
+
+/// Session-level capability update from a `chat_ack` or `chat_sync_done`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCapabilityUpdate {
+    /// Drop the session record and fall back to the instance record.
+    Clear,
+    /// Fail closed for this session only (`NeedsVerification`, malformed
+    /// capabilities-carrying frame): projects empty interactions, unknown
+    /// interrupt and a blocked projection without touching other sessions.
+    Blocked,
+    /// Session-effective compat plus an optional narrowing projection from a
+    /// capabilities-carrying frame of a current Daemon.
+    Scoped {
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+        projection: Option<TargetCapabilityProjection>,
+    },
+}
+
+/// Session-level entries can only restrict the instance-level state:
+/// `Supported` may drop to `Unsupported`/`Blocked`, anything else stays.
+fn narrow(instance: CapabilityState, session: CapabilityState) -> CapabilityState {
+    match (instance, session) {
+        (CapabilityState::Supported, other) => other,
+        (instance, _) => instance,
+    }
+}
+
+/// Validate a projection received from the Daemon for the exact binding it
+/// claims. Invalid, cross-instance or cross-generation projections are dropped
+/// (`None`) so consumers project `blocked` instead of trusting them.
+fn validated_projection(
+    projection: Option<TargetCapabilityProjection>,
+    instance_id: &str,
+    generation: u64,
+) -> Option<TargetCapabilityProjection> {
+    projection.filter(|projection| {
+        validate_target_capability_projection(projection, instance_id, generation)
+    })
 }
 
 struct ConnectionEntry {
@@ -267,6 +489,9 @@ struct ConnectionEntry {
     git_outbound: mpsc::UnboundedSender<GitOutbound>,
     git_pending: GitPendingMap,
     capabilities: HashMap<String, InstanceCapabilities>,
+    /// Session-level records keyed by `(instance_id, session_id)`. They can
+    /// only narrow the instance-level record of the same generation.
+    session_capabilities: HashMap<(String, String), SessionCapabilities>,
     invalidated: watch::Sender<bool>,
 }
 
@@ -447,6 +672,7 @@ impl TargetBroker {
                 git_outbound,
                 git_pending: Arc::clone(&git_pending),
                 capabilities: HashMap::new(),
+                session_capabilities: HashMap::new(),
                 invalidated,
             },
         );
@@ -637,6 +863,12 @@ impl TargetBroker {
         Ok((generation, response))
     }
 
+    /// Send `check_directory` and normalize the response capabilities:
+    /// - `ok` + valid projection for this exact instance/generation: kept;
+    /// - `ok` + capabilities present but invalid/cross-bound: the whole frame
+    ///   fails closed (`interactions`/`supports_interrupt` cleared, projection
+    ///   dropped) and the returned flag tells the caller to record `blocked`;
+    /// - capabilities omitted (legacy Daemon): compat fields are kept as-is.
     pub async fn check_directory(
         &self,
         environment_id: &str,
@@ -644,7 +876,7 @@ impl TargetBroker {
         directory: &str,
         expected_generation: u64,
         expected_system_account: &str,
-    ) -> Result<(u64, TargetResponse), TargetError> {
+    ) -> Result<(u64, TargetResponse, bool), TargetError> {
         let (generation, response) = self
             .request(
                 environment_id,
@@ -670,9 +902,41 @@ impl TargetBroker {
             );
             return Err(TargetError::Mismatch);
         }
-        Ok((generation, response))
+        let mut response = response;
+        let mut capabilities_rejected = false;
+        let raw_capabilities = response.capabilities.take();
+        if response.ok {
+            match raw_capabilities {
+                Some(projection)
+                    if validate_target_capability_projection(
+                        &projection,
+                        instance_id,
+                        generation,
+                    ) =>
+                {
+                    response.capabilities = Some(projection);
+                }
+                Some(_) => {
+                    tracing::warn!(
+                        environment_id,
+                        request_id = %response.request_id,
+                        instance_id,
+                        "target capability projection rejected: fail-closed frame"
+                    );
+                    response.interactions.clear();
+                    response.supports_interrupt = false;
+                    response.capabilities = None;
+                    capabilities_rejected = true;
+                }
+                None => {}
+            }
+        }
+        Ok((generation, response, capabilities_rejected))
     }
 
+    /// Replace the compat fields for one instance in the exact generation
+    /// (legacy Daemon frames without `capabilities`). The stored projection
+    /// and tool are preserved; reads intersect both.
     pub fn set_capabilities(
         &self,
         environment_id: &str,
@@ -689,13 +953,301 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
-            entry.capabilities.insert(
-                instance_id.to_owned(),
-                InstanceCapabilities {
+            let record = entry
+                .capabilities
+                .entry(instance_id.to_owned())
+                .or_default();
+            if record.blocked {
+                return;
+            }
+            record.interactions = interactions;
+            record.supports_interrupt = Some(supports_interrupt);
+        }
+    }
+
+    /// Record the tool declared for an instance by the validated catalog so a
+    /// blocked projection can still name it and projections can be
+    /// cross-checked against the catalog.
+    pub fn set_instance_tool(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        tool: &str,
+    ) {
+        if !clowder_protocol::is_known_tool(tool) {
+            return;
+        }
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            entry
+                .capabilities
+                .entry(instance_id.to_owned())
+                .or_default()
+                .tool = Some(tool.to_owned());
+        }
+    }
+
+    /// Full instance-level update from a `target_response` in the exact
+    /// generation: compat fields plus the validated projection. An invalid,
+    /// cross-bound or catalog-mismatched projection fails closed. Session-level
+    /// records are kept: they can only narrow the new instance answer, never
+    /// widen it.
+    pub fn set_instance_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+        projection: Option<TargetCapabilityProjection>,
+    ) {
+        let projection_present = projection.is_some();
+        let projection = validated_projection(projection, instance_id, generation);
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            let record = entry
+                .capabilities
+                .entry(instance_id.to_owned())
+                .or_default();
+            if projection_present && projection.is_none() {
+                // Capabilities were present but failed binding/structural
+                // validation: fail the whole record closed instead of trusting
+                // the compat fields.
+                record.interactions.clear();
+                record.supports_interrupt = Some(false);
+                record.projection = None;
+                record.blocked = true;
+                return;
+            }
+            // Cross-check the projection tool against the catalog record. A
+            // mismatch is fail-closed: the projection is dropped, compat is
+            // cleared and the catalog tool is never overwritten.
+            let tool_mismatch = projection.as_ref().is_some_and(|projection| {
+                record
+                    .tool
+                    .as_deref()
+                    .is_some_and(|tool| tool != projection.tool)
+            });
+            if tool_mismatch {
+                tracing::warn!(
+                    environment_id,
+                    instance_id,
+                    "capability projection tool mismatches catalog instance tool"
+                );
+                record.interactions.clear();
+                record.supports_interrupt = Some(false);
+                record.projection = None;
+                record.blocked = true;
+                return;
+            }
+            record.interactions = interactions;
+            record.supports_interrupt = Some(supports_interrupt);
+            record.blocked = false;
+            if let Some(tool) = projection
+                .as_ref()
+                .map(|projection| projection.tool.clone())
+                && record.tool.is_none()
+            {
+                record.tool = Some(tool);
+            }
+            record.projection = projection;
+        }
+    }
+
+    /// Record an explicit fail-closed instance answer (malformed or
+    /// cross-bound capabilities-carrying frame): everything projects blocked.
+    pub fn set_instance_capabilities_blocked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            let record = entry
+                .capabilities
+                .entry(instance_id.to_owned())
+                .or_default();
+            record.interactions.clear();
+            record.supports_interrupt = Some(false);
+            record.projection = None;
+            record.blocked = true;
+        }
+    }
+
+    /// Clear the instance record and every session record of that instance
+    /// for the exact generation (probe failure/timeout/model-catalog failure).
+    pub fn clear_instance_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            // Reset the capability answer but keep the catalog-registered tool
+            // so a later cross-tool projection check still fails closed.
+            if let Some(record) = entry.capabilities.get_mut(instance_id) {
+                record.interactions.clear();
+                record.supports_interrupt = None;
+                record.projection = None;
+                record.blocked = false;
+            }
+            entry
+                .session_capabilities
+                .retain(|(session_instance, _), _| session_instance != instance_id);
+        }
+    }
+
+    /// Session-level capability update from a `chat_ack` / `chat_sync_done`.
+    /// `Scoped` stores the session-effective compat view and validated
+    /// narrowing projection; an invalid projection or invalid interaction list
+    /// fails closed to `Blocked`. The instance record is never touched.
+    pub fn set_session_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: &str,
+        update: SessionCapabilityUpdate,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            let key = (instance_id.to_owned(), session_id.to_owned());
+            match update {
+                SessionCapabilityUpdate::Clear => {
+                    entry.session_capabilities.remove(&key);
+                }
+                SessionCapabilityUpdate::Blocked => {
+                    entry.session_capabilities.insert(
+                        key,
+                        SessionCapabilities {
+                            interactions: None,
+                            supports_interrupt: Some(false),
+                            projection: None,
+                            blocked: true,
+                        },
+                    );
+                }
+                SessionCapabilityUpdate::Scoped {
                     interactions,
-                    supports_interrupt: Some(supports_interrupt),
-                },
-            );
+                    supports_interrupt,
+                    projection,
+                } => {
+                    if !valid_interaction_capabilities(&interactions) {
+                        entry.session_capabilities.insert(
+                            key,
+                            SessionCapabilities {
+                                blocked: true,
+                                ..SessionCapabilities::default()
+                            },
+                        );
+                        return;
+                    }
+                    let validated = match projection {
+                        Some(projection) => {
+                            match validated_projection(Some(projection), instance_id, generation) {
+                                Some(projection) => Some(projection),
+                                None => {
+                                    // Capabilities were present but failed
+                                    // validation: fail closed for this session.
+                                    entry.session_capabilities.insert(
+                                        key,
+                                        SessionCapabilities {
+                                            blocked: true,
+                                            ..SessionCapabilities::default()
+                                        },
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    // Cross-check the session projection tool against the
+                    // catalog-registered instance tool; a mismatch fails the
+                    // session closed.
+                    let catalog_tool = entry
+                        .capabilities
+                        .get(instance_id)
+                        .and_then(|record| record.tool.clone());
+                    if validated.as_ref().is_some_and(|projection| {
+                        catalog_tool
+                            .as_deref()
+                            .is_some_and(|tool| tool != projection.tool)
+                    }) {
+                        entry.session_capabilities.insert(
+                            key,
+                            SessionCapabilities {
+                                blocked: true,
+                                ..SessionCapabilities::default()
+                            },
+                        );
+                        return;
+                    }
+                    entry.session_capabilities.insert(
+                        key,
+                        SessionCapabilities {
+                            interactions: Some(interactions),
+                            supports_interrupt: Some(supports_interrupt),
+                            projection: validated,
+                            blocked: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Drop every session-level record of one instance.
+    pub fn clear_session_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            entry
+                .session_capabilities
+                .retain(|(session_instance, _), _| session_instance != instance_id);
         }
     }
 
@@ -714,17 +1266,14 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
-            let existing = entry
+            let record = entry
                 .capabilities
-                .get(instance_id)
-                .and_then(|item| item.supports_interrupt);
-            entry.capabilities.insert(
-                instance_id.to_owned(),
-                InstanceCapabilities {
-                    interactions: capabilities,
-                    supports_interrupt: existing,
-                },
-            );
+                .entry(instance_id.to_owned())
+                .or_default();
+            if record.blocked {
+                return;
+            }
+            record.interactions = capabilities;
         }
     }
 
@@ -743,51 +1292,70 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
-            entry
+            let record = entry
                 .capabilities
                 .entry(instance_id.to_owned())
-                .or_default()
-                .supports_interrupt = Some(supports_interrupt);
+                .or_default();
+            if record.blocked {
+                return;
+            }
+            record.supports_interrupt = Some(supports_interrupt);
         }
     }
 
+    fn session_effective_for(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: Option<&str>,
+    ) -> (Vec<String>, Option<bool>) {
+        let _gate = self.lock_gate();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return (Vec::new(), None);
+        };
+        let record = entry
+            .capabilities
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        let session = session_id.and_then(|session_id| {
+            entry
+                .session_capabilities
+                .get(&(instance_id.to_owned(), session_id.to_owned()))
+        });
+        record.session_effective(session)
+    }
+
+    /// Effective compat interaction kinds at the instance level (no session
+    /// narrowing): the stored compat list narrowed by the stored projection.
     pub fn interaction_capabilities(
         &self,
         environment_id: &str,
         generation: u64,
         instance_id: &str,
     ) -> Vec<String> {
-        let _gate = self.lock_gate();
-        let connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        connections
-            .get(environment_id)
-            .filter(|entry| entry.generation == generation)
-            .and_then(|entry| entry.capabilities.get(instance_id))
-            .map(|capabilities| capabilities.interactions.clone())
-            .unwrap_or_default()
+        self.session_effective_for(environment_id, generation, instance_id, None)
+            .0
     }
 
     /// Return the interrupt declaration for this exact connection generation.
-    /// `None` means no authoritative capability has been received yet.
+    /// `None` means unknown (unconfirmed, blocked projection or blocked record).
     pub fn interrupt_capability(
         &self,
         environment_id: &str,
         generation: u64,
         instance_id: &str,
     ) -> Option<bool> {
-        let _gate = self.lock_gate();
-        let connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        connections
-            .get(environment_id)
-            .filter(|entry| entry.generation == generation)
-            .and_then(|entry| entry.capabilities.get(instance_id))
-            .and_then(|capabilities| capabilities.supports_interrupt)
+        self.session_effective_for(environment_id, generation, instance_id, None)
+            .1
     }
 
     /// Fail closed for both an explicit unsupported declaration and a new
@@ -811,6 +1379,152 @@ impl TargetBroker {
         self.interaction_capabilities(environment_id, generation, instance_id)
             .iter()
             .any(|capability| capability == kind.as_str())
+    }
+
+    /// Session-effective interrupt gate: instance compat/projection narrowed
+    /// by the session record, identical to `session_capabilities_view`.
+    pub fn supports_interrupt_for_session(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        self.session_effective_for(environment_id, generation, instance_id, session_id)
+            .1
+            == Some(true)
+    }
+
+    /// Session-effective interaction gate.
+    pub fn supports_interaction_for_session(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: Option<&str>,
+        kind: clowder_protocol::InteractionKind,
+    ) -> bool {
+        self.session_effective_for(environment_id, generation, instance_id, session_id)
+            .0
+            .iter()
+            .any(|capability| capability == kind.as_str())
+    }
+
+    /// Whether a confirmed instance-level capability record exists for the
+    /// exact generation. A tool hint recorded by the catalog listing alone is
+    /// not a capability answer.
+    pub fn has_instance_capabilities(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> bool {
+        let _gate = self.lock_gate();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.capabilities.get(instance_id))
+            .is_some_and(|record| record.is_confirmed())
+    }
+
+    /// Effective projection for `(instance_id, session_id)` in the exact
+    /// generation: the instance-level projection narrowed by the session
+    /// record, or all `blocked` when nothing is recorded.
+    pub fn capability_projection(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: Option<&str>,
+    ) -> TargetCapabilityProjection {
+        let _gate = self.lock_gate();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return TargetCapabilityProjection::blocked("unknown", instance_id, generation);
+        };
+        let record = entry
+            .capabilities
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        let session = session_id.and_then(|session_id| {
+            entry
+                .session_capabilities
+                .get(&(instance_id.to_owned(), session_id.to_owned()))
+        });
+        record.effective_projection(instance_id, generation, session)
+    }
+
+    /// HTTP view for `GET /api/sessions/{id}`: compat fields plus the nested
+    /// projection (`None` when no confirmed instance-level record exists).
+    /// Compat fields and gates share the same `session_effective` semantics.
+    pub fn session_capabilities_view(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: Option<&str>,
+    ) -> SessionTargetCapabilitiesView {
+        let _gate = self.lock_gate();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (projection, interactions, interrupt_capability) = match connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)
+        {
+            Some(entry) => {
+                let record = entry
+                    .capabilities
+                    .get(instance_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let session = session_id.and_then(|session_id| {
+                    entry
+                        .session_capabilities
+                        .get(&(instance_id.to_owned(), session_id.to_owned()))
+                });
+                let (interactions, interrupt_capability) = record.session_effective(session);
+                (
+                    record.effective_projection(instance_id, generation, session),
+                    interactions,
+                    interrupt_capability,
+                )
+            }
+            None => (
+                TargetCapabilityProjection::blocked("unknown", instance_id, generation),
+                Vec::new(),
+                None,
+            ),
+        };
+        SessionTargetCapabilitiesView {
+            interactions,
+            supports_interrupt: interrupt_capability == Some(true),
+            interrupt_capability: interrupt_capability_label(interrupt_capability),
+            capabilities: projection,
+        }
+    }
+
+    /// HTTP view for `POST .../target/check`: always carries a projection
+    /// (`blocked` when nothing is recorded for the generation).
+    pub fn target_capabilities_view(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> SessionTargetCapabilitiesView {
+        self.session_capabilities_view(environment_id, generation, instance_id, None)
     }
 
     async fn request(
@@ -1222,7 +1936,7 @@ impl TargetBroker {
             environment_id,
             "chat request dispatched"
         );
-        let ack = match tokio::time::timeout(self.timeout, &mut receiver).await {
+        let mut ack = match tokio::time::timeout(self.timeout, &mut receiver).await {
             Ok(Ok(ack)) => ack,
             Ok(Err(_)) => return Err(TargetError::Unavailable),
             Err(_) => return Err(TargetError::Timeout),
@@ -1247,6 +1961,42 @@ impl TargetBroker {
             );
             return Err(TargetError::InvalidResponse);
         }
+        // Distinguish a legacy ack (no `capabilities` field) from a current
+        // one that carries the tri-state projection. A capabilities-carrying
+        // ack whose projection fails validation fails closed as a whole frame
+        // (compat cleared, session blocked) instead of falling back to compat.
+        let raw_capabilities = ack.capabilities.take();
+        let mut session_update: Option<SessionCapabilityUpdate> = None;
+        if ack.ok && raw_capabilities.is_some() {
+            let update = match raw_capabilities {
+                Some(projection)
+                    if validate_target_capability_projection(
+                        &projection,
+                        &submit.instance_id,
+                        generation,
+                    ) =>
+                {
+                    ack.capabilities = Some(projection.clone());
+                    SessionCapabilityUpdate::Scoped {
+                        interactions: ack.interactions.clone(),
+                        supports_interrupt: ack.supports_interrupt,
+                        projection: Some(projection),
+                    }
+                }
+                _ => {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        environment_id,
+                        "chat ack capability projection rejected: fail-closed frame"
+                    );
+                    ack.interactions.clear();
+                    ack.supports_interrupt = false;
+                    ack.capabilities = None;
+                    SessionCapabilityUpdate::Blocked
+                }
+            };
+            session_update = Some(update);
+        }
         let still_current = {
             let _gate = self.lock_gate();
             let presence_current = self.presence.current_generation(environment_id);
@@ -1263,24 +2013,46 @@ impl TargetBroker {
             return Err(TargetError::Unavailable);
         }
         if ack.ok {
-            if !ack.interactions.is_empty() {
-                self.set_interaction_capabilities(
+            if let Some(update) = session_update {
+                // Current Daemon: the compat view and projection are
+                // session-effective and scoped to the bound session only; the
+                // instance record and other sessions are untouched.
+                self.set_session_capabilities(
                     environment_id,
                     generation,
                     &submit.instance_id,
-                    ack.interactions.clone(),
+                    &submit.session_id,
+                    update,
+                );
+            } else {
+                // Legacy Daemon without `capabilities`: keep the historical
+                // instance-level compat semantics (an empty interaction list
+                // does not erase a previously confirmed instance interaction
+                // set; `supports_interrupt` always refreshes, ADR-0018). The
+                // session-scoped fail-closed rules only apply to
+                // capabilities-carrying frames above.
+                if !ack.interactions.is_empty() {
+                    self.set_interaction_capabilities(
+                        environment_id,
+                        generation,
+                        &submit.instance_id,
+                        ack.interactions.clone(),
+                    );
+                }
+                self.set_interrupt_capability(
+                    environment_id,
+                    generation,
+                    &submit.instance_id,
+                    ack.supports_interrupt,
+                );
+                self.set_session_capabilities(
+                    environment_id,
+                    generation,
+                    &submit.instance_id,
+                    &submit.session_id,
+                    SessionCapabilityUpdate::Clear,
                 );
             }
-            // Always overwrite on a successful ACK, including `false`
-            // (wire-level omitted fields deserialize to `false`), so a stale
-            // cached true can never survive and weaken fail-closed interrupt
-            // gating (ADR-0018).
-            self.set_interrupt_capability(
-                environment_id,
-                generation,
-                &submit.instance_id,
-                ack.supports_interrupt,
-            );
         }
         Ok((generation, ack))
     }
@@ -2128,6 +2900,7 @@ mod chat_waiter_tests {
                 error: None,
                 interactions: vec!["permission".into(), "question".into()],
                 supports_interrupt: true,
+                capabilities: None,
             }
         ));
         let first_result = first.await.unwrap().expect("first waiter completes");
@@ -2188,6 +2961,7 @@ mod chat_waiter_tests {
                 error: None,
                 interactions: Vec::new(),
                 supports_interrupt: true,
+                capabilities: None,
             }
         ));
         first.await.unwrap().expect("first waiter completes");
@@ -2222,6 +2996,7 @@ mod chat_waiter_tests {
                 error: None,
                 interactions: Vec::new(),
                 supports_interrupt: false,
+                capabilities: None,
             }
         ));
         let second_result = second.await.unwrap().expect("second waiter completes");
@@ -2801,5 +3576,173 @@ mod file_broker_tests {
         tampered.baseline = Some("head_to_index".into());
         assert!(broker2.complete_git(&git_pending, tampered));
         assert_eq!(task.await.unwrap(), Err(TargetError::Mismatch));
+    }
+}
+
+#[cfg(test)]
+mod blocked_record_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use clowder_protocol::{CapabilityEntry, CapabilitySource};
+    use std::sync::Arc;
+
+    /// A structurally valid projection for `oc-demo`: permission + interrupt
+    /// supported, steer/config options unsupported.
+    fn projection(tool: &str, generation: u64) -> TargetCapabilityProjection {
+        let mut projection = TargetCapabilityProjection::blocked(tool, "oc-demo", generation);
+        projection.supports_interrupt = CapabilityEntry::confirmed(true, CapabilitySource::Probe);
+        projection.interactions.permission =
+            CapabilityEntry::confirmed(true, CapabilitySource::Probe);
+        projection.supports_steer =
+            CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection);
+        projection.supports_config_options =
+            CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection);
+        projection
+    }
+
+    #[test]
+    fn blocked_record_ignores_compat_only_setters_until_valid_instance_answer() {
+        let presence = Arc::new(Presence::new());
+        let broker = TargetBroker::new(Arc::clone(&presence));
+        let connection = broker.connect("env_blocked").expect("connect");
+        let generation = connection.generation;
+        broker.set_instance_tool("env_blocked", generation, "oc-demo", "opencode");
+
+        // An invalid (stale-generation) projection fails the instance record
+        // closed.
+        broker.set_instance_capabilities(
+            "env_blocked",
+            generation,
+            "oc-demo",
+            vec!["permission".into()],
+            true,
+            Some(projection("opencode", generation + 1)),
+        );
+        assert!(!broker.supports_interrupt("env_blocked", generation, "oc-demo"));
+        assert_eq!(
+            broker.interrupt_capability("env_blocked", generation, "oc-demo"),
+            None
+        );
+
+        // Compat-only setters must neither clear `blocked` nor write compat.
+        broker.set_capabilities(
+            "env_blocked",
+            generation,
+            "oc-demo",
+            vec!["permission".into()],
+            true,
+        );
+        broker.set_interaction_capabilities(
+            "env_blocked",
+            generation,
+            "oc-demo",
+            vec!["permission".into()],
+        );
+        broker.set_interrupt_capability("env_blocked", generation, "oc-demo", true);
+        assert!(!broker.supports_interrupt("env_blocked", generation, "oc-demo"));
+        assert_eq!(
+            broker.interrupt_capability("env_blocked", generation, "oc-demo"),
+            None
+        );
+        assert!(
+            broker
+                .interaction_capabilities("env_blocked", generation, "oc-demo")
+                .is_empty()
+        );
+        let view = broker.session_capabilities_view("env_blocked", generation, "oc-demo", None);
+        assert_eq!(view.capabilities.tool, "opencode");
+        assert_eq!(
+            view.capabilities.supports_interrupt.state,
+            CapabilityState::Blocked
+        );
+        assert_eq!(view.interrupt_capability, "unknown");
+
+        // A new valid instance answer clears `blocked`.
+        broker.set_instance_capabilities(
+            "env_blocked",
+            generation,
+            "oc-demo",
+            vec!["permission".into()],
+            true,
+            Some(projection("opencode", generation)),
+        );
+        assert!(broker.supports_interrupt("env_blocked", generation, "oc-demo"));
+        assert_eq!(
+            broker.interrupt_capability("env_blocked", generation, "oc-demo"),
+            Some(true)
+        );
+        assert_eq!(
+            broker.interaction_capabilities("env_blocked", generation, "oc-demo"),
+            vec!["permission".to_owned()]
+        );
+    }
+
+    #[test]
+    fn session_projection_with_catalog_tool_mismatch_fails_closed() {
+        let presence = Arc::new(Presence::new());
+        let broker = TargetBroker::new(Arc::clone(&presence));
+        let connection = broker.connect("env_session_tool").expect("connect");
+        let generation = connection.generation;
+        broker.set_instance_tool("env_session_tool", generation, "oc-demo", "opencode");
+        broker.set_instance_capabilities(
+            "env_session_tool",
+            generation,
+            "oc-demo",
+            vec!["permission".into()],
+            true,
+            Some(projection("opencode", generation)),
+        );
+
+        broker.set_session_capabilities(
+            "env_session_tool",
+            generation,
+            "oc-demo",
+            "session_bad",
+            SessionCapabilityUpdate::Scoped {
+                interactions: vec!["permission".into()],
+                supports_interrupt: true,
+                projection: Some(projection("codex", generation)),
+            },
+        );
+        let bad = broker.session_capabilities_view(
+            "env_session_tool",
+            generation,
+            "oc-demo",
+            Some("session_bad"),
+        );
+        assert_eq!(bad.capabilities.tool, "opencode");
+        assert!(bad.interactions.is_empty());
+        assert!(!bad.supports_interrupt);
+        assert_eq!(bad.interrupt_capability, "unknown");
+        assert_eq!(
+            bad.capabilities.supports_interrupt.state,
+            CapabilityState::Blocked
+        );
+        // The instance record is untouched by the session fail-closed.
+        assert_eq!(
+            broker.interrupt_capability("env_session_tool", generation, "oc-demo"),
+            Some(true)
+        );
+
+        broker.set_session_capabilities(
+            "env_session_tool",
+            generation,
+            "oc-demo",
+            "session_good",
+            SessionCapabilityUpdate::Scoped {
+                interactions: vec!["permission".into()],
+                supports_interrupt: true,
+                projection: Some(projection("opencode", generation)),
+            },
+        );
+        let good = broker.session_capabilities_view(
+            "env_session_tool",
+            generation,
+            "oc-demo",
+            Some("session_good"),
+        );
+        assert_eq!(good.interactions, vec!["permission".to_owned()]);
+        assert!(good.supports_interrupt);
+        assert_eq!(good.interrupt_capability, "supported");
     }
 }

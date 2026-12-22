@@ -265,6 +265,9 @@ async fn start_turn_configured(
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -1151,6 +1154,9 @@ async fn daemon_disconnect_during_session_create_converges_retry_without_stuck_p
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -1533,6 +1539,9 @@ async fn disconnect_during_submit_approval_and_delivery_executes_counted_operati
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -2062,6 +2071,9 @@ async fn reconnect_truncation_or_daemon_restart_uses_snapshot_or_marks_needs_ver
         let definitions = vec![InstanceDef {
             id: "opencode-work".into(),
             tool: "opencode".into(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
             binary: launcher(work.path(), &fake.base_url()),
             root: work.path().join("instance-root"),
             allowed_directories: vec![work.path().to_path_buf()],
@@ -2192,6 +2204,9 @@ async fn recovery_allows_same_native_session_continuation_or_explains_why_contin
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -2305,6 +2320,9 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -2472,6 +2490,9 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
     let missing_defs = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: work.path().join("missing-opencode-bin"),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -2673,6 +2694,9 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
     let definitions = vec![InstanceDef {
         id: "opencode-work".into(),
         tool: "opencode".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary: launcher(work.path(), &fake.base_url()),
         root: work.path().join("instance-root"),
         allowed_directories: vec![work.path().to_path_buf()],

@@ -1,8 +1,8 @@
 # ADR-0014: OpenCode 原生 HTTP/SSE 适配器的过程边界与契约范围
 
-- 状态：accepted
-- 日期：2026-12-17
-- 相关：[ADR-0005](0005-agent-adapters.md)
+- 状态：accepted（#92 按 S6 设计冻结 v0.3 D2 修订 `env_clear`/`HOME` 隔离与受控配置来源规则，One-way door）
+- 日期：2026-12-17；修订 2026-12-22
+- 相关：[ADR-0005](0005-agent-adapters.md)、[ADR-0024](0024-daemon-adapter-seam-and-process-lifecycle.md)
 
 ## 背景
 
@@ -25,9 +25,10 @@ HTTP/SSE 原生接口操作会话，需要明确几项会长期约束后续 Web 
   会话（`owned_sessions`），所有会话操作先校验归属。
 - 两种来源都在本机：
   1. `launch()` 启动隔离子进程 `opencode serve --hostname 127.0.0.1 --port 0`，使用独立临时
-     XDG 根目录、清空环境后只透传已授权的 `PATH` 与 `LITELLM_API_KEY`/`LITELLM_BASE_URL`，
-     使用临时随机 Basic auth 密码；只停止自己启动的子进程。重复 `launch()` 或实例替换先停止
-     旧子进程并清除旧归属，不遗留后台进程。
+     XDG 根目录、清空环境后由受控启动器按下方「受控启动、环境与配置来源（#92 修订）」构造环境
+     （原「透传已授权的 `PATH` 与 `LITELLM_API_KEY`/`LITELLM_BASE_URL`」规则被其取代），使用临时
+     随机 Basic auth 密码；只停止自己启动的子进程。重复 `launch()` 或实例替换先停止旧子进程
+     并清除旧归属，不遗留后台进程。
   2. `connect_trusted()` 只接受显式配置的 `http://127.0.0.1:<port>` 或 `http://[::1]:<port>`，
      端口必须合法非零；不接受主机名、局域网地址或带路径/凭据的 URL。
 - 控制面与 SSE 都使用同一个禁用代理与 HTTP 重定向的客户端；3xx 响应按失败关闭处理，不跟随
@@ -43,6 +44,59 @@ HTTP/SSE 原生接口操作会话，需要明确几项会长期约束后续 Web 
   provider message、URL 和内部配置一律不进入公开事件、历史、`TurnResult` 或测试失败输出。
   HTTP 429 与执行错误中的 429 均归类为 `RateLimited` 失败，不重试换账号或回退模型；中断
   原因只转发 `user`/`shutdown`/`superseded`/`inactivity`，未知值折叠为安全标签。
+
+### 受控启动、环境与配置来源（#92 修订，One-way door）
+
+本节取代上面关于「清空环境后只透传已授权的 `PATH` 与 `LITELLM_API_KEY`/`LITELLM_BASE_URL`」的
+旧规则；`env_clear` 与隔离 XDG/HOME 仍保留，环境由受控启动器完整构造，不再做宿主环境透传。
+D2 属 One-way door，本节修订须维护者在合并时显式批准。
+对应实现见 `apps/daemon/src/{targets.rs,adapter.rs,opencode.rs}` 与 `packages/protocol` 的 v1
+兼容能力 DTO（`PROTOCOL_VERSION = 1`，不迁移 Server/Daemon SQLite schema）。
+
+- **受控启动器生成的环境**：`HOME`、`XDG_*`、`TMPDIR`、`OPENCODE_PASSWORD`（随机）与固定的
+  `OPENCODE_DISABLE_*`/`OPENCODE_CONFIG_PROJECT_DISABLE`/`OPENCODE_FLAGS` 只由启动器生成；
+  `HOME`、`CODEX_HOME`、`HERMES_HOME` 由每实例/每会话启动器生成（OpenCode `HOME` 为每实例，Codex/Hermes 为每会话），浏览器和普通 target request 不能
+  指定。模型凭据仅限启动器从 Daemon 自身受限环境透传的两个固定名
+  `LITELLM_API_KEY`/`LITELLM_BASE_URL`（后续可由 `credential_broker_loopback` 提供），从不来自
+  `InstanceDef` 字段、`args`、`env_allowlist` 或 `config_sources`，不进入日志、帧或摘要；
+  `OPENCODE_CONFIG_CONTENT` 禁止（会透传给 MCP 子进程）。
+- **`InstanceDef.env_allowlist`**：最多 32 项，名字匹配 `^[A-Z][A-Z0-9_]{0,63}$`、按字典序去重、
+  且必须在按工具登记的允许表内（OpenCode 当前仅 `LANG`、`OPENCODE_DISABLE_AUTOUPDATE`、
+  `OPENCODE_DISABLE_DEFAULT_PLUGINS`、`OPENCODE_DISABLE_MODELS_FETCH`、`TMPDIR`）。值只能由
+  受控启动器产生，不能透传宿主环境。始终拒绝 `HOME`、`XDG_*`、`CODEX_HOME`、`HERMES_HOME`、
+  `OPENCODE_PASSWORD`、`OPENCODE_CONFIG_CONTENT`、`LITELLM_API_KEY`、任何 provider key
+  （`*_API_KEY`）、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`PATH`、`SHELL`、`BASH_ENV`。
+- **`InstanceDef.args`**：最多 64 项，每项 1–1024 字节，禁止空项、NUL、ASCII 控制字符与换行；
+  拒绝 shell 与包装器入口（`sh`/`bash`/`zsh`/`dash`/`fish`/`cmd`/`powershell`/`pwsh`、
+  `env`/`xargs`/`eval`/`exec`/`nohup`、`busybox`/`setsid`/`script`/`timeout` 的 basename 与绝对
+  路径；可 canonicalize 时同时按 canonical basename 拒绝软链绕过）和 `-c`、`/c`、`-Command`、
+  `-e`、命令替换、重定向、管道、shell 连接语义。argv 逐项 `execve`，永远不经过 shell；启动后仍
+  按回环 URL 复核监听地址。
+- **只读 `ConfigSource`**：`opencode_project` 只接受 `root` 内安全相对路径的 `opencode.json`
+  （拒绝 `..`、控制字符、绝对前缀与 `opencode.local.json`，canonical 后仍位于 `root` 内）；`opencode_global`
+  只接受绝对规范化只读 `opencode.json`。两者在启动前都重新校验（边界、文件名、
+  `opencode_static_config_allowed`），并把校验通过的内容复制为每实例受控只读快照
+  `<instance_root>/config-snapshots/<sha256>/opencode.json`（快照根与 hash 目录 `0700`、文件 `0444`，
+  `create_new` 写入、拒绝且不跟随符号链接、限定在实例根内）；`OPENCODE_CONFIG` 与生成的 XDG 配置目录内
+  只读软链都指向该快照，**不指向原始工作区/宿主文件**。每次 `launch()` 都从原文件重新校验并刷新快照，
+  失败仍 `StartFailed` 不 spawn；原工作区/global 文件不是运行期 live 配置源，启动后对其写入 `mcp`
+  不会被 `opencode serve` 热加载（run-and-prove F1）。`codex_auth_read_only_mount`（`auth.json`）、
+  `hermes_config_read_only`（`config.yaml`）、`hermes_installs_read_only_link`（`installs`
+  目录软链）按工具绑定绝对规范化路径，拒绝跨工具使用；`credential_broker_loopback` 禁止 `path`，
+  只接受 `http://127.0.0.1:<port>` 或 `http://[::1]:<port>`（端口非零，无 userinfo/query/
+  fragment/路径）。禁止复制凭据，禁止指向完整宿主 `$HOME` 本身或把目录本身当作凭据文件。
+- **第三方 MCP 进程边界（D1/D6）**：OpenCode 2.5.1 没有原生 env 白名单，MCP 子进程继承
+  `opencode serve` 全部环境（V04）。因此第三方 MCP 只由独立无凭据的清环境包装器
+  （`env -i`）启动：`command` 数组逐项 argv，经 `PUT /api/experimental/mcp/{server}` 注入
+  **location（工作目录）级**且只是易失注入，不宣称 session 级；配置里不使用 `environment`
+  字段。PUT 同步阻塞，显式 `timeout.startup` 并配更短 Daemon deadline；reload/重启/evict 后按
+  摘要重放；必须经 `GET /api/mcp?location[directory]` 与 `mcp.status.changed` 对账后才报
+  `Connected`；`status.error`/stderr 不进入错误、摘要或日志；替换按
+  `(instance_id, canonical_location, server_id)` 串行停止旧子进程，进程标记包含
+  `CLOWDER_MCP_INSTANCE`/`CLOWDER_MCP_LOCATION`/`CLOWDER_MCP_SERVER`，清理只触及同一 location
+  的同一 server（退出时做全实例清理）；扫描整棵进程树（leader、descendant、独立 pgid、孤儿）
+  执行 SIGTERM→SIGKILL，仅对组长在树内的 pgid 发组信号，残留进入
+  `Incomplete/NeedsVerification` 而不是报成功。
 
 ### 会话绑定与权限范围
 

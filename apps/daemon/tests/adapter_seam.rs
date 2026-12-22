@@ -4,6 +4,9 @@
 //! leak freedom, generation-scoped capability clearing, and recovery
 //! NeedsVerification guardrails.
 
+#[allow(dead_code)]
+mod support;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -17,14 +20,14 @@ use clowder_daemon::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
     AdapterLaunchOptions, AdapterLaunchRequest, AdapterRegistry, AdapterTurn, AgentAdapter,
     BoundedStdioProcess, ConfigOptionChoice, ConfigOptionOverride, ConfigOptionSpec, McpInjection,
-    NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome,
-    SessionCreateRequest, StdioShutdownPolicy, TurnRequest,
+    McpInjectionStatus, NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest,
+    SessionCreateOutcome, SessionCreateRequest, StdioShutdownPolicy, TurnRequest,
 };
 use clowder_daemon::chat::{ChatService, ChatTurnOptions};
 use clowder_daemon::opencode::{
     AdapterError, AdapterEvent, FormDetail, FormField, FormInfo, FormOption, FormState,
-    ModelOption, ModelRef, PermissionDecision, PermissionRequest, PermissionSource, SessionInfo,
-    TurnResult, TurnStatus,
+    InstanceConfig, ModelOption, ModelRef, ModelSelection, OpenCodeAdapter, PermissionDecision,
+    PermissionRequest, PermissionSource, SessionInfo, TrustedEndpoint, TurnResult, TurnStatus,
 };
 use clowder_daemon::targets::{InstanceDef, TargetRegistry, current_system_account};
 use clowder_protocol::{
@@ -61,6 +64,9 @@ fn make_instance_def(work: &TempDir, id: &str, tool: &str, binary: PathBuf) -> I
     InstanceDef {
         id: id.into(),
         tool: tool.into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
         binary,
         root: work.path().join(format!("root-{id}")),
         allowed_directories: vec![work.path().to_path_buf()],
@@ -568,6 +574,11 @@ impl FakeAdapterFactory {
 
     fn with_stdio_script(mut self, script: PathBuf) -> Self {
         self.spawn_stdio_script = Some(script);
+        self
+    }
+
+    fn with_label(mut self, label: &str) -> Self {
+        self.tool_label = label.to_owned();
         self
     }
 }
@@ -2230,4 +2241,1195 @@ async fn recovery_id_mismatch_and_unsupported_history_replay_enter_needs_verific
     assert_eq!(fake_state.lock().unwrap().recover_calls, 2);
 
     restarted.shutdown().await;
+}
+
+fn stdio_script(work: &TempDir, name: &str, body: &str) -> PathBuf {
+    let script = work.path().join(name);
+    std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[tokio::test]
+async fn stdio_jsonrpc_helper_bounds_frames_binds_ids_and_redacts_errors() {
+    use clowder_daemon::adapter::{
+        BoundedFrameReader, RequestIdBinder, StdioRpcError, require_protocol_version,
+    };
+
+    let work = TempDir::new().unwrap();
+    let script = stdio_script(
+        &work,
+        "frames.sh",
+        "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}' 'not valid json SECRET_FRAME_BODY' '[1,2,3]'\n",
+    );
+    let process =
+        BoundedStdioProcess::spawn(Command::new(&script), StdioShutdownPolicy::default()).unwrap();
+    let stdout = process.take_stdout().expect("piped stdout");
+    let mut reader =
+        BoundedFrameReader::new(stdout, clowder_daemon::adapter::MAX_STDIO_RPC_FRAME_BYTES);
+    let first = reader.next_json().unwrap().unwrap();
+    assert_eq!(first["id"], json!(1));
+    let malformed = reader.next_json().unwrap_err();
+    assert_eq!(malformed, StdioRpcError::MalformedFrame);
+    assert!(!malformed.to_string().contains("SECRET_FRAME_BODY"));
+    let non_object = reader.next_json().unwrap_err();
+    assert_eq!(non_object, StdioRpcError::NonObjectFrame);
+    assert!(!non_object.to_string().contains("[1,2,3]"));
+    assert_eq!(reader.next_json().unwrap(), None);
+
+    // An oversized line fails closed instead of growing memory.
+    let oversized = stdio_script(
+        &work,
+        "oversized.sh",
+        "printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n",
+    );
+    let process =
+        BoundedStdioProcess::spawn(Command::new(&oversized), StdioShutdownPolicy::default())
+            .unwrap();
+    let stdout = process.take_stdout().expect("piped stdout");
+    let mut reader = BoundedFrameReader::new(stdout, 32);
+    let too_large = reader.read_frame().unwrap_err();
+    assert_eq!(too_large, StdioRpcError::FrameTooLarge);
+    assert!(!too_large.to_string().contains("aaaa"));
+    let _ = process.shutdown().await;
+
+    // S-05: a bounded run of empty lines is skipped iteratively; an empty-line
+    // flood fails closed as MalformedFrame instead of recursing into a stack
+    // overflow.
+    let bounded_empty = stdio_script(
+        &work,
+        "bounded-empty.sh",
+        "i=0; while [ $i -lt 10 ]; do printf '\\n'; i=$((i+1)); done; printf '%s\\n' '{\"after\":\"empties\"}';",
+    );
+    let process =
+        BoundedStdioProcess::spawn(Command::new(&bounded_empty), StdioShutdownPolicy::default())
+            .unwrap();
+    let stdout = process.take_stdout().expect("piped stdout");
+    let mut reader =
+        BoundedFrameReader::new(stdout, clowder_daemon::adapter::MAX_STDIO_RPC_FRAME_BYTES);
+    let skipped = reader.next_json().unwrap().unwrap();
+    assert_eq!(skipped["after"], json!("empties"));
+    let _ = process.shutdown().await;
+
+    let flood = stdio_script(
+        &work,
+        "empty-flood.sh",
+        "i=0; while [ $i -lt 200 ]; do printf '\\n'; i=$((i+1)); done; printf '%s\\n' '{\"late\":true}';",
+    );
+    let process =
+        BoundedStdioProcess::spawn(Command::new(&flood), StdioShutdownPolicy::default()).unwrap();
+    let stdout = process.take_stdout().expect("piped stdout");
+    let mut reader =
+        BoundedFrameReader::new(stdout, clowder_daemon::adapter::MAX_STDIO_RPC_FRAME_BYTES);
+    let flooded = reader.next_json().unwrap_err();
+    assert_eq!(flooded, StdioRpcError::MalformedFrame);
+    let _ = process.shutdown().await;
+
+    // Per-request id binding is generation scoped and single-use.
+    let mut binder = RequestIdBinder::new(5);
+    assert_eq!(binder.generation(), 5);
+    let first_id = binder.bind(5).unwrap();
+    assert_eq!(binder.pending_len(), 1);
+    assert_eq!(binder.bind(6).unwrap_err(), StdioRpcError::StaleGeneration);
+    assert_eq!(
+        binder.resolve(&json!(first_id), 6).unwrap_err(),
+        StdioRpcError::StaleGeneration
+    );
+    assert_eq!(
+        binder.resolve(&json!(999), 5).unwrap_err(),
+        StdioRpcError::UnknownRequestId
+    );
+    assert_eq!(binder.resolve(&json!(first_id), 5).unwrap(), first_id);
+    assert_eq!(
+        binder.resolve(&json!(first_id), 5).unwrap_err(),
+        StdioRpcError::UnknownRequestId
+    );
+    let second_id = binder.bind(5).unwrap();
+    assert_ne!(second_id, first_id);
+    binder.invalidate();
+    assert_eq!(binder.pending_len(), 0);
+    assert_eq!(
+        binder.resolve(&json!(second_id), 5).unwrap_err(),
+        StdioRpcError::UnknownRequestId
+    );
+    // Protocol version is an allowlist, never a range guess.
+    assert!(require_protocol_version(&["2026-07-28"], Some("2026-07-28")).is_ok());
+    assert_eq!(
+        require_protocol_version(&["2026-07-28"], Some("legacy")).unwrap_err(),
+        StdioRpcError::ProtocolVersion
+    );
+    assert_eq!(
+        require_protocol_version(&["2026-07-28"], None).unwrap_err(),
+        StdioRpcError::ProtocolVersion
+    );
+}
+
+#[tokio::test]
+async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
+    use clowder_protocol::{CapabilitySource, CapabilityState, TargetCapabilityProjection};
+
+    let work = TempDir::new().unwrap();
+    let state_dir = make_state_dir(&work, "state");
+    let project = make_project_dir(&work, "project");
+    let fake_state = Arc::new(Mutex::new(FakeToolState::default()));
+    let factory = Arc::new(FakeAdapterFactory::new(
+        "fake-codex",
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&fake_state),
+    ));
+    let adapter_registry = build_registry(factory);
+    let def = make_instance_def(&work, "codex-work", "fake-codex", work.path().join("bin"));
+    let chat = Arc::new(
+        ChatService::new("env_cap", account(), vec![def.clone()], &state_dir)
+            .unwrap()
+            .with_adapter_registry(Arc::clone(&adapter_registry)),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let gen1 = chat.attach_outbound_with_server_generation(tx.clone(), Some(7));
+    let mut targets = TargetRegistry::new("env_cap", account(), vec![def])
+        .with_adapter_registry(Arc::clone(&adapter_registry))
+        .with_capabilities_cache(chat.capabilities_cache())
+        .with_connection_generation(gen1);
+
+    // 1. Confirmed probe projects the tri-state DTO for the Server generation.
+    let checked = targets
+        .handle(TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: "req_cap_check_0001".into(),
+            environment_id: "env_cap".into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            instance_id: Some("codex-work".into()),
+            directory: Some(project.to_string_lossy().into_owned()),
+            expected_system_account: Some(account()),
+        })
+        .await;
+    assert!(checked.ok, "{checked:?}");
+    let projection = checked
+        .capabilities
+        .clone()
+        .expect("confirmed probe must project capabilities");
+    assert_eq!(projection.instance_id, "codex-work");
+    assert_eq!(projection.connection_generation, 7);
+    assert_eq!(
+        projection.interactions.permission.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        projection.interactions.question.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        projection.supports_interrupt.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        projection.supports_interrupt.source,
+        CapabilitySource::Probe
+    );
+    assert_eq!(
+        projection.supports_history_replay.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        projection.supports_permission_reject_message.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        projection.supports_steer.state,
+        CapabilityState::Unsupported
+    );
+    assert_eq!(
+        projection.supports_tool_injection.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(
+        projection.supports_config_options.state,
+        CapabilityState::Supported
+    );
+    assert_eq!(projection.config_options.len(), 1);
+    assert_eq!(projection.config_options[0].id, "reasoning_effort");
+    assert!(checked.effective_capabilities().is_some());
+
+    // 2. ChatAck projects only the bound instance/session.
+    let submit = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.into(),
+        request_id: "req_cap_chat_000001".into(),
+        session_id: "clw_cap_session_1".into(),
+        environment_id: "env_cap".into(),
+        instance_id: "codex-work".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(account()),
+        allow_create_session: true,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "high".into(),
+        text: "hello projection".into(),
+    };
+    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit.clone(), tx.clone()));
+    let ack = recv_type(&mut rx, "chat_ack").await;
+    assert_eq!(ack["ok"], json!(true));
+    assert_eq!(ack["capabilities"]["connection_generation"], json!(7));
+    assert_eq!(ack["capabilities"]["instance_id"], json!("codex-work"));
+    assert_eq!(
+        ack["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+    assert_eq!(
+        ack["capabilities"]["supports_interrupt"]["source"],
+        json!("adapter_projection")
+    );
+    assert_eq!(
+        ack["capabilities"]["interactions"]["permission"]["state"],
+        json!("supported")
+    );
+    assert_eq!(ack["interactions"], json!(["permission", "question"]));
+    assert_eq!(ack["supports_interrupt"], json!(true));
+    let turn_tx = loop {
+        if let Some(sender) = fake_state.lock().unwrap().turn_senders.first().cloned() {
+            break sender;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    turn_tx
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: "native-fake-session-1".into(),
+        }))
+        .unwrap();
+    let terminal = recv_chat_kind(&mut rx, "terminal").await;
+    assert_eq!(terminal["event"]["status"], json!("succeeded"));
+    task.await.unwrap();
+
+    // 3. A new connection generation clears both cache levels and drops late writes.
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let gen2 = chat.attach_outbound_with_server_generation(tx2.clone(), Some(8));
+    assert!(gen2 > gen1);
+    assert!(targets.probed_capabilities("codex-work").is_none());
+    assert_eq!(
+        chat.effective_capabilities("codex-work", Some("clw_cap_session_1")),
+        AdapterCapabilities::fail_closed()
+    );
+    chat.capabilities_cache().set_instance(
+        gen1,
+        "codex-work",
+        AdapterCapabilities {
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            ..AdapterCapabilities::default()
+        },
+    );
+    assert!(
+        chat.capabilities_cache()
+            .get_instance_current("codex-work")
+            .is_none(),
+        "a late write for a superseded generation must be dropped"
+    );
+    chat.capabilities_cache().set_session(
+        gen2,
+        "codex-work",
+        "clw_session_only_after_switch",
+        AdapterCapabilities {
+            supports_interrupt: true,
+            ..AdapterCapabilities::default()
+        },
+    );
+    assert_eq!(
+        chat.capabilities_cache()
+            .effective_for_session_current("codex-work", "clw_session_only_after_switch"),
+        AdapterCapabilities::fail_closed(),
+        "a session-only entry cannot widen an unprobed instance"
+    );
+
+    // 4. After the switch an acknowledgement omits capabilities and fails closed.
+    let submit2 = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.into(),
+        request_id: "req_cap_chat_000002".into(),
+        session_id: "clw_cap_session_1".into(),
+        environment_id: "env_cap".into(),
+        instance_id: "codex-work".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(account()),
+        allow_create_session: false,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "high".into(),
+        text: "hello after switch".into(),
+    };
+    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit2, tx2.clone()));
+    let ack = recv_type(&mut rx2, "chat_ack").await;
+    assert_eq!(ack["ok"], json!(true));
+    assert!(
+        ack.get("capabilities").is_none(),
+        "unprobed ack must omit capabilities: {ack}"
+    );
+    // Empty interaction list and false interrupt are omitted (wire default false).
+    assert!(ack.get("interactions").is_none(), "{ack}");
+    assert!(ack.get("supports_interrupt").is_none(), "{ack}");
+    let turn_tx = loop {
+        if let Some(sender) = fake_state.lock().unwrap().turn_senders.last().cloned() {
+            break sender;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    turn_tx
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: "native-fake-session-1".into(),
+        }))
+        .unwrap();
+    let terminal = recv_chat_kind(&mut rx2, "terminal").await;
+    assert_eq!(terminal["event"]["status"], json!("succeeded"));
+    task.await.unwrap();
+
+    // 5. The Server's blocked projection for the unprobed generation is all blocked.
+    let blocked = TargetCapabilityProjection::blocked("fake-codex", "codex-work", 8);
+    assert_eq!(blocked.supports_interrupt.state, CapabilityState::Blocked);
+    assert_eq!(blocked.supports_interrupt.source, CapabilitySource::Unknown);
+    assert_eq!(
+        blocked.interactions.permission.state,
+        CapabilityState::Blocked
+    );
+    assert_eq!(
+        blocked.supports_tool_injection.state,
+        CapabilityState::Blocked
+    );
+    assert!(blocked.config_options.is_empty());
+    assert!(blocked.is_blocked());
+
+    targets.shutdown().await;
+    chat.shutdown().await;
+}
+
+/// Unique per-test instance id so a whole-instance cleanup of one concurrent
+/// test can never sweep another test's marker processes.
+fn mcp_test_instance(work: &TempDir) -> String {
+    let tag = clowder_daemon::adapter::mcp_location_marker(&work.path().to_string_lossy());
+    format!("oc-mcp-{}", &tag[..16])
+}
+
+fn mcp_instance_config(work: &TempDir, dirs: &[PathBuf]) -> InstanceConfig {
+    let mut dirs = dirs.to_vec();
+    if dirs.is_empty() {
+        dirs.push(work.path().to_path_buf());
+    }
+    InstanceConfig::new(
+        mcp_test_instance(work),
+        PathBuf::from("/usr/bin/opencode"),
+        work.path().join("oc-root"),
+        dirs,
+        ModelSelection::new("litellm", "glm--glm-5.4", "default"),
+    )
+}
+
+async fn mcp_adapter(
+    work: &TempDir,
+    handle: &support::FakeHandle,
+    dirs: &[PathBuf],
+) -> Arc<OpenCodeAdapter> {
+    Arc::new(
+        OpenCodeAdapter::connect_trusted(
+            mcp_instance_config(work, dirs),
+            TrustedEndpoint {
+                base_url: handle.base_url(),
+                password: "pw".into(),
+            },
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+fn mcp_requests(
+    handle: &support::FakeHandle,
+    method: &str,
+    prefix: &str,
+) -> Vec<(String, Option<Value>)> {
+    handle
+        .requests()
+        .into_iter()
+        .filter(|(verb, path, _)| verb == method && path.starts_with(prefix))
+        .map(|(_, path, body)| (path, body))
+        .collect()
+}
+
+#[tokio::test]
+async fn mcp_injection_is_location_scoped_and_payload_is_memory_only() {
+    let work = TempDir::new().unwrap();
+    let handle = support::start_fake().await;
+    let dir_a = make_project_dir(&work, "loc-a");
+    let dir_b = make_project_dir(&work, "loc-b");
+    let adapter = mcp_adapter(&work, &handle, &[dir_a.clone(), dir_b.clone()]).await;
+    let injection = McpInjection::new(
+        "shared",
+        "local",
+        json!({
+            "command": ["/usr/bin/node", "/srv/mcp/server.mjs", "alpha"],
+            "env": {"MCP_MODE": "alpha"},
+        }),
+    );
+    // Debug always redacts the payload.
+    let debug = format!("{injection:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("server.mjs"));
+    assert!(!debug.contains("alpha"));
+
+    // Location-scoped: the same server name in two directories is two
+    // independent runtime entries; no session-level field exists anywhere.
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir_a, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir_b, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    let puts = mcp_requests(&handle, "PUT", "/api/experimental/mcp/shared?");
+    assert_eq!(puts.len(), 2);
+    for (path, _) in &puts {
+        assert!(path.contains("location%5Bdirectory%5D="));
+    }
+    assert!(puts[0].0.ends_with(&format!(
+        "location%5Bdirectory%5D={}",
+        url_encode_for_test(&dir_a.to_string_lossy())
+    )));
+    assert!(puts[1].0.ends_with(&format!(
+        "location%5Bdirectory%5D={}",
+        url_encode_for_test(&dir_b.to_string_lossy())
+    )));
+    // Canonical `MRuntime` payload: local config with argv array and explicit
+    // startup timeout; no OpenCode `environment` field, no config file.
+    let body = puts[0].1.as_ref().unwrap();
+    let config = &body["config"];
+    assert_eq!(config["type"], json!("local"));
+    assert!(config.get("environment").is_none());
+    let command = config["command"].as_array().unwrap();
+    assert_eq!(command[0], json!("/usr/bin/env"));
+    assert_eq!(command[1], json!("-i"));
+    assert!(config["timeout"]["startup"].as_u64().unwrap() >= 1000);
+    assert!(!dir_a.join("opencode.json").exists());
+    assert!(!dir_b.join("opencode.json").exists());
+    assert_eq!(
+        mcp_requests(&handle, "PATCH", "/api/config").len()
+            + mcp_requests(&handle, "POST", "/api/config").len(),
+        0,
+        "runtime MCP must not patch deprecated config files"
+    );
+    {
+        let state = handle.state.lock().unwrap();
+        let a = state.mcp_servers.get(dir_a.to_str().unwrap()).unwrap();
+        let b = state.mcp_servers.get(dir_b.to_str().unwrap()).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_eq!(a[0]["name"], json!("shared"));
+        assert_eq!(b[0]["name"], json!("shared"));
+    }
+
+    // Summaries keep only the frozen bookkeeping fields: no payload, no
+    // command, no environment, no session.
+    let summaries = adapter.mcp_injection_summaries();
+    assert_eq!(summaries.len(), 2);
+    let summary_json = serde_json::to_value(&summaries[0]).unwrap();
+    let keys: std::collections::BTreeSet<&str> = summary_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from([
+            "canonical_location",
+            "server_id",
+            "transport_kind",
+            "injection_fingerprint",
+            "updated_at_unix",
+            "status",
+        ])
+    );
+    assert_eq!(summary_json["status"], json!("connected"));
+    assert_eq!(
+        summary_json["injection_fingerprint"],
+        json!(injection.fingerprint())
+    );
+    assert_eq!(
+        summary_json["canonical_location"],
+        json!(dir_a.to_string_lossy())
+    );
+    let rendered = serde_json::to_string(&summaries).unwrap();
+    assert!(!rendered.contains("server.mjs"));
+    assert!(!rendered.contains("MCP_MODE"));
+    assert!(!rendered.contains("session"));
+    // The fingerprint is canonical over equal payloads with different key order.
+    let same = McpInjection::new(
+        "shared",
+        "local",
+        json!({
+            "env": {"MCP_MODE": "alpha"},
+            "command": ["/usr/bin/node", "/srv/mcp/server.mjs", "alpha"],
+        }),
+    );
+    assert_eq!(same.fingerprint(), injection.fingerprint());
+    assert_ne!(injection.fingerprint().len(), 0);
+    let changed = McpInjection::new(
+        "shared",
+        "local",
+        json!({
+            "command": ["/usr/bin/node", "/srv/mcp/server.mjs", "beta"],
+            "env": {"MCP_MODE": "alpha"},
+        }),
+    );
+    assert_ne!(changed.fingerprint(), injection.fingerprint());
+
+    adapter.shutdown().await;
+}
+
+fn url_encode_for_test(input: &str) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn mcp_put_is_synchronous_with_explicit_startup_timeout() {
+    use clowder_daemon::adapter::McpInjectionError;
+
+    let work = TempDir::new().unwrap();
+    let handle = support::start_fake().await;
+    let dir = make_project_dir(&work, "loc");
+    let adapter = mcp_adapter(&work, &handle, std::slice::from_ref(&dir)).await;
+
+    // OpenCode answers a runtime PUT only after connect/fail/timeout (V04):
+    // gate the handler and prove the adapter future stays pending until then.
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    handle.state.lock().unwrap().mcp_put_gate = Some((entered_tx, release_rx));
+    let injection = McpInjection::new(
+        "demo",
+        "local",
+        json!({
+            "command": ["/usr/bin/node", "/srv/mcp/server.mjs"],
+            "startup_timeout_ms": 1500,
+        }),
+    );
+    let mut task = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        let dir = dir.clone();
+        let injection = injection.clone();
+        async move { adapter.ensure_mcp_injection(&dir, &injection).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*entered_rx.borrow() {
+            if entered_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("PUT must reach the upstream");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut task)
+            .await
+            .is_err(),
+        "the adapter must wait synchronously for the PUT to finish"
+    );
+    let puts = mcp_requests(&handle, "PUT", "/api/experimental/mcp/demo?");
+    assert_eq!(puts.len(), 1);
+    let config = &puts[0].1.as_ref().unwrap()["config"];
+    assert_eq!(config["timeout"]["startup"], json!(1500));
+    assert_eq!(config["type"], json!("local"));
+    assert!(
+        mcp_put_deadline_is_shorter(),
+        "the Daemon HTTP deadline must be strictly shorter than timeout.startup"
+    );
+    release_tx.send(true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("gated PUT must complete once released")
+        .unwrap();
+    assert_eq!(result.unwrap(), McpInjectionStatus::Connected);
+
+    // A PUT the Daemon gives up on is a timeout, never Connected.
+    let (entered_tx, _entered_rx) = tokio::sync::watch::channel(false);
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+    handle.state.lock().unwrap().mcp_put_gate = Some((entered_tx, release_rx));
+    let slow = McpInjection::new(
+        "slow",
+        "local",
+        json!({
+            "command": ["/usr/bin/node", "/srv/mcp/server.mjs"],
+            "startup_timeout_ms": 1000,
+        }),
+    );
+    let started = Instant::now();
+    let error = adapter.ensure_mcp_injection(&dir, &slow).await.unwrap_err();
+    assert_eq!(
+        error,
+        AdapterError::McpInjection(McpInjectionError::StartTimeout)
+    );
+    let deletes = mcp_requests(&handle, "DELETE", "/api/experimental/mcp/slow?");
+    assert_eq!(
+        deletes.len(),
+        1,
+        "a timed-out PUT must best-effort DELETE the runtime entry before cleanup"
+    );
+    assert!(deletes[0].0.contains("location%5Bdirectory%5D="));
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "the Daemon deadline (500ms) must fire before the upstream startup timeout"
+    );
+    let summary = adapter
+        .mcp_injection_summaries()
+        .into_iter()
+        .find(|summary| summary.server_id == "slow")
+        .unwrap();
+    assert_eq!(summary.status, McpInjectionStatus::Incomplete);
+    adapter.shutdown().await;
+}
+
+fn mcp_put_deadline_is_shorter() -> bool {
+    clowder_daemon::opencode::mcp_put_deadline(1500) < Duration::from_millis(1500)
+}
+
+#[tokio::test]
+async fn mcp_runtime_put_replays_after_reload_and_restart() {
+    let work = TempDir::new().unwrap();
+    let handle = support::start_fake().await;
+    let dir = make_project_dir(&work, "loc");
+    let adapter = mcp_adapter(&work, &handle, std::slice::from_ref(&dir)).await;
+    let injection = McpInjection::new(
+        "demo",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs", "v1"]}),
+    );
+    let put_count = || mcp_requests(&handle, "PUT", "/api/experimental/mcp/demo?").len();
+
+    // First injection, then an idempotent repeat while it is still live.
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(put_count(), 1);
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(put_count(), 1, "a live matching injection must not re-PUT");
+
+    // `POST /api/location/reload` clears the runtime set (V04): replay from
+    // the kept summary.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reload = client
+        .post(format!("{}/api/location/reload", handle.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload.status().as_u16(), 204);
+    assert!(handle.state.lock().unwrap().mcp_servers.is_empty());
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(put_count(), 2, "reload must replay the volatile PUT");
+
+    // Evicting the location clears it too (V04 `DELETE /api/location`).
+    let evict = client
+        .delete(format!(
+            "{}/api/location?location%5Bdirectory%5D={}",
+            handle.base_url(),
+            url_encode_for_test(&dir.to_string_lossy())
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evict.status().as_u16(), 204);
+    assert!(handle.state.lock().unwrap().mcp_servers.is_empty());
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(put_count(), 3, "evict must replay the volatile PUT");
+
+    // Restart: a new adapter process with an empty runtime set replays too.
+    handle.state.lock().unwrap().mcp_servers.clear();
+    let restarted = mcp_adapter(&work, &handle, std::slice::from_ref(&dir)).await;
+    assert_eq!(
+        restarted
+            .ensure_mcp_injection(&dir, &injection)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(put_count(), 4, "restart must replay the volatile PUT");
+
+    // A different fingerprint stops the old child (DELETE) before the new PUT.
+    let changed = McpInjection::new(
+        "demo",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs", "v2"]}),
+    );
+    assert_eq!(
+        restarted
+            .ensure_mcp_injection(&dir, &changed)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    let requests: Vec<(String, String)> = handle
+        .requests()
+        .into_iter()
+        .map(|(method, path, _)| (method, path))
+        .collect();
+    let delete_index = requests
+        .iter()
+        .position(|(method, path)| {
+            method == "DELETE" && path.starts_with("/api/experimental/mcp/demo")
+        })
+        .expect("replacement must stop the old runtime entry first");
+    let last_put_index = requests
+        .iter()
+        .rposition(|(method, path)| {
+            method == "PUT" && path.starts_with("/api/experimental/mcp/demo")
+        })
+        .unwrap();
+    assert!(delete_index < last_put_index);
+    assert_eq!(put_count(), 5);
+    let summary = restarted
+        .mcp_injection_summaries()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(summary.injection_fingerprint, changed.fingerprint());
+    assert_eq!(summary.status, McpInjectionStatus::Connected);
+
+    adapter.shutdown().await;
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_status_changed_is_reconciled() {
+    use clowder_daemon::adapter::McpInjectionError;
+
+    let work = TempDir::new().unwrap();
+    let handle = support::start_fake().await;
+    let dir = make_project_dir(&work, "loc");
+    let mut cfg = mcp_instance_config(&work, std::slice::from_ref(&dir));
+    cfg.mcp_reconcile_timeout = Duration::from_millis(1500);
+    // Only the event may wake the reconcile in this test; polling is disabled.
+    cfg.mcp_reconcile_poll_interval = Duration::from_secs(10);
+    let adapter = Arc::new(
+        OpenCodeAdapter::connect_trusted(
+            cfg,
+            TrustedEndpoint {
+                base_url: handle.base_url(),
+                password: "pw".into(),
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    // The PUT returns 204 while the entry is only `pending`: never Connected yet.
+    handle.state.lock().unwrap().mcp_put_status = json!({"status": "pending"});
+    let injection = McpInjection::new(
+        "demo",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs"]}),
+    );
+    let mut task = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        let dir = dir.clone();
+        let injection = injection.clone();
+        async move { adapter.ensure_mcp_injection(&dir, &injection).await }
+    });
+    // Wait until the adapter has issued `GET /api/mcp` and opened the event stream.
+    assert!(
+        handle.wait_for_sse_writes(1).await,
+        "event stream must be opened"
+    );
+    let directory_text = dir.to_string_lossy().into_owned();
+    assert!(
+        mcp_requests(&handle, "GET", "/api/mcp?")
+            .iter()
+            .any(|(path, _)| { path.contains(&url_encode_for_test(&directory_text)) }),
+        "reconcile must read GET /api/mcp for the location"
+    );
+    // Flip the upstream entry, then emit an `mcp.status.changed` for another
+    // location carrying the same server id: it must NOT wake this location's
+    // reconcile (real v2.5.1 puts `location` at the envelope top level).
+    {
+        let mut state = handle.state.lock().unwrap();
+        let entries = state
+            .mcp_servers
+            .get_mut(directory_text.as_str())
+            .expect("runtime entry exists");
+        for entry in entries.iter_mut() {
+            entry["status"] = json!({"status": "connected"});
+        }
+    }
+    handle.send_event(json!({
+        "id": "evt_mcp_status_other_location",
+        "type": "mcp.status.changed",
+        "location": {"directory": format!("{directory_text}/other-location")},
+        "data": {"server": "demo"},
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), &mut task)
+            .await
+            .is_err(),
+        "an mcp.status.changed for another location must not wake this location's reconcile"
+    );
+    handle.send_event(json!({
+        "id": "evt_mcp_status_1",
+        "type": "mcp.status.changed",
+        "location": {"directory": directory_text},
+        "data": {"server": "demo"},
+    }));
+    let result = tokio::time::timeout(Duration::from_secs(5), &mut task)
+        .await
+        .expect("reconcile must finish once the matching event arrives")
+        .unwrap();
+    assert_eq!(result.unwrap(), McpInjectionStatus::Connected);
+
+    // Without the event the reconcile deadline fires and reports Pending/timeout.
+    handle.state.lock().unwrap().mcp_put_status = json!({"status": "pending"});
+    let stuck = McpInjection::new(
+        "never",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs"]}),
+    );
+    let started = Instant::now();
+    let error = adapter
+        .ensure_mcp_injection(&dir, &stuck)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AdapterError::McpInjection(McpInjectionError::StartTimeout)
+    );
+    assert!(started.elapsed() >= Duration::from_millis(1400));
+    let summary = adapter
+        .mcp_injection_summaries()
+        .into_iter()
+        .find(|summary| summary.server_id == "never")
+        .unwrap();
+    assert_eq!(summary.status, McpInjectionStatus::Incomplete);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_status_error_and_logs_never_contain_stderr() {
+    use clowder_daemon::adapter::McpInjectionError;
+
+    let work = TempDir::new().unwrap();
+    let handle = support::start_fake().await;
+    let dir = make_project_dir(&work, "loc");
+    let adapter = mcp_adapter(&work, &handle, std::slice::from_ref(&dir)).await;
+    // V04: `status.error` carries the child stderr verbatim; it must never be
+    // propagated into errors, summaries or logs.
+    handle.state.lock().unwrap().mcp_put_status = json!({
+        "status": "failed",
+        "error": "Connection closed: MCP server process exited with code 3: UPSTREAM_STDERR_MARKER_XYZ synthetic crash at /srv/secret/path",
+    });
+    let injection = McpInjection::new(
+        "demo",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs"], "env": {"MCP_MODE": "secret-mode"}}),
+    );
+    let error = adapter
+        .ensure_mcp_injection(&dir, &injection)
+        .await
+        .unwrap_err();
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(!rendered.contains("UPSTREAM_STDERR_MARKER_XYZ"));
+        assert!(!rendered.contains("synthetic crash"));
+        assert!(!rendered.contains("/srv/secret/path"));
+        assert!(!rendered.contains("secret-mode"));
+    }
+    assert_eq!(
+        error,
+        AdapterError::McpInjection(McpInjectionError::Protocol)
+    );
+    let deletes = mcp_requests(&handle, "DELETE", "/api/experimental/mcp/demo?");
+    assert_eq!(
+        deletes.len(),
+        1,
+        "failed reconciliation must best-effort DELETE the runtime entry before cleanup"
+    );
+    let summaries = adapter.mcp_injection_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].status, McpInjectionStatus::Failed);
+    let rendered = format!(
+        "{:?} {}",
+        summaries,
+        serde_json::to_string(&summaries).unwrap()
+    );
+    for leaked in [
+        "UPSTREAM_STDERR_MARKER_XYZ",
+        "synthetic crash",
+        "/srv/secret/path",
+        "server.mjs",
+        "secret-mode",
+        "MCP_MODE",
+    ] {
+        assert!(!rendered.contains(leaked), "summary leaked {leaked}");
+    }
+    // The same safe error surfaces through the AgentAdapter session seam.
+    let trait_adapter: &dyn AgentAdapter = adapter.as_ref();
+    let create_error = trait_adapter
+        .create_session(SessionCreateRequest {
+            directory: dir.clone(),
+            model: ModelSelection::new("litellm", "glm--glm-5.4", "default"),
+            config_options: Vec::new(),
+            mcp_injection: Some(injection.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(create_error, error);
+    assert!(
+        !create_error
+            .to_string()
+            .contains("UPSTREAM_STDERR_MARKER_XYZ")
+    );
+    adapter.shutdown().await;
+}
+
+#[test]
+fn registry_register_rejects_factory_label_mismatch() {
+    let state = Arc::new(Mutex::new(FakeToolState::default()));
+    let mut registry = AdapterRegistry::with_builtin_tools();
+    // Built-in factories resolve the shared `(tool, tool_label)` table.
+    assert_eq!(registry.tool_label("opencode"), "OpenCode");
+    assert_eq!(registry.tool_label("codex"), "Codex");
+    assert_eq!(registry.tool_label("hermes"), "Hermes");
+    let builtin = registry.get("codex").expect("codex stub registered");
+    assert_eq!(builtin.tool_label(), "Codex");
+
+    // A known tool with a mismatched label is rejected fail-closed and leaves
+    // the existing registration untouched.
+    let mismatch = Arc::new(
+        FakeAdapterFactory::new(
+            "codex",
+            ProcessLifecyclePolicy::PerSession,
+            Arc::clone(&state),
+        )
+        .with_label("OpenCode"),
+    );
+    assert!(!registry.register(mismatch));
+    assert_eq!(registry.get("codex").unwrap().tool_label(), "Codex");
+
+    // A matching label replaces the registration.
+    let matching = Arc::new(
+        FakeAdapterFactory::new(
+            "codex",
+            ProcessLifecyclePolicy::PerSession,
+            Arc::clone(&state),
+        )
+        .with_label("Codex"),
+    );
+    assert!(registry.register(matching));
+    assert_eq!(registry.get("codex").unwrap().tool_label(), "Codex");
+
+    // Custom tool ids outside the shared table (test seams only) keep their
+    // own factory label.
+    let custom = Arc::new(FakeAdapterFactory::new(
+        "fake-codex",
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&state),
+    ));
+    assert!(registry.register(custom));
+    assert_eq!(registry.tool_label("fake-codex"), "Fake Tool");
+}
+
+#[cfg(unix)]
+struct MarkerProcess {
+    child: std::process::Child,
+}
+
+#[cfg(unix)]
+impl MarkerProcess {
+    fn spawn(instance: &str, location: &str, server: &str) -> Self {
+        use std::process::{Command, Stdio};
+        Self {
+            child: Command::new("sleep")
+                .arg("30")
+                .env("CLOWDER_MCP_INSTANCE", instance)
+                .env(
+                    "CLOWDER_MCP_LOCATION",
+                    clowder_daemon::adapter::mcp_location_marker(location),
+                )
+                .env("CLOWDER_MCP_SERVER", server)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        }
+    }
+
+    /// True when the process exited within `timeout` (reaping it).
+    fn exited_within(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MarkerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_location_scoped_cleanup_spares_other_location_healthy_server() {
+    use clowder_daemon::adapter::McpInjectionError;
+
+    let work = TempDir::new().unwrap();
+    let handle = support::start_fake().await;
+    let dir_a = make_project_dir(&work, "loc-a");
+    let dir_b = make_project_dir(&work, "loc-b");
+    let adapter = mcp_adapter(&work, &handle, &[dir_a.clone(), dir_b.clone()]).await;
+    let instance = mcp_test_instance(&work);
+    let location_a = dir_a.to_string_lossy().into_owned();
+    let location_b = dir_b.to_string_lossy().into_owned();
+
+    // Real marker processes for the same server name at two locations.
+    let mut a_shared = MarkerProcess::spawn(&instance, &location_a, "shared");
+    let mut b_shared = MarkerProcess::spawn(&instance, &location_b, "shared");
+    let mut a_boom = MarkerProcess::spawn(&instance, &location_a, "boom");
+    let mut b_boom = MarkerProcess::spawn(&instance, &location_b, "boom");
+
+    // The same server name is injected independently at each location; the
+    // put carries the launcher-owned location marker.
+    let injection_v1 = McpInjection::new(
+        "shared",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs", "v1"]}),
+    );
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir_a, &injection_v1)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir_b, &injection_v1)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    let puts = mcp_requests(&handle, "PUT", "/api/experimental/mcp/shared?");
+    assert!(puts.iter().any(|(_, body)| {
+        body.as_ref().unwrap()["config"]["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item.as_str()
+                    == Some(
+                        format!(
+                            "CLOWDER_MCP_LOCATION={}",
+                            clowder_daemon::adapter::mcp_location_marker(&location_a)
+                        )
+                        .as_str(),
+                    )
+            })
+    }));
+    assert!(a_shared.alive() && b_shared.alive());
+
+    // Replacing location B's injection sweeps only location B's marker tree;
+    // location A's healthy same-named server is untouched.
+    let injection_v2 = McpInjection::new(
+        "shared",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs", "v2"]}),
+    );
+    assert_eq!(
+        adapter
+            .ensure_mcp_injection(&dir_b, &injection_v2)
+            .await
+            .unwrap(),
+        McpInjectionStatus::Connected
+    );
+    assert!(
+        b_shared.exited_within(Duration::from_secs(2)),
+        "replaced location B child must be cleaned up"
+    );
+    assert!(
+        a_shared.alive(),
+        "location A's healthy same-named server must survive location B's replacement"
+    );
+
+    // A failed PUT at location A sweeps only (A, boom); the same-named server
+    // at location B stays alive.
+    handle.state.lock().unwrap().mcp_put_status =
+        json!({"status": "failed", "error": "transport failed"});
+    let boom = McpInjection::new(
+        "boom",
+        "local",
+        json!({"command": ["/usr/bin/node", "/srv/mcp/server.mjs"]}),
+    );
+    let error = adapter
+        .ensure_mcp_injection(&dir_a, &boom)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AdapterError::McpInjection(McpInjectionError::Protocol)
+    ));
+    assert!(
+        a_boom.exited_within(Duration::from_secs(2)),
+        "failed PUT at location A must sweep (A, boom)"
+    );
+    assert!(
+        b_boom.alive(),
+        "failure at location A must not touch location B's same-named server"
+    );
+
+    // Whole-instance cleanup on shutdown removes every remaining marker
+    // process of the instance regardless of location.
+    adapter.shutdown().await;
+    assert!(
+        a_shared.exited_within(Duration::from_secs(2)),
+        "shutdown must sweep the whole instance"
+    );
+    assert!(b_boom.exited_within(Duration::from_secs(2)));
 }

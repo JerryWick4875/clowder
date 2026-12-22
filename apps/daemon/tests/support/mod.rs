@@ -44,6 +44,15 @@ pub struct FakeState {
     pub prompt_status: u16,
     pub prompt_body: Option<Value>,
     pub session_get_status: u16,
+    /// Runtime MCP entries per `location[directory]` (V04: volatile until
+    /// `location/reload`, restart or evict). Each entry is
+    /// `{name, status: {status, error?}}` exactly as `/api/mcp` returns.
+    pub mcp_servers: HashMap<String, Vec<Value>>,
+    /// Status object recorded for a server after `PUT /api/experimental/mcp/{server}`.
+    pub mcp_put_status: Value,
+    /// When set, a PUT signals `entered` and blocks until `release` turns
+    /// true, modelling the synchronous connect that V04 observed.
+    pub mcp_put_gate: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
 }
 
 impl Default for FakeState {
@@ -93,6 +102,9 @@ impl Default for FakeState {
             prompt_status: 200,
             prompt_body: None,
             session_get_status: 200,
+            mcp_servers: HashMap::new(),
+            mcp_put_status: json!({"status": "connected"}),
+            mcp_put_gate: None,
         }
     }
 }
@@ -270,6 +282,15 @@ async fn handle_connection(
     }
     if method == "POST" && path.ends_with("/reply") {
         let gate = state.lock().unwrap().interaction_reply_gate.clone();
+        if let Some((entered, mut release)) = gate {
+            let _ = entered.send(true);
+            let _ = release.wait_for(|value| *value).await;
+        }
+    }
+    // A runtime MCP PUT blocks until the test releases it: OpenCode 2.5.1 only
+    // answers after the server connected, failed or timed out (V04).
+    if method == "PUT" && path.starts_with("/api/experimental/mcp/") {
+        let gate = state.lock().unwrap().mcp_put_gate.clone();
         if let Some((entered, mut release)) = gate {
             let _ = entered.send(true);
             let _ = release.wait_for(|value| *value).await;
@@ -615,7 +636,109 @@ fn route(
     {
         return (200, Some(st.history.clone()));
     }
+    // Runtime MCP surface (V04): location-scoped, volatile, synchronous PUT.
+    let location = || mcp_location(query);
+    if method == "POST" && path_only == "/api/location/reload" {
+        st.mcp_servers.clear();
+        return (204, None);
+    }
+    if method == "DELETE" && matches!(path_only, "/api/location" | "/api/debug/location") {
+        if let Some(directory) = location() {
+            st.mcp_servers.remove(&directory);
+        }
+        return (204, None);
+    }
+    if method == "GET" && path_only == "/api/mcp" {
+        let directory = location().unwrap_or_default();
+        let entries = st.mcp_servers.get(&directory).cloned().unwrap_or_default();
+        return (
+            200,
+            Some(json!({"location": {"directory": directory}, "data": entries})),
+        );
+    }
+    if segments.len() >= 4
+        && segments[0] == "api"
+        && segments[1] == "experimental"
+        && segments[2] == "mcp"
+    {
+        let server = segments[3].to_string();
+        let directory = location().unwrap_or_default();
+        match (method, segments.get(4).copied()) {
+            ("PUT", None) => {
+                let Some(config) = body.as_ref().and_then(|body| body.get("config")) else {
+                    return (400, Some(json!({"error": {"_tag": "InvalidRequestError"}})));
+                };
+                if config.get("type").and_then(Value::as_str) != Some("local")
+                    || config.get("command").and_then(Value::as_array).is_none()
+                {
+                    return (400, Some(json!({"error": {"_tag": "InvalidRequestError"}})));
+                }
+                let status = st.mcp_put_status.clone();
+                let entries = st.mcp_servers.entry(directory).or_default();
+                entries.retain(|entry| entry.get("name") != Some(&json!(server)));
+                entries.push(json!({"name": server, "status": status}));
+                return (204, None);
+            }
+            ("DELETE", None) => {
+                if let Some(entries) = st.mcp_servers.get_mut(&directory) {
+                    entries.retain(|entry| entry.get("name") != Some(&json!(server)));
+                }
+                return (204, None);
+            }
+            ("POST", Some("disconnect" | "connect")) => {
+                let connected = segments[4] == "connect";
+                if let Some(entries) = st.mcp_servers.get_mut(&directory) {
+                    for entry in entries.iter_mut() {
+                        if entry.get("name") == Some(&json!(server)) {
+                            entry["status"] = if connected {
+                                json!({"status": "connected"})
+                            } else {
+                                json!({"status": "disabled"})
+                            };
+                        }
+                    }
+                }
+                return (204, None);
+            }
+            _ => {}
+        }
+    }
     (404, Some(json!({"error": "not found"})))
+}
+
+/// `location[directory]` query parameter, percent-decoded.
+fn mcp_location(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if percent_decode(key)? == "location[directory]" {
+            return percent_decode(value);
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 async fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {

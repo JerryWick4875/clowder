@@ -21,18 +21,21 @@ use clowder_protocol::{
     ChatSyncSessionState, ChatSyncSessionStatus, DAEMON_WS_MAX_MESSAGE_BYTES,
     InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
     MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, PermissionResource, QuestionField,
-    QuestionOption, StopOutcome, validate_chat_event_ack, validate_chat_stop,
-    validate_chat_sync_request, validate_interaction_event, validate_interaction_reply,
+    QuestionOption, StopOutcome, TargetCapabilityProjection, validate_chat_event_ack,
+    validate_chat_stop, validate_chat_sync_request, validate_interaction_event,
+    validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+use clowder_protocol::CapabilitySource;
+
 use crate::adapter::{
     AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
     AdapterRegistry, AgentAdapter, CapabilitiesCache, ConfigOptionOverride, McpInjection,
     NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest,
-    TurnRequest,
+    TurnRequest, project_capabilities,
 };
 use crate::opencode::{
     AdapterError, AdapterEvent, FormInfo, FormState, ModelSelection, PermissionDecision,
@@ -1661,7 +1664,7 @@ impl ChatService {
             actual_account,
             account_error,
             definitions,
-            adapter_registry: std::sync::Arc::new(AdapterRegistry::with_default_opencode()),
+            adapter_registry: std::sync::Arc::new(AdapterRegistry::with_builtin_tools()),
             instance_capabilities: CapabilitiesCache::new(),
             store: ChatStore::open(state_dir)?,
             outbound: Mutex::new(OutboundChannel {
@@ -1885,6 +1888,8 @@ impl ChatService {
         // capabilities cached by any previous generation so reconnects fail closed.
         self.instance_capabilities
             .activate_generation(outbound.generation);
+        self.instance_capabilities
+            .set_server_generation(outbound.server_generation);
         outbound.generation
     }
 
@@ -2197,12 +2202,19 @@ impl ChatService {
         .await
     }
 
-    fn session_instance_capabilities(&self, session: &SessionRow) -> (Vec<String>, bool) {
+    /// Effective `(interactions, supports_interrupt)` plus the tri-state
+    /// projection for a session in the active generation. The projection is
+    /// only emitted when the instance-level record is confirmed and the Server
+    /// generation is known; otherwise `None` so the Server projects `blocked`.
+    fn session_instance_capabilities(
+        &self,
+        session: &SessionRow,
+    ) -> (Vec<String>, bool, Option<TargetCapabilityProjection>) {
         if self.account_error.is_some() {
-            return (Vec::new(), false);
+            return (Vec::new(), false, None);
         }
         let Some(actual) = self.actual_account.as_deref() else {
-            return (Vec::new(), false);
+            return (Vec::new(), false, None);
         };
         let valid = self.definitions.iter().any(|def| {
             def.id == session.instance_id
@@ -2212,12 +2224,41 @@ impl ChatService {
                     .is_none_or(|account| account == actual)
         });
         if !valid {
-            return (Vec::new(), false);
+            return (Vec::new(), false, None);
         }
+        let confirmed_instance = self
+            .instance_capabilities
+            .get_instance_current(&session.instance_id)
+            .is_some();
         let effective = self
             .instance_capabilities
             .effective_for_session_current(&session.instance_id, &session.clowder_session_id);
-        (effective.interactions, effective.supports_interrupt)
+        let projection = match (
+            confirmed_instance,
+            self.instance_capabilities.server_generation(),
+        ) {
+            (true, Some(generation)) => {
+                let tool = self
+                    .definitions
+                    .iter()
+                    .find(|def| def.id == session.instance_id)
+                    .map(|def| def.tool.as_str())
+                    .unwrap_or(crate::opencode::TOOL_OPENCODE);
+                Some(project_capabilities(
+                    tool,
+                    &session.instance_id,
+                    generation,
+                    &effective,
+                    CapabilitySource::AdapterProjection,
+                ))
+            }
+            _ => None,
+        };
+        (
+            effective.interactions,
+            effective.supports_interrupt,
+            projection,
+        )
     }
 
     async fn verify_turn_via_snapshot(
@@ -2499,6 +2540,7 @@ impl ChatService {
                     active_interactions: Vec::new(),
                     interactions: Vec::new(),
                     supports_interrupt: false,
+                    capabilities: None,
                 });
             }
             return Some(ChatSyncSessionStatus {
@@ -2509,10 +2551,12 @@ impl ChatService {
                 active_interactions: Vec::new(),
                 interactions: Vec::new(),
                 supports_interrupt: false,
+                capabilities: None,
             });
         };
 
-        let (interactions, supports_interrupt) = self.session_instance_capabilities(&local_session);
+        let (interactions, supports_interrupt, capabilities) =
+            self.session_instance_capabilities(&local_session);
         let buffer_has_terminal_for_active =
             cursor.active_request_id.as_deref().is_some_and(|id| {
                 buffered.iter().any(|row| {
@@ -2553,6 +2597,7 @@ impl ChatService {
                 active_interactions,
                 interactions,
                 supports_interrupt,
+                capabilities,
             });
         }
 
@@ -2581,6 +2626,7 @@ impl ChatService {
                 active_interactions,
                 interactions,
                 supports_interrupt,
+                capabilities: None,
             });
         }
 
@@ -2643,6 +2689,7 @@ impl ChatService {
                             active_interactions: Vec::new(),
                             interactions,
                             supports_interrupt,
+                            capabilities,
                         });
                     }
                     Err(reason) => {
@@ -2683,6 +2730,7 @@ impl ChatService {
                             active_interactions: Vec::new(),
                             interactions,
                             supports_interrupt,
+                            capabilities: None,
                         });
                     }
                 }
@@ -2700,6 +2748,7 @@ impl ChatService {
                 active_interactions: Vec::new(),
                 interactions,
                 supports_interrupt,
+                capabilities: None,
             });
         }
 
@@ -2725,6 +2774,7 @@ impl ChatService {
             active_interactions,
             interactions,
             supports_interrupt,
+            capabilities: None,
         })
     }
 
@@ -3016,14 +3066,46 @@ impl ChatService {
         }
     }
 
+    /// Build a `ChatAck`. The tri-state projection describes only the bound
+    /// instance/session of this submission, only on success, and only while the
+    /// Server generation is known; `!ok` frames omit it.
     fn ack_frame(&self, submit: &ChatSubmit, ok: bool, error: Option<&str>) -> ChatAck {
-        let (interactions, supports_interrupt) = if ok {
+        let (interactions, supports_interrupt, capabilities) = if ok {
+            let confirmed_instance = self
+                .instance_capabilities
+                .get_instance_current(&submit.instance_id)
+                .is_some();
             let effective = self
                 .instance_capabilities
                 .effective_for_session_current(&submit.instance_id, &submit.session_id);
-            (effective.interactions, effective.supports_interrupt)
+            let projection = match (
+                confirmed_instance,
+                self.instance_capabilities.server_generation(),
+            ) {
+                (true, Some(generation)) => {
+                    let tool = self
+                        .definitions
+                        .iter()
+                        .find(|def| def.id == submit.instance_id)
+                        .map(|def| def.tool.as_str())
+                        .unwrap_or(crate::opencode::TOOL_OPENCODE);
+                    Some(project_capabilities(
+                        tool,
+                        &submit.instance_id,
+                        generation,
+                        &effective,
+                        CapabilitySource::AdapterProjection,
+                    ))
+                }
+                _ => None,
+            };
+            (
+                effective.interactions,
+                effective.supports_interrupt,
+                projection,
+            )
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, None)
         };
         ChatAck {
             message_type: CHAT_ACK_TYPE.to_owned(),
@@ -3034,6 +3116,7 @@ impl ChatService {
             error: error.map(str::to_owned),
             interactions,
             supports_interrupt,
+            capabilities,
         }
     }
 
@@ -3886,6 +3969,9 @@ impl ChatService {
             AdapterError::InvalidModelSelection { .. }
             | AdapterError::ModelUnavailable { .. }
             | AdapterError::Unsupported(_) => "tool_unavailable",
+            // Private MCP diagnostics fold onto the existing public whitelist
+            // (`tool_unavailable`, `login_unavailable`, `query_failed`).
+            AdapterError::McpInjection(error) => error.public_target_error(),
             _ => "query_failed",
         }
     }
