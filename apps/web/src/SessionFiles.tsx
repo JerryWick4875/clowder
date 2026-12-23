@@ -14,6 +14,7 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react'
+import type { ChatReference, ReferenceObservation } from './Chat'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -81,6 +82,8 @@ interface PreviewState {
   truncationReason: string | null
   sizeBytes: number | null
   digest: string | null
+  /** Session binding echoed by the envelope that produced `digest`. */
+  binding: FileBinding | null
   requestId: string | null
   errorCode: string | null
   retryable: boolean
@@ -117,7 +120,51 @@ export interface SessionFilesProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  /** Adds a complete text preview as a draft reference; omitted hides the control. */
+  onAddReference?: (reference: ChatReference) => void
+  /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
+  referenceStatus?: (candidate: ChatReference) => 'absent' | 'added' | 'changed'
+  /** Reports the latest definitive verdict for a reference target. */
+  onReferenceObserved?: (observation: ReferenceObservation) => void
 }
+
+/**
+ * Verdicts that prove a previously referenced file is no longer usable as
+ * sent. Everything else (network, timeout, concurrency, binding/protocol
+ * mismatches, offline) says nothing about the content and is not reported.
+ */
+const REFERENCE_BREAKING_CODES = new Set([
+  'forbidden',
+  'permission_denied',
+  'unreadable',
+  'file_not_found',
+  'non_regular_file',
+  'symlink_not_allowed',
+  'not_a_directory',
+  'invalid_utf8',
+  'tree_truncated',
+  'response_too_large',
+  'git_path_forbidden',
+  'invalid_path',
+  'invalid_request',
+  'invalid_directory',
+  'binding_mismatch',
+  'protocol_error',
+  'environment_offline',
+  'environment_revoked',
+  'environment_unavailable',
+  'generation_mismatch',
+  'target_generation_mismatch',
+  'session_binding_mismatch',
+  'environment_mismatch',
+  'instance_not_found',
+  'account_mismatch',
+  'execution_account_mismatch',
+  'execution_account_unavailable',
+  'not_found',
+])
+
+const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -476,6 +523,7 @@ function emptyPreview(overrides: Partial<PreviewState> & Pick<PreviewState, 'sta
     truncationReason: null,
     sizeBytes: null,
     digest: null,
+    binding: null,
     requestId: null,
     errorCode: null,
     retryable: false,
@@ -532,6 +580,9 @@ export function SessionFiles({
   connectionGeneration,
   connection,
   onSessionExpired,
+  onAddReference,
+  referenceStatus,
+  onReferenceObserved,
 }: SessionFilesProps) {
   const generationValid = validGeneration(connectionGeneration)
   const generation = generationValid ? connectionGeneration : 0
@@ -696,6 +747,36 @@ export function SessionFiles({
     onSessionExpired,
   ])
 
+  // Only definitive verdicts reach the composer: a usable digest when the
+  // preview is complete text, an "unusable" reason when the target provably
+  // cannot be referenced. Cancellations, transient failures and malformed
+  // responses stay silent ("unknown" is not "changed").
+  function reportReferenceObservation(
+    path: string,
+    verdict: { digest: string } | { reason: string },
+  ) {
+    if (!onReferenceObserved) return
+    onReferenceObserved(
+      'digest' in verdict
+        ? {
+            sessionId,
+            kind: 'file',
+            path,
+            diffScope: null,
+            status: 'usable',
+            digest: verdict.digest,
+          }
+        : {
+            sessionId,
+            kind: 'file',
+            path,
+            diffScope: null,
+            status: 'unusable',
+            reason: verdict.reason,
+          },
+    )
+  }
+
   function startPreview(path: string, focusCancel = false) {
     if (blocker) return
     previewController.current?.abort()
@@ -732,11 +813,22 @@ export function SessionFiles({
             retryable: shouldRetryPreview(result.code),
           }),
         )
+        if (REFERENCE_BREAKING_CODES.has(result.code)) {
+          reportReferenceObservation(path, { reason: result.code })
+        }
         if (result.code === 'unauthenticated') onSessionExpired()
         return
       }
       const envelope = result.envelope
       if (envelope.content_kind === 'text' && typeof envelope.content === 'string') {
+        const digest = envelope.digest
+        if (envelope.complete && !envelope.truncated && typeof digest === 'string') {
+          reportReferenceObservation(envelope.path, { digest })
+        } else {
+          reportReferenceObservation(envelope.path, {
+            reason: envelope.truncated ? 'truncated' : 'incomplete',
+          })
+        }
         setPreview(
           emptyPreview({
             status: 'ready',
@@ -747,7 +839,8 @@ export function SessionFiles({
             truncated: envelope.truncated,
             truncationReason: envelope.truncation_reason,
             sizeBytes: envelope.size_bytes,
-            digest: envelope.digest,
+            digest,
+            binding: envelope.binding,
             requestId: envelope.request_id,
           }),
         )
@@ -755,6 +848,7 @@ export function SessionFiles({
         envelope.content_kind === 'binary' ||
         envelope.content_kind === 'invalid_utf8'
       ) {
+        reportReferenceObservation(envelope.path, { reason: envelope.content_kind })
         setPreview(
           emptyPreview({
             status: 'ready',
@@ -764,6 +858,7 @@ export function SessionFiles({
             truncated: envelope.truncated,
             truncationReason: envelope.truncation_reason,
             sizeBytes: envelope.size_bytes,
+            binding: envelope.binding,
             requestId: envelope.request_id,
           }),
         )
@@ -784,6 +879,7 @@ export function SessionFiles({
     previewController.current?.abort()
     previewEpoch.current += 1
     setPreview(emptyPreview({ status: 'error', path, errorCode: code }))
+    if (REFERENCE_BREAKING_CODES.has(code)) reportReferenceObservation(path, { reason: code })
   }
 
   function activateRow(row: TreeRow) {
@@ -922,6 +1018,29 @@ export function SessionFiles({
   const treeHasUnreadable =
     tree.status === 'ready' && tree.nodes.some((node) => !node.readable)
   const previewPathLabel = preview.path
+  // A reference is offered only for a complete, non-truncated text result
+  // whose digest came from a binding still matching the live generation.
+  // Empty files qualify (their digest is the empty-byte SHA-256).
+  const referenceCandidate: ChatReference | null =
+    preview.status === 'ready' &&
+    preview.contentKind === 'text' &&
+    preview.complete &&
+    !preview.truncated &&
+    typeof preview.digest === 'string' &&
+    REFERENCE_SHA256.test(preview.digest) &&
+    preview.binding !== null &&
+    preview.binding.connection_generation === generation
+      ? {
+          kind: 'file',
+          path: preview.path,
+          digest: preview.digest,
+          binding: preview.binding,
+          diff_scope: null,
+          baseline: null,
+        }
+      : null
+  const candidateStatus =
+    referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 
   return (
     <aside id="session-files-panel" className={styles.panel} aria-label="文件面板">
@@ -1131,6 +1250,19 @@ export function SessionFiles({
                       ? ` · ${formatBytes(preview.sizeBytes)}`
                       : ''}
                   </span>
+                )}
+                {referenceCandidate && onAddReference && (
+                  <Button
+                    variant="secondary"
+                    disabled={candidateStatus === 'added'}
+                    onClick={() => onAddReference(referenceCandidate)}
+                  >
+                    {candidateStatus === 'added'
+                      ? '已加入草稿'
+                      : candidateStatus === 'changed'
+                        ? '更新草稿引用'
+                        : '加入草稿引用'}
+                  </Button>
                 )}
               </div>
               {preview.contentKind === 'text' && preview.truncated && (

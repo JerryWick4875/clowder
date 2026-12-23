@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import { Chat, type ChatEventMessage } from '../src/Chat'
@@ -2823,4 +2823,780 @@ test('会话视图挂载 Git 差异面板：默认不请求，打开后按当前
 
   await user.click(screen.getByRole('button', { name: '差异' }))
   expect(screen.queryByRole('complementary', { name: 'Git 差异面板' })).toBeNull()
+})
+
+// --- #98 草稿引用：面板 → 草稿 → 提交体 ---
+
+const DIGEST_A = 'a'.repeat(64)
+const DIGEST_B = 'b'.repeat(64)
+const DIGEST_D = 'd'.repeat(64)
+
+function refBinding(sessionId: string, generation = 7) {
+  return {
+    account: 'alice',
+    session_id: sessionId,
+    environment_id: 'env_laptop_alice',
+    instance_id: 'opencode-work',
+    system_account: 'alice',
+    connection_generation: generation,
+    root: '/work/project',
+  }
+}
+
+function fileReference(path: string, digest: string, sessionId = 'clw_ses_a') {
+  return {
+    kind: 'file',
+    path,
+    digest,
+    binding: refBinding(sessionId),
+    diff_scope: null,
+    baseline: null,
+  }
+}
+
+function diffReference(path: string, digest: string, scope: 'unstaged' | 'staged' = 'unstaged') {
+  return {
+    kind: 'diff',
+    path,
+    digest,
+    binding: refBinding('clw_ses_a'),
+    diff_scope: scope,
+    baseline: scope === 'staged' ? 'head_to_index' : 'index_to_worktree',
+  }
+}
+
+function fileEnvelope(action: 'tree' | 'read', path: string, sessionId: string, generation: number, body: Record<string, unknown>) {
+  return {
+    request_id: 'fil_ref_test',
+    action,
+    ok: true,
+    binding: refBinding(sessionId, generation),
+    path,
+    complete: true,
+    truncated: false,
+    truncation_reason: null,
+    content_kind: action === 'tree' ? 'tree' : 'text',
+    nodes: [],
+    content: null,
+    size_bytes: null,
+    digest: null,
+    error: null,
+    ...body,
+  }
+}
+
+function refTreeNode(path: string) {
+  return {
+    path,
+    parent_path: '',
+    name: path,
+    kind: 'file',
+    depth: 1,
+    size_bytes: 5,
+    readable: true,
+    truncated: false,
+    error: null,
+  }
+}
+
+function gitStatusRefBody(sessionId: string, generation: number, entries: Array<{ path: string }>) {
+  return {
+    request_id: 'git_ref_status',
+    action: 'git_status',
+    ok: true,
+    binding: refBinding(sessionId, generation),
+    path: '',
+    complete: true,
+    truncated: false,
+    truncation_reason: null,
+    content_kind: 'git_status',
+    repo: {
+      is_worktree: false,
+      branch: 'main',
+      head_oid: '1111111111111111111111111111111111111111',
+      unborn: false,
+      clean: false,
+    },
+    diff_scope: null,
+    baseline: null,
+    status_entries: entries.map((entry) => ({
+      path: entry.path,
+      orig_path: null,
+      staged: 'unmodified',
+      unstaged: 'modified',
+      untracked: false,
+      renamed: false,
+      binary: false,
+      submodule: false,
+      invalid_utf8: false,
+    })),
+    content: null,
+    size_bytes: null,
+    digest: null,
+    binary: false,
+    submodule: false,
+    renamed: false,
+    error: null,
+  }
+}
+
+function gitDiffRefBody(
+  sessionId: string,
+  generation: number,
+  scope: 'unstaged' | 'staged',
+  path: string,
+  content: string,
+  digest: string | null,
+) {
+  return {
+    request_id: 'git_ref_diff',
+    action: 'git_diff',
+    ok: true,
+    binding: refBinding(sessionId, generation),
+    path,
+    complete: true,
+    truncated: false,
+    truncation_reason: null,
+    content_kind: 'diff',
+    repo: {
+      is_worktree: false,
+      branch: 'main',
+      head_oid: '1111111111111111111111111111111111111111',
+      unborn: false,
+      clean: false,
+    },
+    diff_scope: scope,
+    baseline: scope === 'staged' ? 'head_to_index' : 'index_to_worktree',
+    status_entries: [],
+    content,
+    size_bytes: content.length,
+    digest,
+    binary: false,
+    submodule: false,
+    renamed: false,
+    error: null,
+  }
+}
+
+interface ReferencePanelScript {
+  /** Extra read overrides per path, applied after the default complete response. */
+  reads?: Record<string, Record<string, unknown>>
+  diffs?: Record<string, Record<string, unknown>>
+}
+
+/**
+ * Builds a fetch mock for the reference flows: session list/detail plus the
+ * file tree (`a.txt`, `b.txt`), file reads (complete text, DIGEST_A / DIGEST_B)
+ * and the whole-repository unstaged diff (DIGEST_D), all honouring the
+ * `expected_generation` query so generation changes stay testable.
+ */
+function referenceFetchMock(
+  onPost: (init: RequestInit, body: Record<string, unknown>) => Response | Promise<Response> | void,
+  script: ReferencePanelScript = {},
+  details: Record<string, unknown> = { clw_ses_a: detailA, clw_ses_b: detailB },
+) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://localhost')
+    const method = init?.method ?? 'GET'
+    if (url.pathname === '/api/sessions' && method === 'GET') {
+      return json(200, { sessions: [sessionA, sessionB] })
+    }
+    if (url.pathname === '/api/sessions' && method === 'POST') {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      const response = onPost(init!, body)
+      if (response) return response
+      return json(202, { session: sessionA, request: {} })
+    }
+    if (url.pathname === '/api/sessions/clw_ses_a' || url.pathname === '/api/sessions/clw_ses_b') {
+      return json(200, details[url.pathname.slice('/api/sessions/'.length)])
+    }
+    const generation = Number(url.searchParams.get('expected_generation'))
+    const sessionId = url.pathname.split('/')[3] ?? ''
+    if (url.pathname.endsWith('/files/tree')) {
+      return json(
+        200,
+        fileEnvelope('tree', '', sessionId, generation, { nodes: [refTreeNode('a.txt'), refTreeNode('b.txt')] }),
+      )
+    }
+    if (url.pathname.endsWith('/files/read')) {
+      const path = url.searchParams.get('path') ?? ''
+      const digest = path === 'b.txt' ? DIGEST_B : DIGEST_A
+      return json(
+        200,
+        fileEnvelope('read', path, sessionId, generation, {
+          content: `CONTENT_OF_${path}`,
+          size_bytes: 12,
+          digest,
+          ...script.reads?.[path],
+        }),
+      )
+    }
+    if (url.pathname.endsWith('/git/status')) {
+      return json(200, gitStatusRefBody(sessionId, generation, [{ path: 'a.txt' }]))
+    }
+    if (url.pathname.endsWith('/git/diff')) {
+      const scope = url.searchParams.get('scope') === 'staged' ? 'staged' : 'unstaged'
+      const path = url.searchParams.get('path') ?? ''
+      return json(
+        200,
+        gitDiffRefBody(sessionId, generation, scope, path, 'diff --git a/a.txt b/a.txt\n+A_DIFF\n', DIGEST_D),
+      )
+    }
+    throw new Error('unexpected request ' + url.toString())
+  })
+}
+
+async function openSessionAWithFiles(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  return screen.findByRole('complementary', { name: '文件面板' })
+}
+
+test('完整文件与完整差异可加入已有会话草稿并发送到续聊提交体（kind/path/digest/七维 binding），重复加入不重复，可移除，切换会话各自保留引用', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+
+  // No reference control exists before a complete preview is shown.
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_OF_a.txt')).toBeTruthy()
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  const list = screen.getByRole('list', { name: '草稿引用' })
+  expect(within(list).getByText('文件 a.txt')).toBeTruthy()
+  expect(within(list).getByText('随消息提交')).toBeTruthy()
+  expect(screen.getByText('已加入草稿引用：文件 a.txt')).toBeTruthy()
+  expect(within(panel).getByRole('button', { name: '已加入草稿' })).toHaveProperty('disabled', true)
+
+  // Adding the exact same reference again is a no-op.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '已加入草稿' }))
+  expect(within(list).getAllByRole('listitem')).toHaveLength(1)
+
+  // A complete whole-repository diff joins the same draft.
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  const diffPanel = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+  expect(await within(diffPanel).findByText('+A_DIFF')).toBeTruthy()
+  await user.click(within(diffPanel).getByRole('button', { name: '加入草稿引用' }))
+  expect(within(list).getAllByRole('listitem')).toHaveLength(2)
+  expect(within(list).getByText('差异 全部改动（未暂存）')).toBeTruthy()
+
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '带引用的续聊')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({
+    session_id: 'clw_ses_a',
+    connection_generation: 7,
+    text: '带引用的续聊',
+  })
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_A), diffReference('', DIGEST_D)])
+  expect(posts[0]).not.toHaveProperty('environment_id')
+  await waitFor(() => expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull())
+  await waitFor(() => expect(textbox).toHaveProperty('value', ''))
+
+  // Removing the only reference drops `references` from the payload entirely.
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panelAgain = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panelAgain).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panelAgain).findByRole('button', { name: '加入草稿引用' }))
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  expect(screen.getByText('已移除草稿引用。')).toBeTruthy()
+  await user.type(textbox, '不带引用')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]).not.toHaveProperty('references')
+
+  // Session drafts keep their own references across A → B → A (the open
+  // file panel follows the active session).
+  await user.click(await within(panelAgain).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panelAgain).findByRole('button', { name: '加入草稿引用' }))
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '甲的引用草稿')
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '')
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙的草稿')
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '甲的引用草稿')
+  expect(posts).toHaveLength(2)
+})
+
+test('刷新后内容截断或失去权限立即把草稿引用标失效并阻止发送（Enter 与按钮都不发送）；移除失效引用后恢复发送且不带引用', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  let readCount = 0
+  const base = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      readCount += 1
+      if (readCount === 2) {
+        return json(
+          200,
+          fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, {
+            content: 'TRUNCATED_PART',
+            truncated: true,
+            truncation_reason: 'max_bytes',
+            digest: null,
+          }),
+        )
+      }
+      if (readCount >= 3) {
+        return json(
+          200,
+          fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: 'FRESH_CONTENT', digest: DIGEST_B }),
+        )
+      }
+    }
+    if (url.includes('/files/read?') && url.includes('path=b.txt')) {
+      return json(
+        200,
+        fileEnvelope('read', 'b.txt', 'clw_ses_a', 7, { ok: false, error: 'permission_denied', binding: null }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  await user.click(within(panel).getByRole('treeitem', { name: 'b.txt' }))
+  expect((await within(panel).findByRole('alert')).textContent).toContain('没有权限读取该项')
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '引用失效测试')
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+
+  // Re-reading a.txt now returns a truncated body: the draft reference is stale at once.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('TRUNCATED_PART')).toBeTruthy()
+  const list = screen.getByRole('list', { name: '草稿引用' })
+  const stale = within(list).getByText('已失效 · 内容已变化')
+  expect(stale.closest('li')?.getAttribute('data-stale')).toBe('true')
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
+  await user.keyboard('{Enter}')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(0)
+
+  // A fresh, complete re-read with a different digest is offered as an update.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('FRESH_CONTENT')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText('已失效 · 内容已变化')).toBeNull()
+  expect(screen.getByText('已更新草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_B)])
+  await waitFor(() => expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull())
+
+  // A reference can be removed outright; the next send then carries none.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  expect(screen.getByText('已移除草稿引用。')).toBeTruthy()
+  await user.type(textbox, '不带引用')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]).not.toHaveProperty('references')
+})
+
+test('连接代次变化立即把草稿引用标失效（无需刷新面板），环境离线时不发送，A→B→A 不恢复其他会话引用', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const { rerender } = render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '代次变化测试')
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+
+  // The directory pushes a new generation: the reference is stale immediately,
+  // even though the user has not touched the panel.
+  rerender(<Chat {...props} environments={[{ ...environments[0]!, connection_generation: 8 }]} />)
+  expect(await screen.findByText('已失效 · 代次已变化')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
+  await user.keyboard('{Enter}')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(0)
+  await waitFor(() =>
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/files/tree?expected_generation=8'))).toBe(true),
+  )
+
+  // Offline blocks sending with the environment hint and keeps the reference visible.
+  rerender(
+    <Chat
+      {...props}
+      environments={[{ ...environments[0]!, connection_generation: 8, status: 'offline' }]}
+    />,
+  )
+  expect(await screen.findByText('已失效 · 环境离线')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  expect(textbox).toHaveProperty('value', '代次变化测试')
+
+  // Session B never shows A's references; returning to A keeps A's (stale) reference.
+  rerender(<Chat {...props} environments={[{ ...environments[0]!, connection_generation: 7 }]} />)
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
+  expect(screen.queryByText('已失效 · 代次已变化')).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+  expect(posts).toHaveLength(0)
+})
+
+test('引用变化不复用旧请求 ID：结果不确定后引用未变则复用同一请求 ID 并重放相同 references，增删引用后使用新请求 ID，恢复上次提交文本连同原引用一起恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = referenceFetchMock((_init, body) => {
+    posts.push(body)
+    if (posts.length === 1 || posts.length === 3 || posts.length === 5) {
+      return json(409, { error: 'request_timeout', state: 'uncertain' })
+    }
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+
+  // Unchanged draft (text + references) reuses the request ID and the exact references.
+  await user.type(textbox, '第一次')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  expect(screen.getByText(`草稿未变，重试将复用请求 ID ${String(posts[0]?.request_id)}。`)).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '重试提交' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.request_id).toBe(posts[0]?.request_id)
+  expect(posts[1]?.references).toEqual(posts[0]?.references)
+  await waitFor(() => expect(textbox).toHaveProperty('value', ''))
+
+  // Removing the reference is a draft change: the retry promise no longer matches.
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  await user.type(textbox, '第二次')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  const secondId = posts[2]?.request_id
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toBeTruthy()
+  expect(screen.getByText(/当前草稿已修改，再次发送会使用新的请求 ID/)).toBeTruthy()
+
+  // Restoring the previous submission brings back text and references together.
+  await user.click(screen.getByRole('button', { name: '恢复上次提交文本' }))
+  expect(textbox).toHaveProperty('value', '第二次')
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '重试提交' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '重试提交' }))
+  await waitFor(() => expect(posts).toHaveLength(4))
+  expect(posts[3]?.request_id).toBe(secondId)
+  expect(posts[3]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  await waitFor(() => expect(textbox).toHaveProperty('value', ''))
+
+  // Adding a reference after an uncertain result also forces a new request ID.
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  await user.type(textbox, '第三次')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  const thirdId = posts[4]?.request_id
+  await user.click(await within(panel).findByRole('treeitem', { name: 'b.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(6))
+  expect(posts[5]?.request_id).not.toBe(thirdId)
+  expect(posts[5]?.references).toEqual([fileReference('a.txt', DIGEST_A), fileReference('b.txt', DIGEST_B)])
+  expect(posts[5]?.text).toBe('第三次')
+})
+
+test('按原请求 ID 重试使用服务端持久化的原 references，不混入当前草稿的新引用；历史显示每条消息的引用；无引用字段时不发送 references', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const persisted = fileReference('old.txt', 'e'.repeat(64))
+  const detailWithUncertain = {
+    ...detailA,
+    requests: [
+      {
+        request_id: 'req_a_uncertain_00001',
+        session_id: 'clw_ses_a',
+        text: '带旧引用的原消息',
+        state: 'uncertain',
+        error: 'request_timeout',
+        created_at: 1,
+        updated_at: 2,
+        references: [persisted],
+      },
+      {
+        request_id: 'req_a_detail_0000001',
+        session_id: 'clw_ses_a',
+        text: '甲的完整问题',
+        state: 'accepted',
+        error: null,
+        created_at: 1,
+        updated_at: 1,
+        references: [fileReference('older.txt', 'f'.repeat(64))],
+      },
+    ],
+    events: [],
+  }
+  const fetchMock = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+    },
+    {},
+    { clw_ses_a: detailWithUncertain, clw_ses_b: detailB },
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('带旧引用的原消息')).toBeTruthy()
+  expect(screen.getByText('引用：文件 older.txt')).toBeTruthy()
+  expect(screen.getAllByText('引用：文件 old.txt').length).toBeGreaterThan(0)
+
+  // The current draft carries a different reference than the persisted request.
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '当前草稿的新内容')
+
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({
+    request_id: 'req_a_uncertain_00001',
+    session_id: 'clw_ses_a',
+    text: '带旧引用的原消息',
+  })
+  expect(posts[0]?.references).toEqual([persisted])
+  // The composer draft (text + new reference) is untouched by the manual retry.
+  expect(textbox).toHaveProperty('value', '当前草稿的新内容')
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
+})
+
+test('新会话与 Bot new_session 不提供引用入口：没有文件/差异面板，提交体不含 references', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await screen.findByRole('button', { name: /会话甲的问题/ })
+  expect(screen.queryByRole('button', { name: '文件' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '差异' })).toBeNull()
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '新会话第一条')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).not.toHaveProperty('references')
+  expect(posts[0]).toMatchObject({ environment_id: 'env_laptop_alice', text: '新会话第一条' })
+  expect(fetchMock.mock.calls.every(([input]) => !String(input).includes('/files/') && !String(input).includes('/git/'))).toBe(true)
+})
+
+test('Bot new_session 首条消息不提供引用入口且提交体不含 references', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const fetchMock = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(
+    <Chat
+      {...props}
+      botEntry={{ mode: 'ready', selection: { botId: 'bot_1', choice: 'new_session' } }}
+      botPanel={<div>Bot 选择面板</div>}
+    />,
+  )
+  await screen.findByRole('button', { name: /会话甲的问题/ })
+  expect(screen.queryByRole('button', { name: '文件' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '差异' })).toBeNull()
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), 'Bot 第一条')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({
+    bot_id: 'bot_1',
+    choice: 'new_session',
+    text: 'Bot 第一条',
+  })
+  expect(posts[0]).not.toHaveProperty('references')
+  expect(posts[0]).not.toHaveProperty('session_id')
+  expect(
+    fetchMock.mock.calls.every(
+      ([input]) => !String(input).includes('/files/') && !String(input).includes('/git/'),
+    ),
+  ).toBe(true)
+})
+
+test('原请求引用绑定旧连接代次时禁止按原请求 ID 重试并提示使用新请求 ID，不自动发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const persisted = fileReference('old.txt', 'e'.repeat(64))
+  const detailWithUncertain = {
+    ...detailA,
+    requests: [
+      {
+        request_id: 'req_a_uncertain_00001',
+        session_id: 'clw_ses_a',
+        text: '旧代次引用消息',
+        state: 'uncertain',
+        error: 'request_timeout',
+        created_at: 1,
+        updated_at: 2,
+        references: [persisted],
+      },
+    ],
+    events: [],
+  }
+  const fetchMock = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+    },
+    {},
+    { clw_ses_a: detailWithUncertain, clw_ses_b: detailB },
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  render(
+    <Chat
+      {...props}
+      environments={[{ ...environments[0]!, connection_generation: 8 }]}
+    />,
+  )
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('旧代次引用消息')).toBeTruthy()
+  const retryButton = screen.getByRole('button', { name: '按原请求 ID 重试' })
+  expect(retryButton).toHaveProperty('disabled', true)
+  expect(screen.getByText(/该请求的引用绑定旧连接代次/)).toBeTruthy()
+  expect(screen.getByText(/会使用新的请求 ID/)).toBeTruthy()
+  await user.click(retryButton)
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(0)
+})
+
+test.each([
+  { code: 'forbidden', status: 403, state: 'failed', message: '当前登录或 Token 没有提交此请求所需的权限', stale: false },
+  { code: 'invalid_request', status: 400, state: 'failed', message: '请求内容无效，或引用不完整', stale: true },
+  { code: 'generation_mismatch', status: 409, state: 'failed', message: '运行环境连接已变化，旧选择已作废', stale: true },
+  { code: 'environment_unavailable', status: 503, state: 'failed', message: '运行环境当前不可用。', stale: false },
+  { code: 'git_config_forbidden', status: 409, state: 'failed', message: '仓库 Git 配置包含受限制的选项', stale: false },
+  { code: 'concurrency_limit_exceeded', status: 429, state: 'failed', message: '同时处理的请求过多，本次未提交。', stale: false },
+  { code: 'query_failed', status: 502, state: 'failed', message: '服务端查询或核对引用失败。', stale: false },
+  { code: 'tool_unavailable', status: 409, state: 'failed', message: 'Agent 工具暂时不可用。 当前运行环境的 Daemon 不支持引用文件或差异，请移除引用后再发送。', stale: false },
+  { code: 'request_conflict', status: 409, state: 'failed', message: '请求标识与已有内容不一致。 请刷新文件或差异面板核对后，更新或移除已失效的引用。', stale: true },
+  { code: 'timeout', status: 504, state: null, message: '核对引用或提交超时', stale: false },
+])(
+  '错误码 $code：按码映射文案、保留草稿与引用、不自动发送（stale=$stale）',
+  async ({ code, status, state, message, stale }) => {
+    const user = userEvent.setup()
+    const posts: Record<string, unknown>[] = []
+    const fetchMock = referenceFetchMock((_init, body) => {
+      posts.push(body)
+      return json(status, state ? { error: code, state } : { error: code })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<Chat {...props} />)
+    const panel = await openSessionAWithFiles(user)
+    await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+    await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.type(textbox, '错误码测试')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain(message)
+    expect(textbox).toHaveProperty('value', '错误码测试')
+    expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
+    if (stale) {
+      // A definitive verdict against the reference marks it stale and blocks
+      // the next send until it is updated or removed.
+      expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+      expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+      await user.keyboard('{Enter}')
+    } else {
+      // Permission / capability / query failures say nothing about the
+      // content: the reference stays as is and the user decides what to do.
+      expect(screen.queryByText(/已失效/)).toBeNull()
+    }
+    // Never auto-sent: nothing leaves without an explicit user action.
+    await new Promise((done) => setTimeout(done, 300))
+    expect(posts).toHaveLength(1)
+    expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  },
+)
+
+test('切换会话后旧会话面板的迟到预览响应不会把当前引用标失效，也不会改动其他会话的草稿引用', async () => {
+  const user = userEvent.setup()
+  const lateRead = deferred<Response>()
+  let aReads = 0
+  const base = referenceFetchMock(() => {})
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      if (aReads === 2) return lateRead.promise
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '甲的引用')
+
+  // Start a second read, leave for B, then let the stale read resolve with a
+  // different digest: it belongs to an unmounted panel and must be ignored.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('正在读取 a.txt…')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  // The open panel follows the active session; A's panel (and its pending
+  // read) is unmounted, so the late response has no owner any more.
+  const panelB = await screen.findByRole('complementary', { name: '文件面板' })
+  expect(await within(panelB).findByRole('treeitem', { name: 'b.txt' })).toBeTruthy()
+  expect(within(panelB).queryByText('正在读取 a.txt…')).toBeNull()
+  await act(async () => {
+    lateRead.resolve(json(200, fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: 'CHANGED', digest: DIGEST_B })))
+  })
+  expect(within(panelB).queryByText('CHANGED')).toBeNull()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙的草稿')
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  const list = screen.getByRole('list', { name: '草稿引用' })
+  expect(within(list).getByText('文件 a.txt')).toBeTruthy()
+  expect(within(list).getByText('随消息提交')).toBeTruthy()
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '甲的引用')
 })

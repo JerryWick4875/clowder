@@ -20,6 +20,7 @@ import {
   ChevronUp,
   CircleStop,
   Cpu,
+  FileText,
   Folder,
   FolderOpen,
   GitCompare,
@@ -39,6 +40,8 @@ const MAX_ACTIVE_PENDING_EVENTS = 100
 const MAX_ACTIVE_PENDING_BYTES = 32 * 1024
 const EVENTS_PAGE_LIMIT = 200
 const MAX_OLDER_PAGES_PER_BATCH = 5
+/** Mirrors the Server's hard limit per submission (ADR-0028 M3). */
+const MAX_DRAFT_REFERENCES = 8
 
 export interface ChatEventMessage {
   nonce: number
@@ -105,6 +108,58 @@ export interface ChatSession {
   bot_snapshot: BotSessionSnapshot | null
 }
 
+export type ReferenceKind = 'file' | 'diff'
+export type ReferenceDiffScope = 'unstaged' | 'staged'
+
+/**
+ * Seven-dimension session binding echoed by the file / Git envelopes. The
+ * Server and Daemon re-verify every field (ADR-0028), so a reference is only
+ * ever built from the envelope that produced its digest.
+ */
+export interface ReferenceBinding {
+  account: string
+  session_id: string
+  environment_id: string
+  instance_id: string
+  system_account: string
+  connection_generation: number
+  root: string
+}
+
+/** Wire shape of one `ChatSubmit.references[]` item (ADR-0028). */
+export interface ChatReference {
+  kind: ReferenceKind
+  /** Relative path; empty only for a whole-repository diff. */
+  path: string
+  digest: string
+  binding: ReferenceBinding
+  diff_scope: ReferenceDiffScope | null
+  baseline: string | null
+}
+
+/**
+ * Latest definitive verdict a panel observed for one logical reference
+ * target. Transient failures (network, timeout, cancellation) never produce
+ * an observation: "unknown" must not be mistaken for "changed".
+ */
+export type ReferenceObservation =
+  | {
+      sessionId: string
+      kind: ReferenceKind
+      path: string
+      diffScope: ReferenceDiffScope | null
+      status: 'usable'
+      digest: string
+    }
+  | {
+      sessionId: string
+      kind: ReferenceKind
+      path: string
+      diffScope: ReferenceDiffScope | null
+      status: 'unusable'
+      reason: string
+    }
+
 interface ChatRequest {
   request_id: string
   session_id: string
@@ -113,6 +168,12 @@ interface ChatRequest {
   error: string | null
   created_at?: number
   updated_at?: number
+  /**
+   * Canonical references the Server persisted for this request. Null when the
+   * Server omitted the field (older Server, or a Bearer context without the
+   * files scope) or when the projection is malformed; the Web never guesses.
+   */
+  references: ChatReference[] | null
 }
 
 interface ChatHistoryEvent {
@@ -288,6 +349,8 @@ interface DraftEntry {
   text: string
   version: number
   targetKey: string
+  /** Complete file / diff references attached to this draft, keyed by logical target. */
+  references: ChatReference[]
 }
 
 interface RetryRecord {
@@ -295,6 +358,8 @@ interface RetryRecord {
   text: string
   kind: 'uncertain' | 'submitting'
   bindingKey: string
+  /** Exact references of the attempt; a retry must replay them unchanged. */
+  references: ChatReference[]
 }
 
 interface PendingSubmission {
@@ -303,6 +368,7 @@ interface PendingSubmission {
   submissionKey: string
   bindingKey: string
   text: string
+  references: ChatReference[]
   version: number
   epoch: number
 }
@@ -432,6 +498,82 @@ export function parseSession(value: unknown): ChatSession | null {
   }
 }
 
+const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
+
+function parseReferenceBinding(value: unknown): ReferenceBinding | null {
+  if (!isRecord(value)) return null
+  const strings = [
+    'account',
+    'session_id',
+    'environment_id',
+    'instance_id',
+    'system_account',
+    'root',
+  ] as const
+  if (strings.some((key) => typeof value[key] !== 'string')) return null
+  const generation = value.connection_generation
+  if (
+    typeof generation !== 'number' ||
+    !Number.isSafeInteger(generation) ||
+    generation <= 0
+  ) {
+    return null
+  }
+  return {
+    account: value.account as string,
+    session_id: value.session_id as string,
+    environment_id: value.environment_id as string,
+    instance_id: value.instance_id as string,
+    system_account: value.system_account as string,
+    connection_generation: generation,
+    root: value.root as string,
+  }
+}
+
+function parseChatReference(value: unknown): ChatReference | null {
+  if (!isRecord(value)) return null
+  if (value.kind !== 'file' && value.kind !== 'diff') return null
+  if (typeof value.path !== 'string' || typeof value.digest !== 'string') return null
+  if (!REFERENCE_SHA256.test(value.digest)) return null
+  const binding = parseReferenceBinding(value.binding)
+  if (!binding) return null
+  const scope =
+    value.diff_scope === 'staged' || value.diff_scope === 'unstaged' ? value.diff_scope : null
+  if (value.diff_scope !== null && value.diff_scope !== undefined && scope === null) return null
+  const baseline = typeof value.baseline === 'string' ? value.baseline : null
+  if (value.baseline !== null && value.baseline !== undefined && baseline === null) return null
+  if (value.kind === 'file') {
+    if (value.path.length === 0 || scope !== null || baseline !== null) return null
+  } else if (scope === null || baseline !== referenceBaseline(scope)) {
+    return null
+  }
+  return {
+    kind: value.kind,
+    path: value.path,
+    digest: value.digest,
+    binding,
+    diff_scope: scope,
+    baseline,
+  }
+}
+
+/**
+ * Fail-closed projection parse: an absent field is "unknown" (null) and a
+ * malformed array is never partially trusted, so a manual retry replays only
+ * references the Server actually persisted.
+ */
+function parseRequestReferences(value: unknown): ChatReference[] | null {
+  if (value === undefined || value === null) return null
+  if (!Array.isArray(value) || value.length > MAX_DRAFT_REFERENCES) return null
+  const references: ChatReference[] = []
+  for (const item of value) {
+    const parsed = parseChatReference(item)
+    if (!parsed) return null
+    references.push(parsed)
+  }
+  return references
+}
+
 function parseRequest(value: unknown): ChatRequest | null {
   if (
     !isRecord(value) ||
@@ -447,6 +589,7 @@ function parseRequest(value: unknown): ChatRequest | null {
     error: typeof value.error === 'string' ? value.error : null,
     created_at: typeof value.created_at === 'number' ? value.created_at : 0,
     updated_at: typeof value.updated_at === 'number' ? value.updated_at : 0,
+    references: parseRequestReferences(value.references),
   }
 }
 
@@ -845,9 +988,13 @@ function requestStateRank(state: string): number {
 function mergeRequestState(existing: ChatRequest, fresh: ChatRequest): ChatRequest {
   const existingRank = requestStateRank(existing.state)
   const freshRank = requestStateRank(fresh.state)
-  if (existingRank > freshRank) return existing
+  if (existingRank > freshRank) {
+    // References are immutable per request_id; a snapshot that projects them
+    // enriches an older entry that never saw the field.
+    return !existing.references && fresh.references ? { ...existing, references: fresh.references } : existing
+  }
   if (freshRank > existingRank) return fresh
-  return fresh
+  return fresh.references ? fresh : { ...fresh, references: existing.references }
 }
 
 function mergeRequests(current: ChatRequest[], snapshot: ChatRequest[]): ChatRequest[] {
@@ -1350,6 +1497,15 @@ function verificationReasonDetail(reason: string | null): string {
   }
 }
 
+/**
+ * ADR-0028 handoff: an uncertain request whose persisted references bind an
+ * older connection generation can only produce a deterministic conflict when
+ * retried with the same request_id. Do not send that dead retry; the user
+ * must re-add current-generation references and send a new request.
+ */
+const MANUAL_RETRY_GENERATION_REASON =
+  '该请求的引用绑定旧连接代次，按原请求 ID 重试只会重复得到冲突；请重新添加当前代次的引用后作为新消息发送（会使用新的请求 ID）。'
+
 function chatErrorReason(code: string): string {
   switch (code) {
     case 'invalid_directory':
@@ -1367,7 +1523,22 @@ function chatErrorReason(code: string): string {
     case 'environment_revoked':
       return '运行环境已撤销。'
     case 'target_generation_mismatch':
+    case 'generation_mismatch':
       return '运行环境连接已变化，旧选择已作废，请重新校验目标。'
+    case 'environment_unavailable':
+      return '运行环境当前不可用。'
+    case 'forbidden':
+      return '当前登录或 Token 没有提交此请求所需的权限；引用文件或 Git 差异需要文件读取权限。'
+    case 'invalid_request':
+      return '请求内容无效，或引用不完整（可能已截断、为二进制、不是常规文件或无读取权限）。'
+    case 'git_config_forbidden':
+      return '仓库 Git 配置包含受限制的选项，无法核对差异引用。'
+    case 'query_failed':
+      return '服务端查询或核对引用失败。'
+    case 'timeout':
+      return '核对引用或提交超时，结果未确认。'
+    case 'concurrency_limit_exceeded':
+      return '同时处理的请求过多，本次未提交。'
     case 'login_unavailable':
       return 'Agent 工具未登录或上游凭据不可用。'
     case 'rate_limited':
@@ -1461,6 +1632,191 @@ function botSelectionBindingKey(selection: BotChatSelection): string {
     choice: selection.choice,
     sessionId: selection.choice === 'recent_session' ? selection.sessionId : null,
   })
+}
+
+function referenceBaseline(scope: ReferenceDiffScope): string {
+  return scope === 'staged' ? 'head_to_index' : 'index_to_worktree'
+}
+
+const REFERENCE_SCOPE_LABEL: Record<ReferenceDiffScope, string> = {
+  unstaged: '未暂存',
+  staged: '已暂存',
+}
+
+function referencePathLabel(reference: ChatReference): string {
+  if (reference.kind === 'file') return reference.path
+  const scope = reference.diff_scope ? `（${REFERENCE_SCOPE_LABEL[reference.diff_scope]}）` : ''
+  return `${reference.path || '全部改动'}${scope}`
+}
+
+function referenceLabel(reference: ChatReference): string {
+  return `${reference.kind === 'file' ? '文件' : '差异'} ${referencePathLabel(reference)}`
+}
+
+/** Human explanation for a panel verdict that made a reference unusable. */
+function referenceUnusableReason(reason: string): string {
+  switch (reason) {
+    case 'truncated':
+      return '文件或差异内容已截断，不再是完整结果。'
+    case 'binary':
+      return '内容已变为二进制，无法作为完整文本引用。'
+    case 'invalid_utf8':
+      return '内容不是有效的 UTF-8 文本，无法引用。'
+    case 'incomplete':
+      return '文件或差异结果不完整，无法引用。'
+    case 'empty_diff':
+      return '差异已为空（改动已提交或还原），原引用失效。'
+    case 'permission_denied':
+    case 'forbidden':
+      return '没有读取该项的权限，引用不可用。'
+    case 'file_not_found':
+      return '文件或目录已不存在，引用不可用。'
+    case 'unreadable':
+      return '该项无法读取，引用不可用。'
+    case 'non_regular_file':
+    case 'symlink_not_allowed':
+      return '该项不再是可读取的常规文件，引用不可用。'
+    case 'not_a_git_repository':
+      return '当前工作区已不是 Git 仓库，差异引用不可用。'
+    case 'git_config_forbidden':
+    case 'git_metadata_outside_root':
+    case 'invalid_git_metadata':
+      return 'Git 元数据不可用，差异引用无法核对。'
+    case 'request_conflict':
+      return '服务端核对未通过：内容、会话绑定或连接代次与引用不一致。'
+    case 'invalid_request':
+      return '服务端判定引用不完整或不可用（截断、二进制、非常规文件或无权限）。'
+    case 'generation_mismatch':
+    case 'target_generation_mismatch':
+      return '运行环境连接代次已变化，引用绑定的代次已作废。'
+    default:
+      return '文件或差异已不可用，引用失效。'
+  }
+}
+
+/** Logical target the Server deduplicates on: `(kind, path, diff_scope)`. */
+function referenceTargetKey(reference: ChatReference): string {
+  return JSON.stringify([reference.kind, reference.path, reference.diff_scope ?? ''])
+}
+
+/**
+ * Canonical identity of one reference: every wire field in the Server's
+ * canonical sort order (ADR-0028). Two references with the same identity
+ * serialize to the same canonical JSON, which is what the Server compares
+ * when a `request_id` is retried.
+ */
+function referenceIdentity(reference: ChatReference): string {
+  return JSON.stringify([
+    reference.kind,
+    reference.path,
+    reference.diff_scope ?? '',
+    reference.baseline ?? '',
+    reference.digest,
+    reference.binding.account,
+    reference.binding.session_id,
+    reference.binding.environment_id,
+    reference.binding.instance_id,
+    reference.binding.system_account,
+    reference.binding.connection_generation,
+    reference.binding.root,
+  ])
+}
+
+/** Order-insensitive comparison of two reference arrays as the Server sees them. */
+function sameReferences(
+  left: readonly ChatReference[] | null | undefined,
+  right: readonly ChatReference[] | null | undefined,
+): boolean {
+  const a = (left ?? []).map(referenceIdentity).sort()
+  const b = (right ?? []).map(referenceIdentity).sort()
+  return a.length === b.length && a.every((item, index) => item === b[index])
+}
+
+function observationKey(
+  sessionId: string,
+  kind: ReferenceKind,
+  path: string,
+  diffScope: ReferenceDiffScope | null,
+): string {
+  return JSON.stringify([sessionId, kind, path, diffScope ?? ''])
+}
+
+/**
+ * Server / Daemon verdicts that prove a submitted reference is no longer
+ * usable as sent: stale digest, binding or generation mismatch, duplicates,
+ * or content that is truncated / binary / non-regular / unreadable. Query
+ * failures (`query_failed`, timeouts, concurrency) say nothing about the
+ * content and must not mark references stale.
+ */
+const REFERENCE_FAILURE_CODES = new Set([
+  'request_conflict',
+  'invalid_request',
+  'generation_mismatch',
+  'target_generation_mismatch',
+])
+
+type ReferenceStaleReason = 'offline' | 'generation' | 'binding' | 'content'
+
+type ReferenceStaleness =
+  | { stale: false }
+  | { stale: true; reason: ReferenceStaleReason; detail: string }
+
+const REFERENCE_STALE_LABEL: Record<ReferenceStaleReason, string> = {
+  offline: '环境离线',
+  generation: '代次已变化',
+  binding: '会话已变化',
+  content: '内容已变化',
+}
+
+function referenceStaleness(
+  reference: ChatReference,
+  context: {
+    sessionId: string | null
+    environment: TargetEnvironment | null
+    observation: ReferenceObservation | undefined
+  },
+): ReferenceStaleness {
+  const { environment, observation } = context
+  if (!environment || environment.status !== 'online') {
+    return { stale: true, reason: 'offline', detail: '运行环境离线或不可用，引用暂时不能发送。' }
+  }
+  const generation = environment.connection_generation
+  if (
+    typeof generation !== 'number' ||
+    !Number.isSafeInteger(generation) ||
+    generation <= 0 ||
+    reference.binding.connection_generation !== generation
+  ) {
+    return {
+      stale: true,
+      reason: 'generation',
+      detail: `运行环境连接代次已变化（引用绑定代次 ${reference.binding.connection_generation}），请刷新面板后重新添加。`,
+    }
+  }
+  if (
+    context.sessionId === null ||
+    reference.binding.session_id !== context.sessionId ||
+    reference.binding.environment_id !== environment.id
+  ) {
+    return { stale: true, reason: 'binding', detail: '引用绑定的会话或运行环境与当前会话不一致。' }
+  }
+  if (observation) {
+    if (observation.status === 'unusable') {
+      return {
+        stale: true,
+        reason: 'content',
+        detail: referenceUnusableReason(observation.reason),
+      }
+    }
+    if (observation.digest !== reference.digest) {
+      return {
+        stale: true,
+        reason: 'content',
+        detail: '文件或差异内容已变化，与加入草稿时的摘要不一致。',
+      }
+    }
+  }
+  return { stale: false }
 }
 
 function normalizedTerminal(status: string, error: string | null): { status: string; error: string | null } {
@@ -2731,6 +3087,11 @@ export function Chat({
   const [syncError, setSyncError] = useState('')
   const focusHistoryAfterLoad = useRef(false)
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({})
+  // Latest panel verdict per (session, kind, path, scope); survives panel
+  // unmounts so a reference observed stale stays stale until re-added.
+  const [referenceObservations, setReferenceObservations] = useState<
+    Record<string, ReferenceObservation>
+  >({})
   const [sendingKeys, setSendingKeys] = useState<Record<string, boolean>>({})
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
@@ -2756,6 +3117,8 @@ export function Chat({
   const nextDetailIncremental = useRef(false)
   const activeSessionIdRef = useRef<string | null>(null)
   activeSessionIdRef.current = activeSessionId
+  const draftsRef = useRef(drafts)
+  draftsRef.current = drafts
   const detailRef = useRef<ChatDetail | null>(null)
   detailRef.current = detail
   const sessionsRef = useRef<ChatSession[] | null>(null)
@@ -2783,11 +3146,17 @@ export function Chat({
   const currentSubmissionKey = useRef(submissionKey)
   currentSubmissionKey.current = submissionKey
   const draft = drafts[draftKey]?.text ?? ''
+  const draftReferences: ChatReference[] = drafts[draftKey]?.references ?? []
   const activeError = feedback[submissionKey]?.message ?? ''
   const activeRetry = feedback[submissionKey]?.retry
   const currentRetryBinding = activeSessionId ?? bindingKey
+  // The retry promise ("same draft, same request ID") covers the normalized
+  // references too: editing the reference list is a draft change.
   const retryForDraft =
-    activeRetry && activeRetry.text === draft && activeRetry.bindingKey === currentRetryBinding
+    activeRetry &&
+    activeRetry.text === draft &&
+    activeRetry.bindingKey === currentRetryBinding &&
+    sameReferences(activeRetry.references, draftReferences)
       ? activeRetry
       : null
   const staleRetry = activeRetry && !retryForDraft ? activeRetry : null
@@ -2801,6 +3170,22 @@ export function Chat({
         (environment) => environment.id === activeSession.environment_id,
       ) ?? null)
     : null
+  const draftReferenceStates = draftReferences.map((reference) => ({
+    reference,
+    staleness: referenceStaleness(reference, {
+      sessionId: activeSessionId,
+      environment: activeEnvironment,
+      observation: referenceObservations[
+        observationKey(
+          reference.binding.session_id,
+          reference.kind,
+          reference.path,
+          reference.diff_scope,
+        )
+      ],
+    }),
+  }))
+  const staleReferenceStates = draftReferenceStates.filter((item) => item.staleness.stale)
   const sessionInteractions = useMemo(
     () =>
       visibleDetail
@@ -2852,6 +3237,21 @@ export function Chat({
     if (sending) return '正在提交，请稍候。'
     return ''
   }
+  function manualRetryRequestBlockedReason(request: ChatRequest): string {
+    const base = manualRetryBlockedReason()
+    if (base) return base
+    if (
+      request.references &&
+      request.references.some(
+        (reference) =>
+          reference.binding.connection_generation !== activeEnvironment?.connection_generation ||
+          reference.binding.session_id !== activeSessionId,
+      )
+    ) {
+      return MANUAL_RETRY_GENERATION_REASON
+    }
+    return ''
+  }
 
   const previousBindingKey = useRef(bindingKey)
   useEffect(() => {
@@ -2898,12 +3298,13 @@ export function Chat({
   // A POST, the persisted snapshot and a WSS event can arrive in any order.
   // Only the attempt still owning this request can settle its composer.
   const confirmSubmission = useCallback(
-    (requestId: string, sessionId: string, text?: string) => {
+    (requestId: string, sessionId: string, text?: string, references?: ChatReference[] | null) => {
       const pending = pendingSubmissions.current.get(requestId)
       if (
         !pending ||
         (pending.sessionId && pending.sessionId !== sessionId) ||
-        (text !== undefined && pending.text !== text)
+        (text !== undefined && pending.text !== text) ||
+        (references !== undefined && references !== null && !sameReferences(references, pending.references))
       )
         return
       pendingSubmissions.current.delete(requestId)
@@ -2935,6 +3336,91 @@ export function Chat({
       return { pending, entering }
     },
     [],
+  )
+
+  const observeReference = useCallback((observation: ReferenceObservation) => {
+    setReferenceObservations((current) => {
+      const key = observationKey(
+        observation.sessionId,
+        observation.kind,
+        observation.path,
+        observation.diffScope,
+      )
+      const existing = current[key]
+      if (
+        existing &&
+        existing.status === observation.status &&
+        (observation.status === 'usable'
+          ? existing.status === 'usable' && existing.digest === observation.digest
+          : existing.status === 'unusable' && existing.reason === observation.reason)
+      ) {
+        return current
+      }
+      return { ...current, [key]: observation }
+    })
+  }, [])
+
+  // References are added only inside an existing session (the Server rejects
+  // non-empty references for new sessions with 409), and a late callback from
+  // another session is dropped rather than attached to the current draft.
+  // Adding, updating or removing a reference is a draft edit: it bumps the
+  // version so an in-flight submission cannot clear the newer draft.
+  const addDraftReference = useCallback((reference: ChatReference) => {
+    const sessionId = activeSessionIdRef.current
+    if (!sessionId || reference.binding.session_id !== sessionId) return
+    const references = draftsRef.current[sessionId]?.references ?? []
+    const target = referenceTargetKey(reference)
+    const existing = references.find((item) => referenceTargetKey(item) === target)
+    if (existing) {
+      // Exact duplicate: the Server rejects repeated logical targets.
+      if (referenceIdentity(existing) === referenceIdentity(reference)) return
+    } else if (references.length >= MAX_DRAFT_REFERENCES) {
+      setNotice(`最多加入 ${MAX_DRAFT_REFERENCES} 条引用，请先移除不再需要的引用。`)
+      return
+    }
+    draftVersionSeq.current += 1
+    const version = draftVersionSeq.current
+    const nextReferences = existing
+      ? references.map((item) => (referenceTargetKey(item) === target ? reference : item))
+      : [...references, reference]
+    setDrafts((current) => ({
+      ...current,
+      [sessionId]: {
+        text: current[sessionId]?.text ?? '',
+        version,
+        targetKey: current[sessionId]?.targetKey ?? sessionId,
+        references: nextReferences,
+      },
+    }))
+    setNotice(
+      `${existing ? '已更新' : '已加入'}草稿引用：${referenceLabel(reference)}`,
+    )
+  }, [])
+
+  const removeDraftReference = useCallback((target: string) => {
+    const sessionId = activeSessionIdRef.current
+    if (!sessionId) return
+    const references = draftsRef.current[sessionId]?.references ?? []
+    if (!references.some((item) => referenceTargetKey(item) === target)) return
+    draftVersionSeq.current += 1
+    const version = draftVersionSeq.current
+    const nextReferences = references.filter((item) => referenceTargetKey(item) !== target)
+    setDrafts((current) =>
+      current[sessionId]
+        ? { ...current, [sessionId]: { ...current[sessionId]!, version, references: nextReferences } }
+        : current,
+    )
+    setNotice('已移除草稿引用。')
+  }, [])
+
+  const draftReferenceStatus = useCallback(
+    (candidate: ChatReference): 'absent' | 'added' | 'changed' => {
+      const target = referenceTargetKey(candidate)
+      const existing = draftReferences.find((item) => referenceTargetKey(item) === target)
+      if (!existing) return 'absent'
+      return referenceIdentity(existing) === referenceIdentity(candidate) ? 'added' : 'changed'
+    },
+    [draftReferences],
   )
 
   const fetchIncrementalEvents = useCallback(
@@ -3174,7 +3660,7 @@ export function Chat({
         })
         for (const request of snapshot.requests) {
           if (request.state === 'accepted' && request.session_id === sessionId) {
-            confirmSubmission(request.request_id, sessionId, request.text)
+            confirmSubmission(request.request_id, sessionId, request.text, request.references)
           }
         }
         const base =
@@ -3326,6 +3812,7 @@ export function Chat({
           request_id: requestId,
           session_id: sessionId,
           text: confirmation.pending.text,
+          references: confirmation.pending.references,
           state: 'accepted',
           error: null,
         }
@@ -3429,7 +3916,7 @@ export function Chat({
       staleSeq = Math.max(staleSeq, event.seq)
       if (request) {
         executed.add(event.request_id)
-        confirmSubmission(event.request_id, activeSessionId, request.text)
+        confirmSubmission(event.request_id, activeSessionId, request.text, request.references)
       }
     }
     if (buffered.length || executed.size) {
@@ -3521,6 +4008,9 @@ export function Chat({
     !sending &&
     !continuationUnavailable &&
     draft.trim().length > 0 &&
+    // A stale reference is never sent: the Server would reject it, and the
+    // user must re-add it from a fresh panel result instead.
+    staleReferenceStates.length === 0 &&
     connection === 'connected' &&
     (activeSessionId
       ? Boolean(
@@ -3538,9 +4028,26 @@ export function Chat({
     requestId: string
     text: string
     sessionId: string
+    /**
+     * References the Server persisted for the original request; null when
+     * unknown. A manual retry replays exactly these and never the draft's.
+     */
+    references: ChatReference[] | null
   }) {
     if (manualRetry) {
       if (!canManualRetry || activeSessionId !== manualRetry.sessionId || composing.current) return
+      if (
+        manualRetry.references &&
+        manualRetry.references.some(
+          (reference) =>
+            reference.binding.connection_generation !==
+              activeEnvironment?.connection_generation ||
+            reference.binding.session_id !== manualRetry.sessionId,
+        )
+      ) {
+        setNotice(MANUAL_RETRY_GENERATION_REASON)
+        return
+      }
     } else if (!canSend || composing.current) {
       return
     }
@@ -3556,10 +4063,16 @@ export function Chat({
     const startEpoch = selectionEpoch.current
     const text = manualRetry?.text ?? draft
     if (!text.trim()) return
+    // Only an existing session may carry references (ADR-0028): new sessions
+    // and Bot new_session get a 409 from the Server, so the Web never offers
+    // that path and never sends references there.
+    const references: ChatReference[] =
+      startSessionId === null ? [] : manualRetry ? (manualRetry.references ?? []) : draftReferences
     const requestId = manualRetry?.requestId ?? retryForDraft?.requestId ?? newRequestId()
     const pending = {
       requestId,
       text,
+      references,
       sessionId: startSessionId,
       submissionKey: startSubmissionKey,
       bindingKey: startBindingKey,
@@ -3577,11 +4090,48 @@ export function Chat({
         setNotice(message)
         return
       }
-      const retry = kind ? { requestId, text, kind, bindingKey: startBindingKey } : undefined
+      const retry = kind
+        ? { requestId, text, kind, bindingKey: startBindingKey, references }
+        : undefined
       setFeedback((current) => ({
         ...current,
         [startSubmissionKey]: { requestId, message, retry },
       }))
+    }
+    /**
+     * A definitive Server verdict against a submitted reference (stale digest,
+     * binding/generation mismatch, truncated/binary/unreadable content) marks
+     * the matching draft references stale right away; query failures carry no
+     * such verdict and leave them untouched.
+     */
+    function markReferencesStale(code: string) {
+      if (references.length === 0 || !REFERENCE_FAILURE_CODES.has(code)) return
+      for (const reference of references) {
+        observeReference({
+          sessionId: startSessionId!,
+          kind: reference.kind,
+          path: reference.path,
+          diffScope: reference.diff_scope,
+          status: 'unusable',
+          reason: code,
+        })
+      }
+    }
+    // Extra guidance only when this attempt carried references; the plain
+    // `chatErrorReason` texts stay identical for reference-free submissions.
+    function referenceFailureHint(code: string): string {
+      if (references.length === 0) return ''
+      switch (code) {
+        case 'tool_unavailable':
+          return ' 当前运行环境的 Daemon 不支持引用文件或差异，请移除引用后再发送。'
+        case 'request_conflict':
+        case 'invalid_request':
+        case 'generation_mismatch':
+        case 'target_generation_mismatch':
+          return ' 请刷新文件或差异面板核对后，更新或移除已失效的引用。'
+        default:
+          return ''
+      }
     }
     setSendingKeys((current) => ({ ...current, [startSubmissionKey]: true }))
     if (!manualRetry) {
@@ -3615,6 +4165,8 @@ export function Chat({
           session_id: startSessionId,
           connection_generation: activeEnvironment?.connection_generation ?? null,
           text,
+          // Reference-free continuations keep their pre-#98 payload shape.
+          ...(references.length > 0 ? { references } : {}),
         }
       } else if (botSelection) {
         // Bot submissions carry only the explicit choice. The Server probes
@@ -3777,16 +4329,19 @@ export function Chat({
         setDetailReload((value) => value + 1)
       }
       if (outcome === 'failed') {
+        markReferencesStale(info.code)
         if (continuationFailure) {
           report(
             `${continuationUnavailableDetail(continuationFailure)} 消息未提交，历史已保留，请新建会话。`,
           )
         } else {
-          report(`${reason} 消息未提交，请保留输入后重试。`)
+          report(`${reason}${referenceFailureHint(info.code)} 消息未提交，请保留输入后重试。`)
         }
       } else if (outcome === 'submitting') {
         report(`${reason} 请求仍在提交中。`, 'submitting')
       } else {
+        // Uncertain: nothing is re-sent automatically. The attempt keeps its
+        // references so an explicit retry replays the identical submission.
         report(`${reason} 提交结果不确定，消息可能已提交。`, 'uncertain')
       }
     } catch {
@@ -3847,6 +4402,8 @@ export function Chat({
     if (activeSessionId && !activeEnvironment?.connection_generation)
       return '暂时无法确认运行环境，请等待连接恢复。'
     if (sending) return '正在提交，请稍候。'
+    if (staleReferenceStates.length > 0)
+      return '有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。'
     return draft.trim() ? 'Enter 发送，Shift + Enter 换行' : '输入消息后可发送，Shift + Enter 换行'
   }
 
@@ -4534,6 +5091,8 @@ export function Chat({
                   ['pending', 'claimed', 'uncertain'].includes(interaction.state),
                 )
                 const requestNeedsVerification = requestAwaitsVerification(request, events)
+                const requestRetryBlockedReason =
+                  requestNeedsVerification ? manualRetryRequestBlockedReason(request) : ''
                 let agentState: ChatStateKind | null = null
                 let agentLabel = ''
                 let agentTone: 'success' | 'danger' | 'warning' | 'running' | undefined
@@ -4580,6 +5139,11 @@ export function Chat({
                         </span>
                       </div>
                       <div className={styles.messageText}>{request.text}</div>
+                      {request.references && request.references.length > 0 && (
+                        <p className={styles.note}>
+                          {`引用：${request.references.map(referenceLabel).join('；')}`}
+                        </p>
+                      )}
                     </div>
                     <div className={styles.assistantMessage}>
                       <div className={styles.lineHeader}>
@@ -4613,18 +5177,20 @@ export function Chat({
                               该请求结果待核对，不会自动重发。
                             </span>
                             <Button
-                              disabled={!canManualRetry}
+                              disabled={requestRetryBlockedReason !== ''}
                               title={`沿用原请求 ID：${request.request_id}`}
                               aria-describedby={
-                                canManualRetry
-                                  ? undefined
-                                  : `${retryHintBase}-${request.request_id}`
+                                requestRetryBlockedReason
+                                  ? `${retryHintBase}-${request.request_id}`
+                                  : undefined
                               }
                               onClick={() => {
+                                if (requestRetryBlockedReason) return
                                 void submitMessage({
                                   requestId: request.request_id,
                                   text: request.text,
                                   sessionId: visibleDetail.session.id,
+                                  references: request.references,
                                 })
                               }}
                             >
@@ -4633,12 +5199,12 @@ export function Chat({
                                 ? '按原请求 ID 重试'
                                 : '按原请求 ID 重新核实'}
                             </Button>
-                            {!canManualRetry && (
+                            {requestRetryBlockedReason && (
                               <span
                                 id={`${retryHintBase}-${request.request_id}`}
                                 className={styles.note}
                               >
-                                {manualRetryBlockedReason()}
+                                {requestRetryBlockedReason}
                               </span>
                             )}
                           </div>
@@ -4813,7 +5379,12 @@ export function Chat({
               const ownerKey = activeSessionId ?? bindingKey
               setDrafts((current) => ({
                 ...current,
-                [draftKey]: { text: value, version, targetKey: ownerKey },
+                [draftKey]: {
+                  text: value,
+                  version,
+                  targetKey: ownerKey,
+                  references: current[draftKey]?.references ?? [],
+                },
               }))
               setNotice('')
             }}
@@ -4825,6 +5396,34 @@ export function Chat({
             }}
             onKeyDown={handleKeyDown}
           />
+          {draftReferenceStates.length > 0 && (
+            <ul className={styles.toolList} aria-label="草稿引用">
+              {draftReferenceStates.map(({ reference, staleness }) => (
+                <li key={referenceTargetKey(reference)} data-stale={staleness.stale || undefined}>
+                  {reference.kind === 'file' ? <FileText aria-hidden /> : <GitCompare aria-hidden />}
+                  <span>{referenceLabel(reference)}</span>
+                  {staleness.stale ? (
+                    <span title={staleness.detail}>
+                      <Badge tone="warning">
+                        {`已失效 · ${REFERENCE_STALE_LABEL[staleness.reason]}`}
+                      </Badge>
+                    </span>
+                  ) : (
+                    <Badge tone="neutral">随消息提交</Badge>
+                  )}
+                  <span className={styles.state}>
+                    <Button
+                      variant="quiet"
+                      aria-label={`移除引用 ${referencePathLabel(reference)}`}
+                      onClick={() => removeDraftReference(referenceTargetKey(reference))}
+                    >
+                      移除
+                    </Button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
           {activeError && (
             <p id={errorId} role="alert" className={styles.error}>
               {`上一次提交：${activeError}`}
@@ -4847,6 +5446,8 @@ export function Chat({
               </span>{' '}
               <Button
                 onClick={() => {
+                  // Restore the whole previous submission (text + references)
+                  // so the retry promise can match it again.
                   draftVersionSeq.current += 1
                   const version = draftVersionSeq.current
                   const ownerKey = activeSessionId ?? bindingKey
@@ -4856,6 +5457,7 @@ export function Chat({
                       text: staleRetry.text,
                       version,
                       targetKey: ownerKey,
+                      references: staleRetry.references,
                     },
                   }))
                 }}
@@ -4893,6 +5495,9 @@ export function Chat({
           connectionGeneration={activeEnvironment?.connection_generation ?? null}
           connection={connection}
           onSessionExpired={onSessionExpired}
+          onAddReference={addDraftReference}
+          referenceStatus={draftReferenceStatus}
+          onReferenceObserved={observeReference}
         />
       )}
       {diffPanelOpen && activeSessionId && (
@@ -4905,6 +5510,9 @@ export function Chat({
           connectionGeneration={activeEnvironment?.connection_generation ?? null}
           connection={connection}
           onSessionExpired={onSessionExpired}
+          onAddReference={addDraftReference}
+          referenceStatus={draftReferenceStatus}
+          onReferenceObserved={observeReference}
         />
       )}
     </section>

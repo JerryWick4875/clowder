@@ -1040,3 +1040,281 @@ test('预览读取网络错误可重试，成功前不展示内容；响应绑�
   )
   expect(screen.queryByText('WRONG_BINDING_SECRET')).toBeNull()
 })
+
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+test('完整文本预览提供加入草稿引用（相对路径、完整 SHA-256 与七维 binding），0 字节文件可加入；截断、二进制、无摘要或代次不一致不提供', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/files/tree?')) {
+      return json(
+        200,
+        treeBody([
+          fileNode({ path: 'README.md' }),
+          fileNode({ path: 'empty.txt', size_bytes: 0 }),
+          fileNode({ path: 'trunc.txt' }),
+          fileNode({ path: 'image.bin' }),
+          fileNode({ path: 'nodigest.txt' }),
+          fileNode({ path: 'stale.txt' }),
+        ]),
+      )
+    }
+    if (url.includes('/files/read?')) {
+      const path = readPathFromUrl(input)
+      if (path === 'README.md') {
+        return json(
+          200,
+          readBody(path, {
+            content: '# hello\n',
+            size_bytes: 8,
+            digest: 'a'.repeat(64),
+          }),
+        )
+      }
+      if (path === 'empty.txt') {
+        return json(200, readBody(path, { content: '', size_bytes: 0, digest: EMPTY_SHA256 }))
+      }
+      if (path === 'trunc.txt') {
+        return json(
+          200,
+          readBody(path, { content: 'TRUNCATED_PART', truncated: true, truncation_reason: 'max_bytes' }),
+        )
+      }
+      if (path === 'image.bin') {
+        return json(
+          200,
+          readBody(path, { content_kind: 'binary', content: null, digest: null }),
+        )
+      }
+      if (path === 'nodigest.txt') {
+        return json(200, readBody(path, { content: 'NO_DIGEST', digest: null }))
+      }
+      if (path === 'stale.txt') {
+        return json(
+          200,
+          readBody(path, { content: 'OLD_GENERATION', binding: bindingFor({ connection_generation: 6 }) }),
+        )
+      }
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onAddReference = vi.fn()
+  const referenceStatus = vi.fn(() => 'absent' as const)
+  render(
+    <SessionFiles
+      {...defaultProps}
+      onAddReference={onAddReference}
+      referenceStatus={referenceStatus}
+    />,
+  )
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+
+  await user.click(await screen.findByRole('treeitem', { name: 'README.md' }))
+  const addButton = await screen.findByRole('button', { name: '加入草稿引用' })
+  expect(addButton).toHaveProperty('disabled', false)
+  expect(onAddReference).not.toHaveBeenCalled()
+  await user.click(addButton)
+  expect(onAddReference).toHaveBeenCalledTimes(1)
+  expect(onAddReference).toHaveBeenCalledWith({
+    kind: 'file',
+    path: 'README.md',
+    digest: 'a'.repeat(64),
+    binding: bindingFor(),
+    diff_scope: null,
+    baseline: null,
+  })
+  expect(referenceStatus).toHaveBeenCalledWith({
+    kind: 'file',
+    path: 'README.md',
+    digest: 'a'.repeat(64),
+    binding: bindingFor(),
+    diff_scope: null,
+    baseline: null,
+  })
+
+  await user.click(screen.getByRole('treeitem', { name: 'empty.txt' }))
+  expect(await screen.findByText('文件内容为空。')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '加入草稿引用' }))
+  expect(onAddReference).toHaveBeenLastCalledWith({
+    kind: 'file',
+    path: 'empty.txt',
+    digest: EMPTY_SHA256,
+    binding: bindingFor(),
+    diff_scope: null,
+    baseline: null,
+  })
+
+  await user.click(screen.getByRole('treeitem', { name: 'trunc.txt' }))
+  expect(await screen.findByText('TRUNCATED_PART')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+
+  await user.click(screen.getByRole('treeitem', { name: 'image.bin' }))
+  expect(await screen.findByText('这是二进制文件，无法以文本预览。')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+
+  await user.click(screen.getByRole('treeitem', { name: 'nodigest.txt' }))
+  expect(await screen.findByText('NO_DIGEST')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+
+  await user.click(screen.getByRole('treeitem', { name: 'stale.txt' }))
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    '文件响应与当前会话或连接代次不一致',
+  )
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(onAddReference).toHaveBeenCalledTimes(2)
+})
+
+test('加入按钮按草稿状态呈现：完全相同引用已加入时禁用，摘要变化后提供更新并回传新引用', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/files/tree?')) return json(200, treeBody([fileNode({ path: 'a.txt' })]))
+    if (url.includes('/files/read?')) {
+      return json(200, readBody('a.txt', { content: 'NEW_CONTENT', digest: 'b'.repeat(64) }))
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onAddReference = vi.fn()
+  const referenceStatus = vi.fn<() => 'absent' | 'added' | 'changed'>()
+  referenceStatus.mockReturnValue('added')
+  render(
+    <SessionFiles
+      {...defaultProps}
+      onAddReference={onAddReference}
+      referenceStatus={referenceStatus}
+    />,
+  )
+  await user.click(await screen.findByRole('treeitem', { name: 'a.txt' }))
+  const addedButton = await screen.findByRole('button', { name: '已加入草稿' })
+  expect(addedButton).toHaveProperty('disabled', true)
+
+  referenceStatus.mockReturnValue('changed')
+  await user.click(screen.getByRole('treeitem', { name: 'a.txt' }))
+  const updateButton = await screen.findByRole('button', { name: '更新草稿引用' })
+  expect(updateButton).toHaveProperty('disabled', false)
+  await user.click(updateButton)
+  expect(onAddReference).toHaveBeenCalledWith({
+    kind: 'file',
+    path: 'a.txt',
+    digest: 'b'.repeat(64),
+    binding: bindingFor(),
+    diff_scope: null,
+    baseline: null,
+  })
+})
+
+test('未提供加入回调时不显示加入按钮，完整文本照常预览', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/files/tree?')) return json(200, treeBody([fileNode({ path: 'a.txt' })]))
+    if (url.includes('/files/read?')) return json(200, readBody('a.txt'))
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<SessionFiles {...defaultProps} />)
+  await user.click(await screen.findByRole('treeitem', { name: 'a.txt' }))
+  expect(await screen.findByText('file content')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+})
+
+test('预览结果向父级报告引用核对结论：完整文本报告摘要，截断/二进制/权限/不存在报告不可用，取消与瞬态错误不报告', async () => {
+  const user = userEvent.setup()
+  const gates = new Map<string, ReturnType<typeof deferred<Response>>>()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/files/tree?')) {
+      return json(
+        200,
+        treeBody([
+          fileNode({ path: 'ok.txt' }),
+          fileNode({ path: 'trunc.txt' }),
+          fileNode({ path: 'image.bin' }),
+          fileNode({ path: 'secret.txt' }),
+          fileNode({ path: 'gone.txt' }),
+          fileNode({ path: 'denied.txt' }),
+          fileNode({ path: 'slow.txt' }),
+          fileNode({ path: 'flaky.txt' }),
+        ]),
+      )
+    }
+    if (url.includes('/files/read?')) {
+      const path = readPathFromUrl(input)
+      if (path === 'ok.txt') return json(200, readBody(path, { digest: '1'.repeat(64) }))
+      if (path === 'trunc.txt') {
+        return json(200, readBody(path, { truncated: true, truncation_reason: 'max_bytes' }))
+      }
+      if (path === 'image.bin') {
+        return json(200, readBody(path, { content_kind: 'binary', content: null, digest: null }))
+      }
+      if (path === 'secret.txt') return json(200, errorBody('read', 'permission_denied'))
+      if (path === 'gone.txt') return json(200, errorBody('read', 'file_not_found'))
+      if (path === 'denied.txt') return json(403, { error: 'forbidden' })
+      if (path === 'flaky.txt') throw new TypeError('network failed')
+      const gate = deferred<Response>()
+      gates.set(path, gate)
+      return gate.promise
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onReferenceObserved = vi.fn()
+  render(<SessionFiles {...defaultProps} onReferenceObserved={onReferenceObserved} />)
+
+  const observations = () => onReferenceObserved.mock.calls.map(([item]) => item)
+  await user.click(await screen.findByRole('treeitem', { name: 'ok.txt' }))
+  await waitFor(() => expect(observations()).toHaveLength(1))
+  expect(observations()[0]).toEqual({
+    sessionId: 'clw_ses_a',
+    kind: 'file',
+    path: 'ok.txt',
+    diffScope: null,
+    status: 'usable',
+    digest: '1'.repeat(64),
+  })
+
+  await user.click(screen.getByRole('treeitem', { name: 'trunc.txt' }))
+  await waitFor(() => expect(observations()).toHaveLength(2))
+  expect(observations()[1]).toMatchObject({ path: 'trunc.txt', status: 'unusable', reason: 'truncated' })
+
+  await user.click(screen.getByRole('treeitem', { name: 'image.bin' }))
+  await waitFor(() => expect(observations()).toHaveLength(3))
+  expect(observations()[2]).toMatchObject({ path: 'image.bin', status: 'unusable', reason: 'binary' })
+
+  await user.click(screen.getByRole('treeitem', { name: 'secret.txt' }))
+  await waitFor(() => expect(observations()).toHaveLength(4))
+  expect(observations()[3]).toMatchObject({
+    path: 'secret.txt',
+    status: 'unusable',
+    reason: 'permission_denied',
+  })
+
+  await user.click(screen.getByRole('treeitem', { name: 'gone.txt' }))
+  await waitFor(() => expect(observations()).toHaveLength(5))
+  expect(observations()[4]).toMatchObject({
+    path: 'gone.txt',
+    status: 'unusable',
+    reason: 'file_not_found',
+  })
+
+  await user.click(screen.getByRole('treeitem', { name: 'denied.txt' }))
+  await waitFor(() => expect(observations()).toHaveLength(6))
+  expect(observations()[5]).toMatchObject({ path: 'denied.txt', status: 'unusable', reason: 'forbidden' })
+
+  // Transient failures and cancellations carry no verdict about the content.
+  await user.click(screen.getByRole('treeitem', { name: 'flaky.txt' }))
+  expect(await screen.findByText('无法连接服务器，请检查网络后重试。')).toBeTruthy()
+  expect(observations()).toHaveLength(6)
+
+  await user.click(screen.getByRole('treeitem', { name: 'slow.txt' }))
+  await user.click(await screen.findByRole('button', { name: '取消加载文件' }))
+  expect(await screen.findByText('已取消读取 slow.txt，未显示文件内容。')).toBeTruthy()
+  await act(async () => {
+    gates.get('slow.txt')!.resolve(json(200, readBody('slow.txt', { digest: '2'.repeat(64) })))
+  })
+  expect(observations()).toHaveLength(6)
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+})

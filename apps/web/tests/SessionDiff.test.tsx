@@ -1317,3 +1317,239 @@ test('仅通过 props 在会话间切换后再切回旧会话，不恢复旧会�
   expect(screen.queryByRole('region', { name: '差异内容：a.txt' })).toBeNull()
   expect(screen.getByRole('region', { name: '差异内容：全部改动' })).toBeTruthy()
 })
+
+test('完整非空文本差异提供加入草稿引用（路径、范围、基线、完整 SHA-256 与七维 binding），整仓差异路径为空并随范围/路径切换；干净、空、截断或二进制差异不提供', async () => {
+  const user = userEvent.setup()
+  const diffFor: Record<string, Record<string, unknown>> = {
+    'unstaged|': { content: 'diff --git a/src/main.rs b/src/main.rs\n+ALL\n', digest: 'd1'.repeat(32) },
+    'unstaged|src/main.rs': { path: 'src/main.rs', content: '+MAIN\n', digest: 'd2'.repeat(32) },
+    'staged|src/main.rs': {
+      diff_scope: 'staged',
+      baseline: 'head_to_index',
+      path: 'src/main.rs',
+      content: '+STAGED\n',
+      digest: 'd3'.repeat(32),
+    },
+    'staged|': {
+      diff_scope: 'staged',
+      baseline: 'head_to_index',
+      content: '+STAGED_ALL\n',
+      digest: null,
+    },
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://localhost')
+    if (url.pathname.endsWith('/git/status')) {
+      return json(
+        200,
+        statusBody({
+          status_entries: [
+            statusEntry({ path: 'src/main.rs', staged: 'modified', unstaged: 'modified' }),
+          ],
+        }),
+      )
+    }
+    if (url.pathname.endsWith('/git/diff')) {
+      const key = `${url.searchParams.get('scope')}|${url.searchParams.get('path') ?? ''}`
+      return json(200, diffBody({ diff_scope: url.searchParams.get('scope'), ...diffFor[key] }))
+    }
+    throw new Error('unexpected request ' + url.toString())
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onAddReference = vi.fn()
+  const referenceStatus = vi.fn(() => 'absent' as const)
+  render(
+    <SessionDiff
+      {...defaultProps}
+      onAddReference={onAddReference}
+      referenceStatus={referenceStatus}
+    />,
+  )
+
+  // Whole-repository unstaged diff: empty path, index_to_worktree baseline.
+  const addAll = await screen.findByRole('button', { name: '加入草稿引用' })
+  expect(onAddReference).not.toHaveBeenCalled()
+  await user.click(addAll)
+  expect(onAddReference).toHaveBeenLastCalledWith({
+    kind: 'diff',
+    path: '',
+    digest: 'd1'.repeat(32),
+    binding: bindingFor(),
+    diff_scope: 'unstaged',
+    baseline: 'index_to_worktree',
+  })
+
+  // Selecting an entry narrows the reference to that path.
+  await user.click(screen.getByRole('button', { name: /src\/main\.rs/ }))
+  expect(await screen.findByText('+MAIN')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '加入草稿引用' }))
+  expect(onAddReference).toHaveBeenLastCalledWith({
+    kind: 'diff',
+    path: 'src/main.rs',
+    digest: 'd2'.repeat(32),
+    binding: bindingFor(),
+    diff_scope: 'unstaged',
+    baseline: 'index_to_worktree',
+  })
+
+  // Switching the scope yields the staged baseline.
+  await user.click(screen.getByRole('button', { name: '已暂存' }))
+  expect(await screen.findByText('+STAGED')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '加入草稿引用' }))
+  expect(onAddReference).toHaveBeenLastCalledWith({
+    kind: 'diff',
+    path: 'src/main.rs',
+    digest: 'd3'.repeat(32),
+    binding: bindingFor(),
+    diff_scope: 'staged',
+    baseline: 'head_to_index',
+  })
+  expect(referenceStatus).toHaveBeenLastCalledWith({
+    kind: 'diff',
+    path: 'src/main.rs',
+    digest: 'd3'.repeat(32),
+    binding: bindingFor(),
+    diff_scope: 'staged',
+    baseline: 'head_to_index',
+  })
+  expect(onAddReference).toHaveBeenCalledTimes(3)
+
+  // A digest-less diff (binary / truncated responses never carry one) is not referenceable.
+  await user.click(screen.getByRole('button', { name: '查看全部改动' }))
+  expect(await screen.findByText('+STAGED_ALL')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+})
+
+test.each([
+  {
+    name: '干净工作区空差异',
+    status: { repo: repoInfo({ clean: true }), status_entries: [] },
+    diff: { content: '' },
+  },
+  {
+    name: '截断差异',
+    diff: { truncated: true, truncation_reason: 'max_bytes', digest: null },
+  },
+  {
+    name: '二进制差异',
+    diff: { content_kind: 'binary', content: null, digest: null, binary: true },
+  },
+])('$name 不提供加入草稿引用', async ({ status, diff }) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.endsWith('/git/status?expected_generation=7')) return json(200, statusBody(status))
+    if (url.endsWith('/git/diff?expected_generation=7&scope=unstaged')) {
+      return json(200, diffBody(diff))
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onAddReference = vi.fn()
+  render(<SessionDiff {...defaultProps} onAddReference={onAddReference} />)
+  await waitFor(() => expect(screen.queryByText('正在加载 Git 状态…')).toBeNull())
+  await waitFor(() => expect(screen.queryByText('正在读取全部未暂存差异…')).toBeNull())
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(onAddReference).not.toHaveBeenCalled()
+})
+
+test('差异结果向父级报告引用核对结论：完整差异报告摘要，刷新后摘要变化报告新摘要，为空/截断/二进制/权限/非 Git 报告不可用，取消与瞬态错误不报告', async () => {
+  const user = userEvent.setup()
+  const diffUrl = '/api/sessions/clw_ses_a/git/diff?expected_generation=7&scope=unstaged'
+  const statusUrl = '/api/sessions/clw_ses_a/git/status?expected_generation=7'
+  let diffCalls = 0
+  let mode: 'ok' | 'changed' | 'empty' | 'truncated' | 'binary' | 'denied' | 'nonrepo' | 'flaky' | 'slow' =
+    'ok'
+  const slowGate = deferred<Response>()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === statusUrl) return json(200, statusBody({ status_entries: [statusEntry()] }))
+    if (url === diffUrl) {
+      diffCalls += 1
+      if (mode === 'ok') return json(200, diffBody({ content: '+ONE', digest: '1'.repeat(64) }))
+      if (mode === 'changed') return json(200, diffBody({ content: '+TWO', digest: '2'.repeat(64) }))
+      if (mode === 'empty') return json(200, diffBody({ content: '', digest: '3'.repeat(64) }))
+      if (mode === 'truncated') {
+        return json(200, diffBody({ truncated: true, truncation_reason: 'max_bytes', digest: null }))
+      }
+      if (mode === 'binary') {
+        return json(
+          200,
+          diffBody({ content_kind: 'binary', content: null, digest: null, binary: true }),
+        )
+      }
+      if (mode === 'denied') return json(200, errorBody('git_diff', 'git_config_forbidden'))
+      if (mode === 'nonrepo') return json(200, errorBody('git_diff', 'not_a_git_repository'))
+      if (mode === 'flaky') throw new TypeError('network failed')
+      return slowGate.promise
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onReferenceObserved = vi.fn()
+  render(<SessionDiff {...defaultProps} onReferenceObserved={onReferenceObserved} />)
+  const observations = () => onReferenceObserved.mock.calls.map(([item]) => item)
+
+  await screen.findByText('+ONE')
+  expect(observations()).toEqual([
+    {
+      sessionId: 'clw_ses_a',
+      kind: 'diff',
+      path: '',
+      diffScope: 'unstaged',
+      status: 'usable',
+      digest: '1'.repeat(64),
+    },
+  ])
+
+  const refresh = async (next: typeof mode) => {
+    mode = next
+    await user.click(screen.getByRole('button', { name: '刷新 Git 差异' }))
+    await waitFor(() => expect(diffCalls).toBeGreaterThan(0))
+  }
+
+  await refresh('changed')
+  expect(await screen.findByText('+TWO')).toBeTruthy()
+  expect(observations().at(-1)).toMatchObject({ status: 'usable', digest: '2'.repeat(64) })
+
+  await refresh('empty')
+  expect(await screen.findByText('当前范围没有可显示的差异。')).toBeTruthy()
+  expect(observations().at(-1)).toMatchObject({ status: 'unusable', reason: 'empty_diff' })
+
+  await refresh('truncated')
+  await waitFor(() =>
+    expect(observations().at(-1)).toMatchObject({ status: 'unusable', reason: 'truncated' }),
+  )
+
+  await refresh('binary')
+  expect(await screen.findByText('该差异属于二进制文件，无法以文本显示。')).toBeTruthy()
+  expect(observations().at(-1)).toMatchObject({ status: 'unusable', reason: 'binary' })
+
+  await refresh('denied')
+  expect(await screen.findByText('仓库配置包含受限制的选项，已拒绝读取 Git 差异。')).toBeTruthy()
+  expect(observations().at(-1)).toMatchObject({
+    status: 'unusable',
+    reason: 'git_config_forbidden',
+  })
+
+  await refresh('nonrepo')
+  expect(await screen.findByText('当前会话工作区不是 Git 仓库，无法查看差异。')).toBeTruthy()
+  expect(observations().at(-1)).toMatchObject({
+    status: 'unusable',
+    reason: 'not_a_git_repository',
+  })
+
+  const beforeTransient = observations().length
+  await refresh('flaky')
+  expect(await screen.findByText('无法连接服务器，请检查网络后重试。')).toBeTruthy()
+  expect(observations()).toHaveLength(beforeTransient)
+
+  await refresh('slow')
+  await user.click(await screen.findByRole('button', { name: '取消加载差异' }))
+  expect(await screen.findByText('已取消读取差异，未显示差异内容。')).toBeTruthy()
+  await act(async () => {
+    slowGate.resolve(json(200, diffBody({ content: '+LATE', digest: '4'.repeat(64) })))
+  })
+  expect(observations()).toHaveLength(beforeTransient)
+  expect(screen.queryByText('+LATE')).toBeNull()
+  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+})
