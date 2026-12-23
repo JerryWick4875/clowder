@@ -4,6 +4,7 @@ pub mod acp;
 pub mod adapter;
 pub mod chat;
 pub mod codex;
+pub mod delegation;
 pub mod files;
 pub mod git;
 pub mod opencode;

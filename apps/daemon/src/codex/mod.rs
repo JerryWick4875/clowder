@@ -524,6 +524,7 @@ fn fail_closed_caps() -> AdapterCapabilities {
     // #105: only the verified command approval server request is interactive.
     // types.rs stays frozen (#101), so the real default is set at the adapter
     // capability construction seam; all other bits keep their #96/#101 values.
+    // #104 delegation stays false here until `capabilities()` sees state.confirmed.
     capabilities.interactions = vec!["permission".to_owned()];
     capabilities
 }
@@ -688,7 +689,13 @@ impl CodexAdapter {
     }
 
     pub fn capabilities(&self) -> AdapterCapabilities {
-        self.capabilities.clone()
+        if !self.state_lock().confirmed {
+            return fail_closed_caps();
+        }
+        let mut capabilities = self.capabilities.clone();
+        // OD-01: delegation is published only after a real, confirmed probe.
+        capabilities.supports_delegation = true;
+        capabilities.sanitized()
     }
 
     pub fn client(&self) -> Arc<CodexClient> {
@@ -1180,7 +1187,7 @@ impl AgentAdapter for CodexAdapter {
             }
             Ok(AdapterDirectoryProbe {
                 models: options,
-                capabilities: Some(self.capabilities.clone()),
+                capabilities: Some(self.capabilities()),
             })
         })
     }
@@ -1262,7 +1269,7 @@ impl AgentAdapter for CodexAdapter {
                     title: None,
                     outcome: Some("idle".to_owned()),
                 },
-                capabilities: Some(self.capabilities.clone()),
+                capabilities: Some(self.capabilities()),
             })
         })
     }
@@ -1331,7 +1338,7 @@ impl AgentAdapter for CodexAdapter {
                         "codex session model binding changed".into(),
                     ));
                 }
-                return Ok(Some(self.capabilities.clone()));
+                return Ok(Some(self.capabilities()));
             }
             let recovery_request = RecoveryRequest {
                 native_session_id: request.native_session_id.clone(),
@@ -1365,7 +1372,7 @@ impl AgentAdapter for CodexAdapter {
                     generation: CODEX_RECOVERY_GENERATION,
                 },
             );
-            Ok(Some(self.capabilities.clone()))
+            Ok(Some(self.capabilities()))
         })
     }
 

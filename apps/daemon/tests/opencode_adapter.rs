@@ -3108,6 +3108,7 @@ async fn adapter_probe_directory_derives_real_capabilities_and_fails_closed_when
         .expect("healthy v2 capabilities confirmed");
     assert_eq!(healthy_caps.interactions, vec!["permission", "question"]);
     assert!(healthy_caps.supports_interrupt);
+    assert!(healthy_caps.supports_delegation);
 
     // 3. No enabled/active model with `tools: true` -> empty interactions.
     handle.state.lock().unwrap().models = json!({"data": [
@@ -3126,6 +3127,10 @@ async fn adapter_probe_directory_derives_real_capabilities_and_fails_closed_when
     let empty_caps = empty_models.capabilities.expect("v2 probe still confirmed");
     assert!(empty_caps.interactions.is_empty());
     assert!(empty_caps.supports_interrupt);
+    assert!(
+        !empty_caps.supports_delegation,
+        "empty model catalog must not publish delegation"
+    );
 
     // 5. Upstream `/api/info` explicitly declares non-interruptible and restricted
     // interactions -> probe reflects exact declared capabilities.
@@ -3149,6 +3154,10 @@ async fn adapter_probe_directory_derives_real_capabilities_and_fails_closed_when
         .expect("restricted capabilities confirmed");
     assert_eq!(restricted_caps.interactions, vec!["permission"]);
     assert!(!restricted_caps.supports_interrupt);
+    assert!(
+        !restricted_caps.supports_delegation,
+        "interrupt=false must fail delegation closed"
+    );
 
     // 6. Malformed/unconfirmable `/api/info` capability shape -> `None` (fail-closed).
     handle.state.lock().unwrap().info = json!({

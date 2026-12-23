@@ -1,0 +1,1110 @@
+//! Target Daemon delegation service (#104).
+//!
+//! It consumes structurally validated `delegation_submit` frames, performs the
+//! second-stage binding/capability checks, drives the child-only `ChatService`
+//! seam, maps adapter events onto the four Daemon delegation event variants,
+//! owns a bounded per-connection outbox with exact single-row acknowledgement
+//! cleanup, and drops all unconfirmed state on disconnect. Recovery, sync and
+//! cancellation belong to later S5 lanes and are intentionally not implemented
+//! here.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clowder_protocol::{
+    ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE,
+    DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
+    DelegationDaemonStatus, DelegationEventAck, DelegationEventData, DelegationEventFrame,
+    DelegationResultSummary, DelegationSubmit, DelegationSubmitAck, DelegationSyncRequest,
+    DelegationTerminalState, MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_EVENT_PAYLOAD_BYTES,
+    MAX_DELEGATION_EVENTS_PER_DELEGATION, MAX_DELEGATION_PROGRESS_SUMMARY_BYTES,
+    MAX_DELEGATION_RESULT_SUMMARY_BYTES, canonical_delegation_references,
+    is_valid_delegation_error_code, validate_delegation_event_ack, validate_delegation_event_data,
+    validate_delegation_event_frame, validate_delegation_result_summary,
+    validate_delegation_submit, validate_delegation_submit_ack, validate_delegation_sync_request,
+};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::chat::{
+    ChatError, ChatService, ChildChatSubmit, DelegationChildTurn, DelegationEventCallback,
+};
+use crate::opencode::{AdapterEvent, TurnResult, TurnStatus};
+
+/// Per-child worst-case outbox byte budget computed only from frozen protocol
+/// constants (never a hand-written literal).
+pub const MAX_DELEGATION_CHILD_OUTBOX_BYTES: usize = MAX_DELEGATION_EVENTS_PER_DELEGATION
+    * MAX_DELEGATION_EVENT_PAYLOAD_BYTES
+    + MAX_DELEGATION_RESULT_SUMMARY_BYTES
+    + MAX_DELEGATION_PROGRESS_SUMMARY_BYTES;
+
+/// Per-WSS-connection worst-case outbox budget: four active children maximum.
+pub const MAX_DELEGATION_CONNECTION_OUTBOX_BYTES: usize =
+    MAX_ACTIVE_CHILDREN_PER_PARENT * MAX_DELEGATION_CHILD_OUTBOX_BYTES;
+
+const DEFAULT_REPLAY_WINDOW: usize = 64;
+
+/// First-stage strict decode result for one inbound WSS text frame. Any
+/// malformed/unknown/oversized/invalid delegation frame collapses to `Ignore`
+/// so the connection stays alive with zero ACK or side effects.
+#[derive(Debug, Clone)]
+pub enum DelegationInbound {
+    Submit(DelegationSubmit),
+    EventAck(DelegationEventAck),
+    SyncRequestIgnored,
+    Ignore,
+}
+
+pub fn parse_delegation_inbound_text(text: &str) -> DelegationInbound {
+    if text.trim() == "ping" {
+        return DelegationInbound::Ignore;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return DelegationInbound::Ignore;
+    };
+    let Some(frame_type) = value.get("type").and_then(serde_json::Value::as_str) else {
+        return DelegationInbound::Ignore;
+    };
+    match frame_type {
+        DELEGATION_SUBMIT_TYPE => match serde_json::from_value::<DelegationSubmit>(value) {
+            Ok(submit) if validate_delegation_submit(&submit).is_ok() => {
+                DelegationInbound::Submit(submit)
+            }
+            _ => DelegationInbound::Ignore,
+        },
+        DELEGATION_EVENT_ACK_TYPE => match serde_json::from_value::<DelegationEventAck>(value) {
+            Ok(ack) if validate_delegation_event_ack(&ack) => DelegationInbound::EventAck(ack),
+            _ => DelegationInbound::Ignore,
+        },
+        DELEGATION_SYNC_REQUEST_TYPE => {
+            match serde_json::from_value::<DelegationSyncRequest>(value) {
+                Ok(request) if validate_delegation_sync_request(&request) => {
+                    DelegationInbound::SyncRequestIgnored
+                }
+                _ => DelegationInbound::Ignore,
+            }
+        }
+        _ => DelegationInbound::Ignore,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubmitFingerprint {
+    /// SHA-256 over the length-framed canonical fields of the submit (including
+    /// raw task text and canonical references JSON). Keeping only the digest
+    /// bounds per-child replay memory while preserving full comparison
+    /// strength: any payload/binding difference changes the digest.
+    digest: [u8; 32],
+    /// Bounded protocol identifiers used to build event frames for replay.
+    delegation_id: String,
+    child_session_id: String,
+}
+
+impl SubmitFingerprint {
+    fn new(submit: &DelegationSubmit, references_json: &str) -> Self {
+        Self {
+            digest: Self::digest(submit, references_json),
+            delegation_id: submit.delegation_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+        }
+    }
+
+    fn digest(submit: &DelegationSubmit, references_json: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        fn field(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"clowder-delegation-submit-fingerprint-v1\0");
+        field(&mut hasher, submit.delegation_id.as_bytes());
+        field(&mut hasher, submit.child_request_id.as_bytes());
+        field(&mut hasher, submit.child_session_id.as_bytes());
+        field(&mut hasher, submit.parent_session_id.as_bytes());
+        field(&mut hasher, submit.environment_id.as_bytes());
+        field(&mut hasher, submit.instance_id.as_bytes());
+        field(&mut hasher, submit.directory.as_bytes());
+        field(&mut hasher, submit.expected_system_account.as_bytes());
+        hasher.update(submit.connection_generation.to_be_bytes());
+        hasher.update([u8::from(submit.allow_create_session)]);
+        field(&mut hasher, submit.provider_id.as_bytes());
+        field(&mut hasher, submit.model_id.as_bytes());
+        field(&mut hasher, submit.variant.as_bytes());
+        field(&mut hasher, submit.task_text.as_bytes());
+        field(&mut hasher, references_json.as_bytes());
+        hasher.finalize().into()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChildState {
+    fingerprint: SubmitFingerprint,
+    ack: DelegationSubmitAck,
+    terminal: bool,
+    next_seq: u64,
+    outbox_bytes: usize,
+    text_progress_sent: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OutboxRow {
+    environment_id: String,
+    connection_generation: u64,
+    delegation_id: String,
+    child_request_id: String,
+    child_session_id: String,
+    event_id: String,
+    daemon_seq: u64,
+    payload_bytes: usize,
+}
+
+/// Redacted snapshot of one pending outbox row for local diagnostics/tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationOutboxRowSnapshot {
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub delegation_id: String,
+    pub child_request_id: String,
+    pub child_session_id: String,
+    pub event_id: String,
+    pub daemon_seq: u64,
+    pub payload_bytes: usize,
+}
+
+struct ServiceState {
+    connected: bool,
+    server_generation: Option<u64>,
+    children: HashMap<String, ChildState>,
+    terminal_order: VecDeque<String>,
+    active: HashSet<String>,
+    outbox: Vec<OutboxRow>,
+    outbox_bytes_total: usize,
+    replay_window: usize,
+    last_local_diagnostic: Option<&'static str>,
+}
+
+pub struct DelegationService {
+    chat: Arc<ChatService>,
+    environment_id: String,
+    paired_system_account: String,
+    state: Mutex<ServiceState>,
+    out_tx: tokio::sync::Mutex<Option<mpsc::Sender<Message>>>,
+    submit_lock: tokio::sync::Mutex<()>,
+    cancel_tx: watch::Sender<bool>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl DelegationService {
+    pub fn new(
+        chat: Arc<ChatService>,
+        server_generation: Option<u64>,
+        out_tx: mpsc::Sender<Message>,
+    ) -> Self {
+        let environment_id = chat.delegation_environment_id().to_owned();
+        let paired_system_account = chat.delegation_paired_system_account().to_owned();
+        let (cancel_tx, _) = watch::channel(false);
+        Self {
+            chat,
+            environment_id,
+            paired_system_account,
+            state: Mutex::new(ServiceState {
+                connected: true,
+                server_generation: server_generation.filter(|value| *value > 0),
+                children: HashMap::new(),
+                terminal_order: VecDeque::new(),
+                active: HashSet::new(),
+                outbox: Vec::new(),
+                outbox_bytes_total: 0,
+                replay_window: DEFAULT_REPLAY_WINDOW,
+                last_local_diagnostic: None,
+            }),
+            out_tx: tokio::sync::Mutex::new(Some(out_tx)),
+            submit_lock: tokio::sync::Mutex::new(()),
+            cancel_tx,
+            tasks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Bounded terminal/active replay window size (default 64). Tests may use
+    /// a smaller window to exercise deterministic cleanup.
+    pub fn with_replay_window(mut self, limit: usize) -> Self {
+        assert!(limit > 0, "replay window must be positive");
+        self.state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replay_window = limit;
+        self
+    }
+
+    /// Spawn processing of one already structurally validated `delegation_submit`.
+    pub fn spawn_submit(self: &Arc<Self>, submit: DelegationSubmit) {
+        let service = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            service.handle_submit(submit).await;
+        });
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    /// Second-stage validation and full child lifecycle for one valid submit.
+    pub async fn handle_submit(self: &Arc<Self>, submit: DelegationSubmit) {
+        let submit_guard = self.submit_lock.lock().await;
+        if !self.is_connected() {
+            return;
+        }
+        if submit.environment_id != self.environment_id {
+            self.send_failure_ack(&submit, "environment_mismatch").await;
+            return;
+        }
+        if self.chat.delegation_account_status().is_err()
+            || submit.expected_system_account != self.paired_system_account
+        {
+            self.send_failure_ack(&submit, "execution_account_mismatch")
+                .await;
+            return;
+        }
+        let generation_mismatch = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.server_generation != Some(submit.connection_generation)
+        };
+        if generation_mismatch {
+            // Missing/stale Server generation fails closed without clearing
+            // any existing delegation outbox rows.
+            self.send_failure_ack(&submit, "generation_mismatch").await;
+            return;
+        }
+        let converted: Vec<ChatReference> = submit
+            .references
+            .iter()
+            .cloned()
+            .map(ChatReference::from)
+            .collect();
+        let Ok((_canonical_refs, references_json)) = canonical_delegation_references(&converted)
+        else {
+            // Structurally invalid references are a first-stage failure and
+            // must never receive an ACK. Connection dispatch already rejects
+            // them before reaching this service.
+            return;
+        };
+        let fingerprint = SubmitFingerprint::new(&submit, &references_json);
+        let replay = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .children
+                .get(&submit.child_request_id)
+                .map(|existing| (existing.fingerprint.clone(), existing.ack.clone()))
+        };
+        if let Some((existing_fingerprint, ack)) = replay {
+            if existing_fingerprint == fingerprint {
+                let _ = self.send_ack(ack).await;
+            } else {
+                self.send_failure_ack(&submit, "request_key_conflict").await;
+            }
+            return;
+        }
+        match self.chat.delegation_has_request(&submit.child_request_id) {
+            Ok(true) => {
+                // A persisted child request row means this ID was already
+                // cleaned up or belongs to a prior process: never execute twice.
+                self.send_failure_ack(&submit, "request_key_conflict").await;
+                return;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.send_failure_ack(&submit, "query_failed").await;
+                return;
+            }
+        }
+        let child_submit = ChildChatSubmit {
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            environment_id: submit.environment_id.clone(),
+            instance_id: submit.instance_id.clone(),
+            directory: submit.directory.clone(),
+            expected_system_account: submit.expected_system_account.clone(),
+            allow_create_session: submit.allow_create_session,
+            provider_id: submit.provider_id.clone(),
+            model_id: submit.model_id.clone(),
+            variant: submit.variant.clone(),
+            task_text: submit.task_text.clone(),
+        };
+        if let Err(error) = self.chat.delegation_preflight(&child_submit).await {
+            self.send_failure_ack(&submit, chat_error_wire_code(error))
+                .await;
+            return;
+        }
+        let limit_exceeded = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.active.len() >= MAX_ACTIVE_CHILDREN_PER_PARENT {
+                true
+            } else {
+                state.active.insert(submit.child_request_id.clone());
+                false
+            }
+        };
+        if limit_exceeded {
+            self.send_failure_ack(&submit, "limit_exceeded").await;
+            return;
+        }
+        let write = match self
+            .chat
+            .begin_delegation_child(child_submit, &references_json)
+            .await
+        {
+            Ok(write) => write,
+            Err(error) => {
+                let code = chat_error_wire_code(error);
+                let local_code = chat_error_local_code(error);
+                if error != ChatError::RequestKeyConflict {
+                    let _ = self
+                        .chat
+                        .finish_delegation_child_failed(&submit.child_request_id, local_code)
+                        .await;
+                }
+                self.release_active(&submit.child_request_id);
+                self.send_failure_ack(&submit, code).await;
+                return;
+            }
+        };
+        let effective = self
+            .chat
+            .effective_capabilities(&submit.instance_id, Some(&submit.child_session_id));
+        if !effective.supports_delegation {
+            let _ = self
+                .chat
+                .finish_delegation_child_failed(&submit.child_request_id, "capability_unsupported")
+                .await;
+            self.release_active(&submit.child_request_id);
+            self.send_failure_ack(&submit, "capability_unsupported")
+                .await;
+            return;
+        }
+        if self
+            .chat
+            .finish_delegation_child_accepted(
+                &submit.child_request_id,
+                &write.native_session_id,
+                write.session_row.as_ref(),
+            )
+            .is_err()
+        {
+            let _ = self
+                .chat
+                .finish_delegation_child_failed(&submit.child_request_id, "query_failed")
+                .await;
+            self.release_active(&submit.child_request_id);
+            self.send_failure_ack(&submit, "query_failed").await;
+            return;
+        }
+        let success_ack = DelegationSubmitAck {
+            message_type: DELEGATION_SUBMIT_ACK_TYPE.to_owned(),
+            delegation_id: submit.delegation_id.clone(),
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            environment_id: submit.environment_id.clone(),
+            connection_generation: submit.connection_generation,
+            ok: true,
+            error: None,
+            interactions: effective.interactions.clone(),
+            supports_interrupt: effective.supports_interrupt,
+            supports_delegation: true,
+        };
+        if !validate_delegation_submit_ack(&success_ack) {
+            let _ = self
+                .chat
+                .finish_delegation_child_failed(&submit.child_request_id, "query_failed")
+                .await;
+            self.release_active(&submit.child_request_id);
+            self.send_failure_ack(&submit, "query_failed").await;
+            return;
+        }
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.children.insert(
+                submit.child_request_id.clone(),
+                ChildState {
+                    fingerprint,
+                    ack: success_ack.clone(),
+                    terminal: false,
+                    next_seq: 1,
+                    outbox_bytes: 0,
+                    text_progress_sent: false,
+                },
+            );
+        }
+        if !self.send_ack(success_ack).await {
+            self.fail_accepted_child(&submit.child_request_id, write.session_row.as_ref())
+                .await;
+            return;
+        }
+        // The first event after a successful ACK must always be Status(running)
+        // so the Server can complete child-session confirmation before terminal.
+        if self
+            .enqueue_event(
+                &submit.child_request_id,
+                DelegationEventData::Status {
+                    state: DelegationDaemonStatus::Running,
+                },
+            )
+            .await
+            .is_err()
+        {
+            self.fail_accepted_child(&submit.child_request_id, write.session_row.as_ref())
+                .await;
+            return;
+        }
+        // Serialize submit admission only; the turn itself runs concurrently
+        // with other active children.
+        drop(submit_guard);
+        let child_turn = DelegationChildTurn {
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            environment_id: submit.environment_id.clone(),
+            instance_id: submit.instance_id.clone(),
+            directory: submit.directory.clone(),
+            provider_id: submit.provider_id.clone(),
+            model_id: submit.model_id.clone(),
+            variant: submit.variant.clone(),
+            task_text: submit.task_text.clone(),
+            native_session_id: write.native_session_id.clone(),
+            cancel: self.cancel_tx.subscribe(),
+        };
+        let child_id = submit.child_request_id.clone();
+        let service = Arc::clone(self);
+        let sink = move |event: AdapterEvent| -> DelegationEventCallback {
+            let service = Arc::clone(&service);
+            let child_id = child_id.clone();
+            Box::pin(async move { service.handle_adapter_event(&child_id, event).await })
+        };
+        let result = self.chat.run_delegation_child_turn(child_turn, sink).await;
+        self.complete_child_turn(&submit.child_request_id, result)
+            .await;
+    }
+
+    async fn complete_child_turn(
+        &self,
+        child_request_id: &str,
+        result: Result<TurnResult, ChatError>,
+    ) {
+        match result {
+            Ok(turn_result) => {
+                if matches!(turn_result.status, TurnStatus::Succeeded) {
+                    if let Some(final_text) = turn_result.final_text() {
+                        let summary = DelegationResultSummary {
+                            text: sanitize_delegation_summary(final_text),
+                            truncated: false,
+                            error_code: None,
+                        };
+                        if validate_delegation_result_summary(&summary).is_err() {
+                            self.emit_limit_exceeded_terminal(child_request_id).await;
+                            return;
+                        }
+                        match self
+                            .enqueue_event(
+                                child_request_id,
+                                DelegationEventData::ResultSummary {
+                                    summary: summary.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(ChatError::Cancelled) => return,
+                            Err(_) => {
+                                self.emit_limit_exceeded_terminal(child_request_id).await;
+                                return;
+                            }
+                        }
+                    }
+                    let _ = self
+                        .emit_terminal(
+                            child_request_id,
+                            DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Succeeded,
+                                error_code: None,
+                                summary: None,
+                            },
+                        )
+                        .await;
+                } else {
+                    let _ = self
+                        .emit_terminal(
+                            child_request_id,
+                            DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Failed,
+                                error_code: Some("query_failed".to_owned()),
+                                summary: None,
+                            },
+                        )
+                        .await;
+                }
+            }
+            Err(ChatError::LimitExceeded) => {
+                self.emit_limit_exceeded_terminal(child_request_id).await;
+            }
+            Err(ChatError::Cancelled) => {
+                self.release_active(child_request_id);
+            }
+            Err(_) => {
+                let _ = self
+                    .emit_terminal(
+                        child_request_id,
+                        DelegationEventData::Terminal {
+                            state: DelegationTerminalState::Failed,
+                            error_code: Some("query_failed".to_owned()),
+                            summary: None,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn emit_limit_exceeded_terminal(&self, child_request_id: &str) {
+        let _ = self
+            .emit_terminal(child_request_id, compact_limit_terminal())
+            .await;
+    }
+
+    async fn emit_terminal(
+        &self,
+        child_request_id: &str,
+        event: DelegationEventData,
+    ) -> Result<(), ChatError> {
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.children.get(child_request_id) {
+                Some(child) if !child.terminal => {}
+                _ => return Ok(()),
+            }
+        }
+        let result = self.enqueue_event(child_request_id, event).await;
+        self.mark_child_terminal(child_request_id);
+        result
+    }
+
+    fn mark_child_terminal(&self, child_request_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active.remove(child_request_id);
+        let mut became_terminal = false;
+        if let Some(child) = state.children.get_mut(child_request_id)
+            && !child.terminal
+        {
+            child.terminal = true;
+            became_terminal = true;
+        }
+        if became_terminal {
+            state.terminal_order.push_back(child_request_id.to_owned());
+        }
+        let limit = state.replay_window;
+        while state.terminal_order.len() > limit {
+            let Some(evict) = state.terminal_order.pop_front() else {
+                break;
+            };
+            if state
+                .children
+                .get(&evict)
+                .is_some_and(|child| child.terminal)
+            {
+                state.children.remove(&evict);
+            }
+        }
+    }
+
+    fn release_active(&self, child_request_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active.remove(child_request_id);
+    }
+
+    /// Post-accept, pre-open-turn failure closeout: deterministically fail the
+    /// accepted request row and clean per-child resources per lifecycle policy,
+    /// then discard every local in-memory trace of the child so no replay ACK
+    /// or stale outbox row can survive. The connection is already dead or its
+    /// delegation channel closed when this path runs, so no wire frame is sent.
+    async fn fail_accepted_child(
+        &self,
+        child_request_id: &str,
+        session_row: Option<&crate::chat::DelegationChildSession>,
+    ) {
+        let _ = self
+            .chat
+            .finish_delegation_child_failed_after_accept(
+                child_request_id,
+                "query_failed",
+                session_row,
+            )
+            .await;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active.remove(child_request_id);
+        state.children.remove(child_request_id);
+        state.terminal_order.retain(|id| id != child_request_id);
+        let mut removed_bytes = 0usize;
+        state.outbox.retain(|row| {
+            if row.child_request_id == child_request_id {
+                removed_bytes = removed_bytes.saturating_add(row.payload_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        state.outbox_bytes_total = state.outbox_bytes_total.saturating_sub(removed_bytes);
+    }
+
+    async fn handle_adapter_event(
+        &self,
+        child_request_id: &str,
+        event: AdapterEvent,
+    ) -> Result<(), ChatError> {
+        let data = match event {
+            AdapterEvent::TextDelta { .. } | AdapterEvent::TextEnded { .. } => {
+                let claimed = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match state.children.get_mut(child_request_id) {
+                        Some(child) if !child.terminal && !child.text_progress_sent => {
+                            child.text_progress_sent = true;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !claimed {
+                    return Ok(());
+                }
+                DelegationEventData::Progress {
+                    summary: "generating_response".to_owned(),
+                }
+            }
+            AdapterEvent::ToolInputStarted { .. } => DelegationEventData::Progress {
+                summary: "tool_call_started".to_owned(),
+            },
+            AdapterEvent::ToolCalled { .. } => DelegationEventData::Progress {
+                summary: "tool_call_called".to_owned(),
+            },
+            AdapterEvent::ToolSuccess { .. } => DelegationEventData::Progress {
+                summary: "tool_call_succeeded".to_owned(),
+            },
+            AdapterEvent::ToolFailed { .. } => DelegationEventData::Progress {
+                summary: "tool_call_failed".to_owned(),
+            },
+            _ => return Ok(()),
+        };
+        self.enqueue_event(child_request_id, data).await
+    }
+
+    async fn enqueue_event(
+        &self,
+        child_request_id: &str,
+        event: DelegationEventData,
+    ) -> Result<(), ChatError> {
+        let is_terminal = matches!(event, DelegationEventData::Terminal { .. });
+        let frame = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.connected {
+                return Err(ChatError::Cancelled);
+            }
+            let child_row_count = state
+                .outbox
+                .iter()
+                .filter(|row| row.child_request_id == child_request_id)
+                .count();
+            let Some(child) = state.children.get(child_request_id) else {
+                return Ok(());
+            };
+            if child.terminal {
+                return Ok(());
+            }
+            if validate_delegation_event_data(&event).is_err() {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            let Ok(payload_json) = serde_json::to_string(&event) else {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            };
+            if payload_json.len() > MAX_DELEGATION_EVENT_PAYLOAD_BYTES {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            let max_non_terminal_rows = MAX_DELEGATION_EVENTS_PER_DELEGATION - 1;
+            if !is_terminal && child_row_count >= max_non_terminal_rows {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            if is_terminal && child_row_count >= MAX_DELEGATION_EVENTS_PER_DELEGATION {
+                // No reserved slot left for the compact terminal: only local
+                // cleanup is possible and no wire frame is forged.
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            let child_bytes = child.outbox_bytes + payload_json.len();
+            if child_bytes > MAX_DELEGATION_CHILD_OUTBOX_BYTES
+                || state.outbox_bytes_total + payload_json.len()
+                    > MAX_DELEGATION_CONNECTION_OUTBOX_BYTES
+            {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            let sequence = child.next_seq;
+            if sequence == 0 || sequence > i64::MAX as u64 {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            let event_id = format!("{child_request_id}:{sequence}");
+            let frame = DelegationEventFrame {
+                message_type: DELEGATION_EVENT_TYPE.to_owned(),
+                delegation_id: child.fingerprint.delegation_id.clone(),
+                child_request_id: child_request_id.to_owned(),
+                child_session_id: child.fingerprint.child_session_id.clone(),
+                environment_id: self.environment_id.clone(),
+                connection_generation: child.ack.connection_generation,
+                event_id: event_id.clone(),
+                daemon_seq: sequence,
+                event: event.clone(),
+            };
+            if validate_delegation_event_frame(&frame).is_err() {
+                state.last_local_diagnostic = Some("buffer_truncated");
+                return Err(ChatError::LimitExceeded);
+            }
+            // All validation and size checks passed: only now consume a sequence.
+            let child = state
+                .children
+                .get_mut(child_request_id)
+                .expect("child checked above");
+            child.next_seq = sequence.checked_add(1).ok_or(ChatError::LimitExceeded)?;
+            child.outbox_bytes = child_bytes;
+            state.outbox_bytes_total += payload_json.len();
+            state.outbox.push(OutboxRow {
+                environment_id: frame.environment_id.clone(),
+                connection_generation: frame.connection_generation,
+                delegation_id: frame.delegation_id.clone(),
+                child_request_id: frame.child_request_id.clone(),
+                child_session_id: frame.child_session_id.clone(),
+                event_id,
+                daemon_seq: sequence,
+                payload_bytes: payload_json.len(),
+            });
+            frame
+        };
+        let Ok(serialized) = serde_json::to_string(&frame) else {
+            return Err(ChatError::QueryFailed);
+        };
+        if serialized.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
+            return Err(ChatError::LimitExceeded);
+        }
+        if self.send_out(Message::Text(serialized.into())).await {
+            Ok(())
+        } else {
+            Err(ChatError::Cancelled)
+        }
+    }
+
+    /// Exact single-row deletion only when the full six-tuple and sequence
+    /// identity match; repeats, stale/unknown/cross-child/generation ACKs are
+    /// no-ops and never infer a prefix.
+    pub fn handle_event_ack(&self, ack: DelegationEventAck) {
+        if !validate_delegation_event_ack(&ack) || ack.environment_id != self.environment_id {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.connected || state.server_generation != Some(ack.connection_generation) {
+            return;
+        }
+        let Some(index) = state.outbox.iter().position(|row| {
+            row.environment_id == ack.environment_id
+                && row.connection_generation == ack.connection_generation
+                && row.delegation_id == ack.delegation_id
+                && row.child_request_id == ack.child_request_id
+                && row.child_session_id == ack.child_session_id
+                && row.event_id == ack.event_id
+                && row.daemon_seq == ack.through_daemon_seq
+        }) else {
+            return;
+        };
+        let removed = state.outbox.remove(index);
+        state.outbox_bytes_total = state
+            .outbox_bytes_total
+            .saturating_sub(removed.payload_bytes);
+        if let Some(child) = state.children.get_mut(&removed.child_request_id) {
+            child.outbox_bytes = child.outbox_bytes.saturating_sub(removed.payload_bytes);
+        }
+    }
+
+    /// #104 ignores `delegation_sync_request` without emitting sync batch/done.
+    pub fn handle_sync_request(&self) {}
+
+    /// Drop the sender, outbox and all unconfirmed rows immediately; running
+    /// child turns observe cancellation and clean per-session resources without
+    /// emitting anything to the dead connection. No persistence or replay.
+    pub async fn disconnect(&self) {
+        self.cancel_tx.send(true).ok();
+        {
+            let mut out_tx = self.out_tx.lock().await;
+            out_tx.take();
+        }
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.connected = false;
+            state.children.clear();
+            state.terminal_order.clear();
+            state.active.clear();
+            state.outbox.clear();
+            state.outbox_bytes_total = 0;
+            state.server_generation = None;
+        }
+        let handles = {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.children.clear();
+        state.terminal_order.clear();
+        state.active.clear();
+        state.outbox.clear();
+        state.outbox_bytes_total = 0;
+    }
+
+    pub async fn shutdown(&self) {
+        self.disconnect().await;
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .connected
+    }
+
+    pub fn pending_outbox_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .outbox
+            .len()
+    }
+
+    pub fn pending_outbox_rows(&self) -> Vec<DelegationOutboxRowSnapshot> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .outbox
+            .iter()
+            .map(|row| DelegationOutboxRowSnapshot {
+                environment_id: row.environment_id.clone(),
+                connection_generation: row.connection_generation,
+                delegation_id: row.delegation_id.clone(),
+                child_request_id: row.child_request_id.clone(),
+                child_session_id: row.child_session_id.clone(),
+                event_id: row.event_id.clone(),
+                daemon_seq: row.daemon_seq,
+                payload_bytes: row.payload_bytes,
+            })
+            .collect()
+    }
+
+    pub fn active_child_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .len()
+    }
+
+    pub fn last_local_diagnostic(&self) -> Option<&'static str> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_local_diagnostic
+    }
+
+    async fn send_ack(&self, ack: DelegationSubmitAck) -> bool {
+        if !validate_delegation_submit_ack(&ack) {
+            return false;
+        }
+        let Ok(serialized) = serde_json::to_string(&ack) else {
+            return false;
+        };
+        self.send_out(Message::Text(serialized.into())).await
+    }
+
+    async fn send_failure_ack(&self, submit: &DelegationSubmit, error: &'static str) {
+        debug_assert!(is_valid_delegation_error_code(error));
+        let ack = DelegationSubmitAck {
+            message_type: DELEGATION_SUBMIT_ACK_TYPE.to_owned(),
+            delegation_id: submit.delegation_id.clone(),
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            environment_id: submit.environment_id.clone(),
+            connection_generation: submit.connection_generation,
+            ok: false,
+            error: Some(error.to_owned()),
+            interactions: Vec::new(),
+            supports_interrupt: false,
+            supports_delegation: false,
+        };
+        let _ = self.send_ack(ack).await;
+    }
+
+    async fn send_out(&self, message: Message) -> bool {
+        // Serialize sends with disconnect: once disconnect takes the sender no
+        // in-flight clone can enqueue a later frame.
+        let out_tx = self.out_tx.lock().await;
+        let Some(sender) = out_tx.as_ref() else {
+            return false;
+        };
+        if sender.send(message).await.is_ok() {
+            return true;
+        }
+        drop(out_tx);
+        {
+            let mut out_tx = self.out_tx.lock().await;
+            out_tx.take();
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.connected = false;
+        state.children.clear();
+        state.terminal_order.clear();
+        state.active.clear();
+        state.outbox.clear();
+        state.outbox_bytes_total = 0;
+        false
+    }
+}
+
+fn chat_error_wire_code(error: ChatError) -> &'static str {
+    match error {
+        ChatError::InvalidRequest => "invalid_request",
+        ChatError::EnvironmentMismatch => "environment_mismatch",
+        ChatError::ExecutionAccountMismatch => "execution_account_mismatch",
+        ChatError::TargetUnavailable => "target_unavailable",
+        ChatError::CapabilityUnsupported => "capability_unsupported",
+        ChatError::RequestKeyConflict | ChatError::SessionMappingMissing => "request_key_conflict",
+        ChatError::QueryFailed | ChatError::Cancelled => "query_failed",
+        ChatError::LimitExceeded => "limit_exceeded",
+    }
+}
+
+fn chat_error_local_code(error: ChatError) -> &'static str {
+    match error {
+        ChatError::SessionMappingMissing => "session_mapping_missing",
+        other => chat_error_wire_code(other),
+    }
+}
+
+fn sanitize_delegation_summary(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    let mut redact_next = false;
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let credential_word = lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("canary")
+            || lower.contains("api_key")
+            || lower.contains("token=")
+            || lower.contains("bearer")
+            || lower.contains("authorization");
+        let credential_prefix = token.starts_with("sk-")
+            || token.starts_with("clw_")
+            || token.starts_with("ghp_")
+            || token.starts_with("gho_")
+            || token.starts_with("github_pat_")
+            || token.starts_with("AKIA")
+            || token.starts_with("xoxb-");
+        let path_like = token.starts_with('/')
+            || token.starts_with("~/")
+            || token.contains("/home/")
+            || token.contains("/Users/")
+            || token.contains("/root/")
+            || token.contains("/tmp/")
+            || token.contains(":\\");
+        let cleaned = if path_like {
+            redact_next = false;
+            "[redacted-path]".to_owned()
+        } else if credential_word && lower == "bearer" {
+            redact_next = true;
+            "[redacted-credential]".to_owned()
+        } else if redact_next || credential_word || credential_prefix {
+            redact_next = false;
+            "[redacted-credential]".to_owned()
+        } else {
+            token
+                .chars()
+                .map(|ch| {
+                    if ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t') {
+                        ' '
+                    } else {
+                        ch
+                    }
+                })
+                .collect()
+        };
+        tokens.push(cleaned);
+    }
+    tokens.join(" ")
+}
+
+/// Local diagnostic only; the frozen wire `truncated` flag is never forged to
+/// hide an over-limit summary.
+fn compact_limit_terminal() -> DelegationEventData {
+    DelegationEventData::Terminal {
+        state: DelegationTerminalState::Incomplete,
+        error_code: Some("limit_exceeded".to_owned()),
+        summary: None,
+    }
+}

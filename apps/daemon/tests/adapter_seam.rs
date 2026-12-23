@@ -203,6 +203,7 @@ impl Default for FakeToolState {
                         },
                     ],
                 }],
+                supports_delegation: false,
             }),
             probe_models: vec![ModelOption {
                 provider_id: "fake-provider".into(),
@@ -1148,6 +1149,7 @@ async fn approval_question_round_trip_through_chat_service() {
             supports_tool_injection: false,
             supports_config_options: false,
             config_options: Vec::new(),
+            supports_delegation: false,
         },
     );
 
@@ -1334,6 +1336,7 @@ async fn approval_question_round_trip_through_chat_service() {
             supports_tool_injection: false,
             supports_config_options: false,
             config_options: Vec::new(),
+            supports_delegation: false,
         },
     );
     let perm_reject_ok = PermissionRequest {
@@ -1937,6 +1940,7 @@ async fn capability_cache_scopes_by_instance_session_and_clears_on_generation_ch
             supports_tool_injection: true,
             supports_config_options: true,
             config_options: Vec::new(),
+            supports_delegation: false,
         },
     );
     let restricted = chat.effective_capabilities("codex-work", Some("clw_s1"));

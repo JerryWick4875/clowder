@@ -553,6 +553,9 @@ fn hermes_capabilities(
         supports_tool_injection: false,
         supports_config_options: !options.is_empty(),
         config_options: options.to_vec(),
+        // Hermes stays fail-closed; #102 lifecycle evidence does not yet gate
+        // delegation (OD-01).
+        supports_delegation: false,
     }
 }
 

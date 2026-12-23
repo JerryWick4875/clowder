@@ -1,0 +1,3004 @@
+//! #104 delegation child execution tests. These tests use the fake adapter
+//! seam to prove the state machine, wire mapping, bounds and isolation only;
+//! real dual-process R&P/fixtures are scheduled separately (see report).
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clowder_daemon::adapter::{
+    AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
+    AdapterLaunchRequest, AdapterRegistry, AgentAdapter, NativeTurnHandle, ProcessLifecyclePolicy,
+    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, TurnRequest,
+};
+use clowder_daemon::chat::ChatService;
+use clowder_daemon::delegation::{
+    DelegationInbound, DelegationService, MAX_DELEGATION_CHILD_OUTBOX_BYTES,
+    MAX_DELEGATION_CONNECTION_OUTBOX_BYTES, parse_delegation_inbound_text,
+};
+use clowder_daemon::opencode::{
+    AdapterError, AdapterEvent, FormDetail, FormInfo, ModelOption, ModelRef, PermissionDecision,
+    PermissionRequest, SessionInfo, TextEnded, TurnResult, TurnStatus,
+};
+use clowder_daemon::targets::{InstanceDef, TargetRegistry, current_system_account};
+use clowder_protocol::{
+    ChatSubmit, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_EVENT_ACK_TYPE, DELEGATION_SUBMIT_ACK_TYPE,
+    DELEGATION_SYNC_BATCH_TYPE, DELEGATION_SYNC_DONE_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
+    DelegationChatReferenceWire, DelegationEventAck, DelegationEventData, DelegationEventFrame,
+    DelegationResultSummary, DelegationSubmit, DelegationSyncCursor, DelegationTerminalState,
+    MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_EVENT_PAYLOAD_BYTES,
+    MAX_DELEGATION_EVENTS_PER_DELEGATION, MAX_DELEGATION_PROGRESS_SUMMARY_BYTES,
+    MAX_DELEGATION_RESULT_SUMMARY_BYTES, MAX_DELEGATION_TASK_TEXT_BYTES, ReferenceKind,
+    TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE, TOOL_CODEX,
+    TargetRequest, validate_delegation_event_ack, validate_delegation_event_data,
+    validate_delegation_result_summary,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+const TOOL: &str = "fake-delegation";
+const TOOL_LABEL: &str = "Fake Delegation";
+const INSTANCE: &str = "fake-delegation-work";
+const ENVIRONMENT: &str = "env_delegation_test";
+const SERVER_GEN: u64 = 3;
+const DLG_A: &str = "dlg_0123456789abcdef01234567";
+const DLG_B: &str = "dlg_1123456789abcdef01234567";
+const CREQ_A: &str = "creq_0123456789abcdef0123456";
+const CREQ_B: &str = "creq_1123456789abcdef0123456";
+const CSES_A: &str = "ses_child0123456789abcdef012";
+const CSES_B: &str = "ses_child1123456789abcdef012";
+const PSESSION: &str = "ses_parent0123456789abcdef01";
+
+fn account() -> String {
+    current_system_account().unwrap()
+}
+
+fn state_dir(work: &TempDir, name: &str) -> PathBuf {
+    let path = work.path().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+fn project_dir(work: &TempDir) -> PathBuf {
+    let path = work.path().join("project");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::canonicalize(&path).unwrap()
+}
+
+#[derive(Clone)]
+struct RecordedOpen {
+    native_session_id: String,
+    handle: String,
+    model: String,
+}
+
+struct FakeState {
+    probe_capabilities: Option<AdapterCapabilities>,
+    session_capabilities: Option<AdapterCapabilities>,
+    probe_models: Vec<ModelOption>,
+    launch_count: usize,
+    shutdown_count: usize,
+    create_count: usize,
+    adopt_count: usize,
+    open_count: usize,
+    interrupt_count: usize,
+    permission_reply_count: usize,
+    form_reply_count: usize,
+    form_cancel_count: usize,
+    created_sessions: Vec<SessionCreateRequest>,
+    adopted_sessions: Vec<SessionAdoptRequest>,
+    opened_turns: Vec<RecordedOpen>,
+    interrupts: Vec<(String, String)>,
+    native_prefix: String,
+    handle_prefix: String,
+    session_seq: usize,
+    turn_seq: usize,
+    turn_senders: Vec<mpsc::UnboundedSender<Result<AdapterEvent, AdapterError>>>,
+}
+
+impl Default for FakeState {
+    fn default() -> Self {
+        Self {
+            probe_capabilities: Some(AdapterCapabilities {
+                interactions: vec!["permission".into(), "question".into()],
+                supports_interrupt: true,
+                supports_permission_reject_message: true,
+                supports_history_replay: true,
+                supports_steer: false,
+                supports_tool_injection: false,
+                supports_config_options: false,
+                config_options: Vec::new(),
+                supports_delegation: true,
+            }),
+            session_capabilities: None,
+            probe_models: vec![ModelOption {
+                provider_id: "fake-provider".into(),
+                id: "fake-model-1".into(),
+                model_id: "fake-model-1".into(),
+                name: "Fake Model".into(),
+                enabled: true,
+                status: "active".into(),
+                variants: vec!["default".into()],
+                tools: true,
+            }],
+            launch_count: 0,
+            shutdown_count: 0,
+            create_count: 0,
+            adopt_count: 0,
+            open_count: 0,
+            interrupt_count: 0,
+            permission_reply_count: 0,
+            form_reply_count: 0,
+            form_cancel_count: 0,
+            created_sessions: Vec::new(),
+            adopted_sessions: Vec::new(),
+            opened_turns: Vec::new(),
+            interrupts: Vec::new(),
+            native_prefix: "native-fake-session-".into(),
+            handle_prefix: "opaque-turn-handle-".into(),
+            session_seq: 0,
+            turn_seq: 0,
+            turn_senders: Vec::new(),
+        }
+    }
+}
+
+struct FakeTurn {
+    native_session_id: String,
+    turn_handle: NativeTurnHandle,
+    rx: mpsc::UnboundedReceiver<Result<AdapterEvent, AdapterError>>,
+    terminal: Option<TurnStatus>,
+    final_texts: Vec<TextEnded>,
+}
+
+impl clowder_daemon::adapter::AdapterTurn for FakeTurn {
+    fn native_session_id(&self) -> &str {
+        &self.native_session_id
+    }
+
+    fn turn_handle(&self) -> &NativeTurnHandle {
+        &self.turn_handle
+    }
+
+    fn next_event(&mut self) -> AdapterFuture<'_, Result<Option<AdapterEvent>, AdapterError>> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(Ok(event)) => {
+                    match &event {
+                        AdapterEvent::ExecutionSucceeded { .. } => {
+                            self.terminal = Some(TurnStatus::Succeeded);
+                        }
+                        AdapterEvent::ExecutionFailed { error, .. } => {
+                            self.terminal = Some(TurnStatus::Failed {
+                                error: error.clone(),
+                            });
+                        }
+                        AdapterEvent::ExecutionInterrupted { reason, .. } => {
+                            self.terminal = Some(TurnStatus::Interrupted {
+                                reason: reason.clone(),
+                            });
+                        }
+                        AdapterEvent::TextEnded {
+                            session_id,
+                            assistant_message_id,
+                            ordinal,
+                            text,
+                        } => {
+                            self.final_texts.push(TextEnded {
+                                session_id: session_id.clone(),
+                                assistant_message_id: assistant_message_id.clone(),
+                                ordinal: *ordinal,
+                                text: text.clone(),
+                            });
+                        }
+                        _ => {}
+                    }
+                    Ok(Some(event))
+                }
+                Some(Err(error)) => Err(error),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn terminal(&self) -> Option<&TurnStatus> {
+        self.terminal.as_ref()
+    }
+
+    fn finish(self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
+        TurnResult {
+            session_id: self.native_session_id,
+            inbox_id: self.turn_handle.into_inner(),
+            status: self.terminal.unwrap_or_else(|| TurnStatus::Incomplete {
+                reason: incomplete_reason.unwrap_or_else(|| "incomplete".into()),
+            }),
+            final_texts: self.final_texts,
+            deltas: Vec::new(),
+            tools: Vec::new(),
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            unknown_events: Vec::new(),
+        }
+    }
+}
+
+struct FakeAdapter {
+    state: Arc<Mutex<FakeState>>,
+    exited: AtomicBool,
+    turn_seq: AtomicUsize,
+}
+
+impl AgentAdapter for FakeAdapter {
+    fn process_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
+    fn probe_directory<'a>(
+        &'a self,
+        _directory: &'a std::path::Path,
+    ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
+        Box::pin(async move {
+            let st = self.state.lock().unwrap();
+            Ok(AdapterDirectoryProbe {
+                models: st.probe_models.clone(),
+                capabilities: st.probe_capabilities.clone(),
+            })
+        })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        request: SessionCreateRequest,
+    ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            st.session_seq += 1;
+            st.create_count += 1;
+            st.created_sessions.push(request.clone());
+            let native_id = format!("{}{}", st.native_prefix, st.session_seq);
+            let capabilities = st.session_capabilities.clone();
+            Ok(SessionCreateOutcome {
+                info: SessionInfo {
+                    id: native_id,
+                    model: Some(ModelRef {
+                        provider_id: request.model.provider_id,
+                        id: request.model.id,
+                        variant: Some(request.model.variant),
+                    }),
+                    location_directory: Some(request.directory.to_string_lossy().into_owned()),
+                    title: None,
+                    outcome: None,
+                },
+                capabilities,
+            })
+        })
+    }
+
+    fn adopt_session<'a>(
+        &'a self,
+        request: SessionAdoptRequest,
+    ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            st.adopt_count += 1;
+            st.adopted_sessions.push(request);
+            Ok(st.session_capabilities.clone())
+        })
+    }
+
+    fn open_turn<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        request: TurnRequest,
+    ) -> AdapterFuture<'a, Result<Box<dyn clowder_daemon::adapter::AdapterTurn>, AdapterError>>
+    {
+        let native_session_id = native_session_id.to_owned();
+        Box::pin(async move {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (handle, model) = {
+                let mut st = self.state.lock().unwrap();
+                st.open_count += 1;
+                st.turn_seq += 1;
+                let handle = format!("{}{}", st.handle_prefix, st.turn_seq);
+                st.opened_turns.push(RecordedOpen {
+                    native_session_id: native_session_id.clone(),
+                    handle: handle.clone(),
+                    model: request.model.display(),
+                });
+                st.turn_senders.push(tx);
+                (handle, request.model.display())
+            };
+            let _ = model;
+            let _ = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeTurn {
+                native_session_id,
+                turn_handle: NativeTurnHandle::new(handle),
+                rx,
+                terminal: None,
+                final_texts: Vec::new(),
+            })
+                as Box<dyn clowder_daemon::adapter::AdapterTurn>)
+        })
+    }
+
+    fn interrupt<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        turn_handle: &'a NativeTurnHandle,
+    ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
+        let native_session_id = native_session_id.to_owned();
+        let handle = turn_handle.as_str().to_owned();
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            st.interrupt_count += 1;
+            st.interrupts.push((native_session_id, handle));
+            Ok(true)
+        })
+    }
+
+    fn get_permission<'a>(
+        &'a self,
+        _native_session_id: &'a str,
+        _request_id: &'a str,
+    ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
+        Box::pin(async move { Err(AdapterError::InteractionNotPending) })
+    }
+
+    fn reply_permission<'a>(
+        &'a self,
+        _native_session_id: &'a str,
+        _request_id: &'a str,
+        _decision: PermissionDecision,
+        _message: Option<&'a str>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            self.state.lock().unwrap().permission_reply_count += 1;
+            Ok(())
+        })
+    }
+
+    fn get_form<'a>(
+        &'a self,
+        _native_session_id: &'a str,
+        _form_id: &'a str,
+    ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
+        Box::pin(async move { Err(AdapterError::InteractionNotPending) })
+    }
+
+    fn reply_form<'a>(
+        &'a self,
+        _native_session_id: &'a str,
+        _form_id: &'a str,
+        _answer: serde_json::Map<String, Value>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            self.state.lock().unwrap().form_reply_count += 1;
+            Ok(())
+        })
+    }
+
+    fn cancel_form<'a>(
+        &'a self,
+        _native_session_id: &'a str,
+        _form_id: &'a str,
+        _message: Option<&'a str>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            self.state.lock().unwrap().form_cancel_count += 1;
+            Ok(())
+        })
+    }
+
+    fn recover_turn<'a>(
+        &'a self,
+        _native_session_id: &'a str,
+        _turn_handle: &'a NativeTurnHandle,
+    ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "fake history recovery unsupported".into(),
+            ))
+        })
+    }
+
+    fn shutdown(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async move {
+            self.exited.store(true, Ordering::SeqCst);
+            self.state.lock().unwrap().shutdown_count += 1;
+        })
+    }
+}
+
+struct FakeFactory {
+    policy: ProcessLifecyclePolicy,
+    state: Arc<Mutex<FakeState>>,
+    tool_id: String,
+}
+
+impl FakeFactory {
+    fn new(policy: ProcessLifecyclePolicy, state: Arc<Mutex<FakeState>>) -> Self {
+        Self {
+            policy,
+            state,
+            tool_id: TOOL.into(),
+        }
+    }
+
+    fn with_tool_id(
+        policy: ProcessLifecyclePolicy,
+        state: Arc<Mutex<FakeState>>,
+        tool_id: &str,
+    ) -> Self {
+        Self {
+            policy,
+            state,
+            tool_id: tool_id.to_owned(),
+        }
+    }
+}
+
+impl AdapterFactory for FakeFactory {
+    fn tool_id(&self) -> &str {
+        &self.tool_id
+    }
+
+    fn tool_label(&self) -> &str {
+        if self.tool_id == TOOL {
+            TOOL_LABEL
+        } else {
+            clowder_protocol::tool_label(&self.tool_id).unwrap_or(TOOL_LABEL)
+        }
+    }
+
+    fn process_policy(&self) -> ProcessLifecyclePolicy {
+        self.policy
+    }
+
+    fn is_available(&self, _def: &InstanceDef) -> bool {
+        true
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _request: AdapterLaunchRequest<'a>,
+    ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            state.lock().unwrap().launch_count += 1;
+            Ok(Arc::new(FakeAdapter {
+                state,
+                exited: AtomicBool::new(false),
+                turn_seq: AtomicUsize::new(0),
+            }) as Arc<dyn AgentAdapter>)
+        })
+    }
+}
+
+fn build_registry(factory: Arc<dyn AdapterFactory>) -> Arc<AdapterRegistry> {
+    let mut registry = AdapterRegistry::new();
+    assert!(registry.register(factory));
+    Arc::new(registry)
+}
+
+struct Harness {
+    work: TempDir,
+    state_dir: PathBuf,
+    project: PathBuf,
+    chat: Arc<ChatService>,
+    service: Arc<DelegationService>,
+    fake: Arc<Mutex<FakeState>>,
+    delegation_rx: mpsc::Receiver<Message>,
+    chat_rx: mpsc::UnboundedReceiver<Message>,
+    account: String,
+    server_gen: Option<u64>,
+    def: InstanceDef,
+}
+
+impl Harness {
+    async fn new(policy: ProcessLifecyclePolicy, caps: AdapterCapabilities) -> Self {
+        Self::new_with(policy, caps, Some(SERVER_GEN), None).await
+    }
+
+    async fn new_with(
+        policy: ProcessLifecyclePolicy,
+        caps: AdapterCapabilities,
+        server_gen: Option<u64>,
+        replay_window: Option<usize>,
+    ) -> Self {
+        let work = TempDir::new().unwrap();
+        let state_dir = state_dir(&work, "state");
+        let project = project_dir(&work);
+        let account = account();
+        let fake = Arc::new(Mutex::new(FakeState {
+            probe_capabilities: Some(caps.clone()),
+            ..FakeState::default()
+        }));
+        let factory = Arc::new(FakeFactory::new(policy, Arc::clone(&fake)));
+        let registry = build_registry(factory);
+        let def = InstanceDef {
+            id: INSTANCE.into(),
+            tool: TOOL.into(),
+            binary: work.path().join("fake-binary"),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
+            root: work.path().join("instance-root"),
+            allowed_directories: vec![project.clone()],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: Some(account.clone()),
+        };
+        let chat = Arc::new(
+            ChatService::new(ENVIRONMENT, account.clone(), vec![def.clone()], &state_dir)
+                .unwrap()
+                .with_adapter_registry(registry),
+        );
+        let (chat_tx, chat_rx) = mpsc::unbounded_channel();
+        chat.attach_outbound_with_server_generation(chat_tx, server_gen);
+        chat.set_instance_adapter_capabilities(INSTANCE, caps);
+        let (delegation_tx, delegation_rx) = mpsc::channel(4096);
+        let mut service = DelegationService::new(Arc::clone(&chat), server_gen, delegation_tx);
+        if let Some(limit) = replay_window {
+            service = service.with_replay_window(limit);
+        }
+        let service = Arc::new(service);
+        Self {
+            work,
+            state_dir,
+            project,
+            chat,
+            service,
+            fake,
+            delegation_rx,
+            chat_rx,
+            account,
+            server_gen,
+            def,
+        }
+    }
+}
+
+fn capability(policy: ProcessLifecyclePolicy) -> AdapterCapabilities {
+    AdapterCapabilities {
+        interactions: vec!["permission".into(), "question".into()],
+        supports_interrupt: policy != ProcessLifecyclePolicy::PerSession,
+        supports_permission_reject_message: true,
+        supports_history_replay: true,
+        supports_steer: false,
+        supports_tool_injection: false,
+        supports_config_options: false,
+        config_options: Vec::new(),
+        supports_delegation: true,
+    }
+}
+
+fn make_ref(path: &str, digest: &str, h: &Harness) -> DelegationChatReferenceWire {
+    DelegationChatReferenceWire {
+        kind: ReferenceKind::File,
+        path: path.into(),
+        digest: digest.into(),
+        binding: clowder_protocol::DelegationFileSessionBindingWire {
+            account: "owner".into(),
+            session_id: PSESSION.into(),
+            environment_id: ENVIRONMENT.into(),
+            instance_id: INSTANCE.into(),
+            system_account: h.account.clone(),
+            connection_generation: h.server_gen.unwrap_or(SERVER_GEN),
+            root: h.project.to_string_lossy().into_owned(),
+        },
+        diff_scope: None,
+        baseline: None,
+    }
+}
+
+fn make_submit(
+    h: &Harness,
+    delegation_id: &str,
+    child_request_id: &str,
+    child_session_id: &str,
+    task_text: &str,
+    references: Vec<DelegationChatReferenceWire>,
+) -> DelegationSubmit {
+    DelegationSubmit {
+        message_type: "delegation_submit".into(),
+        delegation_id: delegation_id.into(),
+        child_request_id: child_request_id.into(),
+        child_session_id: child_session_id.into(),
+        parent_session_id: PSESSION.into(),
+        environment_id: ENVIRONMENT.into(),
+        instance_id: INSTANCE.into(),
+        directory: h.project.to_string_lossy().into_owned(),
+        expected_system_account: h.account.clone(),
+        connection_generation: h.server_gen.unwrap_or(SERVER_GEN),
+        allow_create_session: true,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "default".into(),
+        task_text: task_text.into(),
+        references,
+    }
+}
+
+async fn recv_value(rx: &mut mpsc::Receiver<Message>) -> Value {
+    let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("delegation frame timeout")
+        .expect("delegation channel closed");
+    match message {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("unexpected message: {other:?}"),
+    }
+}
+
+async fn recv_type(rx: &mut mpsc::Receiver<Message>, ty: &str) -> Value {
+    loop {
+        let frame = recv_value(rx).await;
+        if frame["type"] == ty {
+            return frame;
+        }
+    }
+}
+
+async fn no_more_frames_within(rx: &mut mpsc::Receiver<Message>, wait: Duration) -> bool {
+    match tokio::time::timeout(wait, rx.recv()).await {
+        Err(_) | Ok(None) => true,
+        Ok(Some(_)) => false,
+    }
+}
+
+async fn wait_open_count(fake: &Arc<Mutex<FakeState>>, expected: usize) {
+    for _ in 0..200 {
+        if fake.lock().unwrap().open_count >= expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("fake adapter did not open turn {expected}");
+}
+
+async fn accept_child(
+    h: &mut Harness,
+    submit: DelegationSubmit,
+) -> mpsc::UnboundedSender<Result<AdapterEvent, AdapterError>> {
+    let expected_open = {
+        let st = h.fake.lock().unwrap();
+        st.open_count + 1
+    };
+    h.service.spawn_submit(submit);
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(ack["ok"], json!(true), "ack={ack}");
+    assert_eq!(ack["supports_delegation"], json!(true));
+    assert!(ack.get("error").is_none());
+    let status = recv_type(&mut h.delegation_rx, "delegation_event").await;
+    assert_eq!(status["daemon_seq"], json!(1));
+    assert_eq!(status["event"]["kind"], json!("status"));
+    assert_eq!(status["event"]["state"], json!("running"));
+    wait_open_count(&h.fake, expected_open).await;
+    h.fake
+        .lock()
+        .unwrap()
+        .turn_senders
+        .last()
+        .cloned()
+        .expect("fake turn sender")
+}
+
+async fn finish_child_success(
+    h: &mut Harness,
+    sender: &mpsc::UnboundedSender<Result<AdapterEvent, AdapterError>>,
+) -> Value {
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: "native-fake-session-1".into(),
+        }))
+        .unwrap();
+    loop {
+        let frame = recv_type(&mut h.delegation_rx, "delegation_event").await;
+        if frame["event"]["kind"] == json!("terminal") {
+            return frame;
+        }
+    }
+}
+
+fn failure_ack_error(frame: &Value) -> String {
+    assert_eq!(frame["ok"], json!(false));
+    assert_eq!(frame["interactions"], json!([]));
+    assert!(!frame["supports_interrupt"].as_bool().unwrap_or(false));
+    assert!(!frame["supports_delegation"].as_bool().unwrap_or(false));
+    frame["error"].as_str().expect("error").to_owned()
+}
+
+fn event_frame(value: &Value) -> DelegationEventFrame {
+    serde_json::from_value(value.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn delegation_duplicate_child_submit_is_idempotent_and_conflict_is_rejected() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let refs = vec![
+        make_ref("src/a.rs", &"a".repeat(64), &h),
+        make_ref("src/b.rs", &"b".repeat(64), &h),
+    ];
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "inspect tests", refs);
+    let sender = accept_child(&mut h, submit.clone()).await;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.adopt_count, 0);
+        assert_eq!(st.open_count, 1);
+        assert_eq!(st.launch_count, 1);
+    }
+
+    // Same payload with reversed references canonicalizes identically -> replay ACK.
+    let mut reordered = submit.clone();
+    reordered.references.reverse();
+    h.service.handle_submit(reordered).await;
+    let replay = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(replay["ok"], json!(true));
+    assert_eq!(replay["supports_delegation"], json!(true));
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.adopt_count, 0);
+        assert_eq!(st.open_count, 1);
+        assert_eq!(st.launch_count, 1);
+    }
+
+    // Different task text -> deterministic request_key_conflict, no re-execute.
+    let mut changed_task = submit.clone();
+    changed_task.task_text = "different task".into();
+    h.service.handle_submit(changed_task).await;
+    let conflict = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&conflict), "request_key_conflict");
+
+    // Different canonical references -> request_key_conflict.
+    let mut changed_refs = submit.clone();
+    changed_refs.references[0].digest = "c".repeat(64);
+    h.service.handle_submit(changed_refs).await;
+    let conflict_refs = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&conflict_refs), "request_key_conflict");
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.adopt_count, 0);
+        assert_eq!(st.open_count, 1);
+    }
+
+    let terminal = finish_child_success(&mut h, &sender).await;
+    assert_eq!(terminal["event"]["kind"], json!("terminal"));
+    assert_eq!(terminal["event"]["state"], json!("succeeded"));
+    // Terminal-window replay returns the original success ACK with zero execution.
+    h.service.handle_submit(submit).await;
+    let terminal_replay = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(terminal_replay["ok"], json!(true));
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.adopt_count, 0);
+        assert_eq!(st.open_count, 1);
+    }
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_target_permission_aborts_without_auto_answer() {
+    // LongLivedShared (OpenCode policy): interrupt only, never shutdown shared.
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "permission please", Vec::new());
+    let sender = accept_child(&mut h, submit).await;
+    let permission = PermissionRequest {
+        id: "perm_secret_canary".into(),
+        session_id: "native-fake-session-1".into(),
+        action: "command".into(),
+        resources: vec!["/home/master/private/secret".into()],
+        save: Vec::new(),
+        metadata: None,
+        source: None,
+        message: Some("SECRET_CANARY_PERMISSION".into()),
+    };
+    sender
+        .send(Ok(AdapterEvent::PermissionAsked(permission)))
+        .unwrap();
+    let terminal = recv_type(&mut h.delegation_rx, "delegation_event").await;
+    assert_eq!(terminal["event"]["kind"], json!("terminal"));
+    assert_eq!(terminal["event"]["state"], json!("failed"));
+    assert_eq!(terminal["event"]["error_code"], json!("query_failed"));
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.shutdown_count, 0,
+            "shared OpenCode adapter must not shutdown"
+        );
+        assert_eq!(st.permission_reply_count, 0);
+        assert_eq!(st.form_reply_count, 0);
+        assert_eq!(st.form_cancel_count, 0);
+    }
+    assert_eq!(h.service.active_child_count(), 0);
+    assert!(!terminal.to_string().contains("SECRET_CANARY_PERMISSION"));
+    assert!(!terminal.to_string().contains("/home/master"));
+    // Turn/session locks are released: a subsequent child can be accepted.
+    let next_submit = make_submit(&h, DLG_B, CREQ_B, CSES_B, "next child", Vec::new());
+    let _next_sender = accept_child(&mut h, next_submit).await;
+    assert_eq!(h.service.active_child_count(), 1);
+    h.service.disconnect().await;
+
+    // PerSession (Codex policy): detach child adapter + shutdown, never auto-answer.
+    let policy = ProcessLifecyclePolicy::PerSession;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit = make_submit(&h, DLG_B, CREQ_B, CSES_B, "question please", Vec::new());
+    let sender = accept_child(&mut h, submit).await;
+    let form = FormInfo {
+        id: "form_secret_canary".into(),
+        session_id: "native-fake-session-1".into(),
+        title: "SECRET_CANARY_FORM".into(),
+        metadata: None,
+        fields: Vec::new(),
+    };
+    sender.send(Ok(AdapterEvent::FormCreated(form))).unwrap();
+    let terminal = recv_type(&mut h.delegation_rx, "delegation_event").await;
+    assert_eq!(terminal["event"]["kind"], json!("terminal"));
+    assert_eq!(terminal["event"]["state"], json!("failed"));
+    assert_eq!(terminal["event"]["error_code"], json!("query_failed"));
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 0);
+        assert_eq!(
+            st.shutdown_count, 1,
+            "PerSession child adapter must be detached+shutdown"
+        );
+        assert_eq!(st.permission_reply_count, 0);
+        assert_eq!(st.form_reply_count, 0);
+        assert_eq!(st.form_cancel_count, 0);
+    }
+    assert_eq!(h.service.active_child_count(), 0);
+    assert!(!terminal.to_string().contains("SECRET_CANARY_FORM"));
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_child_path_emits_no_chat_ack_or_chat_event() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    h.fake.lock().unwrap().native_prefix = "NATIVE_CANARY_SESSION_".into();
+    h.fake.lock().unwrap().handle_prefix = "TURN_CANARY_HANDLE_".into();
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "normal child turn", Vec::new());
+    let sender = accept_child(&mut h, submit).await;
+    sender
+        .send(Ok(AdapterEvent::TextDelta {
+            session_id: "NATIVE_CANARY_SESSION_1".into(),
+            assistant_message_id: "msg_1".into(),
+            ordinal: 0,
+            delta: "working".into(),
+        }))
+        .unwrap();
+    sender
+        .send(Ok(AdapterEvent::TextEnded {
+            session_id: "NATIVE_CANARY_SESSION_1".into(),
+            assistant_message_id: "msg_1".into(),
+            ordinal: 0,
+            text: "child done".into(),
+        }))
+        .unwrap();
+    let terminal = finish_child_success(&mut h, &sender).await;
+    assert_eq!(terminal["event"]["state"], json!("succeeded"));
+
+    let mut frames = vec![terminal];
+    while let Ok(message) = h.delegation_rx.try_recv() {
+        if let Message::Text(text) = message {
+            frames.push(serde_json::from_str(&text).unwrap());
+        }
+    }
+    // All child wire frames are delegation-only and contain no chat ack/event or native ids.
+    for frame in &frames {
+        let ty = frame["type"].as_str().unwrap_or("");
+        assert!(
+            ty == DELEGATION_SUBMIT_ACK_TYPE || ty == "delegation_event",
+            "unexpected child frame type {ty}: {frame}"
+        );
+        let text = frame.to_string();
+        assert!(!text.contains("NATIVE_CANARY_SESSION_"));
+        assert!(!text.contains("TURN_CANARY_HANDLE_"));
+        assert!(!text.contains("chat_ack"));
+        assert!(!text.contains("chat_event"));
+    }
+    assert!(
+        h.chat_rx.try_recv().is_err(),
+        "child path must emit zero chat frames"
+    );
+    // Native session id is persisted only in local chat.sqlite.
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let native: String = db
+        .query_row(
+            "SELECT native_session_id FROM chat_sessions WHERE clowder_session_id = ?1",
+            [CSES_A],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(native.contains("NATIVE_CANARY_SESSION_"));
+    let outbox_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM chat_outbound_events WHERE request_id = ?1",
+            [CREQ_A],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        outbox_rows, 0,
+        "child path must not use ordinary chat outbox"
+    );
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_event_ack_cleans_exact_single_row() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let sender_a = {
+        let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "child a", Vec::new());
+        accept_child(&mut h, submit).await
+    };
+    let sender_b = {
+        let submit = make_submit(&h, DLG_B, CREQ_B, CSES_B, "child b", Vec::new());
+        accept_child(&mut h, submit).await
+    };
+    // Produce multiple seq rows for child A and child B.
+    sender_a
+        .send(Ok(AdapterEvent::ToolInputStarted {
+            session_id: "native-fake-session-1".into(),
+            assistant_message_id: "msg_a1".into(),
+            tool_call_id: "call_a1".into(),
+            name: "read".into(),
+        }))
+        .unwrap();
+    sender_a
+        .send(Ok(AdapterEvent::ToolCalled {
+            session_id: "native-fake-session-1".into(),
+            assistant_message_id: "msg_a1".into(),
+            tool_call_id: "call_a1".into(),
+            input: json!({"path": "/home/master/secret"}),
+            executed: Some(true),
+        }))
+        .unwrap();
+    sender_b
+        .send(Ok(AdapterEvent::ToolSuccess {
+            session_id: "native-fake-session-1".into(),
+            assistant_message_id: "msg_b1".into(),
+            tool_call_id: "call_b1".into(),
+            content: json!({"secret": "SECRET_CANARY"}),
+        }))
+        .unwrap();
+    for _ in 0..200 {
+        if h.service.pending_outbox_len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let snapshot = h.service.pending_outbox_rows();
+    assert_eq!(snapshot.len(), 5, "rows={snapshot:?}");
+    let target_row = snapshot
+        .iter()
+        .find(|row| row.child_request_id == CREQ_A && row.daemon_seq == 2)
+        .expect("child A seq 2 row")
+        .clone();
+    let ack = DelegationEventAck {
+        message_type: DELEGATION_EVENT_ACK_TYPE.into(),
+        environment_id: target_row.environment_id.clone(),
+        connection_generation: target_row.connection_generation,
+        delegation_id: target_row.delegation_id.clone(),
+        child_request_id: target_row.child_request_id.clone(),
+        child_session_id: target_row.child_session_id.clone(),
+        event_id: target_row.event_id.clone(),
+        through_daemon_seq: target_row.daemon_seq,
+    };
+    assert!(validate_delegation_event_ack(&ack));
+    h.service.handle_event_ack(ack.clone());
+    let after = h.service.pending_outbox_rows();
+    assert_eq!(after.len(), 4);
+    assert!(!after.iter().any(|row| row.event_id == target_row.event_id));
+    assert!(
+        after
+            .iter()
+            .any(|row| row.child_request_id == CREQ_A && row.daemon_seq == 3),
+        "same child later seq must remain"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|row| row.child_request_id == CREQ_A && row.daemon_seq == 1),
+        "same child earlier seq must remain"
+    );
+    assert!(
+        after.iter().any(|row| row.child_request_id == CREQ_B),
+        "other child rows must remain"
+    );
+
+    // Duplicate, late, unknown, wrong generation and cross-child ACKs are no-ops.
+    h.service.handle_event_ack(ack.clone());
+    assert_eq!(h.service.pending_outbox_len(), 4);
+    let mut stale_gen = ack.clone();
+    stale_gen.connection_generation = SERVER_GEN - 1;
+    h.service.handle_event_ack(stale_gen);
+    let mut unknown_seq = ack.clone();
+    unknown_seq.event_id = format!("{CREQ_A}:9");
+    unknown_seq.through_daemon_seq = 9;
+    h.service.handle_event_ack(unknown_seq);
+    let mut cross_child = ack.clone();
+    cross_child.child_session_id = CSES_B.into();
+    h.service.handle_event_ack(cross_child);
+    let mut bad_identity = ack.clone();
+    bad_identity.through_daemon_seq = 1;
+    h.service.handle_event_ack(bad_identity);
+    let mut cross_env = ack.clone();
+    cross_env.environment_id = "env_other".into();
+    h.service.handle_event_ack(cross_env);
+    assert_eq!(h.service.pending_outbox_len(), 4);
+    assert!(
+        !h.service
+            .pending_outbox_rows()
+            .iter()
+            .any(|row| row.event_id == target_row.event_id)
+    );
+    assert_eq!(
+        h.service
+            .pending_outbox_rows()
+            .iter()
+            .filter(|row| row.child_request_id == CREQ_A)
+            .count(),
+        2
+    );
+    assert_eq!(
+        h.service
+            .pending_outbox_rows()
+            .iter()
+            .filter(|row| row.child_request_id == CREQ_B)
+            .count(),
+        2
+    );
+
+    // Exact ACKs for the remaining rows clean all of them; duplicate is no-op.
+    for row in h.service.pending_outbox_rows() {
+        let exact = DelegationEventAck {
+            message_type: DELEGATION_EVENT_ACK_TYPE.into(),
+            environment_id: row.environment_id,
+            connection_generation: row.connection_generation,
+            delegation_id: row.delegation_id,
+            child_request_id: row.child_request_id,
+            child_session_id: row.child_session_id,
+            event_id: row.event_id,
+            through_daemon_seq: row.daemon_seq,
+        };
+        h.service.handle_event_ack(exact);
+    }
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_malformed_or_unknown_submit_has_no_ack_no_side_effect() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let valid = make_submit(&h, DLG_A, CREQ_A, CSES_A, "valid", Vec::new());
+    let valid_value = serde_json::to_value(&valid).unwrap();
+
+    // Unknown top-level field.
+    let mut unknown_field = valid_value.clone();
+    unknown_field["extra"] = json!(true);
+    // Unknown enum in reference kind.
+    let mut unknown_enum = valid_value.clone();
+    unknown_enum["references"] = json!([{
+        "kind": "mystery",
+        "path": "src/a.rs",
+        "digest": "a".repeat(64),
+        "binding": make_ref("src/a.rs", &"a".repeat(64), &h).binding,
+        "diff_scope": null,
+        "baseline": null,
+    }]);
+    // Duplicate logical references -> structural canonical failure (first stage).
+    let mut duplicate_refs = valid_value.clone();
+    duplicate_refs["references"] = serde_json::to_value(vec![
+        make_ref("src/a.rs", &"a".repeat(64), &h),
+        make_ref("src/a.rs", &"b".repeat(64), &h),
+    ])
+    .unwrap();
+    // Oversized task_text (<=3 MiB frame, second stage validation failure).
+    let mut oversized_task = valid_value.clone();
+    oversized_task["task_text"] = json!("x".repeat(MAX_DELEGATION_TASK_TEXT_BYTES + 1));
+    // Unknown frame type.
+    let unknown_type = json!({"type": "delegation_mystery", "x": 1});
+    let malformed = "{not-json";
+    let oversized_readen = json!({
+        "type": "delegation_submit",
+        "delegation_id": DLG_A,
+        "child_request_id": CREQ_A,
+        "child_session_id": CSES_A,
+        "parent_session_id": PSESSION,
+        "environment_id": ENVIRONMENT,
+        "instance_id": INSTANCE,
+        "directory": h.project.to_string_lossy().into_owned(),
+        "expected_system_account": h.account.clone(),
+        "connection_generation": SERVER_GEN,
+        "allow_create_session": true,
+        "provider_id": "fake-provider",
+        "model_id": "fake-model-1",
+        "variant": "default",
+        "task_text": "x".repeat(MAX_DELEGATION_TASK_TEXT_BYTES + 1),
+    });
+    let cases = [
+        unknown_field.to_string(),
+        unknown_enum.to_string(),
+        duplicate_refs.to_string(),
+        oversized_task.to_string(),
+        unknown_type.to_string(),
+        malformed.to_string(),
+        oversized_readen.to_string(),
+        String::new(),
+    ];
+    for text in cases {
+        assert!(
+            matches!(
+                parse_delegation_inbound_text(&text),
+                DelegationInbound::Ignore
+            ),
+            "invalid frame must be ignored: {text}"
+        );
+    }
+    // A valid frame still parses, proving the parser is alive and strict.
+    assert!(matches!(
+        parse_delegation_inbound_text(&valid_value.to_string()),
+        DelegationInbound::Submit(_)
+    ));
+    // Oversized whole frame > 3 MiB is a transport-layer close, not an ACK:
+    // the protocol constant/config stay unchanged and the frame body exceeds it.
+    let big =
+        json!({"type": "delegation_submit", "padding": "x".repeat(DAEMON_WS_MAX_MESSAGE_BYTES)});
+    assert!(serde_json::to_vec(&big).unwrap().len() > DAEMON_WS_MAX_MESSAGE_BYTES);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        h.delegation_rx.try_recv().is_err(),
+        "zero ACK/event for invalid frames"
+    );
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(50)).await);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.launch_count, 0);
+        assert_eq!(st.create_count, 0);
+        assert_eq!(st.adopt_count, 0);
+        assert_eq!(st.open_count, 0);
+    }
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let requests: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_requests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        requests, 0,
+        "first-stage failure must have zero SQLite side effects"
+    );
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_active_children_limit_is_four() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let ids = [
+        (
+            "dlg_0123456789abcdef01234560",
+            "creq_0123456789abcdef0123460",
+            "ses_child0123456789abcdef060",
+        ),
+        (
+            "dlg_0123456789abcdef01234561",
+            "creq_0123456789abcdef0123461",
+            "ses_child0123456789abcdef061",
+        ),
+        (
+            "dlg_0123456789abcdef01234562",
+            "creq_0123456789abcdef0123462",
+            "ses_child0123456789abcdef062",
+        ),
+        (
+            "dlg_0123456789abcdef01234563",
+            "creq_0123456789abcdef0123463",
+            "ses_child0123456789abcdef063",
+        ),
+    ];
+    let mut senders = Vec::new();
+    for (delegation_id, child_request_id, child_session_id) in ids {
+        let submit = make_submit(
+            &h,
+            delegation_id,
+            child_request_id,
+            child_session_id,
+            "active child",
+            Vec::new(),
+        );
+        senders.push(accept_child(&mut h, submit).await);
+    }
+    assert_eq!(
+        h.service.active_child_count(),
+        MAX_ACTIVE_CHILDREN_PER_PARENT
+    );
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 4);
+        assert_eq!(st.open_count, 4);
+        assert_eq!(
+            st.launch_count, 1,
+            "shared adapter serves all four active children"
+        );
+    }
+    let fifth = make_submit(
+        &h,
+        "dlg_0123456789abcdef01234564",
+        "creq_0123456789abcdef0123464",
+        "ses_child0123456789abcdef064",
+        "fifth child",
+        Vec::new(),
+    );
+    h.service.handle_submit(fifth).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "limit_exceeded");
+    assert_eq!(h.service.active_child_count(), 4);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.launch_count, 1);
+        assert_eq!(st.create_count, 4);
+        assert_eq!(st.open_count, 4);
+    }
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+
+    // Terminating one child frees exactly one slot.
+    let first = senders.remove(0);
+    finish_child_success(&mut h, &first).await;
+    assert_eq!(h.service.active_child_count(), 3);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_outbox_limits_emit_compact_terminal_and_cleanup() {
+    assert_eq!(
+        MAX_DELEGATION_CHILD_OUTBOX_BYTES,
+        MAX_DELEGATION_EVENTS_PER_DELEGATION * MAX_DELEGATION_EVENT_PAYLOAD_BYTES
+            + MAX_DELEGATION_RESULT_SUMMARY_BYTES
+            + MAX_DELEGATION_PROGRESS_SUMMARY_BYTES
+    );
+    assert_eq!(
+        MAX_DELEGATION_CONNECTION_OUTBOX_BYTES,
+        MAX_ACTIVE_CHILDREN_PER_PARENT * MAX_DELEGATION_CHILD_OUTBOX_BYTES
+    );
+    assert_eq!(MAX_DELEGATION_CONNECTION_OUTBOX_BYTES, 34_676_736);
+
+    // Protocol summary/progress/payload bounds are strict reject, never truncate.
+    let exact_progress = DelegationEventData::Progress {
+        summary: "p".repeat(MAX_DELEGATION_PROGRESS_SUMMARY_BYTES),
+    };
+    validate_delegation_event_data(&exact_progress).unwrap();
+    let over_progress = DelegationEventData::Progress {
+        summary: "p".repeat(MAX_DELEGATION_PROGRESS_SUMMARY_BYTES + 1),
+    };
+    assert_eq!(
+        validate_delegation_event_data(&over_progress).unwrap_err(),
+        "limit_exceeded"
+    );
+    let summary_overhead = serde_json::to_vec(&DelegationResultSummary {
+        text: String::new(),
+        truncated: false,
+        error_code: None,
+    })
+    .unwrap()
+    .len();
+    let exact_summary = DelegationResultSummary {
+        text: "s".repeat(MAX_DELEGATION_RESULT_SUMMARY_BYTES - summary_overhead),
+        truncated: false,
+        error_code: None,
+    };
+    validate_delegation_result_summary(&exact_summary).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&exact_summary).unwrap().len(),
+        MAX_DELEGATION_RESULT_SUMMARY_BYTES
+    );
+    let over_summary = DelegationResultSummary {
+        text: "s".repeat(MAX_DELEGATION_RESULT_SUMMARY_BYTES - summary_overhead + 1),
+        truncated: false,
+        error_code: None,
+    };
+    assert_eq!(
+        validate_delegation_result_summary(&over_summary).unwrap_err(),
+        "limit_exceeded"
+    );
+
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "fill outbox", Vec::new());
+    let sender = accept_child(&mut h, submit).await;
+    let mut seqs = vec![1u64];
+    // Status consumed seq 1; 510 accepted progress events reach the 511-row
+    // non-terminal reservation ceiling, leaving one reserved terminal slot.
+    for index in 0..520 {
+        sender
+            .send(Ok(AdapterEvent::ToolInputStarted {
+                session_id: "native-fake-session-1".into(),
+                assistant_message_id: format!("msg_{index}"),
+                tool_call_id: format!("call_{index}"),
+                name: "read".into(),
+            }))
+            .unwrap();
+    }
+    let terminal = loop {
+        let frame = recv_type(&mut h.delegation_rx, "delegation_event").await;
+        assert!(!frame.to_string().contains("buffer_truncated"));
+        let parsed = event_frame(&frame);
+        validate_delegation_event_frame_for_test(&parsed);
+        seqs.push(parsed.daemon_seq);
+        if matches!(parsed.event, DelegationEventData::Terminal { .. }) {
+            break parsed;
+        }
+    };
+    let DelegationEventData::Terminal {
+        state,
+        error_code,
+        summary,
+    } = terminal.event
+    else {
+        panic!("terminal");
+    };
+    assert_eq!(state, DelegationTerminalState::Incomplete);
+    assert_eq!(error_code.as_deref(), Some("limit_exceeded"));
+    assert!(summary.is_none());
+    assert_eq!(seqs[0], 1);
+    assert_eq!(*seqs.last().unwrap(), 512);
+    assert_eq!(
+        seqs,
+        (1..=512).collect::<Vec<_>>(),
+        "rejected event must not consume daemon_seq"
+    );
+    assert_eq!(h.service.pending_outbox_len(), 512);
+    let snapshot = h.service.pending_outbox_rows();
+    assert_eq!(snapshot.iter().map(|row| row.daemon_seq).max(), Some(512));
+    assert_eq!(h.service.last_local_diagnostic(), Some("buffer_truncated"));
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    assert_eq!(h.service.active_child_count(), 0);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.shutdown_count, 0);
+        assert!(st.interrupt_count <= 1);
+    }
+    // No forged `truncated:true` appears on the wire.
+    for row in &snapshot {
+        assert!(!row.event_id.contains("buffer_truncated"));
+    }
+    h.service.disconnect().await;
+
+    // Oversized result summary in final text -> compact limit terminal, no
+    // forged truncated=true and no ordinary success.
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit = make_submit(&h, DLG_B, CREQ_B, CSES_B, "huge summary", Vec::new());
+    let sender = accept_child(&mut h, submit).await;
+    sender
+        .send(Ok(AdapterEvent::TextEnded {
+            session_id: "native-fake-session-1".into(),
+            assistant_message_id: "msg_huge".into(),
+            ordinal: 0,
+            text: "s".repeat(MAX_DELEGATION_RESULT_SUMMARY_BYTES + 100),
+        }))
+        .unwrap();
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: "native-fake-session-1".into(),
+        }))
+        .unwrap();
+    let mut saw_result_summary = false;
+    let terminal = loop {
+        let frame = recv_type(&mut h.delegation_rx, "delegation_event").await;
+        let event = &frame["event"];
+        if event["kind"] == json!("result_summary") {
+            saw_result_summary = true;
+        }
+        if event["kind"] == json!("terminal") {
+            break frame;
+        }
+    };
+    assert!(!saw_result_summary);
+    assert_eq!(terminal["event"]["state"], json!("incomplete"));
+    assert_eq!(terminal["event"]["error_code"], json!("limit_exceeded"));
+    assert!(terminal["event"]["summary"].is_null());
+    assert!(!terminal.to_string().contains("\"truncated\":true"));
+    assert_eq!(h.service.active_child_count(), 0);
+    h.service.disconnect().await;
+}
+
+fn validate_delegation_event_frame_for_test(frame: &DelegationEventFrame) {
+    assert_eq!(frame.message_type, "delegation_event");
+    assert_eq!(
+        frame.event_id,
+        format!("{}:{}", frame.child_request_id, frame.daemon_seq)
+    );
+    assert!(clowder_protocol::validate_delegation_event_frame(frame).is_ok());
+}
+
+#[tokio::test]
+async fn delegation_disconnect_drops_unconfirmed_rows_without_replay() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "disconnect child", Vec::new());
+    let sender = accept_child(&mut h, submit.clone()).await;
+    sender
+        .send(Ok(AdapterEvent::ToolInputStarted {
+            session_id: "native-fake-session-1".into(),
+            assistant_message_id: "msg_1".into(),
+            tool_call_id: "call_1".into(),
+            name: "read".into(),
+        }))
+        .unwrap();
+    for _ in 0..100 {
+        if h.service.pending_outbox_len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(h.service.pending_outbox_len() >= 2);
+    let queue_len_before_disconnect = h.service.pending_outbox_len();
+    h.service.disconnect().await;
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    assert_eq!(h.service.active_child_count(), 0);
+    // Drain frames that were already sent before disconnect; no new frames may
+    // appear after disconnect and nothing is persisted for delegation outbox.
+    while h.delegation_rx.try_recv().is_ok() {}
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(120)).await);
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let chat_outbox: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_outbound_events", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(chat_outbox, 0);
+    let request_status: String = db
+        .query_row(
+            "SELECT status FROM chat_requests WHERE request_id = ?1",
+            [CREQ_A],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(request_status, "accepted");
+    assert!(queue_len_before_disconnect >= 2);
+    // Resubmit through a fresh connection service: no replay of old rows,
+    // deterministic request_key_conflict with zero new execution.
+    let (tx, mut rx) = mpsc::channel(64);
+    let fresh = Arc::new(DelegationService::new(
+        Arc::clone(&h.chat),
+        Some(SERVER_GEN),
+        tx,
+    ));
+    fresh.handle_submit(submit).await;
+    let ack = recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "request_key_conflict");
+    assert!(no_more_frames_within(&mut rx, Duration::from_millis(80)).await);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.open_count, 1);
+    }
+    fresh.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_terminal_and_post_cleanup_replay_are_deterministic() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new_with(policy, capability(policy), Some(SERVER_GEN), Some(1)).await;
+
+    let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "child a", Vec::new());
+    let sender = accept_child(&mut h, submit_a.clone()).await;
+    let terminal = finish_child_success(&mut h, &sender).await;
+    assert_eq!(terminal["event"]["state"], json!("succeeded"));
+    // In-window terminal replay returns original ACK with zero execution.
+    h.service.handle_submit(submit_a.clone()).await;
+    let replay = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(replay["ok"], json!(true));
+    let counts_after_a = {
+        let st = h.fake.lock().unwrap();
+        (st.create_count, st.adopt_count, st.open_count)
+    };
+    assert_eq!(counts_after_a, (1, 0, 1));
+
+    // Submit child B -> terminal; replay window=1 evicts A's terminal record.
+    let submit_b = make_submit(&h, DLG_B, CREQ_B, CSES_B, "child b", Vec::new());
+    let sender_b = accept_child(&mut h, submit_b.clone()).await;
+    let terminal_b = finish_child_success(&mut h, &sender_b).await;
+    assert_eq!(terminal_b["event"]["state"], json!("succeeded"));
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!((st.create_count, st.adopt_count, st.open_count), (2, 0, 2));
+    }
+    h.service.handle_submit(submit_a.clone()).await;
+    let conflict = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&conflict), "request_key_conflict");
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            (st.create_count, st.adopt_count, st.open_count),
+            (2, 0, 2),
+            "evicted terminal record must never re-execute"
+        );
+    }
+    h.service.disconnect().await;
+
+    // Simulated restart: open the same state dir/chat.sqlite with a fresh
+    // ChatService and DelegationService; same child_request_id never executes.
+    let restart_fake = Arc::new(Mutex::new(FakeState {
+        probe_capabilities: Some(capability(policy)),
+        ..FakeState::default()
+    }));
+    let registry = build_registry(Arc::new(FakeFactory::new(
+        policy,
+        Arc::clone(&restart_fake),
+    )));
+    let restarted = Arc::new(
+        ChatService::new(ENVIRONMENT, account(), vec![h.def.clone()], &h.state_dir)
+            .unwrap()
+            .with_adapter_registry(registry),
+    );
+    let (chat_tx, _chat_rx) = mpsc::unbounded_channel();
+    restarted.attach_outbound_with_server_generation(chat_tx, Some(SERVER_GEN));
+    restarted.set_instance_adapter_capabilities(INSTANCE, capability(policy));
+    let (tx, mut rx) = mpsc::channel(64);
+    let service = Arc::new(DelegationService::new(
+        Arc::clone(&restarted),
+        Some(SERVER_GEN),
+        tx,
+    ));
+    service.handle_submit(submit_a).await;
+    let restart_ack = recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&restart_ack), "request_key_conflict");
+    assert!(no_more_frames_within(&mut rx, Duration::from_millis(80)).await);
+    {
+        let st = restart_fake.lock().unwrap();
+        assert_eq!(st.launch_count, 0);
+        assert_eq!(st.create_count, 0);
+        assert_eq!(st.adopt_count, 0);
+        assert_eq!(st.open_count, 0);
+    }
+    service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_sync_request_is_ignored_without_response() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    // A valid sync request structurally parses but is ignored with no batch/done.
+    let valid_sync = json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": h.account.clone(),
+        "sync_round_id": "dsync_0123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "final_chunk": true,
+        "delegations": [DelegationSyncCursor {
+            delegation_id: DLG_A.into(),
+            child_request_id: CREQ_A.into(),
+            child_session_id: CSES_A.into(),
+            child_confirmed: true,
+            last_daemon_seq: 1,
+            state: clowder_protocol::DelegationState::Running,
+            needs_verification: false,
+        }],
+    });
+    assert!(matches!(
+        parse_delegation_inbound_text(&valid_sync.to_string()),
+        DelegationInbound::SyncRequestIgnored
+    ));
+    // Invalid sync requests (unknown field) collapse to Ignore, no response either.
+    let mut invalid_sync = valid_sync.clone();
+    invalid_sync["extra"] = json!(true);
+    assert!(matches!(
+        parse_delegation_inbound_text(&invalid_sync.to_string()),
+        DelegationInbound::Ignore
+    ));
+    h.service.handle_sync_request();
+    assert!(h.delegation_rx.try_recv().is_err());
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    // Confirm no sync_batch / sync_done frame type was ever serialized.
+    let wire = valid_sync.to_string();
+    assert!(!wire.contains(DELEGATION_SYNC_BATCH_TYPE));
+    assert!(!wire.contains(DELEGATION_SYNC_DONE_TYPE));
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_native_canaries_never_cross_wire_or_logs() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    h.fake.lock().unwrap().native_prefix = "NATIVE_SESSION_CANARY_".into();
+    h.fake.lock().unwrap().handle_prefix = "NATIVE_TURN_CANARY_".into();
+    let submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "work with SECRET_TASK_CANARY",
+        Vec::new(),
+    );
+    let sender = accept_child(&mut h, submit).await;
+    sender
+        .send(Ok(AdapterEvent::TextEnded {
+            session_id: "NATIVE_SESSION_CANARY_1".into(),
+            assistant_message_id: "NATIVE_ITEM_CANARY".into(),
+            ordinal: 0,
+            text: "Done /home/master/private/secret.txt TOKEN=SECRET_CANARY_123 sk-deadbeef".into(),
+        }))
+        .unwrap();
+    sender
+        .send(Ok(AdapterEvent::ToolInputStarted {
+            session_id: "NATIVE_SESSION_CANARY_1".into(),
+            assistant_message_id: "NATIVE_ITEM_CANARY".into(),
+            tool_call_id: "NATIVE_TOOL_CANARY".into(),
+            name: "NATIVE_TOOL_CANARY".into(),
+        }))
+        .unwrap();
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: "NATIVE_SESSION_CANARY_1".into(),
+        }))
+        .unwrap();
+    let mut frames = Vec::new();
+    loop {
+        let frame = recv_type(&mut h.delegation_rx, "delegation_event").await;
+        let is_terminal = frame["event"]["kind"] == json!("terminal");
+        frames.push(frame);
+        if is_terminal {
+            break;
+        }
+    }
+    while let Ok(message) = h.delegation_rx.try_recv() {
+        if let Message::Text(text) = message {
+            frames.push(serde_json::from_str(&text).unwrap());
+        }
+    }
+    let canaries = [
+        "NATIVE_SESSION_CANARY_",
+        "NATIVE_TURN_CANARY_",
+        "NATIVE_ITEM_CANARY",
+        "NATIVE_TOOL_CANARY",
+        "SECRET_TASK_CANARY",
+        "SECRET_CANARY_123",
+        "sk-deadbeef",
+        "/home/master",
+        "private/secret.txt",
+    ];
+    for frame in &frames {
+        let serialized = frame.to_string();
+        for canary in canaries {
+            assert!(
+                !serialized.contains(canary),
+                "canary {canary} leaked on wire: {serialized}"
+            );
+        }
+    }
+    let summary_frame = frames
+        .iter()
+        .find(|frame| frame["event"]["kind"] == json!("result_summary"))
+        .expect("sanitized result summary");
+    let summary_text = summary_frame["event"]["summary"]["text"].as_str().unwrap();
+    assert!(summary_text.contains("[redacted-path]"));
+    assert!(summary_text.contains("[redacted-credential]"));
+    // Still no chat ack/event frame crossed the deployment channel.
+    assert!(h.chat_rx.try_recv().is_err());
+    // Native ids exist only in local adapter state/SQLite, never in public frames.
+    {
+        let st = h.fake.lock().unwrap();
+        let opened = st.opened_turns.first().expect("opened turn");
+        assert!(opened.native_session_id.contains("NATIVE_SESSION_CANARY_"));
+        assert!(opened.handle.contains("NATIVE_TURN_CANARY_"));
+        assert!(!opened.model.is_empty());
+    }
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let native: String = db
+        .query_row(
+            "SELECT native_session_id FROM chat_sessions WHERE clowder_session_id = ?1",
+            [CSES_A],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(native.contains("NATIVE_SESSION_CANARY_"));
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_second_stage_error_mapping_and_generation_outbox_invariant() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+
+    // environment_mismatch
+    let mut env_bad = make_submit(&h, DLG_A, CREQ_A, CSES_A, "bad env", Vec::new());
+    env_bad.environment_id = "env_wrong".into();
+    h.service.handle_submit(env_bad).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "environment_mismatch");
+
+    // execution_account_mismatch
+    let mut account_bad = make_submit(&h, DLG_A, CREQ_A, CSES_A, "bad acct", Vec::new());
+    account_bad.expected_system_account = "other_account".into();
+    h.service.handle_submit(account_bad).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "execution_account_mismatch");
+
+    // server_generation None -> generation_mismatch fail-closed, no outbox clear.
+    let mut h_none = Harness::new_with(policy, capability(policy), None, None).await;
+    let submit_none = make_submit(&h_none, DLG_A, CREQ_A, CSES_A, "gen none", Vec::new());
+    h_none.service.handle_submit(submit_none).await;
+    let ack = recv_type(&mut h_none.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "generation_mismatch");
+    assert_eq!(h_none.service.pending_outbox_len(), 0);
+    h_none.service.disconnect().await;
+
+    // Existing outbox rows on valid server generation remain when a stale
+    // submit gets generation_mismatch.
+    let submit_ok = make_submit(&h, DLG_A, CREQ_A, CSES_A, "good child", Vec::new());
+    let _sender = accept_child(&mut h, submit_ok).await;
+    let rows_before = h.service.pending_outbox_len();
+    assert!(rows_before >= 1);
+    let mut stale = make_submit(&h, DLG_B, CREQ_B, CSES_B, "stale gen", Vec::new());
+    stale.connection_generation = SERVER_GEN - 1;
+    h.service.handle_submit(stale).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "generation_mismatch");
+    assert_eq!(
+        h.service.pending_outbox_len(),
+        rows_before,
+        "outbox must not be cleared by generation mismatch"
+    );
+
+    // local instance missing -> target_unavailable; no adapter launch.
+    let mut missing_instance = make_submit(&h, DLG_B, CREQ_B, CSES_B, "missing inst", Vec::new());
+    missing_instance.instance_id = "missing-instance".into();
+    h.service.handle_submit(missing_instance).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "target_unavailable");
+
+    // Non-canonical directory -> invalid_request.
+    let mut bad_dir = make_submit(&h, DLG_B, CREQ_B, CSES_B, "bad dir", Vec::new());
+    bad_dir.directory = h
+        .work
+        .path()
+        .join("missing-dir")
+        .to_string_lossy()
+        .into_owned();
+    h.service.handle_submit(bad_dir).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "invalid_request");
+
+    // allow_create_session=false with no local mapping -> request_key_conflict.
+    let mut no_mapping = make_submit(&h, DLG_B, CREQ_B, CSES_B, "no mapping", Vec::new());
+    no_mapping.allow_create_session = false;
+    h.service.handle_submit(no_mapping).await;
+    let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "request_key_conflict");
+
+    // Capability false -> capability_unsupported.
+    let mut h_nocap = Harness::new_with(
+        policy,
+        AdapterCapabilities {
+            supports_delegation: false,
+            ..capability(policy)
+        },
+        Some(SERVER_GEN),
+        None,
+    )
+    .await;
+    h_nocap
+        .service
+        .handle_submit(make_submit(
+            &h_nocap,
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            "no cap",
+            Vec::new(),
+        ))
+        .await;
+    let ack = recv_type(&mut h_nocap.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "capability_unsupported");
+    {
+        let st = h_nocap.fake.lock().unwrap();
+        assert_eq!(st.launch_count, 0);
+        assert_eq!(st.create_count, 0);
+        assert_eq!(st.open_count, 0);
+    }
+    h_nocap.service.disconnect().await;
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_target_capability_wire_never_contains_delegation_in_projection() {
+    let work = TempDir::new().unwrap();
+    let project = project_dir(&work);
+    let fake = Arc::new(Mutex::new(FakeState::default()));
+    let factory = Arc::new(FakeFactory::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&fake),
+    ));
+    let registry = build_registry(factory);
+    let account = account();
+    let def = InstanceDef {
+        id: INSTANCE.into(),
+        tool: TOOL.into(),
+        binary: work.path().join("fake-binary"),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
+        root: work.path().join("instance-root"),
+        allowed_directories: vec![project.clone()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(account.clone()),
+    };
+    let state = state_dir(&work, "state");
+    let chat = Arc::new(
+        ChatService::new(ENVIRONMENT, account.clone(), vec![def.clone()], &state)
+            .unwrap()
+            .with_adapter_registry(Arc::clone(&registry)),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    chat.attach_outbound_with_server_generation(tx, Some(SERVER_GEN));
+    let mut target = TargetRegistry::new(ENVIRONMENT, account.clone(), vec![def])
+        .with_adapter_registry(Arc::clone(&registry))
+        .with_capabilities_cache(chat.capabilities_cache())
+        .with_connection_generation(1);
+
+    // Before probe list_instances reports supports_delegation=false.
+    let listed = target
+        .handle(TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: "req_list_before_0001".into(),
+            environment_id: ENVIRONMENT.into(),
+            action: TARGET_ACTION_LIST_INSTANCES.into(),
+            instance_id: None,
+            directory: None,
+            expected_system_account: Some(account.clone()),
+        })
+        .await;
+    assert!(listed.ok);
+    assert!(!listed.supports_delegation);
+    assert!(!listed.instances[0].supports_delegation);
+
+    let probe = target
+        .handle(TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: "req_probe_del_0001".into(),
+            environment_id: ENVIRONMENT.into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            instance_id: Some(INSTANCE.into()),
+            directory: Some(project.to_string_lossy().into_owned()),
+            expected_system_account: Some(account.clone()),
+        })
+        .await;
+    assert!(probe.ok);
+    assert!(probe.supports_delegation);
+    let projection = probe.capabilities.expect("capability projection");
+    assert!(
+        !serde_json::to_value(&projection)
+            .unwrap()
+            .to_string()
+            .contains("supports_delegation"),
+        "delegation bit must not enter TargetCapabilityProjection"
+    );
+    let listed = target
+        .handle(TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: "req_list_after_0002".into(),
+            environment_id: ENVIRONMENT.into(),
+            action: TARGET_ACTION_LIST_INSTANCES.into(),
+            instance_id: None,
+            directory: None,
+            expected_system_account: Some(account),
+        })
+        .await;
+    assert!(listed.instances[0].supports_delegation);
+    // AdapterCapabilities capability semantics: fail_closed/default/sanitized/restrict_with.
+    let closed = AdapterCapabilities::fail_closed();
+    assert!(!closed.supports_delegation);
+    assert!(!AdapterCapabilities::default().supports_delegation);
+    let mut sanitized = AdapterCapabilities {
+        interactions: vec!["permission".into(), "bogus".into(), "permission".into()],
+        supports_delegation: true,
+        ..AdapterCapabilities::default()
+    }
+    .sanitized();
+    assert!(sanitized.supports_delegation);
+    sanitized.supports_delegation = true;
+    assert!(
+        !AdapterCapabilities {
+            supports_delegation: true,
+            ..AdapterCapabilities::default()
+        }
+        .restrict_with(&AdapterCapabilities::default())
+        .supports_delegation
+    );
+    assert!(
+        AdapterCapabilities {
+            supports_delegation: true,
+            ..AdapterCapabilities::default()
+        }
+        .restrict_with(&AdapterCapabilities {
+            supports_delegation: true,
+            ..AdapterCapabilities::default()
+        })
+        .supports_delegation
+    );
+    target.shutdown().await;
+    chat.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegation_child_creation_capability_failure_marks_row_failed_and_cleans_per_session() {
+    let policy = ProcessLifecyclePolicy::PerSession;
+    let caps = capability(policy);
+    let work = TempDir::new().unwrap();
+    let state_dir = state_dir(&work, "state-cleanup");
+    let project = project_dir(&work);
+    let account = account();
+    let session_caps_false = AdapterCapabilities {
+        supports_delegation: false,
+        ..capability(policy)
+    };
+    let fake = Arc::new(Mutex::new(FakeState {
+        probe_capabilities: Some(caps.clone()),
+        session_capabilities: Some(session_caps_false),
+        ..FakeState::default()
+    }));
+    let registry = build_registry(Arc::new(FakeFactory::new(policy, Arc::clone(&fake))));
+    let def = InstanceDef {
+        id: INSTANCE.into(),
+        tool: TOOL.into(),
+        binary: work.path().join("fake-binary"),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
+        root: work.path().join("instance-root"),
+        allowed_directories: vec![project.clone()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(account.clone()),
+    };
+    let chat = Arc::new(
+        ChatService::new(ENVIRONMENT, account.clone(), vec![def], &state_dir)
+            .unwrap()
+            .with_adapter_registry(registry),
+    );
+    let (chat_tx, _chat_rx) = mpsc::unbounded_channel();
+    chat.attach_outbound_with_server_generation(chat_tx, Some(SERVER_GEN));
+    chat.set_instance_adapter_capabilities(INSTANCE, caps);
+    let (tx, mut rx) = mpsc::channel(64);
+    let service = Arc::new(DelegationService::new(
+        Arc::clone(&chat),
+        Some(SERVER_GEN),
+        tx,
+    ));
+    let submit = DelegationSubmit {
+        message_type: "delegation_submit".into(),
+        delegation_id: DLG_A.into(),
+        child_request_id: CREQ_A.into(),
+        child_session_id: CSES_A.into(),
+        parent_session_id: PSESSION.into(),
+        environment_id: ENVIRONMENT.into(),
+        instance_id: INSTANCE.into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: account,
+        connection_generation: SERVER_GEN,
+        allow_create_session: true,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "default".into(),
+        task_text: "capability failure".into(),
+        references: Vec::new(),
+    };
+    service.handle_submit(submit.clone()).await;
+    let ack = recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&ack), "capability_unsupported");
+    assert!(no_more_frames_within(&mut rx, Duration::from_millis(80)).await);
+    {
+        let st = fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.open_count, 0);
+        assert_eq!(
+            st.shutdown_count, 1,
+            "PerSession child cleanup after pre-ACK failure"
+        );
+    }
+    let db = rusqlite::Connection::open(state_dir.join("chat.sqlite")).unwrap();
+    let (status, error): (String, Option<String>) = db
+        .query_row(
+            "SELECT status, error FROM chat_requests WHERE request_id = ?1",
+            [CREQ_A],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(error.as_deref(), Some("capability_unsupported"));
+    let session_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        session_rows, 0,
+        "pre-ACK failure must not leave a session row"
+    );
+    // Same ID after cleanup fails deterministically without re-executing.
+    let counts_before = {
+        let st = fake.lock().unwrap();
+        (st.create_count, st.open_count, st.launch_count)
+    };
+    service.handle_submit(submit).await;
+    let conflict = recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&conflict), "request_key_conflict");
+    {
+        let st = fake.lock().unwrap();
+        assert_eq!(
+            (st.create_count, st.open_count, st.launch_count),
+            counts_before
+        );
+    }
+    service.disconnect().await;
+    chat.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Post-accept delivery failure cleanup (#104 review round 2, BLOCKER 1)
+// ---------------------------------------------------------------------------
+
+struct CleanupHarness {
+    _work: TempDir,
+    state_dir: PathBuf,
+    project: PathBuf,
+    account: String,
+    def: InstanceDef,
+    chat: Arc<ChatService>,
+    service: Arc<DelegationService>,
+    fake: Arc<Mutex<FakeState>>,
+    delegation_tx: mpsc::Sender<Message>,
+    delegation_rx: Option<mpsc::Receiver<Message>>,
+    chat_tx: mpsc::UnboundedSender<Message>,
+    chat_rx: mpsc::UnboundedReceiver<Message>,
+}
+
+impl CleanupHarness {
+    async fn new(
+        policy: ProcessLifecyclePolicy,
+        tool_id: &str,
+        channel_capacity: usize,
+        drop_rx: bool,
+    ) -> Self {
+        let work = TempDir::new().unwrap();
+        let state_dir = state_dir(&work, "state-cleanup");
+        let project = project_dir(&work);
+        let account = account();
+        let caps = capability(policy);
+        let fake = Arc::new(Mutex::new(FakeState {
+            probe_capabilities: Some(caps.clone()),
+            ..FakeState::default()
+        }));
+        let factory = Arc::new(FakeFactory::with_tool_id(
+            policy,
+            Arc::clone(&fake),
+            tool_id,
+        ));
+        let registry = build_registry(factory);
+        let root = work.path().join("instance-root");
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        let def = InstanceDef {
+            id: INSTANCE.into(),
+            tool: tool_id.into(),
+            binary: work.path().join("fake-binary"),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
+            root,
+            allowed_directories: vec![project.clone()],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: Some(account.clone()),
+        };
+        let chat = Arc::new(
+            ChatService::new(ENVIRONMENT, account.clone(), vec![def.clone()], &state_dir)
+                .unwrap()
+                .with_adapter_registry(registry),
+        );
+        let (chat_tx, chat_rx) = mpsc::unbounded_channel();
+        chat.attach_outbound_with_server_generation(chat_tx.clone(), Some(SERVER_GEN));
+        chat.set_instance_adapter_capabilities(INSTANCE, caps);
+        let (delegation_tx, delegation_rx) = mpsc::channel(channel_capacity);
+        let delegation_rx = if drop_rx {
+            drop(delegation_rx);
+            None
+        } else {
+            Some(delegation_rx)
+        };
+        let service = Arc::new(DelegationService::new(
+            Arc::clone(&chat),
+            Some(SERVER_GEN),
+            delegation_tx.clone(),
+        ));
+        Self {
+            _work: work,
+            state_dir,
+            project,
+            account,
+            def,
+            chat,
+            service,
+            fake,
+            delegation_tx,
+            delegation_rx,
+            chat_tx,
+            chat_rx,
+        }
+    }
+
+    fn submit(
+        &self,
+        delegation_id: &str,
+        child_request_id: &str,
+        child_session_id: &str,
+        task_text: &str,
+    ) -> DelegationSubmit {
+        DelegationSubmit {
+            message_type: "delegation_submit".into(),
+            delegation_id: delegation_id.into(),
+            child_request_id: child_request_id.into(),
+            child_session_id: child_session_id.into(),
+            parent_session_id: PSESSION.into(),
+            environment_id: ENVIRONMENT.into(),
+            instance_id: INSTANCE.into(),
+            directory: self.project.to_string_lossy().into_owned(),
+            expected_system_account: self.account.clone(),
+            connection_generation: SERVER_GEN,
+            allow_create_session: true,
+            provider_id: "fake-provider".into(),
+            model_id: "fake-model-1".into(),
+            variant: "default".into(),
+            task_text: task_text.into(),
+            references: Vec::new(),
+        }
+    }
+}
+
+fn codex_child_session_dir(def: &InstanceDef, child_session_id: &str) -> PathBuf {
+    let base = std::fs::canonicalize(&def.root).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"clowder-codex-chat-session-v1\0");
+    hasher.update(def.id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(child_session_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    base.join("sessions")
+        .join(format!("session-{}", &hex[..32]))
+}
+
+async fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn recv_chat_frame(
+    rx: &mut mpsc::UnboundedReceiver<Message>,
+    mut matches: impl FnMut(&Value) -> bool,
+) -> Value {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("chat frame timeout")
+            .expect("chat channel closed");
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        if matches(&value) {
+            return value;
+        }
+    }
+}
+
+async fn ordinary_chat_completes(h: &mut CleanupHarness, request_id: &str, session_id: &str) {
+    let expected_open = h.fake.lock().unwrap().open_count + 1;
+    let submit = ChatSubmit {
+        message_type: "chat_submit".into(),
+        request_id: request_id.into(),
+        session_id: session_id.into(),
+        environment_id: ENVIRONMENT.into(),
+        instance_id: INSTANCE.into(),
+        directory: h.project.to_string_lossy().into_owned(),
+        expected_system_account: Some(h.account.clone()),
+        allow_create_session: true,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "default".into(),
+        text: "ordinary chat unaffected".into(),
+        references: Vec::new(),
+    };
+    h.chat.spawn_submit(submit, h.chat_tx.clone());
+    let ack = recv_chat_frame(&mut h.chat_rx, |frame| {
+        frame["type"] == json!("chat_ack") && frame["request_id"] == json!(request_id)
+    })
+    .await;
+    assert_eq!(ack["ok"], json!(true), "ordinary chat ack: {ack}");
+    wait_for(
+        Duration::from_secs(5),
+        || h.fake.lock().unwrap().open_count >= expected_open,
+        "ordinary chat open_turn",
+    )
+    .await;
+    let (sender, native_session_id) = {
+        let state = h.fake.lock().unwrap();
+        (
+            state.turn_senders.last().cloned().expect("ordinary turn"),
+            state
+                .opened_turns
+                .last()
+                .expect("ordinary open")
+                .native_session_id
+                .clone(),
+        )
+    };
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: native_session_id,
+        }))
+        .unwrap();
+    let terminal = recv_chat_frame(&mut h.chat_rx, |frame| {
+        frame["type"] == json!("chat_event")
+            && frame["request_id"] == json!(request_id)
+            && frame["event"]["kind"] == json!("terminal")
+    })
+    .await;
+    assert_eq!(terminal["event"]["status"], json!("succeeded"));
+}
+
+#[tokio::test]
+async fn delegation_ack_outbound_failure_after_accept_cleans_per_session_resources() {
+    let policy = ProcessLifecyclePolicy::PerSession;
+    let mut h = CleanupHarness::new(policy, TOOL_CODEX, 64, true).await;
+    let codex_dir = codex_child_session_dir(&h.def, CSES_A);
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(codex_dir.join("child.tmp"), b"temp").unwrap();
+    let submit = h.submit(DLG_A, CREQ_A, CSES_A, "ack channel closed");
+    // Receiver is already dropped: the success ACK outbound fails after the
+    // request row has been committed as accepted.
+    h.service.handle_submit(submit.clone()).await;
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.launch_count, 1);
+        assert_eq!(
+            st.open_count, 0,
+            "must not enter open_turn after ACK failure"
+        );
+        assert_eq!(
+            st.shutdown_count, 1,
+            "PerSession child adapter must be detached and shut down"
+        );
+    }
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let (status, error): (String, Option<String>) = db
+        .query_row(
+            "SELECT status, error FROM chat_requests WHERE request_id = ?1",
+            [CREQ_A],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(error.as_deref(), Some("query_failed"));
+    let session_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(session_rows, 0, "newly created mapping rolled back");
+    assert!(
+        !codex_dir.exists(),
+        "isolated Codex child directory must be cleaned"
+    );
+    drop(db);
+
+    // No second success ACK/replay: a fresh service returns conflict and never
+    // re-executes the failed child.
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let fresh = Arc::new(DelegationService::new(
+        Arc::clone(&h.chat),
+        Some(SERVER_GEN),
+        tx2,
+    ));
+    fresh.handle_submit(submit).await;
+    let conflict = recv_type(&mut rx2, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&conflict), "request_key_conflict");
+    assert!(no_more_frames_within(&mut rx2, Duration::from_millis(80)).await);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!((st.create_count, st.launch_count, st.open_count), (1, 1, 0));
+    }
+
+    // Locks/session mapping are released: a subsequent child reusing the same
+    // child_session_id is accepted and completes.
+    let expected_open = h.fake.lock().unwrap().open_count + 1;
+    fresh.spawn_submit(h.submit(DLG_B, CREQ_B, CSES_A, "next child after cleanup"));
+    let ack = recv_type(&mut rx2, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(ack["ok"], json!(true), "ack={ack}");
+    let status_frame = recv_type(&mut rx2, "delegation_event").await;
+    assert_eq!(status_frame["daemon_seq"], json!(1));
+    assert_eq!(status_frame["event"]["kind"], json!("status"));
+    wait_for(
+        Duration::from_secs(5),
+        || h.fake.lock().unwrap().open_count >= expected_open,
+        "subsequent child open_turn",
+    )
+    .await;
+    let (sender, native_session_id) = {
+        let st = h.fake.lock().unwrap();
+        (
+            st.turn_senders.last().cloned().expect("subsequent turn"),
+            st.opened_turns.last().unwrap().native_session_id.clone(),
+        )
+    };
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: native_session_id,
+        }))
+        .unwrap();
+    let terminal = recv_type(&mut rx2, "delegation_event").await;
+    assert_eq!(terminal["event"]["kind"], json!("terminal"));
+    assert_eq!(terminal["event"]["state"], json!("succeeded"));
+    assert_eq!(fresh.active_child_count(), 0);
+
+    // Ordinary chat still works on the same ChatService.
+    ordinary_chat_completes(&mut h, "req_ordinary_ack1", "ses_chat_ordinary1").await;
+    fresh.disconnect().await;
+    h.chat.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegation_status_outbound_failure_after_accept_cleans_shared_and_preserves_chat() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = CleanupHarness::new(policy, TOOL, 1, false).await;
+    let submit = h.submit(DLG_A, CREQ_A, CSES_A, "status send failure");
+    let tx = h.delegation_tx.clone();
+    h.service.spawn_submit(submit.clone());
+    // Capacity 1 with a held-in-place receiver: the ACK fills the buffer and
+    // the following Status send blocks; dropping the receiver makes it fail
+    // deterministically without any timing race.
+    wait_for(
+        Duration::from_secs(5),
+        || tx.capacity() == 0,
+        "success ACK buffered",
+    )
+    .await;
+    let buffered = h
+        .delegation_rx
+        .as_mut()
+        .unwrap()
+        .try_recv()
+        .expect("buffered ACK");
+    let ack: Value = match buffered {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("unexpected buffered frame: {other:?}"),
+    };
+    assert_eq!(ack["type"], json!(DELEGATION_SUBMIT_ACK_TYPE));
+    assert_eq!(ack["ok"], json!(true));
+    assert_eq!(ack["supports_delegation"], json!(true));
+    drop(h.delegation_rx.take());
+    wait_for(
+        Duration::from_secs(5),
+        || {
+            !h.service.is_connected()
+                && h.service.active_child_count() == 0
+                && h.service.pending_outbox_len() == 0
+        },
+        "status send failure cleanup",
+    )
+    .await;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.launch_count, 1);
+        assert_eq!(st.open_count, 0);
+        assert_eq!(
+            st.shutdown_count, 0,
+            "LongLivedShared adapter must never be shut down by a child failure"
+        );
+        assert_eq!(st.interrupt_count, 0);
+    }
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let (status, error): (String, Option<String>) = db
+        .query_row(
+            "SELECT status, error FROM chat_requests WHERE request_id = ?1",
+            [CREQ_A],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(error.as_deref(), Some("query_failed"));
+    let session_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(session_rows, 0, "newly created mapping rolled back");
+    drop(db);
+
+    // No second ACK: only the single pre-failure success ACK was observed, and
+    // a fresh service replay is a deterministic conflict with zero execution.
+    let (tx2, mut rx2) = mpsc::channel(64);
+    let fresh = Arc::new(DelegationService::new(
+        Arc::clone(&h.chat),
+        Some(SERVER_GEN),
+        tx2,
+    ));
+    fresh.handle_submit(submit).await;
+    let conflict = recv_type(&mut rx2, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(failure_ack_error(&conflict), "request_key_conflict");
+    assert!(no_more_frames_within(&mut rx2, Duration::from_millis(80)).await);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!((st.create_count, st.launch_count, st.open_count), (1, 1, 0));
+        assert_eq!(st.shutdown_count, 0);
+    }
+
+    // A subsequent child reusing the same child_session_id is accepted on the
+    // same shared adapter (no lock leak, shared process survives).
+    let expected_open = h.fake.lock().unwrap().open_count + 1;
+    fresh.spawn_submit(h.submit(DLG_B, CREQ_B, CSES_A, "next shared child"));
+    let ack = recv_type(&mut rx2, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(ack["ok"], json!(true), "ack={ack}");
+    let status_frame = recv_type(&mut rx2, "delegation_event").await;
+    assert_eq!(status_frame["daemon_seq"], json!(1));
+    assert_eq!(status_frame["event"]["kind"], json!("status"));
+    wait_for(
+        Duration::from_secs(5),
+        || h.fake.lock().unwrap().open_count >= expected_open,
+        "subsequent shared child open_turn",
+    )
+    .await;
+    let (sender, native_session_id) = {
+        let st = h.fake.lock().unwrap();
+        (
+            st.turn_senders.last().cloned().expect("subsequent turn"),
+            st.opened_turns.last().unwrap().native_session_id.clone(),
+        )
+    };
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: native_session_id,
+        }))
+        .unwrap();
+    let terminal = recv_type(&mut rx2, "delegation_event").await;
+    assert_eq!(terminal["event"]["kind"], json!("terminal"));
+    assert_eq!(terminal["event"]["state"], json!("succeeded"));
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.launch_count, 1, "shared adapter reused without relaunch");
+        assert_eq!(st.shutdown_count, 0, "shared adapter never shut down");
+    }
+
+    // Ordinary chat still works and reuses the same shared adapter.
+    ordinary_chat_completes(&mut h, "req_ordinary_st1", "ses_chat_ordinary_st1").await;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.launch_count, 1);
+        assert_eq!(st.shutdown_count, 0);
+    }
+    fresh.disconnect().await;
+    h.chat.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegation_submit_fingerprint_conflicts_on_any_canonical_field_difference() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let original = make_submit(&h, DLG_A, CREQ_A, CSES_A, "fingerprint base", Vec::new());
+    let sender = accept_child(&mut h, original.clone()).await;
+    let counts_before = {
+        let st = h.fake.lock().unwrap();
+        (st.create_count, st.adopt_count, st.open_count)
+    };
+    let mut variants: Vec<(&str, DelegationSubmit)> = Vec::new();
+    let mut changed = original.clone();
+    changed.delegation_id = DLG_B.into();
+    variants.push(("delegation_id", changed));
+    let mut changed = original.clone();
+    changed.child_session_id = CSES_B.into();
+    variants.push(("child_session_id", changed));
+    let mut changed = original.clone();
+    changed.parent_session_id = "ses_parent1123456789abcdef01".into();
+    variants.push(("parent_session_id", changed));
+    let mut changed = original.clone();
+    changed.instance_id = "missing-instance".into();
+    variants.push(("instance_id", changed));
+    let mut changed = original.clone();
+    changed.directory = h
+        .work
+        .path()
+        .join("other-dir")
+        .to_string_lossy()
+        .into_owned();
+    variants.push(("directory", changed));
+    let mut changed = original.clone();
+    changed.provider_id = "other-provider".into();
+    variants.push(("provider_id", changed));
+    let mut changed = original.clone();
+    changed.model_id = "other-model".into();
+    variants.push(("model_id", changed));
+    let mut changed = original.clone();
+    changed.variant = "high".into();
+    variants.push(("variant", changed));
+    let mut changed = original.clone();
+    changed.allow_create_session = false;
+    variants.push(("allow_create_session", changed));
+    let mut changed = original.clone();
+    changed.task_text = "different task text".into();
+    variants.push(("task_text", changed));
+    let mut changed = original.clone();
+    changed.references = vec![make_ref("src/a.rs", &"a".repeat(64), &h)];
+    variants.push(("references", changed));
+    for (field, submit) in variants {
+        h.service.handle_submit(submit).await;
+        let ack = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+        assert_eq!(
+            failure_ack_error(&ack),
+            "request_key_conflict",
+            "fingerprint must detect changed {field}"
+        );
+        let counts = {
+            let st = h.fake.lock().unwrap();
+            (st.create_count, st.adopt_count, st.open_count)
+        };
+        assert_eq!(counts, counts_before, "changed {field} must not re-execute");
+    }
+    // Same payload still replays the original success ACK with zero execution.
+    h.service.handle_submit(original).await;
+    let replay = recv_type(&mut h.delegation_rx, DELEGATION_SUBMIT_ACK_TYPE).await;
+    assert_eq!(replay["ok"], json!(true));
+    finish_child_success(&mut h, &sender).await;
+    h.service.disconnect().await;
+}
+
+// ---------------------------------------------------------------------------
+// Connection-level strict framing / liveness tests (#104 review round 2, BLOCKER 2)
+// Uses a real isolated clowder-daemon connect process + local TLS WSS stub to
+// exercise the production connection loop without adding production backdoors.
+// ---------------------------------------------------------------------------
+
+mod wss_connection_tests {
+    use super::*;
+    use axum::Router;
+    use axum::extract::State;
+    use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
+    use axum::response::Response;
+    use axum::routing::get;
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair, KeyUsagePurpose,
+    };
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use tokio::sync::broadcast;
+
+    const GENERATION: u64 = 7;
+    const ENVIRONMENT: &str = "env_delegation_wss";
+    const CREDENTIAL: &str = "daemon-credential-0123456789abcdef0123456789abcdef";
+
+    #[derive(Clone)]
+    enum Control {
+        Text(String),
+        Binary(Vec<u8>),
+    }
+
+    struct StubState {
+        environment_id: String,
+        connection_generation: u64,
+        ws_connections: AtomicUsize,
+        ws_subscribed: AtomicUsize,
+        outbound: Mutex<Vec<Value>>,
+        control: broadcast::Sender<Control>,
+    }
+
+    struct TestServer {
+        addr: SocketAddr,
+        ca_path: PathBuf,
+        state: Arc<StubState>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        async fn start(dir: &Path) -> Self {
+            let (ca_pem, cert_pem, key_pem) = generate_server_cert(&["127.0.0.1"]);
+            let cert_path = dir.join("wss-test-cert.pem");
+            let key_path = dir.join("wss-test-key.pem");
+            let ca_path = dir.join("wss-test-ca.pem");
+            std::fs::write(&cert_path, cert_pem).unwrap();
+            std::fs::write(&key_path, key_pem).unwrap();
+            std::fs::write(&ca_path, &ca_pem).unwrap();
+            let (control, _) = broadcast::channel(64);
+            let state = Arc::new(StubState {
+                environment_id: ENVIRONMENT.into(),
+                connection_generation: GENERATION,
+                ws_connections: AtomicUsize::new(0),
+                ws_subscribed: AtomicUsize::new(0),
+                outbound: Mutex::new(Vec::new()),
+                control,
+            });
+            let app = Router::new()
+                .route("/api/daemon/ws", get(ws_upgrade))
+                .with_state(Arc::clone(&state));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
+                .await
+                .unwrap();
+            let handle = axum_server::Handle::new();
+            let server_handle = handle.clone();
+            let task = tokio::spawn(async move {
+                let _ = axum_server::from_tcp_rustls(listener, tls)
+                    .unwrap()
+                    .handle(server_handle)
+                    .serve(app.into_make_service())
+                    .await;
+            });
+            Self {
+                addr,
+                ca_path,
+                state,
+                task,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("https://{}", self.addr)
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn generate_server_cert(names: &[&str]) -> (String, String, String) {
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let issuer = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+        let ca_pem = issuer.pem();
+        let mut params = CertificateParams::new(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (ca_pem, cert.pem(), key.serialize_pem())
+    }
+
+    async fn ws_upgrade(
+        State(state): State<Arc<StubState>>,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        upgrade.on_upgrade(move |socket| handle_socket(socket, state))
+    }
+
+    async fn handle_socket(mut socket: WebSocket, state: Arc<StubState>) {
+        state.ws_connections.fetch_add(1, Ordering::SeqCst);
+        let ready = json!({
+            "type": "daemon_ready",
+            "protocol": 1,
+            "environment_id": state.environment_id,
+            "connection_generation": state.connection_generation,
+            "sync_required": false,
+        });
+        if socket
+            .send(AxumMessage::Text(ready.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        state.ws_subscribed.fetch_add(1, Ordering::SeqCst);
+        let mut control = state.control.subscribe();
+        loop {
+            tokio::select! {
+                event = control.recv() => match event {
+                    Ok(Control::Text(text)) => {
+                        if socket.send(AxumMessage::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Control::Binary(bytes)) => {
+                        if socket.send(AxumMessage::Binary(bytes.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                },
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(AxumMessage::Text(text))) => {
+                        if text.trim() == "ping" {
+                            let pong = json!({ "type": "pong" }).to_string();
+                            if socket
+                                .send(AxumMessage::Text(pong.into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            state.outbound.lock().unwrap().push(value);
+                        }
+                    }
+                    Some(Ok(AxumMessage::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+
+    fn write_identity(state_dir: &Path, server_url: &str, system_account: &str) -> PathBuf {
+        std::fs::create_dir_all(state_dir).unwrap();
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = state_dir.join("identity.json");
+        let body = json!({
+            "server": server_url,
+            "environment_id": ENVIRONMENT,
+            "device_name": "delegation-wss-test",
+            "system_account": system_account,
+            "credential": CREDENTIAL,
+        });
+        std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn spawn_connect(server_url: &str, ca_path: &Path, state_dir: &Path) -> Child {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_clowder-daemon"));
+        for key in [
+            "CLOWDER_DAEMON_STATE_DIR",
+            "CLOWDER_DAEMON_CA_CERT",
+            "CLOWDER_DAEMON_PROBE_TIMEOUT_SECS",
+            "XDG_STATE_HOME",
+            "CLOWDER_DAEMON_INSTANCES",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.arg("connect")
+            .arg("--server")
+            .arg(server_url)
+            .arg("--ca-cert")
+            .arg(ca_path)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().unwrap()
+    }
+
+    fn valid_reference(account: &str, project: &str) -> Value {
+        json!({
+            "kind": "file",
+            "path": "src/a.rs",
+            "digest": "a".repeat(64),
+            "binding": {
+                "account": "owner",
+                "session_id": PSESSION,
+                "environment_id": ENVIRONMENT,
+                "instance_id": INSTANCE,
+                "system_account": account,
+                "connection_generation": GENERATION,
+                "root": project,
+            },
+            "diff_scope": null,
+            "baseline": null,
+        })
+    }
+
+    fn legal_submit(account: &str, project: &str) -> Value {
+        json!({
+            "type": "delegation_submit",
+            "delegation_id": DLG_A,
+            "child_request_id": CREQ_A,
+            "child_session_id": CSES_A,
+            "parent_session_id": PSESSION,
+            "environment_id": ENVIRONMENT,
+            "instance_id": "missing-instance",
+            "directory": project,
+            "expected_system_account": account,
+            "connection_generation": GENERATION,
+            "allow_create_session": true,
+            "provider_id": "fake-provider",
+            "model_id": "fake-model-1",
+            "variant": "default",
+            "task_text": "legal frame after malformed",
+            "references": [],
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delegation_connection_malformed_or_unknown_submit_has_no_ack_no_side_effect() {
+        let dir = TempDir::new().unwrap();
+        let server = TestServer::start(dir.path()).await;
+        let account = account();
+        let state_dir = dir.path().join("wss-state");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let project_str = project.to_string_lossy().into_owned();
+        write_identity(&state_dir, &server.url(), &account);
+        let mut child = spawn_connect(&server.url(), &server.ca_path, &state_dir);
+
+        wait_for(
+            Duration::from_secs(10),
+            || server.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+            "daemon WSS connection",
+        )
+        .await;
+
+        let valid = legal_submit(&account, &project_str);
+        let mut unknown_field = valid.clone();
+        unknown_field["extra"] = json!(true);
+        let mut invalid_enum = valid.clone();
+        invalid_enum["references"] = json!([{
+            "kind": "mystery",
+            "path": "src/a.rs",
+            "digest": "a".repeat(64),
+            "binding": valid_reference(&account, &project_str)["binding"].clone(),
+            "diff_scope": null,
+            "baseline": null,
+        }]);
+        let mut nested_unknown = valid.clone();
+        let mut nested_ref = valid_reference(&account, &project_str);
+        nested_ref["binding"]["extra"] = json!(true);
+        nested_unknown["references"] = json!([nested_ref]);
+        let mut malformed_text_references = valid.clone();
+        let mut bad_ref = valid_reference(&account, &project_str);
+        bad_ref["extra_nested"] = json!(1);
+        malformed_text_references["references"] = json!([bad_ref]);
+
+        // Send every malformed/unknown/binary case on the same live connection.
+        let _ = server
+            .state
+            .control
+            .send(Control::Binary(vec![0xde, 0xad, 0xbe, 0xef]));
+        for text in [
+            "{not-json".to_owned(),
+            String::new(),
+            json!({"type": "delegation_mystery", "x": 1}).to_string(),
+            unknown_field.to_string(),
+            invalid_enum.to_string(),
+            nested_unknown.to_string(),
+            malformed_text_references.to_string(),
+        ] {
+            let _ = server.state.control.send(Control::Text(text));
+        }
+
+        // A legal ping frame after the malformed batch must get the normal pong
+        // on the same connection; any malformed ACK would have arrived first.
+        let _ = server.state.control.send(Control::Text("ping".into()));
+        let expect =
+            |outbound: &[Value]| outbound.len() == 1 && outbound[0]["type"] == json!("pong");
+        wait_for(
+            Duration::from_secs(10),
+            || expect(&server.state.outbound.lock().unwrap()),
+            "pong on same connection",
+        )
+        .await;
+        assert_eq!(
+            server.state.ws_connections.load(Ordering::SeqCst),
+            1,
+            "malformed frames within <=3 MiB must keep the same connection alive"
+        );
+
+        // A legal second-stage submit on the same connection proves dispatch
+        // still works; it fails deterministically with zero adapter/SQLite work.
+        let _ = server.state.control.send(Control::Text(valid.to_string()));
+        wait_for(
+            Duration::from_secs(10),
+            || server.state.outbound.lock().unwrap().len() >= 2,
+            "legal submit ACK on same connection",
+        )
+        .await;
+        let outbound = server.state.outbound.lock().unwrap().clone();
+        assert_eq!(outbound.len(), 2, "outbound frames: {outbound:?}");
+        assert_eq!(outbound[0]["type"], json!("pong"));
+        let ack = &outbound[1];
+        assert_eq!(ack["type"], json!(DELEGATION_SUBMIT_ACK_TYPE));
+        assert_eq!(ack["ok"], json!(false));
+        assert_eq!(ack["error"], json!("target_unavailable"));
+        assert_eq!(ack["interactions"], json!([]));
+        assert_eq!(ack["supports_interrupt"], json!(false));
+        assert!(
+            !ack["supports_delegation"].as_bool().unwrap_or(false),
+            "failure ACK must not advertise delegation support"
+        );
+        assert_eq!(ack["child_request_id"], json!(CREQ_A));
+        assert!(
+            !outbound
+                .iter()
+                .any(|frame| frame["type"] == json!("delegation_event")),
+            "no child event/ACK side effects for malformed frames: {outbound:?}"
+        );
+        assert_eq!(server.state.ws_connections.load(Ordering::SeqCst), 1);
+
+        // Zero SQLite side effects from malformed frames or the rejected submit.
+        let db_path = state_dir.join("chat.sqlite");
+        {
+            let db = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            for table in ["chat_requests", "chat_sessions", "chat_outbound_events"] {
+                let count: i64 = db
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "{table} must have zero rows");
+            }
+        }
+
+        // Whole frame > 3,149,824 B is closed at the transport layer and the
+        // daemon reconnects; it is never treated as an alive wide-open frame.
+        assert_eq!(DAEMON_WS_MAX_MESSAGE_BYTES, 3_149_824);
+        let oversized =
+            json!({"type": "delegation_submit", "padding": "x".repeat(DAEMON_WS_MAX_MESSAGE_BYTES)})
+                .to_string();
+        assert!(oversized.len() > DAEMON_WS_MAX_MESSAGE_BYTES);
+        let _ = server.state.control.send(Control::Text(oversized));
+        wait_for(
+            Duration::from_secs(10),
+            || server.state.ws_connections.load(Ordering::SeqCst) >= 2,
+            "transport close and reconnect after >3 MiB frame",
+        )
+        .await;
+        assert_eq!(
+            server.state.outbound.lock().unwrap().len(),
+            2,
+            "oversized frame must not produce any ACK/event"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        // Re-check after process exit that no SQLite rows appeared later.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        for table in ["chat_requests", "chat_sessions", "chat_outbound_events"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} must stay empty after shutdown");
+        }
+    }
+}

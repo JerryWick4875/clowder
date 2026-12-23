@@ -1888,6 +1888,11 @@ impl OpenCodeAdapter {
         }
         let supports_permission_reject_message =
             has_tool_capable_model && info_caps.supports_permission;
+        // OD-01: OpenCode may publish delegation only when the live v2 probe,
+        // interrupt capability and a non-empty enabled model catalog all confirm.
+        let has_valid_model_catalog = models
+            .iter()
+            .any(|model| model.enabled && model.status != "deprecated");
         Some(ProbedCapabilities {
             interactions,
             supports_interrupt: info_caps.supports_interrupt,
@@ -1900,6 +1905,7 @@ impl OpenCodeAdapter {
             supports_tool_injection: true,
             supports_config_options: false,
             config_options: Vec::new(),
+            supports_delegation: info_caps.supports_interrupt && has_valid_model_catalog,
         })
     }
 
@@ -2756,10 +2762,15 @@ impl AgentAdapter for OpenCodeAdapter {
                     .await?;
             }
             let info = OpenCodeAdapter::create_session(self, &request.directory).await?;
-            Ok(SessionCreateOutcome {
-                info,
-                capabilities: None,
-            })
+            // Re-confirm live capabilities after session creation; when the
+            // probe cannot confirm them, ChatService falls back to the already
+            // confirmed instance generation cache only.
+            let capabilities = self
+                .probe_directory_shared(&request.directory)
+                .await
+                .ok()
+                .and_then(|probe| probe.capabilities);
+            Ok(SessionCreateOutcome { info, capabilities })
         })
     }
 
