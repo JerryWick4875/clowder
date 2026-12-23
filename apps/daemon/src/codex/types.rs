@@ -955,17 +955,17 @@ impl CodexModel {
     }
 }
 
-/// Explicit fail-closed capability matrix for Codex 0.179.0 (#96/#101).
-///
-/// #101 wires real paged history recovery (`supports_history_replay=true`).
-/// PD02 has no active-turn steer; interrupt is owned by #109, interactive
-/// approval by #105, and native `config_options` wire is unsupported (D5).
+/// This helper is the single source of truth consumed by the live adapter and
+/// its fail-closed capability seam. Verified permission approval (#105) and
+/// two-phase interrupt (#109) are enabled; history replay is wired (#101).
+/// PD02 has no active-turn steer; the native `config_options` wire is
+/// unsupported (D5) and no question/reject-message capability has evidence.
 /// `supports_delegation` stays `false` in this frozen constructor; #104 can
 /// publish it only through `CodexAdapter::capabilities()` after `state.confirmed`.
 pub fn codex_capabilities() -> AdapterCapabilities {
     AdapterCapabilities {
-        interactions: Vec::new(),
-        supports_interrupt: false,
+        interactions: vec!["permission".to_owned()],
+        supports_interrupt: true,
         supports_permission_reject_message: false,
         supports_history_replay: true,
         supports_steer: false,

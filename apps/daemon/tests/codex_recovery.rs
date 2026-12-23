@@ -2551,7 +2551,7 @@ async fn codex_adapter_public_persistent_recovery_and_binding_failures() {
         .unwrap()
         .expect("adopt returns capabilities");
     assert!(adopted.supports_history_replay);
-    assert!(!adopted.supports_interrupt);
+    assert!(adopted.supports_interrupt);
     assert!(!adopted.supports_steer);
     assert!(!adopted.supports_config_options);
     assert!(!adopted.supports_permission_reject_message);
@@ -4263,7 +4263,7 @@ async fn codex_real_0_179_0_adapter_persistent_cross_process_recovery() {
         .unwrap()
         .expect("real adopt returns capabilities");
     assert!(caps.supports_history_replay);
-    assert!(!caps.supports_interrupt);
+    assert!(caps.supports_interrupt);
     let recovered = adapter2
         .recover_turn(&session_id, &handle)
         .await

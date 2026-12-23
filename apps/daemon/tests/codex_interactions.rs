@@ -62,7 +62,6 @@ fn make_project(work: &TempDir) -> PathBuf {
 
 fn expected_capabilities() -> AdapterCapabilities {
     let mut capabilities = codex_capabilities();
-    capabilities.interactions = vec!["permission".to_owned()];
     // Confirmed adapter capabilities publish delegation through the #104 gate.
     capabilities.supports_delegation = true;
     capabilities
@@ -74,7 +73,7 @@ fn assert_capability_matrix(caps: &AdapterCapabilities) {
     assert!(!caps.supports_permission_reject_message);
     assert!(!caps.supports_steer);
     assert!(!caps.supports_config_options);
-    assert!(!caps.supports_interrupt);
+    assert!(caps.supports_interrupt);
     assert!(caps.supports_history_replay);
     assert!(!caps.supports_tool_injection);
     assert!(caps.config_options.is_empty());
