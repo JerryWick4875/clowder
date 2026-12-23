@@ -1,6 +1,7 @@
 import { Badge, Button, Empty } from '@clowder/ui'
 import { FileDiff, GitBranch, GitCompare, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import type { ChatReference, ReferenceObservation } from './Chat'
 import styles from './SessionDiff.module.css'
 
 type DiffScope = 'unstaged' | 'staged'
@@ -90,8 +91,12 @@ interface DiffState {
   truncated: boolean
   truncationReason: string | null
   sizeBytes: number | null
+  /** Digest of the complete text diff; null for binary / invalid UTF-8 / errors. */
+  digest: string | null
   baseline: string | null
   repo: GitRepoInfo | null
+  /** Session binding echoed by the envelope that produced `digest`. */
+  binding: GitBinding | null
   binary: boolean
   submodule: boolean
   renamed: boolean
@@ -123,7 +128,55 @@ export interface SessionDiffProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  /** Adds a complete non-empty text diff as a draft reference; omitted hides the control. */
+  onAddReference?: (reference: ChatReference) => void
+  /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
+  referenceStatus?: (candidate: ChatReference) => 'absent' | 'added' | 'changed'
+  /** Reports the latest definitive verdict for a reference target. */
+  onReferenceObserved?: (observation: ReferenceObservation) => void
 }
+
+/**
+ * Verdicts that prove a previously referenced diff is no longer usable as
+ * sent. Transient failures (network, timeout, concurrency, `git_unavailable`,
+ * `git_failed`) and binding/protocol mismatches are not reported: they say
+ * nothing about the content.
+ */
+const REFERENCE_BREAKING_CODES = new Set([
+  'forbidden',
+  'permission_denied',
+  'unreadable',
+  'file_not_found',
+  'non_regular_file',
+  'symlink_not_allowed',
+  'not_a_directory',
+  'invalid_utf8',
+  'response_too_large',
+  'git_path_forbidden',
+  'invalid_path',
+  'invalid_request',
+  'invalid_directory',
+  'not_a_git_repository',
+  'invalid_git_metadata',
+  'git_config_forbidden',
+  'git_metadata_outside_root',
+  'binding_mismatch',
+  'protocol_error',
+  'environment_offline',
+  'environment_revoked',
+  'environment_unavailable',
+  'generation_mismatch',
+  'target_generation_mismatch',
+  'session_binding_mismatch',
+  'environment_mismatch',
+  'instance_not_found',
+  'account_mismatch',
+  'execution_account_mismatch',
+  'execution_account_unavailable',
+  'not_found',
+])
+
+const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
 
 const CHANGE_KINDS: GitChangeKind[] = [
   'unmodified',
@@ -586,8 +639,10 @@ function emptyDiff(
     truncated: false,
     truncationReason: null,
     sizeBytes: null,
+    digest: null,
     baseline: null,
     repo: null,
+    binding: null,
     binary: false,
     submodule: false,
     renamed: false,
@@ -626,6 +681,9 @@ export function SessionDiff({
   connectionGeneration,
   connection,
   onSessionExpired,
+  onAddReference,
+  referenceStatus,
+  onReferenceObserved,
 }: SessionDiffProps) {
   const generationValid = validGeneration(connectionGeneration)
   const generation = generationValid ? connectionGeneration : 0
@@ -734,6 +792,37 @@ export function SessionDiff({
     if (authNotified.current) return
     authNotified.current = true
     onSessionExpired()
+  }
+
+  // Only definitive verdicts reach the composer: a usable digest when the
+  // diff is complete non-empty text, an "unusable" reason when the target
+  // provably cannot be referenced. Cancellations, transient failures and
+  // malformed responses stay silent ("unknown" is not "changed").
+  function reportReferenceObservation(
+    path: string,
+    scope: DiffScope,
+    verdict: { digest: string } | { reason: string },
+  ) {
+    if (!onReferenceObserved) return
+    onReferenceObserved(
+      'digest' in verdict
+        ? {
+            sessionId,
+            kind: 'diff',
+            path,
+            diffScope: scope,
+            status: 'usable',
+            digest: verdict.digest,
+          }
+        : {
+            sessionId,
+            kind: 'diff',
+            path,
+            diffScope: scope,
+            status: 'unusable',
+            reason: verdict.reason,
+          },
+    )
   }
 
   useEffect(() => {
@@ -855,6 +944,9 @@ export function SessionDiff({
             errorCode: result.code,
           }),
         )
+        if (REFERENCE_BREAKING_CODES.has(result.code)) {
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: result.code })
+        }
         if (result.code === 'unauthenticated') notifySessionExpired()
         return
       }
@@ -864,6 +956,18 @@ export function SessionDiff({
         contentKind === 'diff' &&
         typeof envelope.content === 'string'
       ) {
+        const digest = envelope.digest
+        if (!envelope.complete || envelope.truncated) {
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, {
+            reason: envelope.truncated ? 'truncated' : 'incomplete',
+          })
+        } else if (envelope.content.length === 0) {
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: 'empty_diff' })
+        } else if (typeof digest === 'string') {
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest })
+        } else {
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: 'incomplete' })
+        }
         setDiff(
           emptyDiff({
             status: 'ready',
@@ -875,14 +979,17 @@ export function SessionDiff({
             truncated: envelope.truncated,
             truncationReason: envelope.truncation_reason,
             sizeBytes: envelope.size_bytes,
+            digest,
             baseline: envelope.baseline,
             repo: envelope.repo,
+            binding: envelope.binding,
             binary: envelope.binary,
             submodule: envelope.submodule,
             renamed: envelope.renamed,
           }),
         )
       } else if (contentKind === 'binary' || contentKind === 'invalid_utf8') {
+        reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: contentKind })
         setDiff(
           emptyDiff({
             status: 'ready',
@@ -896,6 +1003,7 @@ export function SessionDiff({
             sizeBytes: envelope.size_bytes,
             baseline: envelope.baseline,
             repo: envelope.repo,
+            binding: envelope.binding,
             binary: envelope.binary,
             submodule: envelope.submodule,
             renamed: envelope.renamed,
@@ -964,6 +1072,31 @@ export function SessionDiff({
 
   const statusLabel = status.status === 'ready' ? status.repo?.branch ?? null : null
   const activePathLabel = selectedPath || '全部改动'
+  // A reference is offered only for a complete, non-truncated, non-empty text
+  // diff whose digest came from a binding still matching the live generation.
+  // Clean worktrees and empty diffs never offer a reference.
+  const referenceCandidate: ChatReference | null =
+    diff.status === 'ready' &&
+    diff.contentKind === 'diff' &&
+    diff.complete &&
+    !diff.truncated &&
+    diff.content !== null &&
+    diff.content.length > 0 &&
+    typeof diff.digest === 'string' &&
+    REFERENCE_SHA256.test(diff.digest) &&
+    diff.binding !== null &&
+    diff.binding.connection_generation === generation
+      ? {
+          kind: 'diff',
+          path: diff.path,
+          digest: diff.digest,
+          binding: diff.binding,
+          diff_scope: diff.scope,
+          baseline: baselineFor(diff.scope),
+        }
+      : null
+  const candidateStatus =
+    referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 
   return (
     <aside id="session-diff-panel" className={styles.panel} aria-label="Git 差异面板">
@@ -1174,6 +1307,19 @@ export function SessionDiff({
                     {diff.renamed && <Badge tone="accent">重命名</Badge>}
                   </span>
                 )}
+              {referenceCandidate && onAddReference && (
+                <Button
+                  variant="secondary"
+                  disabled={candidateStatus === 'added'}
+                  onClick={() => onAddReference(referenceCandidate)}
+                >
+                  {candidateStatus === 'added'
+                    ? '已加入草稿'
+                    : candidateStatus === 'changed'
+                      ? '更新草稿引用'
+                      : '加入草稿引用'}
+                </Button>
+              )}
             </div>
             {diff.status === 'loading' && (
               <div className={styles.stateBox}>
