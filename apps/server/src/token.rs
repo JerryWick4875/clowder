@@ -24,10 +24,11 @@ pub enum Capability {
     ManageTokens,
     Files,
     Bot,
+    Delegation,
 }
 
 impl Capability {
-    pub const IMPLEMENTED: [Self; 7] = [
+    pub const IMPLEMENTED: [Self; 8] = [
         Self::ReadTargets,
         Self::WriteSessions,
         Self::ControlInteractions,
@@ -35,8 +36,9 @@ impl Capability {
         Self::ManageTokens,
         Self::Files,
         Self::Bot,
+        Self::Delegation,
     ];
-    pub const RESERVED: [&'static str; 1] = ["delegation"];
+    pub const RESERVED: [&'static str; 0] = [];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -47,6 +49,7 @@ impl Capability {
             Self::ManageTokens => "manage_tokens",
             Self::Files => "files",
             Self::Bot => "bot",
+            Self::Delegation => "delegation",
         }
     }
 
@@ -220,6 +223,21 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
     {
         return Some(Capability::ReadTargets);
     }
+    if path == "/api/delegations" && method == "POST" {
+        return Some(Capability::Delegation);
+    }
+    if let Some(rest) = path.strip_prefix("/api/delegations/") {
+        if method == "GET" && !rest.is_empty() && !rest.contains('/') {
+            return Some(Capability::Delegation);
+        }
+        if method == "GET"
+            && rest
+                .strip_suffix("/events")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Delegation);
+        }
+    }
     None
 }
 
@@ -334,6 +352,17 @@ mod tests {
                 "/api/sessions/ses_example/interactions/permission:item/reply",
                 Some(Capability::ControlInteractions),
             ),
+            ("POST", "/api/delegations", Some(Capability::Delegation)),
+            (
+                "GET",
+                "/api/delegations/dlg_example",
+                Some(Capability::Delegation),
+            ),
+            (
+                "GET",
+                "/api/delegations/dlg_example/events",
+                Some(Capability::Delegation),
+            ),
             ("POST", "/api/daemon/pairing/claim", None),
             ("POST", "/api/daemon/pairing/status", None),
             ("POST", "/api/daemon/pairing/complete", None),
@@ -372,6 +401,12 @@ mod tests {
                 "/api/sessions/ses_example/interactions/item/reply/extra",
             ),
             ("GET", "/api/not-registered"),
+            ("GET", "/api/delegations"),
+            ("DELETE", "/api/delegations/dlg_example"),
+            ("POST", "/api/delegations/dlg_example/events"),
+            ("GET", "/api/delegations/"),
+            ("GET", "/api/delegations//events"),
+            ("GET", "/api/delegations/dlg_example/unknown"),
         ] {
             assert_eq!(
                 required_capability(method, path),

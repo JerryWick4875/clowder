@@ -12,15 +12,17 @@ use std::time::Duration;
 use clowder_protocol::{
     CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, CapabilityState,
     ChatAck, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
+    DelegationCancel, DelegationCancelAck, DelegationSubmit, DelegationSubmitAck,
     FILE_MAX_CONCURRENT_PER_SESSION, FILE_REQUEST_TIMEOUT_SECS, FILE_REQUEST_TYPE,
     FILE_RESPONSE_MAX_BYTES, FILE_RESPONSE_TYPE, FileRequest, FileResponse,
     GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS, GIT_REQUEST_TYPE,
     GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GitRequest, GitResponse,
     TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
     TARGET_RESPONSE_TYPE, TargetCapabilityProjection, TargetRequest, TargetResponse,
-    validate_chat_stop, validate_chat_stop_ack, validate_file_request, validate_file_response,
-    validate_git_request, validate_git_response, validate_interaction_ack,
-    validate_interaction_reply, validate_target_capability_projection,
+    validate_chat_stop, validate_chat_stop_ack, validate_delegation_cancel,
+    validate_delegation_cancel_ack, validate_delegation_submit, validate_delegation_submit_ack,
+    validate_file_request, validate_file_response, validate_git_request, validate_git_response,
+    validate_interaction_ack, validate_interaction_reply, validate_target_capability_projection,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -130,6 +132,34 @@ pub struct GitPendingRequest {
 pub type GitPendingResponses = Arc<Mutex<HashMap<String, GitPendingRequest>>>;
 type GitPendingMap = GitPendingResponses;
 
+pub struct DelegationSubmitPendingRequest {
+    registration_id: String,
+    sender: oneshot::Sender<DelegationSubmitAck>,
+    expected_delegation_id: String,
+    expected_child_session_id: String,
+    expected_environment_id: String,
+    expected_generation: u64,
+    cancel: watch::Sender<bool>,
+}
+
+pub type DelegationSubmitPendingResponses =
+    Arc<Mutex<HashMap<String, DelegationSubmitPendingRequest>>>;
+type DelegationSubmitPendingMap = DelegationSubmitPendingResponses;
+
+pub struct DelegationCancelPendingRequest {
+    registration_id: String,
+    sender: oneshot::Sender<DelegationCancelAck>,
+    expected_cancel_id: String,
+    expected_delegation_id: String,
+    expected_environment_id: String,
+    expected_generation: u64,
+    cancel: watch::Sender<bool>,
+}
+
+pub type DelegationCancelPendingResponses =
+    Arc<Mutex<HashMap<String, DelegationCancelPendingRequest>>>;
+type DelegationCancelPendingMap = DelegationCancelPendingResponses;
+
 struct PendingRequestGuard {
     gate: Arc<Mutex<()>>,
     pending: PendingMap,
@@ -214,6 +244,32 @@ pub struct GitOutbound {
     pub cancelled: watch::Receiver<bool>,
 }
 
+pub struct DelegationSubmitOutbound {
+    pub delegation_id: String,
+    pub child_request_id: String,
+    pub generation: u64,
+    pub payload: String,
+    pub cancelled: watch::Receiver<bool>,
+}
+
+pub struct DelegationCancelOutbound {
+    pub cancel_id: String,
+    pub delegation_id: String,
+    pub generation: u64,
+    pub payload: String,
+    pub cancelled: watch::Receiver<bool>,
+}
+
+impl DelegationCancelOutbound {
+    pub(crate) fn wait_key(&self) -> String {
+        delegation_cancel_wait_key(&self.cancel_id, &self.delegation_id)
+    }
+}
+
+fn delegation_cancel_wait_key(cancel_id: &str, delegation_id: &str) -> String {
+    format!("{cancel_id}\0{delegation_id}")
+}
+
 fn interaction_wait_key(request_id: &str, session_id: &str, interaction_id: &str) -> String {
     // Protocol identifier validation excludes control characters, so NUL is an
     // unambiguous internal delimiter and is never serialized to the wire.
@@ -243,6 +299,10 @@ pub struct TargetConnection {
     pub file_pending: FilePendingResponses,
     pub git_outbound: mpsc::UnboundedReceiver<GitOutbound>,
     pub git_pending: GitPendingResponses,
+    pub delegation_submit_outbound: mpsc::UnboundedReceiver<DelegationSubmitOutbound>,
+    pub delegation_submit_pending: DelegationSubmitPendingResponses,
+    pub delegation_cancel_outbound: mpsc::UnboundedReceiver<DelegationCancelOutbound>,
+    pub delegation_cancel_pending: DelegationCancelPendingResponses,
     pub invalidated: watch::Receiver<bool>,
     pub generation: u64,
 }
@@ -276,6 +336,7 @@ fn interrupt_capability_label(supports_interrupt: Option<bool>) -> &'static str 
 struct InstanceCapabilities {
     interactions: Vec<String>,
     supports_interrupt: Option<bool>,
+    supports_delegation: Option<bool>,
     tool: Option<String>,
     projection: Option<TargetCapabilityProjection>,
     blocked: bool,
@@ -489,6 +550,10 @@ struct ConnectionEntry {
     file_pending: FilePendingMap,
     git_outbound: mpsc::UnboundedSender<GitOutbound>,
     git_pending: GitPendingMap,
+    delegation_submit_outbound: mpsc::UnboundedSender<DelegationSubmitOutbound>,
+    delegation_submit_pending: DelegationSubmitPendingMap,
+    delegation_cancel_outbound: mpsc::UnboundedSender<DelegationCancelOutbound>,
+    delegation_cancel_pending: DelegationCancelPendingMap,
     capabilities: HashMap<String, InstanceCapabilities>,
     /// Session-level records keyed by `(instance_id, session_id)`. They can
     /// only narrow the instance-level record of the same generation.
@@ -624,6 +689,30 @@ impl TargetBroker {
         }
     }
 
+    fn clear_delegation_submit_pending(pending: &DelegationSubmitPendingMap) {
+        let entries: Vec<DelegationSubmitPendingRequest> = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
+    fn clear_delegation_cancel_pending(pending: &DelegationCancelPendingMap) {
+        let entries: Vec<DelegationCancelPendingRequest> = {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
     fn register_locked(
         &self,
         environment_id: &str,
@@ -647,6 +736,8 @@ impl TargetBroker {
             Self::clear_stop_pending(&previous.stop_pending);
             Self::clear_file_pending(&previous.file_pending);
             Self::clear_git_pending(&previous.git_pending);
+            Self::clear_delegation_submit_pending(&previous.delegation_submit_pending);
+            Self::clear_delegation_cancel_pending(&previous.delegation_cancel_pending);
         }
         let (outbound, receiver) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -660,6 +751,12 @@ impl TargetBroker {
         let file_pending: FilePendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (git_outbound, git_receiver) = mpsc::unbounded_channel();
         let git_pending: GitPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (delegation_submit_outbound, delegation_submit_receiver) = mpsc::unbounded_channel();
+        let delegation_submit_pending: DelegationSubmitPendingMap =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (delegation_cancel_outbound, delegation_cancel_receiver) = mpsc::unbounded_channel();
+        let delegation_cancel_pending: DelegationCancelPendingMap =
+            Arc::new(Mutex::new(HashMap::new()));
         let (invalidated, invalidated_rx) = watch::channel(false);
         guard.insert(
             environment_id.to_owned(),
@@ -678,6 +775,10 @@ impl TargetBroker {
                 file_pending: Arc::clone(&file_pending),
                 git_outbound,
                 git_pending: Arc::clone(&git_pending),
+                delegation_submit_outbound,
+                delegation_submit_pending: Arc::clone(&delegation_submit_pending),
+                delegation_cancel_outbound,
+                delegation_cancel_pending: Arc::clone(&delegation_cancel_pending),
                 capabilities: HashMap::new(),
                 session_capabilities: HashMap::new(),
                 invalidated,
@@ -696,6 +797,10 @@ impl TargetBroker {
             file_pending,
             git_outbound: git_receiver,
             git_pending,
+            delegation_submit_outbound: delegation_submit_receiver,
+            delegation_submit_pending,
+            delegation_cancel_outbound: delegation_cancel_receiver,
+            delegation_cancel_pending,
             invalidated: invalidated_rx,
             generation,
         })
@@ -787,6 +892,8 @@ impl TargetBroker {
             Self::clear_stop_pending(&entry.stop_pending);
             Self::clear_file_pending(&entry.file_pending);
             Self::clear_git_pending(&entry.git_pending);
+            Self::clear_delegation_submit_pending(&entry.delegation_submit_pending);
+            Self::clear_delegation_cancel_pending(&entry.delegation_cancel_pending);
         }
     }
 
@@ -806,6 +913,8 @@ impl TargetBroker {
             Self::clear_stop_pending(&entry.stop_pending);
             Self::clear_file_pending(&entry.file_pending);
             Self::clear_git_pending(&entry.git_pending);
+            Self::clear_delegation_submit_pending(&entry.delegation_submit_pending);
+            Self::clear_delegation_cancel_pending(&entry.delegation_cancel_pending);
         }
         self.presence.revoke(environment_id);
     }
@@ -980,6 +1089,7 @@ impl TargetBroker {
                     );
                     response.interactions.clear();
                     response.supports_interrupt = false;
+                    response.supports_delegation = false;
                     response.capabilities = None;
                     capabilities_rejected = true;
                 }
@@ -1083,6 +1193,7 @@ impl TargetBroker {
                 // the compat fields.
                 record.interactions.clear();
                 record.supports_interrupt = Some(false);
+                record.supports_delegation = Some(false);
                 record.projection = None;
                 record.blocked = true;
                 return;
@@ -1104,6 +1215,7 @@ impl TargetBroker {
                 );
                 record.interactions.clear();
                 record.supports_interrupt = Some(false);
+                record.supports_delegation = Some(false);
                 record.projection = None;
                 record.blocked = true;
                 return;
@@ -1144,6 +1256,7 @@ impl TargetBroker {
                 .or_default();
             record.interactions.clear();
             record.supports_interrupt = Some(false);
+            record.supports_delegation = Some(false);
             record.projection = None;
             record.blocked = true;
         }
@@ -1170,6 +1283,7 @@ impl TargetBroker {
             if let Some(record) = entry.capabilities.get_mut(instance_id) {
                 record.interactions.clear();
                 record.supports_interrupt = None;
+                record.supports_delegation = None;
                 record.projection = None;
                 record.blocked = false;
             }
@@ -1422,6 +1536,450 @@ impl TargetBroker {
         instance_id: &str,
     ) -> bool {
         self.interrupt_capability(environment_id, generation, instance_id) == Some(true)
+    }
+
+    /// Record the delegation capability bit for one instance in the exact
+    /// generation. A `blocked` instance record always stays fail-closed.
+    pub fn set_delegation_capability(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        supports_delegation: bool,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            let record = entry
+                .capabilities
+                .entry(instance_id.to_owned())
+                .or_default();
+            if record.blocked {
+                return;
+            }
+            record.supports_delegation = Some(supports_delegation);
+        }
+    }
+
+    /// Return the delegation capability declaration for this exact connection
+    /// generation. `None` means unprobed/offline; `Some(false)` means explicit
+    /// unsupported or `blocked`.
+    pub fn delegation_capability(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> Option<bool> {
+        let _gate = self.lock_gate();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)?;
+        let record = entry.capabilities.get(instance_id)?;
+        if record.blocked {
+            return Some(false);
+        }
+        record.supports_delegation
+    }
+
+    /// Fail-closed delegation gate: returns `true` only when the exact
+    /// generation record is unblocked and explicitly declared `Some(true)`.
+    pub fn supports_delegation(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> bool {
+        self.delegation_capability(environment_id, generation, instance_id) == Some(true)
+    }
+
+    /// Variant of [`Self::supports_delegation`] for callers already holding
+    /// `generation_gate` via [`Self::with_generation_gate`].
+    pub(crate) fn supports_delegation_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> bool {
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return false;
+        };
+        let Some(record) = entry.capabilities.get(instance_id) else {
+            return false;
+        };
+        !record.blocked && record.supports_delegation == Some(true)
+    }
+
+    pub(crate) fn is_delegation_submit_active_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        child_request_id: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        entry
+            .delegation_submit_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(child_request_id)
+            .is_some_and(|pending| !pending.sender.is_closed())
+    }
+
+    pub fn complete_delegation_submit(
+        &self,
+        pending: &DelegationSubmitPendingMap,
+        ack: DelegationSubmitAck,
+    ) -> bool {
+        if !validate_delegation_submit_ack(&ack) {
+            return false;
+        }
+        let _gate = self.lock_gate();
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = guard.get(&ack.child_request_id).is_some_and(|entry| {
+            entry.expected_delegation_id == ack.delegation_id
+                && entry.expected_child_session_id == ack.child_session_id
+                && entry.expected_environment_id == ack.environment_id
+                && entry.expected_generation == ack.connection_generation
+        });
+        if !matches {
+            return false;
+        }
+        guard
+            .remove(&ack.child_request_id)
+            .is_some_and(|entry| entry.sender.send(ack).is_ok())
+    }
+
+    pub async fn send_delegation_submit(
+        &self,
+        submit: DelegationSubmit,
+    ) -> Result<DelegationSubmitAck, TargetError> {
+        if validate_delegation_submit(&submit).is_err() {
+            return Err(TargetError::InvalidResponse);
+        }
+        let environment_id = submit.environment_id.clone();
+        let expected_generation = submit.connection_generation;
+        let child_request_id = submit.child_request_id.clone();
+        let (sender, mut receiver) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pending, registration_id) = {
+            let _gate = self.lock_gate();
+            if self.presence.current_generation(&environment_id) != Some(expected_generation) {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(&environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != expected_generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let mut waiters = entry
+                .delegation_submit_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waiters.contains_key(&child_request_id) {
+                return Err(TargetError::Unavailable);
+            }
+            let registration_id = next_registration_id();
+            waiters.insert(
+                child_request_id.clone(),
+                DelegationSubmitPendingRequest {
+                    registration_id: registration_id.clone(),
+                    sender,
+                    expected_delegation_id: submit.delegation_id.clone(),
+                    expected_child_session_id: submit.child_session_id.clone(),
+                    expected_environment_id: environment_id.clone(),
+                    expected_generation,
+                    cancel: cancel_tx,
+                },
+            );
+            drop(waiters);
+            let serialized =
+                serde_json::to_string(&submit).map_err(|_| TargetError::InvalidResponse)?;
+            if entry
+                .delegation_submit_outbound
+                .send(DelegationSubmitOutbound {
+                    delegation_id: submit.delegation_id.clone(),
+                    child_request_id: child_request_id.clone(),
+                    generation: expected_generation,
+                    payload: serialized,
+                    cancelled: cancel_rx,
+                })
+                .is_err()
+            {
+                let mut waiters = entry
+                    .delegation_submit_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = waiters.remove(&child_request_id) {
+                    let _ = entry.cancel.send(true);
+                }
+                return Err(TargetError::Unavailable);
+            }
+            (
+                Arc::clone(&entry.delegation_submit_pending),
+                registration_id,
+            )
+        };
+        struct DelegationSubmitGuard {
+            gate: Arc<Mutex<()>>,
+            pending: DelegationSubmitPendingMap,
+            child_request_id: String,
+            registration_id: String,
+        }
+        impl Drop for DelegationSubmitGuard {
+            fn drop(&mut self) {
+                let _gate = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let removed = {
+                    let mut waiters = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if waiters
+                        .get(&self.child_request_id)
+                        .is_some_and(|entry| entry.registration_id == self.registration_id)
+                    {
+                        waiters.remove(&self.child_request_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.cancel.send(true);
+                }
+            }
+        }
+        let _guard = DelegationSubmitGuard {
+            gate: Arc::clone(&self.generation_gate),
+            pending,
+            child_request_id,
+            registration_id,
+        };
+        match tokio::time::timeout(self.timeout, &mut receiver).await {
+            Ok(Ok(ack)) => {
+                if self.is_generation_current(&environment_id, expected_generation) {
+                    Ok(ack)
+                } else {
+                    Err(TargetError::GenerationMismatch)
+                }
+            }
+            Ok(Err(_)) => Err(TargetError::Unavailable),
+            Err(_) => Err(TargetError::Timeout),
+        }
+    }
+
+    pub(crate) fn is_delegation_cancel_active_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        wait_key: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        entry
+            .delegation_cancel_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(wait_key)
+            .is_some_and(|pending| !pending.sender.is_closed())
+    }
+
+    pub fn complete_delegation_cancel(
+        &self,
+        pending: &DelegationCancelPendingMap,
+        ack: DelegationCancelAck,
+    ) -> bool {
+        if !validate_delegation_cancel_ack(&ack) {
+            return false;
+        }
+        let wait_key = delegation_cancel_wait_key(&ack.cancel_id, &ack.delegation_id);
+        let _gate = self.lock_gate();
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = guard.get(&wait_key).is_some_and(|entry| {
+            entry.expected_cancel_id == ack.cancel_id
+                && entry.expected_delegation_id == ack.delegation_id
+                && entry.expected_environment_id == ack.environment_id
+                && entry.expected_generation == ack.connection_generation
+        });
+        if !matches {
+            return false;
+        }
+        guard
+            .remove(&wait_key)
+            .is_some_and(|entry| entry.sender.send(ack).is_ok())
+    }
+
+    pub async fn send_delegation_cancel(
+        &self,
+        cancel: DelegationCancel,
+    ) -> Result<DelegationCancelAck, TargetError> {
+        if validate_delegation_cancel(&cancel).is_err() {
+            return Err(TargetError::InvalidResponse);
+        }
+        let environment_id = cancel.environment_id.clone();
+        let expected_generation = cancel.connection_generation;
+        let wait_key = delegation_cancel_wait_key(&cancel.cancel_id, &cancel.delegation_id);
+        let (sender, mut receiver) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pending, registration_id) = {
+            let _gate = self.lock_gate();
+            if self.presence.current_generation(&environment_id) != Some(expected_generation) {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(&environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != expected_generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            let mut waiters = entry
+                .delegation_cancel_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waiters.contains_key(&wait_key) {
+                return Err(TargetError::Unavailable);
+            }
+            let registration_id = next_registration_id();
+            waiters.insert(
+                wait_key.clone(),
+                DelegationCancelPendingRequest {
+                    registration_id: registration_id.clone(),
+                    sender,
+                    expected_cancel_id: cancel.cancel_id.clone(),
+                    expected_delegation_id: cancel.delegation_id.clone(),
+                    expected_environment_id: environment_id.clone(),
+                    expected_generation,
+                    cancel: cancel_tx,
+                },
+            );
+            drop(waiters);
+            let serialized =
+                serde_json::to_string(&cancel).map_err(|_| TargetError::InvalidResponse)?;
+            if entry
+                .delegation_cancel_outbound
+                .send(DelegationCancelOutbound {
+                    cancel_id: cancel.cancel_id.clone(),
+                    delegation_id: cancel.delegation_id.clone(),
+                    generation: expected_generation,
+                    payload: serialized,
+                    cancelled: cancel_rx,
+                })
+                .is_err()
+            {
+                let mut waiters = entry
+                    .delegation_cancel_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = waiters.remove(&wait_key) {
+                    let _ = entry.cancel.send(true);
+                }
+                return Err(TargetError::Unavailable);
+            }
+            (
+                Arc::clone(&entry.delegation_cancel_pending),
+                registration_id,
+            )
+        };
+        struct DelegationCancelGuard {
+            gate: Arc<Mutex<()>>,
+            pending: DelegationCancelPendingMap,
+            wait_key: String,
+            registration_id: String,
+        }
+        impl Drop for DelegationCancelGuard {
+            fn drop(&mut self) {
+                let _gate = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let removed = {
+                    let mut waiters = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if waiters
+                        .get(&self.wait_key)
+                        .is_some_and(|entry| entry.registration_id == self.registration_id)
+                    {
+                        waiters.remove(&self.wait_key)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.cancel.send(true);
+                }
+            }
+        }
+        let _guard = DelegationCancelGuard {
+            gate: Arc::clone(&self.generation_gate),
+            pending,
+            wait_key,
+            registration_id,
+        };
+        match tokio::time::timeout(self.timeout, &mut receiver).await {
+            Ok(Ok(ack)) => {
+                if self.is_generation_current(&environment_id, expected_generation) {
+                    Ok(ack)
+                } else {
+                    Err(TargetError::GenerationMismatch)
+                }
+            }
+            Ok(Err(_)) => Err(TargetError::Unavailable),
+            Err(_) => Err(TargetError::Timeout),
+        }
     }
 
     pub fn supports_interaction(

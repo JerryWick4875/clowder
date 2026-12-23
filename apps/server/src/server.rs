@@ -24,13 +24,17 @@ use clowder_protocol::{
     ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatReference, ChatStop, ChatStopAck,
     ChatSubmit, ChatSyncBatch, ChatSyncDone, ChatSyncRequest, ChatSyncSessionCursor,
     ChatSyncSessionState, DAEMON_CAPABILITIES_HEADER, DAEMON_CAPABILITY_CHAT_REFERENCES,
-    DAEMON_WS_MAX_MESSAGE_BYTES, FILE_ACTION_READ, FILE_ACTION_TREE, FILE_REQUEST_TYPE,
-    FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope, FileRequest, FileResponse,
-    FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS, GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE,
-    GitDiffScope, GitEnvelope, GitRequest, GitResponse, InteractionAnswerValue,
-    InteractionDecision, InteractionKind, InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES,
-    MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse,
-    canonical_chat_references, is_valid_daemon_event_identity, is_valid_instance_id,
+    DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CALL_TYPE, DELEGATION_CANCEL_ACK_TYPE,
+    DELEGATION_EVENT_TYPE, DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SYNC_BATCH_TYPE,
+    DELEGATION_SYNC_DONE_TYPE, DelegationCall, DelegationCancelAck, DelegationEventFrame,
+    DelegationSubmitAck, DelegationSyncBatch, DelegationSyncDone, FILE_ACTION_READ,
+    FILE_ACTION_TREE, FILE_REQUEST_TYPE, FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope,
+    FileRequest, FileResponse, FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS,
+    GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE, GitDiffScope, GitEnvelope, GitRequest, GitResponse,
+    InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
+    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_SESSIONS, MAX_DELEGATION_HTTP_BODY_BYTES,
+    PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references,
+    is_delegation_frame_type, is_valid_daemon_event_identity, is_valid_instance_id,
     parse_chat_references_json, validate_chat_sync_batch, validate_chat_sync_done,
     validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
     validate_target_capability_projection,
@@ -51,8 +55,9 @@ use crate::limiter::{LoginRateLimiter, RateLimitDecision, RateLimiter};
 use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
-    ChatOutbound, FileOutbound, GitOutbound, InteractionOutbound, SessionCapabilityUpdate,
-    StopOutbound, TargetBroker, TargetError, TargetOutbound, classify_target_error,
+    ChatOutbound, DelegationCancelOutbound, DelegationSubmitOutbound, FileOutbound, GitOutbound,
+    InteractionOutbound, SessionCapabilityUpdate, StopOutbound, TargetBroker, TargetError,
+    TargetOutbound, classify_target_error,
 };
 use crate::tls;
 use crate::web::{self, WebState};
@@ -99,6 +104,7 @@ pub struct AppState {
     pub presence: Arc<Presence>,
     pub targets: Arc<TargetBroker>,
     pub chat_events: broadcast::Sender<ChatBroadcast>,
+    pub delegation_updates: broadcast::Sender<String>,
     pub chat_attempts: Arc<ChatAttemptTracker>,
 }
 
@@ -178,14 +184,14 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
-    fn browser(&self) -> Option<&BrowserAuth> {
+    pub(crate) fn browser(&self) -> Option<&BrowserAuth> {
         match &self.method {
             AuthMethod::Browser(browser) => Some(browser),
             AuthMethod::Bearer(_) => None,
         }
     }
 
-    fn bearer(&self) -> Option<&BearerAuth> {
+    pub(crate) fn bearer(&self) -> Option<&BearerAuth> {
         match &self.method {
             AuthMethod::Bearer(bearer) => Some(bearer),
             AuthMethod::Browser(_) => None,
@@ -284,6 +290,21 @@ pub fn build_router(state: AppState) -> Router {
             post(reply_chat_interaction).layer(DefaultBodyLimit::max(
                 6 * clowder_protocol::MAX_INTERACTION_ANSWER_BYTES + 4096,
             )),
+        )
+        .route(
+            "/api/delegations",
+            post(
+                crate::delegation::create_delegation_http
+                    .layer(DefaultBodyLimit::max(MAX_DELEGATION_HTTP_BODY_BYTES + 4096)),
+            ),
+        )
+        .route(
+            "/api/delegations/{id}",
+            get(crate::delegation::get_delegation_http),
+        )
+        .route(
+            "/api/delegations/{id}/events",
+            get(crate::delegation::get_delegation_events_http),
         )
         .route("/api/daemon/pairing/claim", post(daemon_claim))
         .route("/api/daemon/pairing/status", post(daemon_status))
@@ -1028,7 +1049,7 @@ async fn logout(
     response
 }
 
-fn require_browser_mutation(
+pub(crate) fn require_browser_mutation(
     headers: &HeaderMap,
     uri: &Uri,
     context: &AuthContext,
@@ -2166,6 +2187,12 @@ async fn probe_target_common(
             response.supports_interrupt,
             response.capabilities.clone(),
         );
+        state.targets.set_delegation_capability(
+            &record.id,
+            generation,
+            input.instance_id,
+            response.supports_delegation,
+        );
     }
     Ok(TargetProbeResult {
         record,
@@ -2235,7 +2262,7 @@ fn target_environment(
     Ok(record)
 }
 
-fn validate_instance_list(
+pub(crate) fn validate_instance_list(
     response: &TargetResponse,
     expected_account: &str,
 ) -> Result<Vec<clowder_protocol::TargetInstanceView>, &'static str> {
@@ -2272,7 +2299,7 @@ fn valid_model_label(value: &str, max_chars: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn validate_model_catalog(response: &TargetResponse) -> Result<(), &'static str> {
+pub(crate) fn validate_model_catalog(response: &TargetResponse) -> Result<(), &'static str> {
     let mut seen = std::collections::HashSet::new();
     for model in &response.models {
         if !valid_model_label(&model.provider_id, 256)
@@ -2520,7 +2547,11 @@ fn chat_interaction_json(interaction: &crate::db::ChatInteractionRecord) -> serd
     })
 }
 
-fn broadcast_chat_record(state: &AppState, account_id: i64, event: crate::db::ChatEventRecord) {
+pub(crate) fn broadcast_chat_record(
+    state: &AppState,
+    account_id: i64,
+    event: crate::db::ChatEventRecord,
+) {
     let _ = state.chat_events.send(ChatBroadcast {
         account_id,
         session_id: event.session_id,
@@ -4238,25 +4269,25 @@ struct BotSessionSnapshot {
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChatReferenceHttp {
-    kind: clowder_protocol::ReferenceKind,
-    path: String,
-    digest: String,
-    binding: FileSessionBindingHttp,
-    diff_scope: Option<GitDiffScope>,
-    baseline: Option<String>,
+pub(crate) struct ChatReferenceHttp {
+    pub(crate) kind: clowder_protocol::ReferenceKind,
+    pub(crate) path: String,
+    pub(crate) digest: String,
+    pub(crate) binding: FileSessionBindingHttp,
+    pub(crate) diff_scope: Option<GitDiffScope>,
+    pub(crate) baseline: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileSessionBindingHttp {
-    account: String,
-    session_id: String,
-    environment_id: String,
-    instance_id: String,
-    system_account: String,
-    connection_generation: u64,
-    root: String,
+pub(crate) struct FileSessionBindingHttp {
+    pub(crate) account: String,
+    pub(crate) session_id: String,
+    pub(crate) environment_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) system_account: String,
+    pub(crate) connection_generation: u64,
+    pub(crate) root: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -4311,7 +4342,7 @@ fn parse_http_chat_references(
     canonical_chat_references(&references)
 }
 
-fn has_files_scope(context: &AuthContext) -> bool {
+pub(crate) fn has_files_scope(context: &AuthContext) -> bool {
     context.bearer().is_none_or(|bearer| {
         bearer
             .effective_scope
@@ -6546,6 +6577,56 @@ where
     .await
 }
 
+async fn deliver_delegation_submit_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &mut DelegationSubmitOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let child_request_id = item.child_request_id.clone();
+    let mut cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        Some(&mut cancelled),
+        invalidated,
+        move |broker| {
+            broker.is_delegation_submit_active_locked(environment_id, generation, &child_request_id)
+        },
+        send,
+    )
+    .await
+}
+
+async fn deliver_delegation_cancel_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &mut DelegationCancelOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let wait_key = item.wait_key();
+    let mut cancelled = item.cancelled.clone();
+    deliver_shared_outbound(
+        broker,
+        Some(&mut cancelled),
+        invalidated,
+        move |broker| {
+            broker.is_delegation_cancel_active_locked(environment_id, generation, &wait_key)
+        },
+        send,
+    )
+    .await
+}
+
 async fn deliver_stop_outbound<F, E>(
     broker: &TargetBroker,
     environment_id: &str,
@@ -7226,7 +7307,7 @@ enum SyncCapabilityUpdate {
     },
 }
 
-enum DaemonSocketControl {
+pub(crate) enum DaemonSocketControl {
     Send(Message),
     Close { code: u16, reason: &'static str },
     Disconnected,
@@ -7267,6 +7348,8 @@ struct DaemonReaderPending {
     stop: crate::targets::StopPendingResponses,
     file: crate::targets::FilePendingResponses,
     git: crate::targets::GitPendingResponses,
+    delegation_submit: crate::targets::DelegationSubmitPendingResponses,
+    delegation_cancel: crate::targets::DelegationCancelPendingResponses,
 }
 
 /// Reads and processes Daemon frames independently from the write loop. This
@@ -7290,6 +7373,8 @@ async fn run_daemon_reader<St>(
         stop: stop_pending,
         file: file_pending,
         git: git_pending,
+        delegation_submit: delegation_submit_pending,
+        delegation_cancel: delegation_cancel_pending,
     } = pending;
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
@@ -7377,6 +7462,111 @@ async fn run_daemon_reader<St>(
                                 generation,
                                 done,
                             );
+                        } else if let Ok(raw) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                            && let Some(frame_type) = raw.get("type").and_then(|v| v.as_str())
+                            && is_delegation_frame_type(frame_type)
+                        {
+                            match frame_type {
+                                DELEGATION_CALL_TYPE => {
+                                    if let Ok(call) = serde_json::from_str::<DelegationCall>(text.as_str()) {
+                                        tokio::spawn(crate::delegation::handle_delegation_call(
+                                            state.clone(),
+                                            environment_id.clone(),
+                                            system_account.clone(),
+                                            generation,
+                                            call,
+                                            control.clone(),
+                                        ));
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_call rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_SUBMIT_ACK_TYPE => {
+                                    if let Ok(ack) = serde_json::from_str::<DelegationSubmitAck>(text.as_str()) {
+                                        state.targets.complete_delegation_submit(&delegation_submit_pending, ack);
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_submit_ack rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_EVENT_TYPE => {
+                                    if let Ok(frame) = serde_json::from_str::<DelegationEventFrame>(text.as_str()) {
+                                        if let Some(ack) = crate::delegation::handle_delegation_event(
+                                            &state,
+                                            &environment_id,
+                                            generation,
+                                            frame,
+                                        ) {
+                                            crate::delegation::send_delegation_event_ack(
+                                                &control, ack,
+                                            );
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_event rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_SYNC_BATCH_TYPE => {
+                                    if let Ok(batch) = serde_json::from_str::<DelegationSyncBatch>(text.as_str()) {
+                                        for ack in crate::delegation::handle_delegation_sync_batch(
+                                            &state,
+                                            &environment_id,
+                                            &system_account,
+                                            generation,
+                                            batch,
+                                        ) {
+                                            crate::delegation::send_delegation_event_ack(
+                                                &control, ack,
+                                            );
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_sync_batch rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_SYNC_DONE_TYPE => {
+                                    if let Ok(done) = serde_json::from_str::<DelegationSyncDone>(text.as_str()) {
+                                        crate::delegation::handle_delegation_sync_done(
+                                            &state,
+                                            &environment_id,
+                                            &system_account,
+                                            generation,
+                                            done,
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_sync_done rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_CANCEL_ACK_TYPE => {
+                                    if let Ok(ack) = serde_json::from_str::<DelegationCancelAck>(text.as_str()) {
+                                        state.targets.complete_delegation_cancel(&delegation_cancel_pending, ack);
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_cancel_ack rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    tracing::warn!(
+                                        environment_id = %environment_id,
+                                        frame_type,
+                                        "unexpected server-originated delegation frame ignored"
+                                    );
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -7422,6 +7612,10 @@ struct DaemonConnectionWiring {
     file_pending: crate::targets::FilePendingResponses,
     git_outbound: tokio::sync::mpsc::UnboundedReceiver<GitOutbound>,
     git_pending: crate::targets::GitPendingResponses,
+    delegation_submit_outbound: tokio::sync::mpsc::UnboundedReceiver<DelegationSubmitOutbound>,
+    delegation_submit_pending: crate::targets::DelegationSubmitPendingResponses,
+    delegation_cancel_outbound: tokio::sync::mpsc::UnboundedReceiver<DelegationCancelOutbound>,
+    delegation_cancel_pending: crate::targets::DelegationCancelPendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
 }
@@ -7448,6 +7642,10 @@ where
         file_pending,
         mut git_outbound,
         git_pending,
+        mut delegation_submit_outbound,
+        delegation_submit_pending,
+        mut delegation_cancel_outbound,
+        delegation_cancel_pending,
         mut target_invalidated,
         write_timeout,
     } = wiring;
@@ -7466,6 +7664,8 @@ where
             stop: stop_pending,
             file: file_pending,
             git: git_pending,
+            delegation_submit: delegation_submit_pending,
+            delegation_cancel: delegation_cancel_pending,
         },
         control_tx,
     ));
@@ -7483,6 +7683,8 @@ where
     let mut stop_outbound_closed = false;
     let mut file_outbound_closed = false;
     let mut git_outbound_closed = false;
+    let mut delegation_submit_outbound_closed = false;
+    let mut delegation_cancel_outbound_closed = false;
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -7767,6 +7969,74 @@ where
                     None => git_outbound_closed = true,
                 }
             }
+            outgoing = delegation_submit_outbound.recv(), if !delegation_submit_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_delegation_submit_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => delegation_submit_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::DeliveryTimedOut => {
+                                tracing::warn!(
+                                    delegation_id = %item.delegation_id,
+                                    environment_id,
+                                    "delegation submit outbound delivery deadline exceeded; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => delegation_submit_outbound_closed = true,
+                }
+            }
+            outgoing = delegation_cancel_outbound.recv(), if !delegation_cancel_outbound_closed => {
+                match outgoing {
+                    Some(mut item) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_delegation_cancel_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &mut item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent => {}
+                            OutboundDelivery::Invalidated => delegation_cancel_outbound_closed = true,
+                            OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::DeliveryTimedOut => {
+                                tracing::warn!(
+                                    delegation_id = %item.delegation_id,
+                                    environment_id,
+                                    "delegation cancel outbound delivery deadline exceeded; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    None => delegation_cancel_outbound_closed = true,
+                }
+            }
         }
     }
     reader_handle.abort();
@@ -7817,6 +8087,10 @@ async fn handle_daemon_socket(
     let file_pending = connection.file_pending;
     let git_outbound = connection.git_outbound;
     let git_pending = connection.git_pending;
+    let delegation_submit_outbound = connection.delegation_submit_outbound;
+    let delegation_submit_pending = connection.delegation_submit_pending;
+    let delegation_cancel_outbound = connection.delegation_cancel_outbound;
+    let delegation_cancel_pending = connection.delegation_cancel_pending;
     let target_invalidated = connection.invalidated;
     // A revocation racing with registration must not leave a live broker entry.
     match state.store.environment_identity_status(&environment_id) {
@@ -7928,6 +8202,10 @@ async fn handle_daemon_socket(
             file_pending,
             git_outbound,
             git_pending,
+            delegation_submit_outbound,
+            delegation_submit_pending,
+            delegation_cancel_outbound,
+            delegation_cancel_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
         },
@@ -8239,7 +8517,7 @@ fn is_valid_host(host: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ".-:[]".contains(ch))
 }
 
-fn error_response(status: StatusCode, code: &'static str) -> Response {
+pub(crate) fn error_response(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
 }
 
@@ -8423,11 +8701,27 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     let recovery = store
         .recover_on_startup(auth::now_unix_secs())
         .map_err(|err| CliError::runtime(format!("启动恢复数据库状态失败：{err}")))?;
-    if recovery.converged_requests > 0 || recovery.converged_interactions > 0 {
+    let delegation_recovery = store
+        .recover_delegations_on_startup(auth::now_unix_secs())
+        .map_err(|err| CliError::runtime(format!("启动恢复委派状态失败：{err}")))?;
+    if recovery.converged_requests > 0
+        || recovery.converged_interactions > 0
+        || delegation_recovery.converged_submitting > 0
+        || delegation_recovery.converged_delivering_to_uncertain > 0
+        || delegation_recovery.converged_delivering_to_delivered > 0
+        || delegation_recovery.converged_dispatching_supplements > 0
+    {
         tracing::info!(
             converged_requests = recovery.converged_requests,
             converged_interactions = recovery.converged_interactions,
-            "converged stale submitting requests and interactions on server startup"
+            converged_delegation_submitting = delegation_recovery.converged_submitting,
+            converged_delegation_delivering_uncertain =
+                delegation_recovery.converged_delivering_to_uncertain,
+            converged_delegation_delivering_delivered =
+                delegation_recovery.converged_delivering_to_delivered,
+            converged_dispatching_supplements =
+                delegation_recovery.converged_dispatching_supplements,
+            "converged stale requests, interactions and delegations on server startup"
         );
     }
     let dummy_hash = tokio::task::spawn_blocking(|| {
@@ -8448,6 +8742,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
 
     let (revocations, _) = broadcast::channel(64);
     let (chat_events, _) = broadcast::channel(256);
+    let (delegation_updates, _) = broadcast::channel(256);
     let presence = Arc::new(Presence::new());
     let state = AppState {
         web: WebState {
@@ -8499,6 +8794,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         presence: Arc::clone(&presence),
         targets: Arc::new(TargetBroker::new(presence)),
         chat_events,
+        delegation_updates,
         chat_attempts: Arc::new(ChatAttemptTracker::default()),
     };
     let app = build_router(state);
@@ -8548,6 +8844,7 @@ mod target_dispatch_tests {
             models: Vec::new(),
             interactions: Vec::new(),
             supports_interrupt: false,
+            supports_delegation: false,
             capabilities: None,
             error: None,
         }
@@ -10331,6 +10628,7 @@ mod daemon_connection_tests {
         let generation = connection.generation;
         let (revocations, _) = broadcast::channel(8);
         let (chat_events, _) = broadcast::channel(8);
+        let (delegation_updates, _) = broadcast::channel(8);
         let state = AppState {
             web: crate::web::WebState {
                 web_dir: Arc::new(dir.path().to_path_buf()),
@@ -10353,6 +10651,7 @@ mod daemon_connection_tests {
             presence: Arc::clone(&presence),
             targets: Arc::clone(&targets),
             chat_events,
+            delegation_updates,
             chat_attempts: Arc::new(ChatAttemptTracker::default()),
         };
         ConnectionFixture {
@@ -10947,6 +11246,10 @@ mod daemon_connection_tests {
                 file_pending: connection.file_pending,
                 git_outbound: connection.git_outbound,
                 git_pending: connection.git_pending,
+                delegation_submit_outbound: connection.delegation_submit_outbound,
+                delegation_submit_pending: connection.delegation_submit_pending,
+                delegation_cancel_outbound: connection.delegation_cancel_outbound,
+                delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
             },
@@ -11113,6 +11416,10 @@ mod daemon_connection_tests {
                 file_pending: connection.file_pending,
                 git_outbound: connection.git_outbound,
                 git_pending: connection.git_pending,
+                delegation_submit_outbound: connection.delegation_submit_outbound,
+                delegation_submit_pending: connection.delegation_submit_pending,
+                delegation_cancel_outbound: connection.delegation_cancel_outbound,
+                delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
             },

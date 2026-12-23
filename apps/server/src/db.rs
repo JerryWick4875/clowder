@@ -5,13 +5,16 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 7 is the single current schema: it contains the accounts, owner
-/// capabilities, external tokens, login sessions, environments, environment
+/// Version 8 is the single current schema: it preserves all v7 tables (accounts,
+/// owner capabilities, external tokens, login sessions, environments, environment
 /// identities, pairing invitations, owner-scoped bots, persisted chat state
-/// (including canonical chat references) and deduplication indexes. Databases
+/// including `chat_requests.references_json` and unchanged 7-target-column
+/// `chat_sessions`) and adds the 5 delegation tables (`delegations`,
+/// `delegation_events`, `cancel_operations`, `cancel_operation_targets`,
+/// `queued_supplements`) with 14 `ON DELETE CASCADE` foreign keys. Databases
 /// with any other version are rejected as-is; there is no migration or
 /// rollback path between schema versions.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const V1_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS accounts (
@@ -19,7 +22,7 @@ const V1_SCHEMA_SQL: &str = "
         username TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\",\"files\",\"bot\"]'
+        capabilities TEXT NOT NULL DEFAULT '[\"read_targets\",\"write_sessions\",\"control_interactions\",\"control_stop\",\"manage_tokens\",\"files\",\"bot\",\"delegation\"]'
     );
     CREATE TABLE IF NOT EXISTS login_sessions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -908,7 +911,7 @@ pub struct ChatSessionDetail {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     #[cfg(test)]
     control_authorization_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>>,
 }
@@ -1119,42 +1122,41 @@ impl Store {
     }
 
     fn validate_current_schema(conn: &Connection) -> Result<(), StoreError> {
-        Self::check_objects(
-            conn,
-            &[
-                "accounts",
-                "login_sessions",
-                "environments",
-                "idx_login_sessions_account",
-                "environment_identities",
-                "idx_environment_identities_credential",
-                "pairing_invitations",
-                "idx_pairing_invitations_token",
-                "idx_pairing_invitations_claim_token",
-                "idx_pairing_invitations_created",
-                "chat_sessions",
-                "idx_chat_sessions_account",
-                "idx_chat_sessions_bot",
-                "chat_requests",
-                "idx_chat_requests_session",
-                "chat_events",
-                "idx_chat_events_session_daemon_seq",
-                "idx_chat_events_session_event_id",
-                "chat_interactions",
-                "idx_chat_interactions_session_state",
-                "chat_session_recovery",
-                "chat_idempotency",
-                "idx_chat_idempotency_account",
-                "idx_chat_idempotency_request",
-                "bots",
-                "idx_bots_account_name",
-                "idx_bots_account",
-                "external_tokens",
-                "idx_external_tokens_account",
-                "device_codes",
-                "idx_device_codes_expires",
-            ],
-        )?;
+        let mut allowed = vec![
+            "accounts",
+            "login_sessions",
+            "environments",
+            "idx_login_sessions_account",
+            "environment_identities",
+            "idx_environment_identities_credential",
+            "pairing_invitations",
+            "idx_pairing_invitations_token",
+            "idx_pairing_invitations_claim_token",
+            "idx_pairing_invitations_created",
+            "chat_sessions",
+            "idx_chat_sessions_account",
+            "idx_chat_sessions_bot",
+            "chat_requests",
+            "idx_chat_requests_session",
+            "chat_events",
+            "idx_chat_events_session_daemon_seq",
+            "idx_chat_events_session_event_id",
+            "chat_interactions",
+            "idx_chat_interactions_session_state",
+            "chat_session_recovery",
+            "chat_idempotency",
+            "idx_chat_idempotency_account",
+            "idx_chat_idempotency_request",
+            "bots",
+            "idx_bots_account_name",
+            "idx_bots_account",
+            "external_tokens",
+            "idx_external_tokens_account",
+            "device_codes",
+            "idx_device_codes_expires",
+        ];
+        allowed.extend_from_slice(crate::delegation_db::DELEGATION_SCHEMA_OBJECTS);
+        Self::check_objects(conn, &allowed)?;
         Self::validate_core_schema(conn)?;
         Self::validate_external_token_schema(conn)?;
         let bots = [
@@ -1446,10 +1448,11 @@ impl Store {
             ],
         )?;
         Self::validate_chat_definitions(conn)?;
+        crate::delegation_db::validate_delegation_schema(conn)?;
         Ok(())
     }
 
-    fn normalize_chat_sql(sql: &str) -> String {
+    pub(crate) fn normalize_chat_sql(sql: &str) -> String {
         let mut out = String::new();
         let mut chars = sql.chars().peekable();
         let mut in_string = false;
@@ -1588,7 +1591,7 @@ impl Store {
         Ok(())
     }
 
-    fn chat_index_key_columns(
+    pub(crate) fn chat_index_key_columns(
         conn: &Connection,
         index_name: &str,
     ) -> Result<Vec<String>, StoreError> {
@@ -1683,7 +1686,7 @@ impl Store {
         Ok(())
     }
 
-    fn check_table(
+    pub(crate) fn check_table(
         conn: &Connection,
         table: &str,
         expected: &[(&str, &str, bool, bool, i64)],
@@ -1716,7 +1719,7 @@ impl Store {
         Ok(())
     }
 
-    fn check_foreign_keys(
+    pub(crate) fn check_foreign_keys(
         conn: &Connection,
         table: &str,
         expected: &[(&str, &str, &str, &str)],
@@ -1873,6 +1876,7 @@ impl Store {
                 tx.execute_batch(V4_SCHEMA_SQL)?;
                 tx.execute_batch(V5_SCHEMA_SQL)?;
                 tx.execute_batch(V6_SCHEMA_SQL)?;
+                tx.execute_batch(crate::delegation_db::V8_SCHEMA_SQL)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 Self::validate_current_schema(&tx)?;
                 tx.commit()?;
@@ -2117,7 +2121,7 @@ impl Store {
         Ok(())
     }
 
-    fn parse_capabilities(
+    pub(crate) fn parse_capabilities(
         value: &str,
     ) -> Result<std::collections::BTreeSet<crate::token::Capability>, StoreError> {
         let names = serde_json::from_str::<Vec<String>>(value)
@@ -2140,7 +2144,7 @@ impl Store {
         serde_json::to_string(&names).map_err(|_| StoreError::TokenInvalidScope)
     }
 
-    fn authorize_bearer_control_tx(
+    pub(crate) fn authorize_bearer_control_tx(
         tx: &Connection,
         account_id: i64,
         authorization: Option<BearerControlAuth<'_>>,
@@ -5093,7 +5097,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn append_event_with_identity_tx(
+    pub(crate) fn append_event_with_identity_tx(
         tx: &Connection,
         session_id: &str,
         request_id: &str,
