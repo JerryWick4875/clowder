@@ -1,34 +1,52 @@
-//! Fail-closed Codex placeholder (#92).
+//! Codex 0.179.0 app-server adapter (#96).
 //!
-//! #96 replaces this file with the real Codex 0.179.0 app-server adapter
-//! (`codex/{client,types,fake_transport}.rs`). Until then the factory is
-//! registered so instance catalogs resolve the `(codex, Codex)` pair, but it
-//! reports `is_available() == false` and every adapter method returns
-//! `AdapterError::Unsupported`; nothing is launched.
+//! Implements `initialize`, `thread/start`, `turn/start`, live model/turn
+//! pagination, fail-closed approval/sandbox handling, an isolated per-session
+//! `CODEX_HOME` with a read-only auth symlink, and bounded process cleanup.
+//! Native IDs, raw frames, stderr, credentials and upstream error text never
+//! cross public events or logs.
 
-use std::path::Path;
-use std::sync::Arc;
+pub mod client;
+pub mod fake_transport;
+pub mod types;
 
-use serde_json::{Map, Value};
+pub use client::{CodexClient, StdioTransport, configure_controlled_env};
+pub use types::*;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
 
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AgentAdapter, NativeTurnHandle, ProcessLifecyclePolicy,
-    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, TurnRequest,
+    AdapterLaunchRequest, AdapterTurn, AgentAdapter, NativeTurnHandle, ProcessLifecyclePolicy,
+    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, StdioShutdownPolicy,
+    TurnRequest, executable_present, validate_allowed_directory,
 };
 use crate::opencode::{
-    AdapterError, FormDetail, PermissionDecision, PermissionRequest, TurnResult,
+    AdapterError, AdapterEvent, FormDetail, ModelOption, ModelRef, ModelSelection,
+    PermissionDecision, PermissionRequest, SafeError, SafeErrorCategory, SessionInfo, TextDelta,
+    TextEnded, ToolCall, ToolState, TurnResult, TurnStatus,
 };
-use crate::targets::InstanceDef;
+use crate::targets::{ConfigSourceKind, InstanceDef};
 
-pub const TOOL_LABEL_CODEX: &str = "Codex";
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_CODEX_TOTAL_MODELS: usize = 1000;
 
-/// Factory for the Codex stub: `PerSession` policy per D4, never available.
+/// Real Codex factory. `AdapterRegistry::with_builtin_tools` registers this
+/// under the historical #92 `CodexStubFactory` name.
 pub struct CodexStubFactory;
 
 impl AdapterFactory for CodexStubFactory {
     fn tool_id(&self) -> &str {
-        clowder_protocol::TOOL_CODEX
+        TOOL_CODEX
     }
 
     fn tool_label(&self) -> &str {
@@ -39,66 +57,1240 @@ impl AdapterFactory for CodexStubFactory {
         ProcessLifecyclePolicy::PerSession
     }
 
-    fn is_available(&self, _def: &InstanceDef) -> bool {
-        false
+    fn is_available(&self, def: &InstanceDef) -> bool {
+        executable_present(&def.binary)
     }
 
     fn launch<'a>(
         &'a self,
-        _request: AdapterLaunchRequest<'a>,
+        request: AdapterLaunchRequest<'a>,
     ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
+        let config = match config_from_launch(&request) {
+            Ok(config) => config,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
         Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex adapter is not available in this build".into(),
-            ))
+            let adapter = CodexAdapter::launch(config).await?;
+            Ok(adapter as Arc<dyn AgentAdapter>)
         })
     }
 }
 
-/// Adapter type behind the stub. Unreachable through `launch`, but kept
-/// fail-closed so no code path can inherit a permissive default.
-pub struct CodexStubAdapter;
+const REJECTED_CODEX_LAUNCH_FLAGS: &[&str] = &[
+    "--listen",
+    "--config",
+    "-c",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--yolo",
+    "--sandbox",
+    "--ask-for-approval",
+];
 
-fn unsupported<T>() -> AdapterFuture<'static, Result<T, AdapterError>> {
-    Box::pin(async move {
-        Err(AdapterError::Unsupported(
-            "codex adapter is not available in this build".into(),
-        ))
+fn rejected_codex_launch_arg(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    REJECTED_CODEX_LAUNCH_FLAGS.iter().any(|flag| {
+        lower == *flag
+            || lower.starts_with(&format!("{flag}="))
+            || (*flag == "-c" && lower.starts_with("-c") && lower.len() > 2)
     })
 }
 
-impl AgentAdapter for CodexStubAdapter {
+fn config_from_launch(
+    request: &AdapterLaunchRequest<'_>,
+) -> Result<CodexInstanceConfig, AdapterError> {
+    if !request.launch_options.config_options.is_empty() {
+        return Err(AdapterError::Unsupported(
+            "codex config_options are not supported".into(),
+        ));
+    }
+    if request.launch_options.mcp_injection.is_some() {
+        return Err(AdapterError::Unsupported(
+            "codex mcp injection is not supported".into(),
+        ));
+    }
+    let def = request.def;
+    if !def.env_allowlist.is_empty() {
+        return Err(AdapterError::Unsupported(
+            "codex instance environment allowlist is not supported".into(),
+        ));
+    }
+    if def.args.iter().any(|arg| rejected_codex_launch_arg(arg)) {
+        return Err(AdapterError::Unsupported(
+            "codex instance launch args contain a forbidden override flag".into(),
+        ));
+    }
+    let auth_source = codex_auth_source(def)?;
+    std::fs::create_dir_all(&def.root).map_err(|_| {
+        AdapterError::StartFailed("codex instance root could not be created".into())
+    })?;
+    let base_root = std::fs::canonicalize(&def.root)
+        .map_err(|_| AdapterError::StartFailed("codex instance root is not accessible".into()))?;
+    let session_root = allocate_session_root(&base_root, def.id.as_str(), request.session_id);
+    let mut config = CodexInstanceConfig::new(
+        def.id.clone(),
+        def.binary.clone(),
+        base_root,
+        session_root,
+        def.allowed_directories.clone(),
+        auth_source,
+    );
+    config.launch_args = def.args.clone();
+    Ok(config)
+}
+
+fn codex_auth_source(def: &InstanceDef) -> Result<Option<PathBuf>, AdapterError> {
+    let mut auth_source = None;
+    for source in &def.config_sources {
+        match source.kind {
+            ConfigSourceKind::CodexAuthReadOnlyMount => {
+                if auth_source.is_some() {
+                    return Err(AdapterError::LoginUnavailable(
+                        "codex auth mount is declared more than once".into(),
+                    ));
+                }
+                auth_source = Some(source.path.clone().ok_or_else(|| {
+                    AdapterError::LoginUnavailable("codex auth mount path is missing".into())
+                })?);
+            }
+            ConfigSourceKind::CredentialBrokerLoopback => {
+                // #96 uses only the controlled read-only auth mount.
+                return Err(AdapterError::Unsupported(
+                    "codex credential broker loopback is not implemented in #96".into(),
+                ));
+            }
+            _ => {
+                return Err(AdapterError::LoginUnavailable(
+                    "codex instance declares a foreign configuration source".into(),
+                ));
+            }
+        }
+    }
+    Ok(auth_source)
+}
+
+fn allocate_session_root(base_root: &Path, instance_id: &str, session_id: Option<&str>) -> PathBuf {
+    let nonce = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(instance_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_id.unwrap_or("probe").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(std::process::id().to_be_bytes());
+    hasher.update(nanos.to_be_bytes());
+    hasher.update(nonce.to_be_bytes());
+    let digest = hex(&hasher.finalize());
+    base_root
+        .join("sessions")
+        .join(format!("session-{}", &digest[..24]))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn short_hash(value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    hex(&hasher.finalize())[..12].to_owned()
+}
+
+fn valid_opaque_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_label(value: &str, max_chars: usize) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= max_chars
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn parse_version_output(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text.lines().next()?.trim();
+    let version = line.strip_prefix("codex-cli ")?;
+    if version.is_empty()
+        || version.len() > 32
+        || !version
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+'))
+    {
+        return None;
+    }
+    Some(version.to_owned())
+}
+
+fn kill_version_group(pid: i32) {
+    #[cfg(unix)]
+    {
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+fn terminate_version_child(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    kill_version_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn verify_codex_version(
+    config: &CodexInstanceConfig,
+    env: &CodexSessionEnvironment,
+) -> Result<(), AdapterError> {
+    let mut cmd = std::process::Command::new(&config.binary);
+    cmd.arg("--version");
+    configure_controlled_env(&mut cmd, &config.binary, env);
+    cmd.current_dir(&env.tmp);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let _ = crate::adapter::configure_isolated_process_group(&mut cmd);
+    let mut child = cmd.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            AdapterError::NotInstalled
+        } else {
+            AdapterError::StartFailed("codex version check could not start".into())
+        }
+    })?;
+    let child_pid = child.id() as i32;
+    let stdout = child.stdout.take();
+    let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stdout) = stdout {
+            let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
+            let _ = limited.read_to_end(&mut bytes);
+        }
+        let _ = output_tx.send(bytes);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                terminate_version_child(&mut child);
+                // Never join the reader on the abnormal branch: a descendant
+                // may inherit stdout and keep the pipe open forever.
+                return Err(AdapterError::StartFailed(
+                    "codex version check timed out".into(),
+                ));
+            }
+            Err(_) => {
+                terminate_version_child(&mut child);
+                return Err(AdapterError::StartFailed(
+                    "codex version check failed".into(),
+                ));
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let output = match output_rx.recv_timeout(remaining) {
+        Ok(output) => output,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            kill_version_group(child_pid);
+            return Err(AdapterError::StartFailed(
+                "codex version output timed out".into(),
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            kill_version_group(child_pid);
+            return Err(AdapterError::StartFailed(
+                "codex version output was unavailable".into(),
+            ));
+        }
+    };
+    let _ = reader.join();
+    if output.len() > MAX_VERSION_OUTPUT_BYTES {
+        return Err(AdapterError::StartFailed(
+            "codex version output exceeded the bound".into(),
+        ));
+    }
+    if !status.success() {
+        return Err(AdapterError::VersionUnsupported {
+            found: "unknown".into(),
+        });
+    }
+    let found = parse_version_output(&output).unwrap_or_else(|| "unknown".into());
+    if found == EXPECTED_CODEX_VERSION {
+        Ok(())
+    } else {
+        Err(AdapterError::VersionUnsupported { found })
+    }
+}
+
+fn same_isolated_home(found: &str, expected: &Path) -> bool {
+    let found_path = Path::new(found);
+    if !found_path.is_absolute() {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(found_path),
+        std::fs::canonicalize(expected),
+    ) {
+        (Ok(found), Ok(expected)) => found == expected,
+        _ => found_path == expected,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionBinding {
+    directory: PathBuf,
+    model: String,
+}
+
+#[derive(Debug, Default)]
+struct AdapterState {
+    models: Option<Vec<CodexModel>>,
+    sessions: HashMap<String, SessionBinding>,
+    confirmed: bool,
+    active_turn: Option<String>,
+    retired: bool,
+}
+
+struct SessionLaunchGuard {
+    env: Option<CodexSessionEnvironment>,
+    transport: Option<Arc<dyn CodexTransport>>,
+}
+
+impl SessionLaunchGuard {
+    fn new(env: &CodexSessionEnvironment) -> Self {
+        Self {
+            env: Some(env.clone()),
+            transport: None,
+        }
+    }
+
+    fn set_transport(&mut self, transport: Arc<dyn CodexTransport>) {
+        self.transport = Some(transport);
+    }
+
+    fn disarm(&mut self) {
+        self.env = None;
+        self.transport = None;
+    }
+}
+
+impl Drop for SessionLaunchGuard {
+    fn drop(&mut self) {
+        // Process first, directory second.
+        if let Some(transport) = self.transport.take() {
+            transport.stop_blocking();
+        }
+        if let Some(env) = self.env.take() {
+            env.cleanup();
+        }
+    }
+}
+
+struct FailClosedScope {
+    client: Arc<CodexClient>,
+    state: Arc<Mutex<AdapterState>>,
+    env: CodexSessionEnvironment,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl FailClosedScope {
+    fn state_lock(&self) -> std::sync::MutexGuard<'_, AdapterState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mark_retired(&self) {
+        let mut state = self.state_lock();
+        state.retired = true;
+        state.models = None;
+        state.confirmed = false;
+        state.sessions.clear();
+        state.active_turn = None;
+    }
+
+    fn is_retired(&self) -> bool {
+        self.state_lock().retired
+    }
+
+    fn clear_active_turn(&self, native_turn_id: &str) {
+        let mut state = self.state_lock();
+        if state.active_turn.as_deref() == Some(native_turn_id) {
+            state.active_turn = None;
+        }
+    }
+
+    async fn shutdown_and_cleanup(&self) {
+        let _guard = self.lock.lock().await;
+        self.mark_retired();
+        self.client.shutdown().await;
+        self.env.cleanup();
+    }
+
+    fn shutdown_blocking(&self) {
+        self.mark_retired();
+        self.client.shutdown_blocking();
+        self.env.cleanup();
+    }
+}
+
+struct PendingTurnGuard {
+    cleanup: Arc<FailClosedScope>,
+    armed: bool,
+}
+
+impl PendingTurnGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingTurnGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.cleanup.shutdown_blocking();
+        }
+    }
+}
+
+fn fail_closed_caps() -> AdapterCapabilities {
+    codex_capabilities()
+}
+
+/// The live Codex 0.179.0 adapter. One instance owns one controlled process
+/// and one isolated per-session `CODEX_HOME`.
+pub struct CodexAdapter {
+    config: CodexInstanceConfig,
+    env: CodexSessionEnvironment,
+    client: Arc<CodexClient>,
+    state: Arc<Mutex<AdapterState>>,
+    capabilities: AdapterCapabilities,
+    transport: Arc<dyn CodexTransport>,
+    cleanup: Arc<FailClosedScope>,
+}
+
+impl Drop for CodexAdapter {
+    fn drop(&mut self) {
+        // Direct drop without shutdown must stop the child before deleting
+        // the controlled session directory.
+        self.cleanup.shutdown_blocking();
+    }
+}
+
+impl std::fmt::Debug for CodexAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexAdapter")
+            .field("instance_id", &self.config.instance_id)
+            .field("session_root", &self.env.session_root)
+            .field("exited", &self.client.process_exited())
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
+impl CodexAdapter {
+    /// Launch the real app-server binary in an isolated environment and
+    /// complete `initialize` / `initialized`.
+    pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
+        let env = CodexSessionEnvironment::prepare(&config)?;
+        let mut guard = SessionLaunchGuard::new(&env);
+        let version_config = config.clone();
+        let version_env = env.clone();
+        match tokio::task::spawn_blocking(move || {
+            verify_codex_version(&version_config, &version_env)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(AdapterError::StartFailed(
+                    "codex version check task failed".into(),
+                ));
+            }
+        }
+        let cmd = StdioTransport::command_for(&config.binary, &config.launch_args, &env);
+        let transport: Arc<dyn CodexTransport> =
+            match StdioTransport::spawn(cmd, StdioShutdownPolicy::default()) {
+                Ok(transport) => Arc::new(transport),
+                Err(error) => return Err(error),
+            };
+        guard.set_transport(Arc::clone(&transport));
+        Self::finish_launch(config, env, transport, guard).await
+    }
+
+    /// Test seam: use a fake transport while running the same environment
+    /// preparation and initialize handshake.
+    pub async fn with_transport(
+        config: CodexInstanceConfig,
+        transport: Arc<dyn CodexTransport>,
+    ) -> Result<Arc<Self>, AdapterError> {
+        let env = CodexSessionEnvironment::prepare(&config)?;
+        let mut guard = SessionLaunchGuard::new(&env);
+        guard.set_transport(Arc::clone(&transport));
+        Self::finish_launch(config, env, transport, guard).await
+    }
+
+    async fn finish_launch(
+        config: CodexInstanceConfig,
+        env: CodexSessionEnvironment,
+        transport: Arc<dyn CodexTransport>,
+        mut guard: SessionLaunchGuard,
+    ) -> Result<Arc<Self>, AdapterError> {
+        let client = Arc::new(CodexClient::new(
+            Arc::clone(&transport),
+            config.request_timeout,
+            config.server_request_policy,
+        ));
+        let init_params = json!({
+            "clientInfo": {
+                "name": CODEX_CLIENT_NAME,
+                "version": CODEX_CLIENT_VERSION
+            },
+            "capabilities": {"experimentalApi": true}
+        });
+        let result = match client.request_result("initialize", Some(init_params)).await {
+            Ok(result) => result,
+            Err(error) => {
+                client.shutdown().await;
+                return Err(error.into_adapter_error());
+            }
+        };
+        let codex_home = result.get("codexHome").and_then(Value::as_str);
+        if let Some(value) = codex_home {
+            if !same_isolated_home(value, &env.codex_home) {
+                client.shutdown().await;
+                return Err(AdapterError::LoginUnavailable(
+                    "codex did not acknowledge the isolated CODEX_HOME".into(),
+                ));
+            }
+        } else {
+            client.shutdown().await;
+            return Err(AdapterError::Protocol(
+                "codex initialize omitted codexHome".into(),
+            ));
+        }
+        if let Err(error) = client
+            .send_notification("initialized", Some(json!({})))
+            .await
+        {
+            client.shutdown().await;
+            return Err(error.into_adapter_error());
+        }
+        let state = Arc::new(Mutex::new(AdapterState::default()));
+        let cleanup = Arc::new(FailClosedScope {
+            client: Arc::clone(&client),
+            state: Arc::clone(&state),
+            env: env.clone(),
+            lock: tokio::sync::Mutex::new(()),
+        });
+        guard.disarm();
+        Ok(Arc::new(Self {
+            config,
+            env,
+            client,
+            state,
+            capabilities: fail_closed_caps(),
+            transport,
+            cleanup,
+        }))
+    }
+
+    pub fn session_environment(&self) -> &CodexSessionEnvironment {
+        &self.env
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        self.transport.pid()
+    }
+
+    pub fn capabilities(&self) -> AdapterCapabilities {
+        self.capabilities.clone()
+    }
+
+    pub fn client(&self) -> Arc<CodexClient> {
+        Arc::clone(&self.client)
+    }
+
+    fn state_lock(&self) -> std::sync::MutexGuard<'_, AdapterState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ensure_live(&self) -> Result<(), AdapterError> {
+        if self.state_lock().retired {
+            return Err(AdapterError::Unknown(
+                "codex adapter was stopped after fail-closed cleanup".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn invalidate_capabilities(&self) {
+        let mut state = self.state_lock();
+        state.models = None;
+        state.confirmed = false;
+    }
+
+    fn invalidate_all(&self) {
+        let mut state = self.state_lock();
+        state.models = None;
+        state.confirmed = false;
+        state.sessions.clear();
+        state.active_turn = None;
+    }
+
+    async fn protocol_failure(&self, detail: &'static str) -> AdapterError {
+        self.cleanup.shutdown_and_cleanup().await;
+        AdapterError::Protocol(detail.to_owned())
+    }
+
+    async fn client_failure(&self, error: CodexClientError, clear_sessions: bool) -> AdapterError {
+        match error {
+            CodexClientError::Timeout
+            | CodexClientError::Closed
+            | CodexClientError::Malformed
+            | CodexClientError::WriteFailed
+            | CodexClientError::Overflow => {
+                self.cleanup.shutdown_and_cleanup().await;
+            }
+            CodexClientError::Protocol | CodexClientError::Stale => {
+                if clear_sessions {
+                    self.invalidate_all();
+                } else {
+                    self.invalidate_capabilities();
+                }
+            }
+        }
+        error.into_adapter_error()
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<CodexModel>, AdapterError> {
+        let mut models: Vec<CodexModel> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_CODEX_LIST_PAGES {
+            let mut params = json!({"limit": 5});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let result = match self.client.request_result("model/list", Some(params)).await {
+                Ok(result) => result,
+                Err(error) => return Err(self.client_failure(error, false).await),
+            };
+            let (page, next_cursor) = match parse_models_page(&result) {
+                Ok(page) => page,
+                Err(()) => {
+                    return Err(self
+                        .protocol_failure("codex model/list response was malformed")
+                        .await);
+                }
+            };
+            for model in page {
+                if !seen_ids.insert(model.id.clone()) {
+                    return Err(self
+                        .protocol_failure("codex model/list repeated a model id")
+                        .await);
+                }
+                models.push(model);
+                if models.len() > MAX_CODEX_TOTAL_MODELS {
+                    return Err(self
+                        .protocol_failure("codex model/list exceeded the model bound")
+                        .await);
+                }
+            }
+            match next_cursor {
+                None => return Ok(models),
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(self
+                            .protocol_failure("codex model/list repeated a cursor")
+                            .await);
+                    }
+                    cursor = Some(next);
+                }
+            }
+        }
+        Err(self
+            .protocol_failure("codex model/list exceeded the page bound")
+            .await)
+    }
+
+    async fn ensure_models(&self) -> Result<Vec<CodexModel>, AdapterError> {
+        if let Some(models) = self.state_lock().models.clone() {
+            return Ok(models);
+        }
+        let models = self.fetch_models().await?;
+        self.state_lock().models = Some(models.clone());
+        Ok(models)
+    }
+
+    async fn validate_model_selection(
+        &self,
+        model: &ModelSelection,
+    ) -> Result<(CodexModel, Option<String>), AdapterError> {
+        if model.provider_id != crate::adapter::PROVIDER_ID_CODEX {
+            return Err(AdapterError::InvalidModelSelection {
+                model: model.id.clone(),
+                detail: "provider_id must be codex".into(),
+            });
+        }
+        if !valid_label(&model.id, crate::adapter::MAX_MODEL_LABEL_CHARS) {
+            return Err(AdapterError::InvalidModelSelection {
+                model: "invalid".into(),
+                detail: "model id is invalid".into(),
+            });
+        }
+        if !valid_label(&model.variant, crate::adapter::MAX_MODEL_VARIANT_CHARS) {
+            return Err(AdapterError::InvalidModelSelection {
+                model: model.id.clone(),
+                detail: "variant is invalid".into(),
+            });
+        }
+        let models = self.ensure_models().await?;
+        let found = models
+            .into_iter()
+            .find(|entry| entry.id == model.id && !entry.hidden)
+            .ok_or_else(|| AdapterError::InvalidModelSelection {
+                model: model.id.clone(),
+                detail: "model is not advertised by model/list".into(),
+            })?;
+        let effort = if model.variant == CODEX_DEFAULT_VARIANT {
+            None
+        } else {
+            if !found.supports_effort(&model.variant) {
+                return Err(AdapterError::InvalidModelSelection {
+                    model: model.id.clone(),
+                    detail: "reasoning effort is not advertised by model/list".into(),
+                });
+            }
+            Some(model.variant.clone())
+        };
+        Ok((found, effort))
+    }
+
+    /// Refuse active-turn steering before touching the wire.
+    pub async fn steer(&self, _native_session_id: &str, _text: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(
+            "codex active-turn steer is unsupported (supports_steer=false)".into(),
+        ))
+    }
+
+    /// Real cursor pagination over `thread/turns/list` for an owned session.
+    pub async fn list_thread_turns(
+        &self,
+        native_session_id: &str,
+        params: ThreadTurnsListParams,
+    ) -> Result<ThreadTurnsPage, AdapterError> {
+        self.ensure_live()?;
+        if !self.state_lock().sessions.contains_key(native_session_id) {
+            return Err(AdapterError::SessionNotOwned(
+                "codex session is not owned by this adapter".into(),
+            ));
+        }
+        if params.limit == 0 || params.limit > 100 {
+            return Err(AdapterError::Protocol(
+                "codex pagination limit is out of bounds".into(),
+            ));
+        }
+        if let Some(cursor) = &params.cursor
+            && !valid_opaque_id(cursor)
+        {
+            return Err(AdapterError::Protocol(
+                "codex pagination cursor is invalid".into(),
+            ));
+        }
+        if let Some(view) = &params.items_view
+            && !valid_label(view, 64)
+        {
+            return Err(AdapterError::Protocol(
+                "codex pagination itemsView is invalid".into(),
+            ));
+        }
+        let mut wire = json!({
+            "threadId": native_session_id,
+            "limit": params.limit,
+            "sortDirection": params.sort_direction.as_str(),
+        });
+        if let Some(cursor) = &params.cursor {
+            wire["cursor"] = json!(cursor);
+        }
+        if let Some(view) = &params.items_view {
+            wire["itemsView"] = json!(view);
+        }
+        let result = match self
+            .client
+            .request_result("thread/turns/list", Some(wire))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return Err(self.client_failure(error, false).await),
+        };
+        match parse_turns_page(&result, native_session_id) {
+            Ok(page) => Ok(page),
+            Err(()) => Err(self
+                .protocol_failure("codex thread/turns/list response was malformed")
+                .await),
+        }
+    }
+
+    /// Failure path shared by `create_session` / `open_turn` after protocol
+    /// errors from the client.
+    async fn fail_closed_turn_request(&self, error: CodexClientError) -> AdapterError {
+        self.client_failure(error, true).await
+    }
+}
+
+fn parse_models_page(result: &Value) -> Result<(Vec<CodexModel>, Option<String>), ()> {
+    let data = result.get("data").and_then(Value::as_array).ok_or(())?;
+    if data.len() > MAX_CODEX_MODELS_PER_PAGE {
+        return Err(());
+    }
+    let mut models = Vec::with_capacity(data.len());
+    for item in data {
+        let object = item.as_object().ok_or(())?;
+        let id = object.get("id").and_then(Value::as_str).ok_or(())?;
+        if !valid_label(id, crate::adapter::MAX_MODEL_LABEL_CHARS) {
+            return Err(());
+        }
+        let display_name = match object.get("displayName") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                if name.is_empty() {
+                    None
+                } else if valid_label(name, crate::adapter::MAX_MODEL_LABEL_CHARS) {
+                    Some(name.clone())
+                } else {
+                    return Err(());
+                }
+            }
+            Some(_) => return Err(()),
+        };
+        let hidden = match object.get("hidden") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(hidden)) => *hidden,
+            Some(_) => return Err(()),
+        };
+        let is_default = match object.get("isDefault") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(()),
+        };
+        let supported_reasoning_efforts = match object.get("supportedReasoningEfforts") {
+            None => None,
+            Some(Value::Array(entries)) => {
+                // A present but empty list fails closed (NB01).
+                if entries.is_empty() {
+                    return Err(());
+                }
+                let mut efforts = Vec::with_capacity(entries.len());
+                let mut seen = HashSet::new();
+                for entry in entries {
+                    let effort = entry
+                        .as_object()
+                        .and_then(|entry| entry.get("reasoningEffort"))
+                        .and_then(Value::as_str)
+                        .ok_or(())?;
+                    if !valid_label(effort, crate::adapter::MAX_MODEL_VARIANT_CHARS)
+                        || !seen.insert(effort.to_owned())
+                    {
+                        return Err(());
+                    }
+                    efforts.push(effort.to_owned());
+                }
+                Some(efforts)
+            }
+            Some(_) => return Err(()),
+        };
+        let default_reasoning_effort = match object.get("defaultReasoningEffort") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(effort)) => {
+                if !valid_label(effort, crate::adapter::MAX_MODEL_VARIANT_CHARS) {
+                    return Err(());
+                }
+                if let Some(efforts) = &supported_reasoning_efforts
+                    && !efforts.iter().any(|entry| entry == effort)
+                {
+                    return Err(());
+                }
+                Some(effort.clone())
+            }
+            Some(_) => return Err(()),
+        };
+        models.push(CodexModel {
+            id: id.to_owned(),
+            display_name,
+            supported_reasoning_efforts,
+            default_reasoning_effort,
+            is_default,
+            hidden,
+        });
+    }
+    let next_cursor = parse_optional_cursor(result.get("nextCursor"))?;
+    Ok((models, next_cursor))
+}
+
+fn parse_optional_cursor(value: Option<&Value>) -> Result<Option<String>, ()> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) => {
+            if valid_opaque_id(cursor) {
+                Ok(Some(cursor.clone()))
+            } else {
+                Err(())
+            }
+        }
+        Some(_) => Err(()),
+    }
+}
+
+fn parse_turns_page(result: &Value, expected_thread_id: &str) -> Result<ThreadTurnsPage, ()> {
+    if let Some(thread_value) = result.get("threadId") {
+        let thread_id = thread_value.as_str().ok_or(())?;
+        if !valid_opaque_id(thread_id) || thread_id != expected_thread_id {
+            return Err(());
+        }
+    }
+    let data = result.get("data").and_then(Value::as_array).ok_or(())?;
+    if data.len() > MAX_CODEX_TURNS_PER_PAGE {
+        return Err(());
+    }
+    let mut turns = Vec::with_capacity(data.len());
+    for item in data {
+        let object = item.as_object().ok_or(())?;
+        let id = object.get("id").and_then(Value::as_str).ok_or(())?;
+        if !valid_opaque_id(id) {
+            return Err(());
+        }
+        let status = match object.get("status") {
+            None | Some(Value::Null) => "unknown".to_owned(),
+            Some(Value::String(status)) => {
+                if !valid_label(status, 128) {
+                    return Err(());
+                }
+                status.clone()
+            }
+            Some(_) => return Err(()),
+        };
+        turns.push(CodexTurnSummary {
+            id: id.to_owned(),
+            status,
+        });
+    }
+    let next_cursor = parse_optional_cursor(result.get("nextCursor"))?;
+    let backwards_cursor = parse_optional_cursor(result.get("backwardsCursor"))?;
+    Ok(ThreadTurnsPage {
+        turns,
+        next_cursor,
+        backwards_cursor,
+    })
+}
+
+impl AgentAdapter for CodexAdapter {
     fn process_exited(&self) -> bool {
-        true
+        self.client.process_exited() || self.cleanup.is_retired()
     }
 
     fn probe_directory<'a>(
         &'a self,
-        _directory: &'a Path,
+        directory: &'a Path,
     ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            self.ensure_live()?;
+            let canonical =
+                validate_allowed_directory(&self.config.allowed_directories, directory)?;
+            let _ = canonical;
+            let models = match self.fetch_models().await {
+                Ok(models) => models,
+                Err(error) => {
+                    self.invalidate_capabilities();
+                    return Err(error);
+                }
+            };
+            let options: Vec<ModelOption> = models
+                .iter()
+                .filter_map(CodexModel::to_model_option)
+                .collect();
+            let has_visible = models
+                .iter()
+                .any(|model| model.to_model_option().is_some_and(|option| option.enabled));
+            if options.is_empty() || !has_visible {
+                self.invalidate_capabilities();
+                return Ok(AdapterDirectoryProbe {
+                    models: Vec::new(),
+                    capabilities: None,
+                });
+            }
+            {
+                let mut state = self.state_lock();
+                state.models = Some(models);
+                state.confirmed = true;
+            }
+            Ok(AdapterDirectoryProbe {
+                models: options,
+                capabilities: Some(self.capabilities.clone()),
+            })
+        })
     }
 
     fn create_session<'a>(
         &'a self,
-        _request: SessionCreateRequest,
+        request: SessionCreateRequest,
     ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            self.ensure_live()?;
+            if !request.config_options.is_empty() {
+                return Err(AdapterError::Unsupported(
+                    "codex config_options are not supported".into(),
+                ));
+            }
+            if request.mcp_injection.is_some() {
+                return Err(AdapterError::Unsupported(
+                    "codex mcp injection is not supported".into(),
+                ));
+            }
+            let canonical =
+                validate_allowed_directory(&self.config.allowed_directories, &request.directory)?;
+            let Some(cwd) = canonical.to_str().map(str::to_owned) else {
+                return Err(AdapterError::InvalidDirectory(
+                    "directory is not valid UTF-8".into(),
+                ));
+            };
+            let (model, effort) = match self.validate_model_selection(&request.model).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.invalidate_capabilities();
+                    return Err(error);
+                }
+            };
+            let wire = json!({
+                "cwd": cwd,
+                "model": model.id,
+                "sandbox": CODEX_SANDBOX_READ_ONLY,
+                "approvalPolicy": self.config.approval_policy,
+            });
+            let result = match self.client.request_result("thread/start", Some(wire)).await {
+                Ok(result) => result,
+                Err(error) => return Err(self.fail_closed_turn_request(error).await),
+            };
+            let thread_id = match result
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_opaque_id(id))
+            {
+                Some(id) => id.to_owned(),
+                None => {
+                    return Err(self
+                        .protocol_failure("codex thread/start response omitted the thread id")
+                        .await);
+                }
+            };
+            {
+                let mut state = self.state_lock();
+                state.sessions.insert(
+                    thread_id.clone(),
+                    SessionBinding {
+                        directory: canonical.clone(),
+                        model: model.id.clone(),
+                    },
+                );
+                state.confirmed = true;
+            }
+            let variant = effort.unwrap_or_else(|| CODEX_DEFAULT_VARIANT.to_owned());
+            Ok(SessionCreateOutcome {
+                info: SessionInfo {
+                    id: thread_id,
+                    model: Some(ModelRef {
+                        provider_id: crate::adapter::PROVIDER_ID_CODEX.to_owned(),
+                        id: model.id.clone(),
+                        variant: Some(variant),
+                    }),
+                    location_directory: Some(cwd),
+                    title: None,
+                    outcome: Some("idle".to_owned()),
+                },
+                capabilities: Some(self.capabilities.clone()),
+            })
+        })
     }
 
     fn adopt_session<'a>(
         &'a self,
-        _request: SessionAdoptRequest,
+        request: SessionAdoptRequest,
     ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            self.ensure_live()?;
+            if !request.config_options.is_empty() {
+                return Err(AdapterError::Unsupported(
+                    "codex config_options are not supported".into(),
+                ));
+            }
+            if request.mcp_injection.is_some() {
+                return Err(AdapterError::Unsupported(
+                    "codex mcp injection is not supported".into(),
+                ));
+            }
+            let Some(binding) = self
+                .state_lock()
+                .sessions
+                .get(&request.native_session_id)
+                .cloned()
+            else {
+                self.invalidate_capabilities();
+                return Err(AdapterError::SessionNotOwned(
+                    "codex session is not owned by this live process".into(),
+                ));
+            };
+            let canonical =
+                validate_allowed_directory(&self.config.allowed_directories, &request.directory)?;
+            if canonical != binding.directory {
+                self.invalidate_capabilities();
+                return Err(AdapterError::SessionBindingChanged(
+                    "codex session directory binding changed".into(),
+                ));
+            }
+            if request.model.provider_id != crate::adapter::PROVIDER_ID_CODEX
+                || request.model.id != binding.model
+            {
+                self.invalidate_capabilities();
+                return Err(AdapterError::SessionBindingChanged(
+                    "codex session model binding changed".into(),
+                ));
+            }
+            // #96 only confirms ownership inside the live PerSession process.
+            // Cross-process adoption and paged history replay belong to #101.
+            Ok(Some(self.capabilities.clone()))
+        })
     }
 
     fn open_turn<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _request: TurnRequest,
-    ) -> AdapterFuture<'a, Result<Box<dyn crate::adapter::AdapterTurn>, AdapterError>> {
-        unsupported()
+        native_session_id: &'a str,
+        request: TurnRequest,
+    ) -> AdapterFuture<'a, Result<Box<dyn AdapterTurn>, AdapterError>> {
+        Box::pin(async move {
+            self.ensure_live()?;
+            if !request.config_options.is_empty() {
+                return Err(AdapterError::Unsupported(
+                    "codex config_options are not supported".into(),
+                ));
+            }
+            if !self.state_lock().sessions.contains_key(native_session_id) {
+                return Err(AdapterError::SessionNotOwned(
+                    "codex session is not owned by this adapter".into(),
+                ));
+            }
+            if self.state_lock().active_turn.is_some() {
+                return Err(AdapterError::Unsupported(
+                    "codex active-turn steer is unsupported (supports_steer=false)".into(),
+                ));
+            }
+            let (model, effort) = match self.validate_model_selection(&request.model).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.invalidate_capabilities();
+                    return Err(error);
+                }
+            };
+            let effort = match request.effort {
+                Some(effort) => {
+                    if !valid_label(&effort, crate::adapter::MAX_MODEL_VARIANT_CHARS)
+                        || !model.supports_effort(&effort)
+                    {
+                        return Err(AdapterError::Unsupported(
+                            "codex reasoning effort is not advertised by model/list".into(),
+                        ));
+                    }
+                    Some(effort)
+                }
+                None => effort,
+            };
+            {
+                let mut state = self.state_lock();
+                if state.active_turn.is_some() {
+                    return Err(AdapterError::Unsupported(
+                        "codex active-turn steer is unsupported (supports_steer=false)".into(),
+                    ));
+                }
+                state.active_turn = Some("pending".to_owned());
+            }
+            let mut pending_guard = PendingTurnGuard {
+                cleanup: Arc::clone(&self.cleanup),
+                armed: true,
+            };
+            let notifications = self.client.subscribe_notifications();
+            let mut wire = json!({
+                "threadId": native_session_id,
+                "input": [{"type": "text", "text": request.text}],
+                "model": model.id,
+            });
+            if let Some(effort) = &effort {
+                wire["effort"] = json!(effort);
+            }
+            let result = match self.client.request_result("turn/start", Some(wire)).await {
+                Ok(result) => result,
+                Err(error) => return Err(self.fail_closed_turn_request(error).await),
+            };
+            let turn_id = match result
+                .pointer("/turn/id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_opaque_id(id))
+            {
+                Some(id) => id.to_owned(),
+                None => {
+                    return Err(self
+                        .protocol_failure("codex turn/start response omitted the turn id")
+                        .await);
+                }
+            };
+            {
+                let mut state = self.state_lock();
+                state.active_turn = Some(turn_id.clone());
+            }
+            let public_session_id = format!("codex-session-{}", short_hash(native_session_id));
+            let turn_deadline = Instant::now() + self.config.turn_timeout;
+            pending_guard.disarm();
+            Ok(Box::new(CodexTurn {
+                cleanup: Arc::clone(&self.cleanup),
+                native_session_id: native_session_id.to_owned(),
+                native_turn_id: turn_id.clone(),
+                turn_handle: NativeTurnHandle::new(turn_id),
+                public_session_id,
+                turn_deadline,
+                notifications,
+                pending_events: VecDeque::new(),
+                item_ids: HashMap::new(),
+                item_seq: 0,
+                delta_ordinal: 0,
+                text_ordinal: 0,
+                final_texts: Vec::new(),
+                deltas: Vec::new(),
+                tools: Vec::new(),
+                unknown_events: Vec::new(),
+                terminal: None,
+                started: false,
+                last_message_id: None,
+                cleaned_up: false,
+                finished: false,
+            }) as Box<dyn AdapterTurn>)
+        })
     }
 
     fn interrupt<'a>(
@@ -106,7 +1298,11 @@ impl AgentAdapter for CodexStubAdapter {
         _native_session_id: &'a str,
         _turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex interrupt is unsupported in #96 (owned by #109)".into(),
+            ))
+        })
     }
 
     fn get_permission<'a>(
@@ -114,7 +1310,11 @@ impl AgentAdapter for CodexStubAdapter {
         _native_session_id: &'a str,
         _request_id: &'a str,
     ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex interactive approval is owned by #105".into(),
+            ))
+        })
     }
 
     fn reply_permission<'a>(
@@ -124,7 +1324,11 @@ impl AgentAdapter for CodexStubAdapter {
         _decision: PermissionDecision,
         _message: Option<&'a str>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex interactive approval is owned by #105".into(),
+            ))
+        })
     }
 
     fn get_form<'a>(
@@ -132,16 +1336,24 @@ impl AgentAdapter for CodexStubAdapter {
         _native_session_id: &'a str,
         _form_id: &'a str,
     ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex question interaction is blocked".into(),
+            ))
+        })
     }
 
     fn reply_form<'a>(
         &'a self,
         _native_session_id: &'a str,
         _form_id: &'a str,
-        _answer: Map<String, Value>,
+        _answer: serde_json::Map<String, Value>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex question interaction is blocked".into(),
+            ))
+        })
     }
 
     fn cancel_form<'a>(
@@ -150,7 +1362,11 @@ impl AgentAdapter for CodexStubAdapter {
         _form_id: &'a str,
         _message: Option<&'a str>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex question interaction is blocked".into(),
+            ))
+        })
     }
 
     fn recover_turn<'a>(
@@ -158,10 +1374,483 @@ impl AgentAdapter for CodexStubAdapter {
         _native_session_id: &'a str,
         _turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
-        unsupported()
+        Box::pin(async move {
+            Err(AdapterError::Unsupported(
+                "codex history recovery is owned by #101".into(),
+            ))
+        })
     }
 
     fn shutdown(&self) -> AdapterFuture<'_, ()> {
-        Box::pin(async move {})
+        Box::pin(async move {
+            self.cleanup.shutdown_and_cleanup().await;
+        })
+    }
+}
+
+struct CodexTurn {
+    cleanup: Arc<FailClosedScope>,
+    native_session_id: String,
+    native_turn_id: String,
+    turn_handle: NativeTurnHandle,
+    public_session_id: String,
+    turn_deadline: Instant,
+    notifications: broadcast::Receiver<Value>,
+    pending_events: VecDeque<AdapterEvent>,
+    item_ids: HashMap<String, String>,
+    item_seq: u64,
+    delta_ordinal: u64,
+    text_ordinal: u64,
+    final_texts: Vec<TextEnded>,
+    deltas: Vec<TextDelta>,
+    tools: Vec<ToolCall>,
+    unknown_events: Vec<String>,
+    terminal: Option<TurnStatus>,
+    started: bool,
+    last_message_id: Option<String>,
+    cleaned_up: bool,
+    finished: bool,
+}
+
+impl CodexTurn {
+    fn item_public_id(&mut self, native_id: &str, kind: &str) -> String {
+        if let Some(existing) = self.item_ids.get(native_id) {
+            return existing.clone();
+        }
+        self.item_seq += 1;
+        let public = format!("codex-{kind}-{}", self.item_seq);
+        self.item_ids.insert(native_id.to_owned(), public.clone());
+        public
+    }
+
+    fn binding_matches(&self, method: &str, params: &Value) -> bool {
+        if let Some(thread_id) = params.get("threadId").and_then(Value::as_str)
+            && thread_id != self.native_session_id
+        {
+            return false;
+        }
+        if let Some(turn_id) = params.get("turnId").and_then(Value::as_str)
+            && turn_id != self.native_turn_id
+        {
+            return false;
+        }
+        if matches!(method, "turn/started" | "turn/completed") {
+            let id = params
+                .get("turn")
+                .and_then(|turn| turn.get("id"))
+                .and_then(Value::as_str);
+            if id != Some(self.native_turn_id.as_str()) {
+                return false;
+            }
+            if let Some(thread_id) = params
+                .get("turn")
+                .and_then(|turn| turn.get("threadId"))
+                .and_then(Value::as_str)
+                && thread_id != self.native_session_id
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn ensure_tool(&mut self, public_id: &str, assistant_message_id: &str) -> usize {
+        if let Some(index) = self.tools.iter().position(|tool| tool.id == public_id) {
+            return index;
+        }
+        self.tools.push(ToolCall {
+            id: public_id.to_owned(),
+            assistant_message_id: assistant_message_id.to_owned(),
+            name: Some("command".to_owned()),
+            state: ToolState::Pending,
+            input: None,
+            input_text: None,
+            executed: None,
+            content: None,
+            error: None,
+        });
+        self.tools.len() - 1
+    }
+
+    fn process_notification(&mut self, frame: Value) {
+        let Some(method) = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+        if method.starts_with("item/")
+            && params.get("threadId").and_then(Value::as_str).is_none()
+            && params.get("turnId").and_then(Value::as_str).is_none()
+        {
+            return;
+        }
+        if !self.binding_matches(&method, &params) {
+            return;
+        }
+        match method.as_str() {
+            "turn/started" => {
+                if !self.started {
+                    self.started = true;
+                    self.pending_events
+                        .push_back(AdapterEvent::ExecutionStarted {
+                            session_id: self.public_session_id.clone(),
+                        });
+                }
+            }
+            "item/agentMessage/delta" => {
+                let Some(item_id) = params.get("itemId").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(delta) = params.get("delta").and_then(Value::as_str) else {
+                    return;
+                };
+                let message_id = self.item_public_id(item_id, "msg");
+                let ordinal = self.delta_ordinal;
+                self.delta_ordinal += 1;
+                self.last_message_id = Some(message_id.clone());
+                let recorded = TextDelta {
+                    session_id: self.public_session_id.clone(),
+                    assistant_message_id: message_id.clone(),
+                    ordinal,
+                    delta: delta.to_owned(),
+                };
+                self.deltas.push(recorded);
+                self.pending_events.push_back(AdapterEvent::TextDelta {
+                    session_id: self.public_session_id.clone(),
+                    assistant_message_id: message_id,
+                    ordinal,
+                    delta: delta.to_owned(),
+                });
+            }
+            "item/started" => {
+                let Some(item) = params.get("item") else {
+                    return;
+                };
+                let Some(item_type) = item.get("type").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(item_id) = item.get("id").and_then(Value::as_str) else {
+                    return;
+                };
+                if item_type == "commandExecution" {
+                    let tool_id = self.item_public_id(item_id, "tool");
+                    let assistant_id = self
+                        .last_message_id
+                        .clone()
+                        .unwrap_or_else(|| "codex-assistant".to_owned());
+                    self.ensure_tool(&tool_id, &assistant_id);
+                    self.pending_events
+                        .push_back(AdapterEvent::ToolInputStarted {
+                            session_id: self.public_session_id.clone(),
+                            assistant_message_id: assistant_id.clone(),
+                            tool_call_id: tool_id.clone(),
+                            name: "command".to_owned(),
+                        });
+                    self.pending_events.push_back(AdapterEvent::ToolCalled {
+                        session_id: self.public_session_id.clone(),
+                        assistant_message_id: assistant_id,
+                        tool_call_id: tool_id,
+                        input: json!({"kind": "command"}),
+                        executed: Some(true),
+                    });
+                } else {
+                    let _ = self.item_public_id(item_id, "msg");
+                }
+            }
+            "item/completed" => {
+                let Some(item) = params.get("item") else {
+                    return;
+                };
+                let Some(item_type) = item.get("type").and_then(Value::as_str) else {
+                    return;
+                };
+                match item_type {
+                    "agentMessage" => {
+                        let Some(item_id) = item.get("id").and_then(Value::as_str) else {
+                            return;
+                        };
+                        let text = item.get("text").and_then(Value::as_str);
+                        let message_id = self.item_public_id(item_id, "msg");
+                        self.last_message_id = Some(message_id.clone());
+                        if let Some(text) = text {
+                            let ordinal = self.text_ordinal;
+                            self.text_ordinal += 1;
+                            let ended = TextEnded {
+                                session_id: self.public_session_id.clone(),
+                                assistant_message_id: message_id.clone(),
+                                ordinal,
+                                text: text.to_owned(),
+                            };
+                            self.final_texts.push(ended);
+                            self.pending_events.push_back(AdapterEvent::TextEnded {
+                                session_id: self.public_session_id.clone(),
+                                assistant_message_id: message_id,
+                                ordinal,
+                                text: text.to_owned(),
+                            });
+                        }
+                    }
+                    "commandExecution" => {
+                        let Some(item_id) = item.get("id").and_then(Value::as_str) else {
+                            return;
+                        };
+                        let tool_id = self.item_public_id(item_id, "tool");
+                        let assistant_id = self
+                            .last_message_id
+                            .clone()
+                            .unwrap_or_else(|| "codex-assistant".to_owned());
+                        let index = self.ensure_tool(&tool_id, &assistant_id);
+                        let status = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        if status == "completed" {
+                            let content = json!({"status": "completed"});
+                            self.tools[index].state = ToolState::Succeeded;
+                            self.tools[index].content = Some(content.clone());
+                            self.tools[index].error = None;
+                            self.pending_events.push_back(AdapterEvent::ToolSuccess {
+                                session_id: self.public_session_id.clone(),
+                                assistant_message_id: self.tools[index]
+                                    .assistant_message_id
+                                    .clone(),
+                                tool_call_id: tool_id,
+                                content,
+                            });
+                        } else {
+                            let category = if status == "declined" {
+                                SafeErrorCategory::PermissionRejected
+                            } else {
+                                SafeErrorCategory::Tool
+                            };
+                            let error = SafeError::new(category, None);
+                            self.tools[index].state = ToolState::Failed;
+                            self.tools[index].error = Some(error.clone());
+                            self.pending_events.push_back(AdapterEvent::ToolFailed {
+                                session_id: self.public_session_id.clone(),
+                                assistant_message_id: self.tools[index]
+                                    .assistant_message_id
+                                    .clone(),
+                                tool_call_id: tool_id,
+                                error,
+                            });
+                        }
+                    }
+                    other => {
+                        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+                            let _ = self.item_public_id(item_id, other);
+                        }
+                    }
+                }
+            }
+            "turn/completed" => {
+                if self.terminal.is_some() {
+                    return;
+                }
+                let status = params
+                    .get("turn")
+                    .and_then(|turn| turn.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let (turn_status, event) = match status {
+                    "completed" => (
+                        TurnStatus::Succeeded,
+                        AdapterEvent::ExecutionSucceeded {
+                            session_id: self.public_session_id.clone(),
+                        },
+                    ),
+                    "failed" => {
+                        let error = SafeError::new(SafeErrorCategory::Unknown, None);
+                        (
+                            TurnStatus::Failed {
+                                error: error.clone(),
+                            },
+                            AdapterEvent::ExecutionFailed {
+                                session_id: self.public_session_id.clone(),
+                                error,
+                            },
+                        )
+                    }
+                    "interrupted" => (
+                        TurnStatus::Interrupted {
+                            reason: "user".to_owned(),
+                        },
+                        AdapterEvent::ExecutionInterrupted {
+                            session_id: self.public_session_id.clone(),
+                            reason: "user".to_owned(),
+                        },
+                    ),
+                    _ => {
+                        let error = SafeError::new(SafeErrorCategory::Unknown, None);
+                        (
+                            TurnStatus::Failed {
+                                error: error.clone(),
+                            },
+                            AdapterEvent::ExecutionFailed {
+                                session_id: self.public_session_id.clone(),
+                                error,
+                            },
+                        )
+                    }
+                };
+                self.terminal = Some(turn_status);
+                self.cleanup.clear_active_turn(&self.native_turn_id);
+                self.pending_events.push_back(event);
+            }
+            other => {
+                // Routine or unknown notifications never count as success.
+                if self.unknown_events.len() < 64 {
+                    self.unknown_events
+                        .push(other.chars().take(64).collect::<String>());
+                }
+            }
+        }
+    }
+
+    async fn cleanup_fail_closed(&mut self, detail: &'static str) -> AdapterError {
+        if !self.cleaned_up {
+            self.cleanup.shutdown_and_cleanup().await;
+            self.cleaned_up = true;
+        }
+        AdapterError::Protocol(detail.to_owned())
+    }
+
+    fn finish_inner(mut self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
+        let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
+        if missing_terminal {
+            if !self.cleaned_up {
+                // Synchronous bounded cleanup covers ChatService outer
+                // timeouts that call finish(None) after publishing incomplete.
+                self.cleanup.shutdown_blocking();
+                self.cleaned_up = true;
+            }
+        } else {
+            self.cleanup.clear_active_turn(&self.native_turn_id);
+        }
+        let status = match self.terminal.take() {
+            Some(status) if incomplete_reason.is_none() => status,
+            Some(_) => TurnStatus::Incomplete {
+                reason: incomplete_reason.unwrap_or_else(|| "stream_closed".to_owned()),
+            },
+            None => TurnStatus::Incomplete {
+                reason: incomplete_reason.unwrap_or_else(|| "stream_closed".to_owned()),
+            },
+        };
+        self.finished = true;
+        TurnResult {
+            session_id: self.native_session_id.clone(),
+            inbox_id: self.turn_handle.as_str().to_owned(),
+            status,
+            final_texts: std::mem::take(&mut self.final_texts),
+            deltas: std::mem::take(&mut self.deltas),
+            tools: std::mem::take(&mut self.tools),
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            unknown_events: std::mem::take(&mut self.unknown_events),
+        }
+    }
+}
+
+impl Drop for CodexTurn {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if self.terminal.is_none() && !self.cleaned_up {
+            self.cleaned_up = true;
+            self.cleanup.shutdown_blocking();
+        } else if self.terminal.is_some() {
+            self.cleanup.clear_active_turn(&self.native_turn_id);
+        }
+    }
+}
+
+impl AdapterTurn for CodexTurn {
+    fn native_session_id(&self) -> &str {
+        &self.native_session_id
+    }
+
+    fn turn_handle(&self) -> &NativeTurnHandle {
+        &self.turn_handle
+    }
+
+    fn next_event(&mut self) -> AdapterFuture<'_, Result<Option<AdapterEvent>, AdapterError>> {
+        Box::pin(async move {
+            loop {
+                if let Some(event) = self.pending_events.pop_front() {
+                    return Ok(Some(event));
+                }
+                if self.terminal.is_some() || self.cleaned_up {
+                    return Ok(None);
+                }
+                let remaining = self.turn_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                }
+                match tokio::time::timeout(remaining, self.notifications.recv()).await {
+                    Ok(Ok(frame)) => self.process_notification(frame),
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        return Err(self
+                            .cleanup_fail_closed("codex notification stream closed")
+                            .await);
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        return Err(self
+                            .cleanup_fail_closed("codex notification stream lagged")
+                            .await);
+                    }
+                    Err(_) => {
+                        return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                    }
+                }
+            }
+        })
+    }
+
+    fn terminal(&self) -> Option<&TurnStatus> {
+        self.terminal.as_ref()
+    }
+
+    fn finish(self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
+        self.finish_inner(incomplete_reason)
+    }
+}
+
+#[cfg(test)]
+mod launch_arg_tests {
+    use super::*;
+
+    #[test]
+    fn codex_launch_args_reject_transport_and_sandbox_overrides() {
+        for arg in [
+            "--listen",
+            "--listen=127.0.0.1:8080",
+            "--config",
+            "--config=/tmp/evil.toml",
+            "-c",
+            "-cevil",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+            "--sandbox",
+            "--sandbox=read-only",
+            "--ask-for-approval",
+            "--ask-for-approval=never",
+        ] {
+            assert!(rejected_codex_launch_arg(arg), "arg {arg} must be rejected");
+        }
+        for arg in [
+            "--stdio",
+            "app-server",
+            "--tag=a b",
+            "/etc/opencode/extra.json",
+        ] {
+            assert!(
+                !rejected_codex_launch_arg(arg),
+                "arg {arg} must stay allowed"
+            );
+        }
     }
 }

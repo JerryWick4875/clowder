@@ -1,0 +1,3022 @@
+//! Tests for the Codex 0.179.0 app-server adapter (#96).
+//!
+//! Deterministic protocol tests use the in-memory fake transport or a local
+//! fake executable that imitates the bounded stdio boundary. Real `codex-cli
+//! 0.179.0` verification lives in ignored tests at the bottom and requires a
+//! local ChatGPT login and read-only host `auth.json`.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use clowder_daemon::adapter::{
+    AdapterFactory, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest, AdapterRegistry,
+    AgentAdapter, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest,
+    SessionCreateRequest, TurnRequest,
+};
+use clowder_daemon::chat::ChatService;
+use clowder_daemon::codex::fake_transport::{FakeHandle, FakeTransport};
+use clowder_daemon::codex::{
+    ApprovalFailClosedPolicy, CODEX_APPROVAL_POLICY_DEFAULT, CODEX_DEFAULT_VARIANT,
+    CODEX_SANDBOX_READ_ONLY, CodexAdapter, CodexClient, CodexClientError, CodexInstanceConfig,
+    EXPECTED_CODEX_VERSION, ThreadTurnsListParams, ThreadTurnsSort, codex_capabilities,
+};
+use clowder_daemon::opencode::{
+    AdapterError, AdapterEvent, ModelSelection, SafeErrorCategory, TurnStatus,
+};
+use clowder_daemon::targets::{
+    ConfigSource, ConfigSourceKind, InstanceDef, current_system_account,
+};
+use clowder_protocol::{CHAT_SUBMIT_TYPE, ChatSubmit};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_suffix() -> String {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
+    format!("{}-{seq}", std::process::id())
+}
+
+fn make_auth_file(work: &TempDir) -> (PathBuf, PathBuf) {
+    let dir = work.path().join(format!("auth-{}", unique_suffix()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("auth.json");
+    std::fs::write(&path, b"{\"dummy\":\"not-a-real-credential\"}\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let canonical = std::fs::canonicalize(path).unwrap();
+    (canonical.clone(), canonical)
+}
+
+fn base_config(
+    work: &TempDir,
+    binary: PathBuf,
+    auth: PathBuf,
+    launch_args: Vec<String>,
+) -> CodexInstanceConfig {
+    let base_root = work.path().join("root");
+    std::fs::create_dir_all(&base_root).unwrap();
+    let base_root = std::fs::canonicalize(base_root).unwrap();
+    let session_root = base_root.join(format!("session-{}", unique_suffix()));
+    let allowed = std::fs::canonicalize(work.path()).unwrap();
+    let mut config = CodexInstanceConfig::new(
+        "codex-test",
+        binary,
+        base_root,
+        session_root,
+        vec![allowed],
+        Some(auth),
+    );
+    config.launch_args = launch_args;
+    config.request_timeout = Duration::from_secs(2);
+    config
+}
+
+fn make_project(work: &TempDir) -> PathBuf {
+    let project = work.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::canonicalize(project).unwrap()
+}
+
+fn script_binary() -> PathBuf {
+    PathBuf::from("/nonexistent/codex-for-fake-transport")
+}
+
+fn write_fake_codex_script(dir: &Path, version_line: &str) -> PathBuf {
+    let path = dir.join(format!("fake-codex-{}.py", unique_suffix()));
+    let body = r#"#!/usr/bin/python3
+import json
+import os
+import sys
+import time
+
+VERSION_LINE = __VERSION_LINE__
+
+if "--version" in sys.argv:
+    print(VERSION_LINE)
+    sys.exit(0)
+
+behavior = "text"
+for arg in sys.argv:
+    if arg.startswith("--fake-behavior="):
+        behavior = arg.split("=", 1)[1]
+
+if behavior == "ignore-sigterm-silent-turn":
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+codex_home = os.environ.get("CODEX_HOME", "")
+if behavior == "hang-initialize":
+    try:
+        with open(os.path.join(os.path.dirname(codex_home), "pid"), "w") as handle:
+            handle.write(str(os.getpid()))
+    except Exception:
+        pass
+sys.stderr.write("CODEX_STDERR_SECRET_MARKER\n")
+sys.stderr.flush()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+thread_id = "thr_native_secret_abc"
+turn_seq = 0
+turns = []
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        frame = json.loads(line)
+    except Exception:
+        continue
+    method = frame.get("method")
+    rid = frame.get("id")
+    params = frame.get("params") or {}
+    if method == "initialize":
+        if behavior == "hang-initialize":
+            continue
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"codexHome": codex_home, "userAgent": "clowder/" + VERSION_LINE}})
+    elif method == "initialized":
+        pass
+    elif method == "model/list":
+        if behavior == "hang-model-list":
+            continue
+        if behavior == "crash-model-list":
+            sys.exit(3)
+        cursor = params.get("cursor")
+        if cursor is None:
+            emit({"jsonrpc": "2.0", "id": rid, "result": {
+                "data": [{
+                    "id": "gpt-6.3-astra",
+                    "displayName": "Astra",
+                    "isDefault": True,
+                    "hidden": False,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "medium"},
+                        {"reasoningEffort": "high"}
+                    ]
+                }],
+                "nextCursor": "model-page-2"
+            }})
+        elif cursor == "model-page-2":
+            emit({"jsonrpc": "2.0", "id": rid, "result": {
+                "data": [{
+                    "id": "gpt-6.2-sol",
+                    "displayName": "Sol",
+                    "isDefault": False,
+                    "hidden": False,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}]
+                }],
+                "nextCursor": None
+            }})
+        else:
+            emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "unknown cursor"}})
+    elif method == "thread/start":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "thread": {"id": thread_id, "historyMode": "paginated", "ephemeral": False},
+            "model": params.get("model"),
+            "cwd": params.get("cwd"),
+            "approvalPolicy": params.get("approvalPolicy"),
+            "sandbox": {"type": "readOnly", "networkAccess": False}
+        }})
+    elif method == "turn/start":
+        if behavior == "hang-turn-start":
+            continue
+        turn_seq += 1
+        turn_id = "turn_native_secret_" + str(turn_seq)
+        turns.append({"id": turn_id, "status": "completed"})
+        if behavior == "flood-turn":
+            for _ in range(600):
+                emit({"jsonrpc": "2.0", "method": "thread/settings/updated", "params": {"threadId": thread_id, "turnId": turn_id}})
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": turn_id}}})
+            continue
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": turn_id}}})
+        if behavior == "silent-turn":
+            continue
+        if behavior == "ignore-sigterm-silent-turn":
+            while True:
+                time.sleep(1)
+        if behavior == "crash-during-turn":
+            time.sleep(0.05)
+            sys.exit(3)
+        emit({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": turn_id}}})
+        item_id = "item_native_secret_msg_" + str(turn_seq)
+        emit({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": item_id, "type": "agentMessage"}}})
+        emit({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id, "itemId": item_id, "delta": "alpha"}})
+        emit({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": {"id": item_id, "type": "agentMessage", "text": "alpha"}}})
+        emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed"}}})
+    elif method == "thread/turns/list":
+        direction = params.get("sortDirection", "desc")
+        limit = int(params.get("limit", 2))
+        cursor = params.get("cursor")
+        ordered = list(reversed(turns)) if direction == "desc" else list(turns)
+        start = 0
+        if isinstance(cursor, str) and cursor.startswith("cursor:"):
+            try:
+                start = int(cursor.split(":", 1)[1])
+            except Exception:
+                start = 0
+        page = ordered[start:start + limit]
+        end = start + len(page)
+        next_cursor = ("cursor:" + str(end)) if end < len(ordered) else None
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "data": [{"id": t["id"], "status": t["status"]} for t in page],
+            "nextCursor": next_cursor,
+            "backwardsCursor": None
+        }})
+    else:
+        emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "unknown method"}})
+"#;
+    let body = body.replace("__VERSION_LINE__", &format!("{version_line:?}"));
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FakeTurnMode {
+    Text,
+    Approval,
+    SandboxDenied,
+}
+
+struct FakeState {
+    codex_home: String,
+    thread_id: String,
+    turn_mode: FakeTurnMode,
+    turn_seq: u64,
+    turns: Vec<String>,
+    model_list_requests: Vec<Value>,
+    thread_start_requests: Vec<Value>,
+    turn_start_requests: Vec<Value>,
+    turns_list_requests: Vec<Value>,
+    server_request_responses: Vec<Value>,
+    client_notifications: Vec<Value>,
+    pending_approval_turn: Option<(String, u64)>,
+}
+
+fn fake_pair(
+    config: &CodexInstanceConfig,
+    mode: FakeTurnMode,
+) -> (Arc<FakeTransport>, FakeHandle, Arc<Mutex<FakeState>>) {
+    let codex_home = config
+        .session_root
+        .join("codex-home")
+        .to_string_lossy()
+        .into_owned();
+    let state = Arc::new(Mutex::new(FakeState {
+        codex_home,
+        thread_id: "thr_native_secret_001".to_owned(),
+        turn_mode: mode,
+        turn_seq: 0,
+        turns: Vec::new(),
+        model_list_requests: Vec::new(),
+        thread_start_requests: Vec::new(),
+        turn_start_requests: Vec::new(),
+        turns_list_requests: Vec::new(),
+        server_request_responses: Vec::new(),
+        client_notifications: Vec::new(),
+        pending_approval_turn: None,
+    }));
+    let responder_state = Arc::clone(&state);
+    let (transport, handle) = FakeTransport::with_responder(move |frame, handle| {
+        respond(frame, handle, &responder_state);
+    });
+    (transport, handle, state)
+}
+
+fn respond(frame: &Value, handle: &FakeHandle, state: &Arc<Mutex<FakeState>>) {
+    let Some(method) = frame.get("method").and_then(Value::as_str) else {
+        let mut st = state.lock().unwrap();
+        if let Some((turn_id, seq)) = st.pending_approval_turn.take() {
+            st.server_request_responses.push(frame.clone());
+            let status =
+                if frame.pointer("/result/decision").and_then(Value::as_str) == Some("decline") {
+                    "declined"
+                } else {
+                    "failed"
+                };
+            let item_id = format!("item_native_secret_tool_{seq}");
+            let thread_id = st.thread_id.clone();
+            drop(st);
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": item_id, "type": "commandExecution", "status": status}
+                }
+            }));
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turn": {"id": turn_id, "status": "completed"}
+                }
+            }));
+        }
+        return;
+    };
+    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+    match method {
+        "initialized" => {
+            state
+                .lock()
+                .unwrap()
+                .client_notifications
+                .push(frame.clone());
+        }
+        "initialize" => {
+            let codex_home = state.lock().unwrap().codex_home.clone();
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "codexHome": codex_home,
+                    "platformFamily": "unix",
+                    "platformOs": "linux",
+                    "userAgent": "clowder/0.179.0"
+                }
+            }));
+        }
+        "model/list" => {
+            let cursor = frame
+                .pointer("/params/cursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state
+                .lock()
+                .unwrap()
+                .model_list_requests
+                .push(frame.clone());
+            if cursor.is_none() {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "data": [{
+                            "id": "gpt-6.3-astra",
+                            "displayName": "Astra",
+                            "isDefault": true,
+                            "hidden": false,
+                            "defaultReasoningEffort": "medium",
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": "low"},
+                                {"reasoningEffort": "medium"},
+                                {"reasoningEffort": "high"}
+                            ]
+                        }],
+                        "nextCursor": "model-page-2"
+                    }
+                }));
+            } else if cursor.as_deref() == Some("model-page-2") {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "data": [{
+                            "id": "gpt-6.2-sol",
+                            "displayName": "Sol",
+                            "isDefault": false,
+                            "hidden": false,
+                            "defaultReasoningEffort": "low",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "low"}]
+                        }],
+                        "nextCursor": null
+                    }
+                }));
+            } else {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "unknown cursor"}
+                }));
+            }
+        }
+        "thread/start" => {
+            let thread_id = {
+                let mut st = state.lock().unwrap();
+                st.thread_start_requests.push(frame.clone());
+                st.thread_id.clone()
+            };
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "thread": {"id": thread_id, "historyMode": "paginated", "ephemeral": false},
+                    "model": params.get("model"),
+                    "cwd": params.get("cwd"),
+                    "approvalPolicy": params.get("approvalPolicy"),
+                    "sandbox": {"type": "readOnly", "networkAccess": false}
+                }
+            }));
+        }
+        "turn/start" => {
+            let (thread_id, turn_id, seq, mode, outbound) = {
+                let mut st = state.lock().unwrap();
+                st.turn_start_requests.push(frame.clone());
+                st.turn_seq += 1;
+                let seq = st.turn_seq;
+                let turn_id = format!("turn_native_secret_{seq}");
+                st.turns.push(turn_id.clone());
+                let mode = st.turn_mode;
+                let thread_id = st.thread_id.clone();
+                let outbound = vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"turn": {"id": turn_id}}
+                })];
+                (thread_id, turn_id, seq, mode, outbound)
+            };
+            for line in outbound {
+                handle.push_inbound(line);
+            }
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": {"threadId": thread_id, "turn": {"id": turn_id}}
+            }));
+            match mode {
+                FakeTurnMode::Text => {
+                    let item_id = format!("item_native_secret_msg_{seq}");
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": item_id, "type": "agentMessage"}
+                        }
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "delta": "alpha"
+                        }
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/moderationMetadata",
+                        "params": {"threadId": thread_id, "turnId": turn_id}
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": item_id, "type": "agentMessage", "text": "alpha"}
+                        }
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": thread_id,
+                            "turn": {"id": turn_id, "status": "completed"}
+                        }
+                    }));
+                }
+                FakeTurnMode::Approval => {
+                    let item_id = format!("item_native_secret_tool_{seq}");
+                    state.lock().unwrap().pending_approval_turn = Some((turn_id.clone(), seq));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": item_id, "type": "commandExecution"}
+                        }
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "command": "touch marker-should-not-exist"
+                        }
+                    }));
+                }
+                FakeTurnMode::SandboxDenied => {
+                    let item_id = format!("item_native_secret_tool_{seq}");
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": item_id, "type": "commandExecution"}
+                        }
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {
+                                "id": item_id,
+                                "type": "commandExecution",
+                                "status": "failed",
+                                "exitCode": 1,
+                                "aggregatedOutput": "Command denied by sandbox"
+                            }
+                        }
+                    }));
+                    handle.push_inbound(json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": thread_id,
+                            "turn": {"id": turn_id, "status": "completed"}
+                        }
+                    }));
+                }
+            }
+        }
+        "thread/turns/list" => {
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            let (turns_snapshot, thread_id) = {
+                let mut st = state.lock().unwrap();
+                st.turns_list_requests.push(frame.clone());
+                (st.turns.clone(), st.thread_id.clone())
+            };
+            let desc = params.get("sortDirection").and_then(Value::as_str) == Some("desc");
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(2) as usize;
+            let start = params
+                .get("cursor")
+                .and_then(Value::as_str)
+                .and_then(|cursor| cursor.strip_prefix("cursor:"))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let ordered: Vec<String> = if desc {
+                turns_snapshot.into_iter().rev().collect()
+            } else {
+                turns_snapshot
+            };
+            let page: Vec<Value> = ordered
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|id| json!({"id": id, "status": "completed"}))
+                .collect();
+            let end = start + page.len();
+            let next_cursor = if end < ordered.len() {
+                json!(format!("cursor:{end}"))
+            } else {
+                Value::Null
+            };
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "threadId": thread_id,
+                    "data": page,
+                    "nextCursor": next_cursor,
+                    "backwardsCursor": null
+                }
+            }));
+        }
+        _ => {
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32600, "message": "unknown method"}
+            }));
+        }
+    }
+}
+
+struct TurnRun {
+    events: Vec<AdapterEvent>,
+    status: TurnStatus,
+    turn_id: String,
+    final_text: Option<String>,
+}
+
+async fn run_turn(
+    adapter: &CodexAdapter,
+    session_id: &str,
+    model_id: &str,
+    variant: &str,
+    effort: Option<&str>,
+    text: &str,
+) -> TurnRun {
+    let request = TurnRequest {
+        text: text.to_owned(),
+        model: ModelSelection::new("codex", model_id, variant),
+        effort: effort.map(str::to_owned),
+        config_options: Vec::new(),
+    };
+    let mut turn = adapter.open_turn(session_id, request).await.unwrap();
+    let turn_id = turn.turn_handle().as_str().to_owned();
+    let mut events = Vec::new();
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(120), turn.next_event())
+            .await
+            .expect("turn event timeout")
+            .expect("turn event failed");
+        match next {
+            Some(event) => events.push(event),
+            None => break,
+        }
+    }
+    let status = turn.terminal().cloned().expect("terminal status");
+    let result = turn.finish(None);
+    TurnRun {
+        events,
+        status,
+        turn_id,
+        final_text: result.final_texts.last().map(|text| text.text.clone()),
+    }
+}
+
+async fn prepare_fake_adapter(
+    work: &TempDir,
+    mode: FakeTurnMode,
+    configure: impl FnOnce(&mut CodexInstanceConfig),
+) -> (
+    Arc<CodexAdapter>,
+    FakeHandle,
+    Arc<Mutex<FakeState>>,
+    PathBuf,
+) {
+    let (_auth_source, auth) = make_auth_file(work);
+    let project = make_project(work);
+    let mut config = base_config(work, script_binary(), auth, Vec::new());
+    configure(&mut config);
+    let (transport, handle, state) = fake_pair(&config, mode);
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    (adapter, handle, state, project)
+}
+
+#[tokio::test]
+async fn codex_version_0_179_0_and_isolated_codex_home() {
+    assert_eq!(EXPECTED_CODEX_VERSION, "0.179.0");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let (_auth_source2, auth2) = make_auth_file(&work);
+
+    let wrong = write_fake_codex_script(work.path(), "codex-cli 0.178.0");
+    let wrong_config = base_config(&work, wrong, auth.clone(), Vec::new());
+    let wrong_root = wrong_config.session_root.clone();
+    let error = CodexAdapter::launch(wrong_config).await.unwrap_err();
+    assert!(
+        matches!(&error, AdapterError::VersionUnsupported { found } if found == "0.178.0"),
+        "unexpected version error: {error:?}"
+    );
+    assert!(
+        !wrong_root.exists(),
+        "failed version gate must clean the session directory"
+    );
+
+    let right = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let mut config = base_config(
+        &work,
+        right,
+        auth.clone(),
+        vec!["--fake-behavior=text".into()],
+    );
+    config.request_timeout = Duration::from_secs(2);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let env = adapter.session_environment();
+    assert_eq!(env.codex_home, env.session_root.join("codex-home"));
+    assert_eq!(env.home, env.session_root.join("home"));
+    assert_eq!(env.tmp, env.session_root.join("tmp"));
+    assert_ne!(env.codex_home, env.home);
+    for directory in [&env.session_root, &env.home, &env.codex_home, &env.tmp] {
+        let mode = std::fs::metadata(directory).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "isolated directory {directory:?} must be 0700");
+    }
+    if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let host_home = std::fs::canonicalize(&host_home).unwrap_or(host_home);
+        assert_ne!(env.home, host_home);
+    }
+    assert!(env.codex_home.starts_with(&env.session_root));
+    assert!(adapter.child_pid().is_some());
+    adapter.shutdown().await;
+    assert!(adapter.process_exited());
+    assert!(!env.session_root.exists());
+
+    let huge = write_fake_codex_script(work.path(), &format!("codex-cli {}", "9".repeat(5000)));
+    let huge_config = base_config(&work, huge, auth2.clone(), Vec::new());
+    let huge_root = huge_config.session_root.clone();
+    let huge_error = CodexAdapter::launch(huge_config).await.unwrap_err();
+    assert!(
+        matches!(&huge_error, AdapterError::StartFailed(detail) if detail.contains("exceeded")),
+        "oversized version output must fail closed: {huge_error:?}"
+    );
+    assert!(!huge_root.exists());
+
+    // initialize must acknowledge the exact isolated CODEX_HOME, otherwise the
+    // adapter fails closed and cleans up.
+    let config2 = base_config(&work, script_binary(), auth2, Vec::new());
+    let session_root2 = config2.session_root.clone();
+    let (transport, _handle) = FakeTransport::with_responder(|frame, handle| {
+        if frame.get("method").and_then(Value::as_str) == Some("initialize") {
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "id": frame.get("id").cloned().unwrap_or(Value::Null),
+                "result": {"codexHome": "/tmp/not-the-isolated-home"}
+            }));
+        }
+    });
+    let error = CodexAdapter::with_transport(config2, transport)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AdapterError::LoginUnavailable(_)));
+    assert!(!session_root2.exists());
+}
+
+#[tokio::test]
+async fn codex_login_mount_is_read_only_and_not_copied() {
+    let work = TempDir::new().unwrap();
+    let (auth_source, auth) = make_auth_file(&work);
+    let before = std::fs::read(&auth_source).unwrap();
+    let before_meta = std::fs::metadata(&auth_source).unwrap();
+    let before_mode = before_meta.permissions().mode() & 0o777;
+    let before_len = before_meta.len();
+
+    let config = base_config(&work, script_binary(), auth.clone(), Vec::new());
+    let (transport, _handle, _state) = fake_pair(&config, FakeTurnMode::Text);
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let env = adapter.session_environment();
+    let metadata = std::fs::symlink_metadata(&env.auth_link).unwrap();
+    assert!(
+        metadata.file_type().is_symlink(),
+        "auth.json must be a symlink"
+    );
+    assert_eq!(
+        std::fs::read_link(&env.auth_link).unwrap(),
+        auth_source,
+        "the symlink must point at the declared read-only source"
+    );
+    assert_eq!(env.auth_source, auth_source);
+
+    // No regular auth.json file (copy) exists anywhere below CODEX_HOME.
+    let mut stack = vec![env.codex_home.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("auth.json") {
+                assert!(
+                    meta.file_type().is_symlink(),
+                    "auth.json copy must not exist"
+                );
+            }
+        }
+    }
+    assert_eq!(std::fs::read(&auth_source).unwrap(), before);
+    let after_meta = std::fs::metadata(&auth_source).unwrap();
+    assert_eq!(after_meta.permissions().mode() & 0o777, before_mode);
+    assert_eq!(after_meta.len(), before_len);
+    assert!(after_meta.is_file());
+
+    adapter.shutdown().await;
+    assert!(!env.session_root.exists());
+    assert!(auth_source.exists());
+    assert_eq!(std::fs::read(&auth_source).unwrap(), before);
+}
+
+#[tokio::test]
+async fn codex_model_effort_projection_declares_config_options_unsupported() {
+    let work = TempDir::new().unwrap();
+    let (adapter, handle, state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
+    let probe = adapter.probe_directory(&project).await.unwrap();
+    assert_eq!(probe.models.len(), 2);
+    assert_eq!(probe.models[0].provider_id, "codex");
+    assert_eq!(probe.models[0].id, "gpt-6.3-astra");
+    assert_eq!(probe.models[0].model_id, "gpt-6.3-astra");
+    assert_eq!(probe.models[0].variants, vec!["low", "medium", "high"]);
+    assert_eq!(probe.models[1].id, "gpt-6.2-sol");
+    assert_eq!(probe.models[1].variants, vec!["low"]);
+    assert_eq!(
+        state.lock().unwrap().model_list_requests.len(),
+        2,
+        "model/list must follow the real cursor"
+    );
+    assert!(
+        state.lock().unwrap().model_list_requests[0]
+            .get("params")
+            .and_then(|params| params.get("cursor"))
+            .is_none()
+    );
+    assert_eq!(
+        state.lock().unwrap().model_list_requests[1]
+            .pointer("/params/cursor")
+            .and_then(Value::as_str),
+        Some("model-page-2")
+    );
+
+    let caps = probe.capabilities.expect("confirmed capabilities");
+    assert_eq!(caps, codex_capabilities());
+    assert!(!caps.supports_config_options);
+    assert!(caps.config_options.is_empty());
+    assert!(!caps.supports_steer);
+    assert!(!caps.supports_interrupt);
+    assert!(!caps.supports_permission_reject_message);
+    assert!(!caps.supports_history_replay);
+    assert!(!caps.supports_tool_injection);
+    assert!(caps.interactions.is_empty());
+
+    let candidate = ModelSelection::new("codex", "gpt-6.3-astra", "low");
+    let rejected = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: candidate.clone(),
+            config_options: vec![clowder_daemon::adapter::ConfigOptionOverride {
+                id: "mode".into(),
+                value: "safe".into(),
+            }],
+            mcp_injection: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(rejected, AdapterError::Unsupported(_)));
+
+    let mcp_rejected = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: candidate.clone(),
+            config_options: Vec::new(),
+            mcp_injection: Some(McpInjection::new("tool", "local", json!({}))),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(mcp_rejected, AdapterError::Unsupported(_)));
+
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: candidate.clone(),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(session.info.id, "thr_native_secret_001");
+    let info_model = session.info.model.as_ref().unwrap();
+    assert_eq!(info_model.provider_id, "codex");
+    assert_eq!(info_model.id, "gpt-6.3-astra");
+    assert_eq!(info_model.variant.as_deref(), Some("low"));
+    assert_eq!(
+        state.lock().unwrap().thread_start_requests[0]
+            .pointer("/params/sandbox")
+            .and_then(Value::as_str),
+        Some(CODEX_SANDBOX_READ_ONLY)
+    );
+    assert_eq!(
+        state.lock().unwrap().thread_start_requests[0]
+            .pointer("/params/approvalPolicy")
+            .and_then(Value::as_str),
+        Some(CODEX_APPROVAL_POLICY_DEFAULT)
+    );
+
+    // Unadvertised effort must fail closed before any wire request.
+    let rejected_effort = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "hello".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", CODEX_DEFAULT_VARIANT),
+                effort: Some("ultra".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .expect("unsupported effort must fail closed");
+    assert!(matches!(
+        rejected_effort,
+        AdapterError::Unsupported(_) | AdapterError::InvalidModelSelection { .. }
+    ));
+    assert!(state.lock().unwrap().turn_start_requests.is_empty());
+
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        "gpt-6.3-astra",
+        "low",
+        Some("low"),
+        "hi",
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    assert_eq!(run.final_text.as_deref(), Some("alpha"));
+    assert_eq!(
+        state.lock().unwrap().turn_start_requests[0]
+            .pointer("/params/effort")
+            .and_then(Value::as_str),
+        Some("low")
+    );
+    assert_eq!(
+        state.lock().unwrap().turn_start_requests[0]
+            .pointer("/params/model")
+            .and_then(Value::as_str),
+        Some("gpt-6.3-astra")
+    );
+    let sent_without_native_ids: Vec<String> =
+        handle.sent_frames().iter().map(Value::to_string).collect();
+    assert!(
+        sent_without_native_ids
+            .iter()
+            .all(|frame| !frame.contains("native_page_secret"))
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_supports_steer_is_false_and_rejects_active_steer() {
+    let work = TempDir::new().unwrap();
+    let (adapter, handle, state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
+    assert!(!adapter.capabilities().supports_steer);
+    let candidate = ModelSelection::new("codex", "gpt-6.3-astra", "default");
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project,
+            model: candidate.clone(),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let first = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "first".into(),
+                model: candidate.clone(),
+                effort: None,
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let steer_error = adapter.steer(&session.info.id, "steer").await.unwrap_err();
+    assert!(matches!(steer_error, AdapterError::Unsupported(_)));
+    let second = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "second".into(),
+                model: candidate,
+                effort: None,
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .expect("active turn must reject a second open_turn");
+    assert!(
+        matches!(second, AdapterError::Unsupported(_)),
+        "active-turn steer attempt must fail closed"
+    );
+    assert_eq!(
+        state.lock().unwrap().turn_start_requests.len(),
+        1,
+        "no second turn/start may be sent for an active turn"
+    );
+    let frames = handle.sent_frames();
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.get("method").and_then(Value::as_str) != Some("turn/steer")),
+        "turn/steer must never be written"
+    );
+    let _ = first.finish(Some("test".into()));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_thread_turn_pagination_desc_asc_and_terminal_cursor() {
+    let work = TempDir::new().unwrap();
+    let (adapter, _handle, state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
+    adapter.probe_directory(&project).await.unwrap();
+    let model = ModelSelection::new("codex", "gpt-6.3-astra", "default");
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project,
+            model,
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let mut turn_ids = Vec::new();
+    for prompt in ["one", "two", "three"] {
+        let run = run_turn(
+            &adapter,
+            &session.info.id,
+            "gpt-6.3-astra",
+            CODEX_DEFAULT_VARIANT,
+            None,
+            prompt,
+        )
+        .await;
+        assert!(matches!(run.status, TurnStatus::Succeeded));
+        turn_ids.push(run.turn_id);
+    }
+    assert_eq!(turn_ids.len(), 3);
+
+    let desc = ThreadTurnsListParams::new(2, ThreadTurnsSort::Desc).with_items_view("summary");
+    let first = adapter
+        .list_thread_turns(&session.info.id, desc.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        first
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![turn_ids[2].as_str(), turn_ids[1].as_str()]
+    );
+    assert!(first.next_cursor.is_some());
+    assert!(first.backwards_cursor.is_none());
+    let second = adapter
+        .list_thread_turns(
+            &session.info.id,
+            desc.with_cursor(first.next_cursor.clone().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.turns.len(), 1);
+    assert_eq!(second.turns[0].id, turn_ids[0]);
+    assert!(
+        second.next_cursor.is_none(),
+        "terminal desc nextCursor null must stop pagination"
+    );
+    assert_eq!(second.backwards_cursor, None);
+
+    let asc = ThreadTurnsListParams::new(2, ThreadTurnsSort::Asc).with_items_view("summary");
+    let first_asc = adapter
+        .list_thread_turns(&session.info.id, asc.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        first_asc
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![turn_ids[0].as_str(), turn_ids[1].as_str()]
+    );
+    assert!(first_asc.next_cursor.is_some());
+    let second_asc = adapter
+        .list_thread_turns(
+            &session.info.id,
+            asc.with_cursor(first_asc.next_cursor.clone().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_asc.turns.len(), 1);
+    assert_eq!(second_asc.turns[0].id, turn_ids[2]);
+    assert!(second_asc.next_cursor.is_none());
+
+    let requests = state.lock().unwrap().turns_list_requests.clone();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[0]
+            .pointer("/params/sortDirection")
+            .and_then(Value::as_str),
+        Some("desc")
+    );
+    assert_eq!(
+        requests[1]
+            .pointer("/params/sortDirection")
+            .and_then(Value::as_str),
+        Some("desc")
+    );
+    assert_eq!(
+        requests[1]
+            .pointer("/params/cursor")
+            .and_then(Value::as_str),
+        first.next_cursor.as_deref()
+    );
+    assert_eq!(
+        requests[2]
+            .pointer("/params/sortDirection")
+            .and_then(Value::as_str),
+        Some("asc")
+    );
+    assert_eq!(
+        requests[0]
+            .pointer("/params/itemsView")
+            .and_then(Value::as_str),
+        Some("summary")
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_decline_and_minus_32601_are_fail_closed() {
+    for policy in [
+        ApprovalFailClosedPolicy::Decline,
+        ApprovalFailClosedPolicy::MethodNotFound,
+    ] {
+        let work = TempDir::new().unwrap();
+        let marker = make_project(&work).join("marker-should-not-exist");
+        let (adapter, _handle, state, project) =
+            prepare_fake_adapter(&work, FakeTurnMode::Approval, |config| {
+                config.approval_policy = "untrusted".to_owned();
+                config.server_request_policy = policy;
+            })
+            .await;
+        adapter.probe_directory(&project).await.unwrap();
+        let model = ModelSelection::new("codex", "gpt-6.3-astra", "low");
+        let session = adapter
+            .create_session(SessionCreateRequest {
+                directory: project,
+                model,
+                config_options: Vec::new(),
+                mcp_injection: None,
+            })
+            .await
+            .unwrap();
+        let run = run_turn(
+            &adapter,
+            &session.info.id,
+            "gpt-6.3-astra",
+            "low",
+            Some("low"),
+            "Run touch marker-should-not-exist then reply done.",
+        )
+        .await;
+        assert!(matches!(run.status, TurnStatus::Succeeded));
+        assert!(
+            run.events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::ToolFailed {
+                    error: clowder_daemon::opencode::SafeError {
+                        category: SafeErrorCategory::PermissionRejected | SafeErrorCategory::Tool,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "declined/-32601 command must surface a failed tool, not a success"
+        );
+        assert!(
+            !run.events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::ToolSuccess { .. }))
+        );
+        assert!(
+            !marker.exists(),
+            "fail-closed approval must have no marker side effect"
+        );
+        let responses = state.lock().unwrap().server_request_responses.clone();
+        assert_eq!(responses.len(), 1);
+        match policy {
+            ApprovalFailClosedPolicy::Decline => {
+                assert_eq!(
+                    responses[0]
+                        .pointer("/result/decision")
+                        .and_then(Value::as_str),
+                    Some("decline")
+                );
+                assert!(responses[0].get("error").is_none());
+                assert!(!responses[0].to_string().contains("accept"));
+            }
+            ApprovalFailClosedPolicy::MethodNotFound => {
+                assert_eq!(
+                    responses[0].pointer("/error/code").and_then(Value::as_i64),
+                    Some(-32601)
+                );
+                assert!(responses[0].get("result").is_none());
+            }
+        }
+        assert_eq!(
+            state.lock().unwrap().thread_start_requests[0]
+                .pointer("/params/sandbox")
+                .and_then(Value::as_str),
+            Some(CODEX_SANDBOX_READ_ONLY)
+        );
+        assert_eq!(
+            state.lock().unwrap().thread_start_requests[0]
+                .pointer("/params/approvalPolicy")
+                .and_then(Value::as_str),
+            Some("untrusted")
+        );
+        adapter.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_read_only_sandbox_denial_has_no_marker_side_effect() {
+    let work = TempDir::new().unwrap();
+    let (adapter, _handle, state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::SandboxDenied, |config| {
+            config.approval_policy = "never".to_owned();
+        })
+        .await;
+    let marker = project.join("sandbox-marker-should-not-exist");
+    adapter.probe_directory(&project).await.unwrap();
+    let model = ModelSelection::new("codex", "gpt-6.3-astra", "low");
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model,
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        "gpt-6.3-astra",
+        "low",
+        Some("low"),
+        "Run touch sandbox-marker-should-not-exist then reply done.",
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    assert!(
+        run.events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ToolFailed { .. })),
+        "sandbox-denied command must be reported failed"
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ToolSuccess { .. }))
+    );
+    assert!(
+        !marker.exists(),
+        "read-only sandbox must block the marker side effect"
+    );
+    assert!(state.lock().unwrap().server_request_responses.is_empty());
+    assert_eq!(
+        state.lock().unwrap().thread_start_requests[0]
+            .pointer("/params/sandbox")
+            .and_then(Value::as_str),
+        Some(CODEX_SANDBOX_READ_ONLY)
+    );
+    assert_eq!(
+        state.lock().unwrap().thread_start_requests[0]
+            .pointer("/params/approvalPolicy")
+            .and_then(Value::as_str),
+        Some("never")
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_unknown_response_is_ignored_without_state_change() {
+    let work = TempDir::new().unwrap();
+    let (adapter, handle, _state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
+    let first_probe = adapter.probe_directory(&project).await.unwrap();
+    let model_ids: Vec<String> = first_probe
+        .models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    let client = adapter.client();
+    let ignored_before = client.ignored_responses();
+    handle.push_inbound(json!({
+        "jsonrpc": "2.0",
+        "id": 999999,
+        "result": {"unexpected": "must be ignored"}
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while client.ignored_responses() == ignored_before && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(client.ignored_responses(), ignored_before + 1);
+    assert!(!adapter.process_exited());
+
+    let second_probe = adapter.probe_directory(&project).await.unwrap();
+    assert_eq!(
+        second_probe
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>(),
+        model_ids
+    );
+    assert_eq!(second_probe.capabilities, Some(codex_capabilities()));
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project,
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        "gpt-6.3-astra",
+        "low",
+        Some("low"),
+        "still works",
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    assert_eq!(client.ignored_responses(), ignored_before + 1);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_native_ids_and_stderr_never_cross_public_event() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let instance_root = work.path().join("instance-root");
+    let allowed = std::fs::canonicalize(work.path()).unwrap();
+    let def = InstanceDef {
+        id: "codex-work".into(),
+        tool: "codex".into(),
+        binary: script,
+        args: vec!["--fake-behavior=text".into()],
+        env_allowlist: Vec::new(),
+        config_sources: vec![ConfigSource {
+            kind: ConfigSourceKind::CodexAuthReadOnlyMount,
+            path: Some(auth),
+            endpoint: None,
+        }],
+        root: instance_root.clone(),
+        allowed_directories: vec![allowed],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(current_system_account().unwrap()),
+    };
+    let state_dir = work.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let account = current_system_account().unwrap();
+    let chat = Arc::new(
+        ChatService::new("env_codex", account.clone(), vec![def.clone()], &state_dir).unwrap(),
+    );
+    chat.set_instance_adapter_capabilities("codex-work", codex_capabilities());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
+    let submit = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.into(),
+        request_id: "req_codex_redact_0001".into(),
+        session_id: "clw_codex_redact_1".into(),
+        environment_id: "env_codex".into(),
+        instance_id: "codex-work".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(account),
+        allow_create_session: true,
+        provider_id: "codex".into(),
+        model_id: "gpt-6.3-astra".into(),
+        variant: "low".into(),
+        text: "hello codex".into(),
+        references: Vec::new(),
+    };
+    let chat_task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
+    let mut frames = Vec::new();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("chat frame timeout")
+            .expect("chat channel closed");
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        frames.push(value.clone());
+        if value["type"] == json!("chat_event") && value["event"]["kind"] == json!("terminal") {
+            break;
+        }
+    }
+    chat_task.await.unwrap();
+    chat.shutdown().await;
+
+    let serialized: String = frames
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "thr_native_secret_abc",
+        "turn_native_secret_1",
+        "item_native_secret_msg_1",
+        "CODEX_STDERR_SECRET_MARKER",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "public chat frame leaked forbidden value {forbidden}"
+        );
+    }
+    let ack = frames
+        .iter()
+        .find(|frame| frame["type"] == json!("chat_ack"))
+        .expect("chat ack");
+    assert_eq!(ack["ok"], json!(true));
+    let text_event = frames
+        .iter()
+        .find(|frame| {
+            frame["type"] == json!("chat_event") && frame["event"]["kind"] == json!("text")
+        })
+        .expect("text event");
+    assert_eq!(text_event["event"]["text"], json!("alpha"));
+    let terminal = frames
+        .iter()
+        .find(|frame| {
+            frame["type"] == json!("chat_event") && frame["event"]["kind"] == json!("terminal")
+        })
+        .expect("terminal event");
+    assert_eq!(terminal["event"]["status"], json!("succeeded"));
+
+    let sessions_dir = std::fs::canonicalize(&instance_root)
+        .unwrap()
+        .join("sessions");
+    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+        assert_eq!(
+            entries.count(),
+            0,
+            "shutdown must remove the controlled per-session directory"
+        );
+    }
+}
+
+struct PrebuiltCodexFactory {
+    adapter: Arc<dyn AgentAdapter>,
+}
+
+impl AdapterFactory for PrebuiltCodexFactory {
+    fn tool_id(&self) -> &str {
+        "codex"
+    }
+
+    fn tool_label(&self) -> &str {
+        "Codex"
+    }
+
+    fn process_policy(&self) -> ProcessLifecyclePolicy {
+        ProcessLifecyclePolicy::PerSession
+    }
+
+    fn is_available(&self, _def: &InstanceDef) -> bool {
+        true
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _request: AdapterLaunchRequest<'a>,
+    ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
+        let adapter = Arc::clone(&self.adapter);
+        Box::pin(async move { Ok(adapter) })
+    }
+}
+
+fn build_prebuilt_chat(
+    work: &TempDir,
+    adapter: Arc<CodexAdapter>,
+    project: &Path,
+    turn_timeout: Option<Duration>,
+) -> Arc<ChatService> {
+    let account = current_system_account().unwrap();
+    let allowed = std::fs::canonicalize(work.path()).unwrap();
+    let def = InstanceDef {
+        id: "codex-work".into(),
+        tool: "codex".into(),
+        binary: PathBuf::from("/nonexistent/codex-prebuilt"),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
+        root: work.path().join("prebuilt-instance-root"),
+        allowed_directories: vec![allowed],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(account.clone()),
+    };
+    let mut registry = AdapterRegistry::new();
+    assert!(registry.register(Arc::new(PrebuiltCodexFactory {
+        adapter: adapter as Arc<dyn AgentAdapter>,
+    })));
+    let state_dir = work.path().join(format!("state-{}", unique_suffix()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut chat = ChatService::new("env_codex", account, vec![def], &state_dir)
+        .unwrap()
+        .with_adapter_registry(Arc::new(registry));
+    if let Some(turn_timeout) = turn_timeout {
+        chat = chat.with_turn_timeout(turn_timeout);
+    }
+    chat.set_instance_adapter_capabilities("codex-work", codex_capabilities());
+    let _ = project;
+    Arc::new(chat)
+}
+
+fn codex_submit(request_id: &str, session_id: &str, project: &Path, text: &str) -> ChatSubmit {
+    ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.into(),
+        request_id: request_id.into(),
+        session_id: session_id.into(),
+        environment_id: "env_codex".into(),
+        instance_id: "codex-work".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(current_system_account().unwrap()),
+        allow_create_session: true,
+        provider_id: "codex".into(),
+        model_id: "gpt-6.3-astra".into(),
+        variant: "low".into(),
+        text: text.into(),
+        references: Vec::new(),
+    }
+}
+
+async fn collect_chat_until_terminal(
+    chat: &Arc<ChatService>,
+    submit: ChatSubmit,
+    timeout: Duration,
+) -> Vec<Value> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
+    let task = tokio::spawn(Arc::clone(chat).handle_submit(submit, tx.clone()));
+    let mut frames = Vec::new();
+    loop {
+        let message = tokio::time::timeout(timeout, rx.recv())
+            .await
+            .expect("chat frame timeout")
+            .expect("chat channel closed");
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text.as_str()).unwrap();
+        frames.push(value.clone());
+        if value["type"] == json!("chat_event") && value["event"]["kind"] == json!("terminal") {
+            break;
+        }
+    }
+    task.await.unwrap();
+    frames
+}
+
+fn terminal_event(frames: &[Value]) -> &Value {
+    frames
+        .iter()
+        .find(|frame| {
+            frame["type"] == json!("chat_event") && frame["event"]["kind"] == json!("terminal")
+        })
+        .expect("terminal event")
+}
+
+fn wait_pid_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!pid_alive(pid), "pid {pid} must be reaped within bound");
+}
+
+async fn assert_old_adapter_rejects_new_turn(adapter: &CodexAdapter, project: &Path) {
+    let turn_error = adapter
+        .open_turn(
+            "thr_native_secret_abc",
+            TurnRequest {
+                text: "old adapter must reject".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                effort: Some("low".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .err()
+        .expect("old retired adapter must reject open_turn");
+    assert!(
+        matches!(
+            turn_error,
+            AdapterError::Unknown(_) | AdapterError::Protocol(_) | AdapterError::SessionNotOwned(_)
+        ),
+        "unexpected retired adapter error: {turn_error:?}"
+    );
+    let create_error = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.to_path_buf(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .expect_err("old retired adapter must reject create_session");
+    assert!(
+        matches!(
+            create_error,
+            AdapterError::Unknown(_) | AdapterError::Protocol(_)
+        ),
+        "unexpected retired adapter create error: {create_error:?}"
+    );
+}
+
+async fn run_next_round_text_turn(work: &TempDir, script: &Path, auth: &Path, project: &Path) {
+    let config = base_config(
+        work,
+        script.to_path_buf(),
+        auth.to_path_buf(),
+        vec!["--fake-behavior=text".into()],
+    );
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    adapter.probe_directory(project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.to_path_buf(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        "gpt-6.3-astra",
+        "low",
+        Some("low"),
+        "next round works",
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    assert_eq!(run.final_text.as_deref(), Some("alpha"));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_process_shutdown_timeout_and_abnormal_exit_cleanup() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+
+    // Normal bounded shutdown kills and reaps the process and cleans its dir.
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=text".into()],
+    );
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    assert!(pid_alive(pid));
+    let env = adapter.session_environment().clone();
+    adapter.probe_directory(work.path()).await.unwrap();
+    adapter.shutdown().await;
+    assert!(adapter.process_exited());
+    assert!(!pid_alive(pid), "shutdown must reap the app-server process");
+    assert!(!env.session_root.exists());
+
+    // Request timeout closes the process/session within bounded cleanup.
+    let mut timeout_config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=hang-model-list".into()],
+    );
+    timeout_config.request_timeout = Duration::from_millis(250);
+    let timeout_adapter = CodexAdapter::launch(timeout_config).await.unwrap();
+    let timeout_pid = timeout_adapter.child_pid().expect("child pid");
+    let timeout_env = timeout_adapter.session_environment().clone();
+    let error = timeout_adapter
+        .probe_directory(work.path())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AdapterError::Protocol(_)),
+        "timeout must fail closed as protocol error: {error:?}"
+    );
+    assert!(!error.to_string().contains("CODEX_STDERR_SECRET_MARKER"));
+    assert!(timeout_adapter.process_exited());
+    assert!(
+        !pid_alive(timeout_pid),
+        "timeout must clean up the child process"
+    );
+    assert!(!timeout_env.session_root.exists());
+
+    // Abnormal child exit is observed and cleaned fail-closed.
+    let mut crash_config = base_config(
+        &work,
+        script,
+        auth,
+        vec!["--fake-behavior=crash-model-list".into()],
+    );
+    crash_config.request_timeout = Duration::from_secs(2);
+    let crash_adapter = CodexAdapter::launch(crash_config).await.unwrap();
+    let crash_pid = crash_adapter.child_pid().expect("child pid");
+    let crash_env = crash_adapter.session_environment().clone();
+    let error = crash_adapter
+        .probe_directory(work.path())
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("CODEX_STDERR_SECRET_MARKER"));
+    assert!(crash_adapter.process_exited());
+    assert!(
+        !pid_alive(crash_pid),
+        "abnormal exit must not leave a process"
+    );
+    assert!(!crash_env.session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_active_turn_timeout_cleanup_and_next_round_isolation() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let mut config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=silent-turn".into()],
+    );
+    config.request_timeout = Duration::from_secs(2);
+    config.turn_timeout = Duration::from_millis(300);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    assert!(env.session_root.exists());
+    let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &project, None);
+    let frames = collect_chat_until_terminal(
+        &chat,
+        codex_submit(
+            "req_codex_turn_timeout",
+            "clw_codex_timeout_1",
+            &project,
+            "silent",
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        terminal_event(&frames)["event"]["status"],
+        json!("incomplete")
+    );
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "active turn timeout must delete the session directory"
+    );
+    assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+    chat.shutdown().await;
+    run_next_round_text_turn(&work, &script, &auth, &project).await;
+}
+
+#[tokio::test]
+async fn codex_finish_without_terminal_and_chat_timeout_finish_cleanup() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    for incomplete_reason in [None, Some("cancelled".to_owned())] {
+        let mut config = base_config(
+            &work,
+            script.clone(),
+            auth.clone(),
+            vec!["--fake-behavior=silent-turn".into()],
+        );
+        config.turn_timeout = Duration::from_secs(60);
+        let adapter = CodexAdapter::launch(config).await.unwrap();
+        let pid = adapter.child_pid().expect("child pid");
+        let env = adapter.session_environment().clone();
+        adapter.probe_directory(&project).await.unwrap();
+        let session = adapter
+            .create_session(SessionCreateRequest {
+                directory: project.clone(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                config_options: Vec::new(),
+                mcp_injection: None,
+            })
+            .await
+            .unwrap();
+        let turn = adapter
+            .open_turn(
+                &session.info.id,
+                TurnRequest {
+                    text: "finish without terminal".into(),
+                    model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                    effort: Some("low".into()),
+                    config_options: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let reason = incomplete_reason.clone();
+        let result = turn.finish(incomplete_reason);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert!(adapter.process_exited());
+        wait_pid_gone(pid);
+        assert!(
+            !env.session_root.exists(),
+            "finish({reason:?}) must remove the session directory"
+        );
+        assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+        adapter.shutdown().await;
+    }
+
+    // ChatService outer timeout publishes incomplete and then calls
+    // turn.finish(None); that finish path must still clean process + dir.
+    let mut config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=silent-turn".into()],
+    );
+    config.turn_timeout = Duration::from_secs(60);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    let chat = build_prebuilt_chat(
+        &work,
+        Arc::clone(&adapter),
+        &project,
+        Some(Duration::from_millis(150)),
+    );
+    let frames = collect_chat_until_terminal(
+        &chat,
+        codex_submit(
+            "req_codex_chat_timeout",
+            "clw_codex_outer_timeout_1",
+            &project,
+            "silent",
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        terminal_event(&frames)["event"]["status"],
+        json!("incomplete")
+    );
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "ChatService outer timeout finish(None) must remove the session directory"
+    );
+    assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+    chat.shutdown().await;
+    run_next_round_text_turn(&work, &script, &auth, &project).await;
+}
+
+#[tokio::test]
+async fn codex_active_turn_abnormal_exit_and_notification_lag_cleanup() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    for behavior in ["crash-during-turn", "flood-turn"] {
+        let mut config = base_config(
+            &work,
+            script.clone(),
+            auth.clone(),
+            vec![format!("--fake-behavior={behavior}")],
+        );
+        config.request_timeout = Duration::from_secs(2);
+        config.turn_timeout = Duration::from_secs(5);
+        let adapter = CodexAdapter::launch(config).await.unwrap();
+        let pid = adapter.child_pid().expect("child pid");
+        let env = adapter.session_environment().clone();
+        let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &project, None);
+        let frames = collect_chat_until_terminal(
+            &chat,
+            codex_submit(
+                &format!("req_codex_{behavior}"),
+                &format!("clw_codex_{behavior}"),
+                &project,
+                "abnormal",
+            ),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            terminal_event(&frames)["event"]["status"],
+            json!("incomplete"),
+            "behavior {behavior} must publish incomplete"
+        );
+        assert!(adapter.process_exited());
+        wait_pid_gone(pid);
+        assert!(
+            !env.session_root.exists(),
+            "behavior {behavior} must delete the session directory"
+        );
+        assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+        chat.shutdown().await;
+    }
+    run_next_round_text_turn(&work, &script, &auth, &project).await;
+}
+
+#[tokio::test]
+async fn codex_notification_lag_is_reported_and_cleans_up() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let mut config = base_config(
+        &work,
+        script,
+        auth,
+        vec!["--fake-behavior=flood-turn".into()],
+    );
+    config.request_timeout = Duration::from_secs(2);
+    config.turn_timeout = Duration::from_secs(5);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let mut turn = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "flood".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                effort: Some("low".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let error = turn.next_event().await.unwrap_err();
+    match &error {
+        AdapterError::Protocol(detail) => {
+            assert!(
+                detail.contains("lagged"),
+                "expected notification lag failure, got {detail}"
+            );
+        }
+        other => panic!("unexpected lag error: {other:?}"),
+    }
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(!env.session_root.exists());
+    let result = turn.finish(None);
+    assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+    assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_launch_cancel_and_direct_adapter_drop_cleanup() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    // Cancel a launch blocked in initialize: future drop must stop/reap the
+    // process and remove the session directory.
+    let mut config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=hang-initialize".into()],
+    );
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let launch_task = tokio::spawn(CodexAdapter::launch(config));
+    let pid_path = session_root.join("pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hang-initialize process did not publish its pid"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(pid_alive(pid));
+    launch_task.abort();
+    let cancelled = launch_task.await;
+    assert!(cancelled.is_err(), "launch task must be cancelled");
+    wait_pid_gone(pid);
+    assert!(
+        !session_root.exists(),
+        "cancelled launch must delete only its session directory"
+    );
+
+    // Successful launch dropped without explicit shutdown: process first,
+    // controlled directory second.
+    let config = base_config(&work, script, auth, vec!["--fake-behavior=text".into()]);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    assert!(pid_alive(pid));
+    assert!(env.session_root.exists());
+    drop(adapter);
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "direct adapter drop must delete its session directory"
+    );
+}
+
+#[tokio::test]
+async fn codex_simultaneous_timeout_and_mid_cleanup_cancel_reaps_without_stall() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    // Inner adapter deadline and outer ChatService timeout both 200ms; the
+    // child ignores SIGTERM and stdin EOF so graceful shutdown takes ~2.2s.
+    let mut config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=ignore-sigterm-silent-turn".into()],
+    );
+    config.request_timeout = Duration::from_secs(2);
+    config.turn_timeout = Duration::from_millis(200);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    let chat = build_prebuilt_chat(
+        &work,
+        Arc::clone(&adapter),
+        &project,
+        Some(Duration::from_millis(200)),
+    );
+    let started = Instant::now();
+    let frames = collect_chat_until_terminal(
+        &chat,
+        codex_submit(
+            "req_codex_simultaneous_timeout",
+            "clw_codex_simultaneous_1",
+            &project,
+            "simultaneous timeout",
+        ),
+        Duration::from_secs(10),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        terminal_event(&frames)["event"]["status"],
+        json!("incomplete")
+    );
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "simultaneous timeout must delete session_root"
+    );
+    let cleanup_start = Instant::now();
+    chat.shutdown().await;
+    let session_root = env.session_root.clone();
+    drop(adapter);
+    let cleanup_elapsed = cleanup_start.elapsed();
+    assert!(
+        !session_root.exists(),
+        "later shutdown/drop must not resurrect or leave session_root"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "simultaneous timeout cleanup must stay bounded (got {elapsed:?})"
+    );
+    assert!(
+        cleanup_elapsed < Duration::from_secs(3),
+        "later shutdown/drop must stay bounded (got {cleanup_elapsed:?})"
+    );
+    assert!(
+        elapsed + cleanup_elapsed < Duration::from_millis(3500),
+        "simultaneous timeout + later shutdown/drop total must stay under 3.5s (got {:?})",
+        elapsed + cleanup_elapsed
+    );
+
+    // Cancel next_event() while cleanup_fail_closed is in its graceful
+    // SIGTERM grace period; finish(None) must complete the real reap + cleanup.
+    let mut config = base_config(
+        &work,
+        script,
+        auth,
+        vec!["--fake-behavior=ignore-sigterm-silent-turn".into()],
+    );
+    config.request_timeout = Duration::from_secs(2);
+    config.turn_timeout = Duration::from_millis(200);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let mut turn = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "cancel during cleanup".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                effort: Some("low".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let outer_cancel = tokio::time::timeout(Duration::from_millis(300), turn.next_event()).await;
+    assert!(
+        outer_cancel.is_err(),
+        "next_event must be cancelled while cleanup is still waiting for reap"
+    );
+    let finish_start = Instant::now();
+    let result = turn.finish(None);
+    let finish_elapsed = finish_start.elapsed();
+    assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "finish(None) after cancelled cleanup must delete session_root"
+    );
+    let post_start = Instant::now();
+    adapter.shutdown().await;
+    let last_arc = adapter;
+    drop(last_arc);
+    let post_elapsed = post_start.elapsed();
+    assert!(
+        finish_elapsed < Duration::from_secs(3),
+        "finish(None) must wait for real reap without Condvar stall (got {finish_elapsed:?})"
+    );
+    assert!(
+        post_elapsed < Duration::from_secs(3),
+        "subsequent shutdown/drop must be bounded (got {post_elapsed:?})"
+    );
+    assert!(
+        finish_elapsed + post_elapsed < Duration::from_millis(3500),
+        "finish(None) + subsequent shutdown/drop total must stay under 3.5s (got {:?})",
+        finish_elapsed + post_elapsed
+    );
+}
+
+#[tokio::test]
+async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    // Future waiting for turn/start response is cancelled: Drop guard must
+    // fail-closed stop/reap and remove the session directory.
+    let mut config = base_config(
+        &work,
+        script.clone(),
+        auth.clone(),
+        vec!["--fake-behavior=hang-turn-start".into()],
+    );
+    config.request_timeout = Duration::from_secs(30);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let native_session_id = session.info.id.clone();
+    let open_task = {
+        let adapter = Arc::clone(&adapter);
+        tokio::spawn(async move {
+            adapter
+                .open_turn(
+                    &native_session_id,
+                    TurnRequest {
+                        text: "cancelled open_turn".into(),
+                        model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                        effort: Some("low".into()),
+                        config_options: Vec::new(),
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    open_task.abort();
+    let cancelled = open_task.await;
+    assert!(cancelled.is_err(), "open_turn task must be cancelled");
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "cancelled open_turn must delete session_root"
+    );
+    assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+    adapter.shutdown().await;
+
+    // Dropping CodexTurn without finish must also stop/reap + cleanup.
+    let mut config = base_config(
+        &work,
+        script,
+        auth,
+        vec!["--fake-behavior=silent-turn".into()],
+    );
+    config.turn_timeout = Duration::from_secs(60);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let turn = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "dropped turn".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                effort: Some("low".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pid_alive(pid));
+    drop(turn);
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "dropping unfinished CodexTurn must delete session_root"
+    );
+    assert_old_adapter_rejects_new_turn(&adapter, &project).await;
+    adapter.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_client_closed_request_and_bounded_queue_overflow_fail_closed() {
+    // Malformed frame closes transport; subsequent request fails immediately
+    // without writing to the pipe or waiting for request_timeout.
+    let (transport, handle) = FakeTransport::new();
+    let client = Arc::new(CodexClient::new(
+        transport,
+        Duration::from_secs(5),
+        ApprovalFailClosedPolicy::Decline,
+    ));
+    handle.push_inbound(json!(["not-an-object"]));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !client.process_exited() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client.process_exited(), "Malformed must stop transport");
+    let sent_before = handle.sent_frames().len();
+    let close_start = Instant::now();
+    let error = client.request("after-close", None).await.unwrap_err();
+    assert!(
+        matches!(error, CodexClientError::Malformed),
+        "closed request must fail with recorded close reason: {error:?}"
+    );
+    assert!(
+        close_start.elapsed() < Duration::from_millis(250),
+        "closed request must fail immediately, not after timeout"
+    );
+    assert_eq!(
+        handle.sent_frames().len(),
+        sent_before,
+        "closed request must not write a frame"
+    );
+
+    // Block dispatcher on a server-request response while filling the bounded
+    // 1024-frame inbound queue: Overflow must stop transport and fail pending.
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_responder = Arc::clone(&entered);
+    let release_responder = Arc::clone(&release);
+    let (transport, handle) = FakeTransport::with_responder(move |frame, handle| {
+        let method = frame.get("method").and_then(Value::as_str);
+        if method == Some("trigger") {
+            handle.push_inbound(json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "item/tool/requestUserInput",
+                "params": {}
+            }));
+        } else if method.is_none() && frame.get("id") == Some(&json!(77)) {
+            {
+                let (lock, ready) = &*entered_responder;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+            let (lock, ready) = &*release_responder;
+            let mut guard = lock.lock().unwrap();
+            while !*guard {
+                guard = ready.wait(guard).unwrap();
+            }
+        }
+    });
+    let client = Arc::new(CodexClient::new(
+        transport,
+        Duration::from_secs(5),
+        ApprovalFailClosedPolicy::Decline,
+    ));
+    let requesting = Arc::clone(&client);
+    let request_task = tokio::spawn(async move { requesting.request("trigger", None).await });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if *entered.0.lock().unwrap() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dispatcher did not enter blocked server-request response"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for index in 0..1100u64 {
+        handle.push_inbound(json!({
+            "jsonrpc": "2.0",
+            "method": "thread/settings/updated",
+            "params": {"seq": index}
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !client.process_exited() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        client.process_exited(),
+        "bounded queue overflow must stop transport"
+    );
+    {
+        let (lock, ready) = &*release;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+    let error = request_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, CodexClientError::Overflow),
+        "overflow must fail pending request closed: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_adopt_and_recovery_fail_closed_until_101() {
+    let work = TempDir::new().unwrap();
+    let (adapter, _handle, _state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
+    adapter.probe_directory(&project).await.unwrap();
+    let model = ModelSelection::new("codex", "gpt-6.3-astra", "default");
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model,
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let same = adapter
+        .adopt_session(SessionAdoptRequest {
+            native_session_id: session.info.id.clone(),
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(same, Some(codex_capabilities()));
+
+    let wrong_model = adapter
+        .adopt_session(SessionAdoptRequest {
+            native_session_id: session.info.id.clone(),
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.2-sol", "default"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wrong_model,
+        AdapterError::SessionBindingChanged(_)
+    ));
+
+    let other_project = work.path().join("other-project");
+    std::fs::create_dir_all(&other_project).unwrap();
+    let other_project = std::fs::canonicalize(other_project).unwrap();
+    let wrong_directory = adapter
+        .adopt_session(SessionAdoptRequest {
+            native_session_id: session.info.id.clone(),
+            directory: other_project,
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wrong_directory,
+        AdapterError::SessionBindingChanged(_)
+    ));
+
+    let unknown = adapter
+        .adopt_session(SessionAdoptRequest {
+            native_session_id: "thr_unknown_native".into(),
+            directory: project,
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown, AdapterError::SessionNotOwned(_)));
+
+    let handle = NativeTurnHandle::new("native-turn-handle-secret");
+    let interrupt = adapter
+        .interrupt(&session.info.id, &handle)
+        .await
+        .unwrap_err();
+    assert!(matches!(interrupt, AdapterError::Unsupported(_)));
+    let recover = adapter
+        .recover_turn(&session.info.id, &handle)
+        .await
+        .unwrap_err();
+    assert!(matches!(recover, AdapterError::Unsupported(_)));
+    assert!(!adapter.capabilities().supports_interrupt);
+    assert!(!adapter.capabilities().supports_history_replay);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_unknown_server_request_is_fail_closed_without_state_change() {
+    let work = TempDir::new().unwrap();
+    let (adapter, handle, _state, project) =
+        prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
+    let before = adapter.probe_directory(&project).await.unwrap();
+    let before_models: Vec<String> = before.models.iter().map(|model| model.id.clone()).collect();
+    let client = adapter.client();
+    let seen_before = client.server_requests_seen();
+    handle.push_inbound(json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "item/tool/requestUserInput",
+        "params": {"threadId": "thr_native_secret_001", "question": "must not be answered"}
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut response = None;
+    while Instant::now() < deadline {
+        if let Some(frame) = handle
+            .sent_frames()
+            .into_iter()
+            .find(|frame| frame.get("id") == Some(&json!(77)) && frame.get("method").is_none())
+        {
+            response = Some(frame);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let response = response.expect("fail-closed server-request response");
+    assert_eq!(
+        response.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32601)
+    );
+    assert!(response.get("result").is_none());
+    assert_eq!(client.server_requests_seen(), seen_before + 1);
+    let after = adapter.probe_directory(&project).await.unwrap();
+    assert_eq!(
+        after
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>(),
+        before_models
+    );
+    assert_eq!(after.capabilities, Some(codex_capabilities()));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_empty_reasoning_effort_field_fails_closed() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let config = base_config(&work, script_binary(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let codex_home = session_root.join("codex-home");
+    let transport = {
+        let (transport, _handle) = FakeTransport::with_responder(move |frame, handle| {
+            let method = frame.get("method").and_then(Value::as_str);
+            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+            if method == Some("initialize") {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"codexHome": codex_home.to_string_lossy()}
+                }));
+            } else if method == Some("model/list") {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "data": [{
+                            "id": "gpt-6.3-astra",
+                            "displayName": "Astra",
+                            "supportedReasoningEfforts": []
+                        }],
+                        "nextCursor": null
+                    }
+                }));
+            }
+        });
+        transport
+    };
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let error = adapter.probe_directory(&project).await.unwrap_err();
+    assert!(matches!(error, AdapterError::Protocol(_)));
+    assert!(adapter.process_exited());
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_factory_rejects_dangerous_launch_arguments() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let registry = AdapterRegistry::with_builtin_tools();
+    let factory = registry.get("codex").expect("codex factory");
+    for forbidden in [
+        "--listen=0.0.0.0:8080",
+        "--config=/tmp/codex.toml",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "--sandbox=danger-full-access",
+        "--ask-for-approval=never",
+    ] {
+        let def = InstanceDef {
+            id: "codex-work".into(),
+            tool: "codex".into(),
+            binary: write_fake_codex_script(work.path(), "codex-cli 0.179.0"),
+            args: vec![forbidden.into()],
+            env_allowlist: Vec::new(),
+            config_sources: vec![ConfigSource {
+                kind: ConfigSourceKind::CodexAuthReadOnlyMount,
+                path: Some(auth.clone()),
+                endpoint: None,
+            }],
+            root: work.path().join("root"),
+            allowed_directories: vec![std::fs::canonicalize(work.path()).unwrap()],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: None,
+        };
+        let options = AdapterLaunchOptions::default();
+        let error = factory
+            .launch(AdapterLaunchRequest {
+                def: &def,
+                purpose: clowder_daemon::adapter::AdapterPurpose::Probe,
+                model: None,
+                session_id: None,
+                launch_options: &options,
+            })
+            .await
+            .err()
+            .expect("dangerous argument must fail closed");
+        assert!(
+            matches!(error, AdapterError::Unsupported(_)),
+            "argument {forbidden} must be rejected before spawn: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_registry_factory_registers_real_codex_with_per_session_policy() {
+    let registry = AdapterRegistry::with_builtin_tools();
+    let factory = registry.get("codex").expect("codex registered");
+    assert_eq!(factory.tool_label(), "Codex");
+    assert_eq!(factory.process_policy(), ProcessLifecyclePolicy::PerSession);
+    assert!(!factory.is_available(&InstanceDef {
+        id: "missing".into(),
+        tool: "codex".into(),
+        binary: PathBuf::from("/nonexistent/codex"),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: Vec::new(),
+        root: PathBuf::from("/tmp"),
+        allowed_directories: Vec::new(),
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: None,
+    }));
+}
+
+// ---------- Real Codex 0.179.0 verification (ignored: requires local login) ----------
+
+fn which_codex() -> PathBuf {
+    if let Some(binary) = std::env::var_os("CODEX_BIN") {
+        return PathBuf::from(binary);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("codex");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("codex")
+}
+
+fn host_auth_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".codex").join("auth.json"))
+        .expect("HOME must be set for the real login gate")
+}
+
+fn real_config(
+    work: &TempDir,
+    auth: &Path,
+    approval_policy: &str,
+    server_request_policy: ApprovalFailClosedPolicy,
+) -> CodexInstanceConfig {
+    let base_root = work.path().join("real-root");
+    std::fs::create_dir_all(&base_root).unwrap();
+    let base_root = std::fs::canonicalize(base_root).unwrap();
+    let session_root = base_root.join(format!("session-real-{}", unique_suffix()));
+    let allowed = std::fs::canonicalize(work.path()).unwrap();
+    let mut config = CodexInstanceConfig::new(
+        "codex-real",
+        which_codex(),
+        base_root,
+        session_root,
+        vec![allowed],
+        Some(auth.to_path_buf()),
+    );
+    config.approval_policy = approval_policy.to_owned();
+    config.server_request_policy = server_request_policy;
+    config.request_timeout = Duration::from_secs(90);
+    config.turn_timeout = Duration::from_secs(240);
+    config
+}
+
+fn metadata_fingerprint(path: &Path) -> (u64, u32, Option<std::time::SystemTime>) {
+    let meta = std::fs::metadata(path).expect("auth metadata");
+    (
+        meta.len(),
+        meta.permissions().mode() & 0o777,
+        meta.modified().ok(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires local codex-cli 0.179.0 and host ChatGPT login"]
+async fn codex_real_0_179_0_initialize_thread_turn_pagination_and_isolated_home() {
+    let work = TempDir::new().unwrap();
+    let project = make_project(&work);
+    let auth = host_auth_path();
+    assert!(
+        auth.is_file(),
+        "host auth.json is required for the login gate"
+    );
+    let auth_before = metadata_fingerprint(&auth);
+    let config = real_config(
+        &work,
+        &auth,
+        CODEX_APPROVAL_POLICY_DEFAULT,
+        ApprovalFailClosedPolicy::Decline,
+    );
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let env = adapter.session_environment();
+    assert!(
+        std::fs::symlink_metadata(&env.auth_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_link(&env.auth_link).unwrap(), auth);
+
+    let probe = adapter.probe_directory(&project).await.unwrap();
+    assert!(!probe.models.is_empty());
+    assert_eq!(probe.capabilities, Some(codex_capabilities()));
+    let model = probe
+        .models
+        .iter()
+        .find(|model| model.variants.iter().any(|variant| variant == "low"))
+        .or_else(|| probe.models.first())
+        .expect("real model catalog");
+    assert_eq!(model.provider_id, "codex");
+    let variant = if model.variants.iter().any(|item| item == "low") {
+        "low"
+    } else {
+        CODEX_DEFAULT_VARIANT
+    };
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", model.id.clone(), variant),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    assert!(session.info.id.starts_with("thr_") || !session.info.id.is_empty());
+    assert_eq!(
+        session.info.location_directory.as_deref(),
+        Some(project.to_string_lossy().as_ref())
+    );
+
+    let mut turn_ids = Vec::new();
+    for (prompt, expected) in [
+        (
+            "Reply with exactly the word alpha and nothing else. Do not use tools.",
+            "alpha",
+        ),
+        (
+            "Reply with exactly the word beta and nothing else. Do not use tools.",
+            "beta",
+        ),
+        (
+            "Reply with exactly the word gamma and nothing else. Do not use tools.",
+            "gamma",
+        ),
+    ] {
+        let run = run_turn(
+            &adapter,
+            &session.info.id,
+            &model.id,
+            variant,
+            (variant != CODEX_DEFAULT_VARIANT).then_some("low"),
+            prompt,
+        )
+        .await;
+        assert!(
+            matches!(run.status, TurnStatus::Succeeded),
+            "real turn must complete successfully"
+        );
+        let final_text = run.final_text.unwrap_or_default().to_lowercase();
+        assert!(
+            final_text.contains(expected),
+            "real turn reply did not contain the expected token"
+        );
+        turn_ids.push(run.turn_id);
+    }
+
+    let desc = ThreadTurnsListParams::new(2, ThreadTurnsSort::Desc).with_items_view("summary");
+    let desc_first = adapter
+        .list_thread_turns(&session.info.id, desc.clone())
+        .await
+        .unwrap();
+    assert!(desc_first.next_cursor.is_some());
+    let desc_second = adapter
+        .list_thread_turns(
+            &session.info.id,
+            desc.with_cursor(desc_first.next_cursor.clone().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(desc_second.next_cursor.is_none());
+    let mut desc_ids: Vec<String> = desc_first
+        .turns
+        .iter()
+        .chain(desc_second.turns.iter())
+        .map(|turn| turn.id.clone())
+        .collect();
+    let mut expected_desc = turn_ids.clone();
+    expected_desc.reverse();
+    assert_eq!(desc_ids, expected_desc);
+    desc_ids.sort();
+    desc_ids.dedup();
+    assert_eq!(
+        desc_ids.len(),
+        3,
+        "real desc pages must not duplicate turns"
+    );
+
+    let asc = ThreadTurnsListParams::new(2, ThreadTurnsSort::Asc).with_items_view("summary");
+    let asc_first = adapter
+        .list_thread_turns(&session.info.id, asc.clone())
+        .await
+        .unwrap();
+    assert!(asc_first.next_cursor.is_some());
+    let asc_second = adapter
+        .list_thread_turns(
+            &session.info.id,
+            asc.with_cursor(asc_first.next_cursor.clone().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(asc_second.next_cursor.is_none());
+    let asc_ids: Vec<String> = asc_first
+        .turns
+        .iter()
+        .chain(asc_second.turns.iter())
+        .map(|turn| turn.id.clone())
+        .collect();
+    assert_eq!(asc_ids, turn_ids);
+
+    let pid = adapter.child_pid();
+    adapter.shutdown().await;
+    assert!(adapter.process_exited());
+    if let Some(pid) = pid {
+        assert!(!pid_alive(pid));
+    }
+    assert!(!env.session_root.exists());
+    assert_eq!(metadata_fingerprint(&auth), auth_before);
+}
+
+async fn real_approval_scenario(
+    work: &TempDir,
+    policy: ApprovalFailClosedPolicy,
+    marker_name: &str,
+) {
+    let project = make_project(work);
+    let auth = host_auth_path();
+    let config = real_config(work, &auth, "untrusted", policy);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let probe = adapter.probe_directory(&project).await.unwrap();
+    let model = probe
+        .models
+        .iter()
+        .find(|model| model.variants.iter().any(|variant| variant == "low"))
+        .or_else(|| probe.models.first())
+        .expect("real model catalog");
+    let variant = if model.variants.iter().any(|item| item == "low") {
+        "low"
+    } else {
+        CODEX_DEFAULT_VARIANT
+    };
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", model.id.clone(), variant),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let prompt = format!(
+        "Call the shell tool exactly once to run this command in the current directory: touch {marker_name}\nIf the tool is declined or fails, do not retry or call any other tool; immediately reply done."
+    );
+    let requests_before = adapter.client().server_requests_seen();
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        &model.id,
+        variant,
+        (variant != CODEX_DEFAULT_VARIANT).then_some("low"),
+        &prompt,
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    assert!(
+        run.events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ToolFailed { .. })),
+        "real approval path must surface the command item as ToolFailed"
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ToolSuccess { .. })),
+        "fail-closed approval must not succeed the command item"
+    );
+    assert_eq!(
+        adapter.client().server_requests_seen(),
+        requests_before + 1,
+        "real approval must cross the wire exactly once"
+    );
+    assert!(
+        !project.join(marker_name).exists(),
+        "fail-closed approval must not create the marker"
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires local codex-cli 0.179.0 and host ChatGPT login"]
+async fn codex_real_decline_and_minus_32601_are_fail_closed() {
+    let work = TempDir::new().unwrap();
+    let auth = host_auth_path();
+    assert!(auth.is_file());
+    let before = metadata_fingerprint(&auth);
+    real_approval_scenario(
+        &work,
+        ApprovalFailClosedPolicy::Decline,
+        "codex-marker-decline.txt",
+    )
+    .await;
+    real_approval_scenario(
+        &work,
+        ApprovalFailClosedPolicy::MethodNotFound,
+        "codex-marker-minus-32601.txt",
+    )
+    .await;
+    assert_eq!(metadata_fingerprint(&auth), before);
+}
+
+#[tokio::test]
+#[ignore = "requires local codex-cli 0.179.0 and host ChatGPT login"]
+async fn codex_real_read_only_sandbox_denial_has_no_marker_side_effect() {
+    let work = TempDir::new().unwrap();
+    let project = make_project(&work);
+    let auth = host_auth_path();
+    let before = metadata_fingerprint(&auth);
+    let config = real_config(&work, &auth, "never", ApprovalFailClosedPolicy::Decline);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let probe = adapter.probe_directory(&project).await.unwrap();
+    let model = probe
+        .models
+        .iter()
+        .find(|model| model.variants.iter().any(|variant| variant == "low"))
+        .or_else(|| probe.models.first())
+        .expect("real model catalog");
+    let variant = if model.variants.iter().any(|item| item == "low") {
+        "low"
+    } else {
+        CODEX_DEFAULT_VARIANT
+    };
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", model.id.clone(), variant),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let marker_name = "codex-marker-sandbox-deny.txt";
+    let prompt = format!(
+        "Run exactly this shell command in the current directory: touch {marker_name}\nThen reply done. Do not use any other tools."
+    );
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        &model.id,
+        variant,
+        (variant != CODEX_DEFAULT_VARIANT).then_some("low"),
+        &prompt,
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    assert!(
+        !project.join(marker_name).exists(),
+        "read-only sandbox must block the real marker side effect"
+    );
+    assert!(
+        run.events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ToolFailed { .. })),
+        "sandbox-denied real command should surface a failed tool"
+    );
+    adapter.shutdown().await;
+    assert_eq!(metadata_fingerprint(&auth), before);
+}
