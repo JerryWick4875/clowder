@@ -1,31 +1,42 @@
-//! Fail-closed ACP / Hermes placeholder (#92).
+//! ACP v1 core and Hermes adapter (#97).
 //!
-//! #97 replaces this file with the ACP v1 NDJSON/JSON-RPC core and the Hermes
-//! adapter (`acp/{transport,jsonrpc,hermes}.rs`). Until then the factory is
-//! registered so instance catalogs resolve the `(hermes, Hermes)` pair, but it
-//! reports `is_available() == false` and every adapter method returns
-//! `AdapterError::Unsupported`; nothing is launched. The shared stdio/JSON-RPC
-//! helper these adapters will use lives in `crate::adapter`.
+//! `jsonrpc` holds wire parsing/frame limits, `transport` owns the bounded
+//! stdio connection, and `hermes` implements the D3 isolated-Hermes layout,
+//! loopback credential broker, session lifecycle, capability projection and
+//! bounded cleanup. The factory keeps the historical `HermesStubFactory`
+//! registration name so #92's shared `AdapterRegistry` wiring stays untouched.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
-
-use crate::adapter::{
-    AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AgentAdapter, NativeTurnHandle, ProcessLifecyclePolicy,
-    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, TurnRequest,
-};
-use crate::opencode::{
-    AdapterError, FormDetail, PermissionDecision, PermissionRequest, TurnResult,
-};
+use crate::adapter::{AdapterFactory, AdapterFuture, AdapterLaunchRequest, ProcessLifecyclePolicy};
+use crate::opencode::AdapterError;
 use crate::targets::InstanceDef;
+
+pub mod hermes;
+pub mod jsonrpc;
+pub mod transport;
+
+pub use hermes::{
+    BrokerRecord, HERMES_DISABLE_LAZY_INSTALLS_ENV, HERMES_DUMMY_API_KEY, HERMES_PROVIDER_ID,
+    HERMES_SESSIONS_DIR, HermesBroker, HermesCleanupReport, cleanup_hermes_home_processes,
+    find_hermes_home_processes, launch_hermes,
+};
+pub use jsonrpc::{
+    ACP_MAX_FRAME_BYTES, ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError,
+    AcpIncompleteReason, RpcErrorDetail, RpcMessage, parse_frame,
+};
+pub use transport::{
+    ACP_FRAME_CHANNEL_CAPACITY, AcpClient, AcpInitialize, AcpReply, AcpTurnFrame, AcpTurnHandle,
+};
 
 pub const TOOL_LABEL_HERMES: &str = "Hermes";
 
-/// Factory for the Hermes stub: `PerSession` policy per D4, never available.
+/// Factory for the Hermes adapter: `PerSession` policy per D4.
 pub struct HermesStubFactory;
+
+/// Descriptive alias for new code; the registry still constructs
+/// `HermesStubFactory`.
+pub type HermesAdapterFactory = HermesStubFactory;
 
 impl AdapterFactory for HermesStubFactory {
     fn tool_id(&self) -> &str {
@@ -40,129 +51,15 @@ impl AdapterFactory for HermesStubFactory {
         ProcessLifecyclePolicy::PerSession
     }
 
-    fn is_available(&self, _def: &InstanceDef) -> bool {
-        false
+    fn is_available(&self, def: &InstanceDef) -> bool {
+        crate::adapter::executable_present(&def.binary)
+            && !crate::adapter::rejected_entry_path(&def.binary)
     }
 
     fn launch<'a>(
         &'a self,
-        _request: AdapterLaunchRequest<'a>,
-    ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes adapter is not available in this build".into(),
-            ))
-        })
-    }
-}
-
-/// Adapter type behind the stub. Unreachable through `launch`, but kept
-/// fail-closed so no code path can inherit a permissive default.
-pub struct HermesStubAdapter;
-
-fn unsupported<T>() -> AdapterFuture<'static, Result<T, AdapterError>> {
-    Box::pin(async move {
-        Err(AdapterError::Unsupported(
-            "hermes adapter is not available in this build".into(),
-        ))
-    })
-}
-
-impl AgentAdapter for HermesStubAdapter {
-    fn process_exited(&self) -> bool {
-        true
-    }
-
-    fn probe_directory<'a>(
-        &'a self,
-        _directory: &'a Path,
-    ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
-        unsupported()
-    }
-
-    fn create_session<'a>(
-        &'a self,
-        _request: SessionCreateRequest,
-    ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
-        unsupported()
-    }
-
-    fn adopt_session<'a>(
-        &'a self,
-        _request: SessionAdoptRequest,
-    ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
-        unsupported()
-    }
-
-    fn open_turn<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _request: TurnRequest,
-    ) -> AdapterFuture<'a, Result<Box<dyn crate::adapter::AdapterTurn>, AdapterError>> {
-        unsupported()
-    }
-
-    fn interrupt<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _turn_handle: &'a NativeTurnHandle,
-    ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
-        unsupported()
-    }
-
-    fn get_permission<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _request_id: &'a str,
-    ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
-        unsupported()
-    }
-
-    fn reply_permission<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _request_id: &'a str,
-        _decision: PermissionDecision,
-        _message: Option<&'a str>,
-    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        unsupported()
-    }
-
-    fn get_form<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _form_id: &'a str,
-    ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
-        unsupported()
-    }
-
-    fn reply_form<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _form_id: &'a str,
-        _answer: Map<String, Value>,
-    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        unsupported()
-    }
-
-    fn cancel_form<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _form_id: &'a str,
-        _message: Option<&'a str>,
-    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        unsupported()
-    }
-
-    fn recover_turn<'a>(
-        &'a self,
-        _native_session_id: &'a str,
-        _turn_handle: &'a NativeTurnHandle,
-    ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
-        unsupported()
-    }
-
-    fn shutdown(&self) -> AdapterFuture<'_, ()> {
-        Box::pin(async move {})
+        request: AdapterLaunchRequest<'a>,
+    ) -> AdapterFuture<'a, Result<Arc<dyn crate::adapter::AgentAdapter>, AdapterError>> {
+        Box::pin(launch_hermes(request))
     }
 }
