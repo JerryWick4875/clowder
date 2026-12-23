@@ -8,11 +8,14 @@
 
 pub mod client;
 pub mod fake_transport;
+mod interaction;
 pub mod recovery;
 pub mod types;
 
 pub use client::{CodexClient, StdioTransport, configure_controlled_env};
 pub use types::*;
+
+use self::interaction::{InteractionRegistry, InteractionTransport, form_unavailable};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -450,6 +453,7 @@ struct FailClosedScope {
     client: Arc<CodexClient>,
     state: Arc<Mutex<AdapterState>>,
     env: CodexSessionEnvironment,
+    interactions: Arc<InteractionRegistry>,
     lock: tokio::sync::Mutex<()>,
 }
 
@@ -461,6 +465,7 @@ impl FailClosedScope {
     }
 
     fn mark_retired(&self) {
+        self.interactions.clear_all();
         let mut state = self.state_lock();
         state.retired = true;
         state.models = None;
@@ -515,7 +520,12 @@ impl Drop for PendingTurnGuard {
 }
 
 fn fail_closed_caps() -> AdapterCapabilities {
-    codex_capabilities()
+    let mut capabilities = codex_capabilities();
+    // #105: only the verified command approval server request is interactive.
+    // types.rs stays frozen (#101), so the real default is set at the adapter
+    // capability construction seam; all other bits keep their #96/#101 values.
+    capabilities.interactions = vec!["permission".to_owned()];
+    capabilities
 }
 
 /// The live Codex 0.179.0 adapter. One instance owns one controlled process
@@ -527,6 +537,7 @@ pub struct CodexAdapter {
     state: Arc<Mutex<AdapterState>>,
     capabilities: AdapterCapabilities,
     transport: Arc<dyn CodexTransport>,
+    interactions: Arc<InteractionRegistry>,
     cleanup: Arc<FailClosedScope>,
 }
 
@@ -598,10 +609,19 @@ impl CodexAdapter {
         transport: Arc<dyn CodexTransport>,
         mut guard: SessionLaunchGuard,
     ) -> Result<Arc<Self>, AdapterError> {
-        let client = Arc::new(CodexClient::new(
+        let interactions = Arc::new(InteractionRegistry::new(Arc::clone(&transport)));
+        let interaction_transport: Arc<dyn CodexTransport> = Arc::new(InteractionTransport::new(
             Arc::clone(&transport),
+            Arc::clone(&interactions),
+        ));
+        // #105 owns interactive command approval at the transport seam. Every
+        // other server request (including question and the nine unverified
+        // server-request classes) stays fail-closed with `-32601`, regardless
+        // of the legacy #96 policy setting kept in the frozen config DTO.
+        let client = Arc::new(CodexClient::new(
+            interaction_transport,
             config.request_timeout,
-            config.server_request_policy,
+            ApprovalFailClosedPolicy::MethodNotFound,
         ));
         let init_params = json!({
             "clientInfo": {
@@ -643,6 +663,7 @@ impl CodexAdapter {
             client: Arc::clone(&client),
             state: Arc::clone(&state),
             env: env.clone(),
+            interactions: Arc::clone(&interactions),
             lock: tokio::sync::Mutex::new(()),
         });
         guard.disarm();
@@ -653,6 +674,7 @@ impl CodexAdapter {
             state,
             capabilities: fail_closed_caps(),
             transport,
+            interactions,
             cleanup,
         }))
     }
@@ -752,6 +774,7 @@ impl CodexAdapter {
     }
 
     fn invalidate_all(&self) {
+        self.interactions.clear_all();
         let mut state = self.state_lock();
         state.models = None;
         state.confirmed = false;
@@ -1397,11 +1420,13 @@ impl AgentAdapter for CodexAdapter {
                 }
                 state.active_turn = Some("pending".to_owned());
             }
+            self.interactions.begin_turn(native_session_id);
             let mut pending_guard = PendingTurnGuard {
                 cleanup: Arc::clone(&self.cleanup),
                 armed: true,
             };
             let notifications = self.client.subscribe_notifications();
+            let interaction_signals = self.interactions.subscribe();
             let mut wire = json!({
                 "threadId": native_session_id,
                 "input": [{"type": "text", "text": request.text}],
@@ -1438,11 +1463,16 @@ impl AgentAdapter for CodexAdapter {
                 let mut state = self.state_lock();
                 state.active_turn = Some(turn_id.clone());
             }
+            if let Err(error) = self.interactions.bind_turn(native_session_id, &turn_id) {
+                return Err(self.client_failure(error, true).await);
+            }
             let public_session_id = format!("codex-session-{}", short_hash(native_session_id));
             let turn_deadline = Instant::now() + self.config.turn_timeout;
             pending_guard.disarm();
             Ok(Box::new(CodexTurn {
                 cleanup: Arc::clone(&self.cleanup),
+                interactions: Arc::clone(&self.interactions),
+                interaction_signals,
                 native_session_id: native_session_id.to_owned(),
                 native_turn_id: turn_id.clone(),
                 turn_handle: NativeTurnHandle::new(turn_id),
@@ -1450,6 +1480,7 @@ impl AgentAdapter for CodexAdapter {
                 turn_deadline,
                 notifications,
                 pending_events: VecDeque::new(),
+                emitted_permissions: HashSet::new(),
                 item_ids: HashMap::new(),
                 item_seq: 0,
                 delta_ordinal: 0,
@@ -1481,27 +1512,25 @@ impl AgentAdapter for CodexAdapter {
 
     fn get_permission<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _request_id: &'a str,
+        native_session_id: &'a str,
+        request_id: &'a str,
     ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
         Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex interactive approval is owned by #105".into(),
-            ))
+            self.interactions
+                .get_permission(native_session_id, request_id)
         })
     }
 
     fn reply_permission<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _request_id: &'a str,
-        _decision: PermissionDecision,
-        _message: Option<&'a str>,
+        native_session_id: &'a str,
+        request_id: &'a str,
+        decision: PermissionDecision,
+        message: Option<&'a str>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex interactive approval is owned by #105".into(),
-            ))
+            self.interactions
+                .reply_permission(native_session_id, request_id, decision, message)
         })
     }
 
@@ -1510,11 +1539,7 @@ impl AgentAdapter for CodexAdapter {
         _native_session_id: &'a str,
         _form_id: &'a str,
     ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex question interaction is blocked".into(),
-            ))
-        })
+        Box::pin(async move { Err(form_unavailable("codex question interaction is blocked")) })
     }
 
     fn reply_form<'a>(
@@ -1523,11 +1548,7 @@ impl AgentAdapter for CodexAdapter {
         _form_id: &'a str,
         _answer: serde_json::Map<String, Value>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex question interaction is blocked".into(),
-            ))
-        })
+        Box::pin(async move { Err(form_unavailable("codex question interaction is blocked")) })
     }
 
     fn cancel_form<'a>(
@@ -1536,11 +1557,7 @@ impl AgentAdapter for CodexAdapter {
         _form_id: &'a str,
         _message: Option<&'a str>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex question interaction is blocked".into(),
-            ))
-        })
+        Box::pin(async move { Err(form_unavailable("codex question interaction is blocked")) })
     }
 
     fn recover_turn<'a>(
@@ -1654,6 +1671,8 @@ impl AgentAdapter for CodexAdapter {
 
 struct CodexTurn {
     cleanup: Arc<FailClosedScope>,
+    interactions: Arc<InteractionRegistry>,
+    interaction_signals: broadcast::Receiver<String>,
     native_session_id: String,
     native_turn_id: String,
     turn_handle: NativeTurnHandle,
@@ -1661,6 +1680,7 @@ struct CodexTurn {
     turn_deadline: Instant,
     notifications: broadcast::Receiver<Value>,
     pending_events: VecDeque<AdapterEvent>,
+    emitted_permissions: HashSet<String>,
     item_ids: HashMap<String, String>,
     item_seq: u64,
     delta_ordinal: u64,
@@ -1831,6 +1851,22 @@ impl CodexTurn {
                 let Some(item_type) = item.get("type").and_then(Value::as_str) else {
                     return;
                 };
+                if item_type == "commandExecution"
+                    && let Some(item_id) = item.get("id").and_then(Value::as_str)
+                {
+                    for public_id in self.interactions.resolve_item(
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                        item_id,
+                    ) {
+                        self.pending_events
+                            .push_back(AdapterEvent::PermissionReplied {
+                                session_id: self.public_session_id.clone(),
+                                request_id: public_id,
+                                reply: "resolved".to_owned(),
+                            });
+                    }
+                }
                 match item_type {
                     "agentMessage" => {
                         let Some(item_id) = item.get("id").and_then(Value::as_str) else {
@@ -1962,7 +1998,30 @@ impl CodexTurn {
                 };
                 self.terminal = Some(turn_status);
                 self.cleanup.clear_active_turn(&self.native_turn_id);
+                self.interactions
+                    .clear_turn(&self.native_session_id, &self.native_turn_id);
                 self.pending_events.push_back(event);
+            }
+            "serverRequest/resolved" => {
+                if params.get("threadId").and_then(Value::as_str)
+                    != Some(self.native_session_id.as_str())
+                {
+                    return;
+                }
+                let Some(request_id) = params.get("requestId") else {
+                    return;
+                };
+                if let Some(public_id) = self
+                    .interactions
+                    .resolve_request(&self.native_session_id, request_id)
+                {
+                    self.pending_events
+                        .push_back(AdapterEvent::PermissionReplied {
+                            session_id: self.public_session_id.clone(),
+                            request_id: public_id,
+                            reply: "resolved".to_owned(),
+                        });
+                }
             }
             other => {
                 // Routine or unknown notifications never count as success.
@@ -1974,7 +2033,24 @@ impl CodexTurn {
         }
     }
 
+    fn emit_pending_permissions(&mut self) -> bool {
+        let pending = self
+            .interactions
+            .pending_for_turn(&self.native_session_id, &self.native_turn_id);
+        let mut emitted = false;
+        for request in pending {
+            if self.emitted_permissions.insert(request.id.clone()) {
+                self.pending_events
+                    .push_back(AdapterEvent::PermissionAsked(request));
+                emitted = true;
+            }
+        }
+        emitted
+    }
+
     async fn cleanup_fail_closed(&mut self, detail: &'static str) -> AdapterError {
+        self.interactions
+            .clear_turn(&self.native_session_id, &self.native_turn_id);
         if !self.cleaned_up {
             self.cleanup.shutdown_and_cleanup().await;
             self.cleaned_up = true;
@@ -1983,6 +2059,8 @@ impl CodexTurn {
     }
 
     fn finish_inner(mut self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
+        self.interactions
+            .clear_turn(&self.native_session_id, &self.native_turn_id);
         let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
         if missing_terminal {
             if !self.cleaned_up {
@@ -2023,6 +2101,8 @@ impl Drop for CodexTurn {
         if self.finished {
             return;
         }
+        self.interactions
+            .clear_turn(&self.native_session_id, &self.native_turn_id);
         if self.terminal.is_none() && !self.cleaned_up {
             self.cleaned_up = true;
             self.cleanup.shutdown_blocking();
@@ -2047,6 +2127,10 @@ impl AdapterTurn for CodexTurn {
                 if let Some(event) = self.pending_events.pop_front() {
                     return Ok(Some(event));
                 }
+                self.emit_pending_permissions();
+                if let Some(event) = self.pending_events.pop_front() {
+                    return Ok(Some(event));
+                }
                 if self.terminal.is_some() || self.cleaned_up {
                     return Ok(None);
                 }
@@ -2054,21 +2138,31 @@ impl AdapterTurn for CodexTurn {
                 if remaining.is_zero() {
                     return Err(self.cleanup_fail_closed("codex turn timed out").await);
                 }
-                match tokio::time::timeout(remaining, self.notifications.recv()).await {
-                    Ok(Ok(frame)) => self.process_notification(frame),
-                    Ok(Err(broadcast::error::RecvError::Closed)) => {
-                        return Err(self
-                            .cleanup_fail_closed("codex notification stream closed")
-                            .await);
-                    }
-                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        return Err(self
-                            .cleanup_fail_closed("codex notification stream lagged")
-                            .await);
-                    }
-                    Err(_) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {
                         return Err(self.cleanup_fail_closed("codex turn timed out").await);
                     }
+                    frame = self.notifications.recv() => match frame {
+                        Ok(frame) => self.process_notification(frame),
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(self
+                                .cleanup_fail_closed("codex notification stream closed")
+                                .await);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            return Err(self
+                                .cleanup_fail_closed("codex notification stream lagged")
+                                .await);
+                        }
+                    },
+                    signal = self.interaction_signals.recv() => match signal {
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(self
+                                .cleanup_fail_closed("codex interaction stream closed")
+                                .await);
+                        }
+                    },
                 }
             }
         })

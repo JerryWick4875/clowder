@@ -2555,7 +2555,7 @@ async fn codex_adapter_public_persistent_recovery_and_binding_failures() {
     assert!(!adopted.supports_steer);
     assert!(!adopted.supports_config_options);
     assert!(!adopted.supports_permission_reject_message);
-    assert!(adopted.interactions.is_empty());
+    assert_eq!(adopted.interactions, vec!["permission".to_owned()]);
     let methods = sent_methods(&handle2);
     assert!(methods.iter().any(|method| method == "thread/resume"));
     assert!(!methods.iter().any(|method| method == "turn/start"));
