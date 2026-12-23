@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod fake_transport;
+pub mod recovery;
 pub mod types;
 
 pub use client::{CodexClient, StdioTransport, configure_controlled_env};
@@ -26,9 +27,9 @@ use tokio::sync::broadcast;
 
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AdapterTurn, AgentAdapter, NativeTurnHandle, ProcessLifecyclePolicy,
-    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, StdioShutdownPolicy,
-    TurnRequest, executable_present, validate_allowed_directory,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, NativeTurnHandle,
+    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
+    StdioShutdownPolicy, TurnRequest, executable_present, validate_allowed_directory,
 };
 use crate::opencode::{
     AdapterError, AdapterEvent, FormDetail, ModelOption, ModelRef, ModelSelection,
@@ -37,8 +38,15 @@ use crate::opencode::{
 };
 use crate::targets::{ConfigSourceKind, InstanceDef};
 
+use self::recovery::{
+    FileRecoveryExpectationStore, RECOVERY_DEFAULT_PAGE_SIZE, RECOVERY_MAX_TURNS, RecoveryBinding,
+    RecoveryExpectation, RecoveryExpectationStore, RecoveryMachine, RecoveryRequest, RecoveryState,
+    hydrate_full_turn_items, persist_expectation, recover_turn_from_history,
+};
+
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MAX_CODEX_TOTAL_MODELS: usize = 1000;
+const CODEX_RECOVERY_GENERATION: u64 = 1;
 
 /// Real Codex factory. `AdapterRegistry::with_builtin_tools` registers this
 /// under the historical #92 `CodexStubFactory` name.
@@ -125,7 +133,21 @@ fn config_from_launch(
     })?;
     let base_root = std::fs::canonicalize(&def.root)
         .map_err(|_| AdapterError::StartFailed("codex instance root is not accessible".into()))?;
-    let session_root = allocate_session_root(&base_root, def.id.as_str(), request.session_id);
+    let chat_session_id = match (request.purpose, request.session_id) {
+        (AdapterPurpose::Chat, Some(session_id)) => Some(session_id),
+        _ => None,
+    };
+    if let Some(session_id) = chat_session_id
+        && !valid_opaque_id(session_id)
+    {
+        return Err(AdapterError::StartFailed(
+            "codex chat session id is invalid".into(),
+        ));
+    }
+    let session_root = match chat_session_id {
+        Some(session_id) => deterministic_session_root(&base_root, def.id.as_str(), session_id),
+        None => allocate_session_root(&base_root, def.id.as_str(), request.session_id),
+    };
     let mut config = CodexInstanceConfig::new(
         def.id.clone(),
         def.binary.clone(),
@@ -135,6 +157,7 @@ fn config_from_launch(
         auth_source,
     );
     config.launch_args = def.args.clone();
+    config.persistent_session = chat_session_id.is_some();
     Ok(config)
 }
 
@@ -186,6 +209,28 @@ fn allocate_session_root(base_root: &Path, instance_id: &str, session_id: Option
     base_root
         .join("sessions")
         .join(format!("session-{}", &digest[..24]))
+}
+
+fn deterministic_session_root(base_root: &Path, instance_id: &str, session_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(b"clowder-codex-chat-session-v1\0");
+    hasher.update(instance_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_id.as_bytes());
+    let digest = hex(&hasher.finalize());
+    base_root
+        .join("sessions")
+        .join(format!("session-{}", &digest[..32]))
+}
+
+fn prepare_environment(
+    config: &CodexInstanceConfig,
+) -> Result<CodexSessionEnvironment, AdapterError> {
+    if config.persistent_session {
+        CodexSessionEnvironment::prepare_or_reopen(config)
+    } else {
+        CodexSessionEnvironment::prepare(config)
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -354,6 +399,7 @@ fn same_isolated_home(found: &str, expected: &Path) -> bool {
 struct SessionBinding {
     directory: PathBuf,
     model: String,
+    generation: u64,
 }
 
 #[derive(Debug, Default)]
@@ -395,7 +441,7 @@ impl Drop for SessionLaunchGuard {
             transport.stop_blocking();
         }
         if let Some(env) = self.env.take() {
-            env.cleanup();
+            env.cleanup_on_failure();
         }
     }
 }
@@ -438,13 +484,13 @@ impl FailClosedScope {
         let _guard = self.lock.lock().await;
         self.mark_retired();
         self.client.shutdown().await;
-        self.env.cleanup();
+        self.env.cleanup_after_shutdown();
     }
 
     fn shutdown_blocking(&self) {
         self.mark_retired();
         self.client.shutdown_blocking();
-        self.env.cleanup();
+        self.env.cleanup_after_shutdown();
     }
 }
 
@@ -507,7 +553,7 @@ impl CodexAdapter {
     /// Launch the real app-server binary in an isolated environment and
     /// complete `initialize` / `initialized`.
     pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
-        let env = CodexSessionEnvironment::prepare(&config)?;
+        let env = prepare_environment(&config)?;
         let mut guard = SessionLaunchGuard::new(&env);
         let version_config = config.clone();
         let version_env = env.clone();
@@ -540,7 +586,7 @@ impl CodexAdapter {
         config: CodexInstanceConfig,
         transport: Arc<dyn CodexTransport>,
     ) -> Result<Arc<Self>, AdapterError> {
-        let env = CodexSessionEnvironment::prepare(&config)?;
+        let env = prepare_environment(&config)?;
         let mut guard = SessionLaunchGuard::new(&env);
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
@@ -631,6 +677,63 @@ impl CodexAdapter {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn recovery_store(&self) -> Result<FileRecoveryExpectationStore, AdapterError> {
+        FileRecoveryExpectationStore::new(self.env.session_root.join("recovery")).map_err(|_| {
+            AdapterError::Protocol("codex recovery expectation store is unavailable".into())
+        })
+    }
+
+    fn load_recovery_expectation(
+        &self,
+        native_session_id: &str,
+    ) -> Result<RecoveryExpectation, AdapterError> {
+        let store = self.recovery_store()?;
+        match store.load(native_session_id) {
+            Ok(Some(expectation)) => Ok(expectation),
+            Ok(None) => Ok(RecoveryExpectation::new(Vec::new())),
+            Err(_) => Err(AdapterError::Protocol(
+                "codex recovery expectation could not be loaded".into(),
+            )),
+        }
+    }
+
+    fn record_expected_turn(
+        &self,
+        native_session_id: &str,
+        turn_id: &str,
+    ) -> Result<(), AdapterError> {
+        if !valid_opaque_id(turn_id) {
+            return Err(AdapterError::Protocol(
+                "codex turn id is invalid for recovery expectation".into(),
+            ));
+        }
+        let store = self.recovery_store()?;
+        let mut expectation = match store.load(native_session_id) {
+            Ok(Some(expectation)) => expectation,
+            Ok(None) => RecoveryExpectation::new(Vec::new()),
+            Err(_) => {
+                return Err(AdapterError::Protocol(
+                    "codex recovery expectation could not be loaded".into(),
+                ));
+            }
+        };
+        if !expectation.turn_ids.iter().any(|id| id == turn_id) {
+            if expectation.turn_ids.len() >= RECOVERY_MAX_TURNS {
+                return Err(AdapterError::Protocol(
+                    "codex recovery expectation exceeded its bound".into(),
+                ));
+            }
+            expectation.turn_ids.push(turn_id.to_owned());
+            // A newly started turn changes the projected items revision; clear
+            // the old revision so the next verified recovery records the new one.
+            expectation.items_revision = None;
+            store.save(native_session_id, &expectation).map_err(|_| {
+                AdapterError::Protocol("codex recovery expectation could not be persisted".into())
+            })?;
+        }
+        Ok(())
     }
 
     fn ensure_live(&self) -> Result<(), AdapterError> {
@@ -962,11 +1065,13 @@ fn parse_optional_cursor(value: Option<&Value>) -> Result<Option<String>, ()> {
 }
 
 fn parse_turns_page(result: &Value, expected_thread_id: &str) -> Result<ThreadTurnsPage, ()> {
+    let mut page_thread_id = None;
     if let Some(thread_value) = result.get("threadId") {
         let thread_id = thread_value.as_str().ok_or(())?;
         if !valid_opaque_id(thread_id) || thread_id != expected_thread_id {
             return Err(());
         }
+        page_thread_id = Some(thread_id.to_owned());
     }
     let data = result.get("data").and_then(Value::as_array).ok_or(())?;
     if data.len() > MAX_CODEX_TURNS_PER_PAGE {
@@ -996,10 +1101,17 @@ fn parse_turns_page(result: &Value, expected_thread_id: &str) -> Result<ThreadTu
     }
     let next_cursor = parse_optional_cursor(result.get("nextCursor"))?;
     let backwards_cursor = parse_optional_cursor(result.get("backwardsCursor"))?;
+    let items_revision = match result.get("itemsRevision") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(revision)) if valid_opaque_id(revision) => Some(revision.clone()),
+        Some(_) => return Err(()),
+    };
     Ok(ThreadTurnsPage {
         turns,
         next_cursor,
         backwards_cursor,
+        items_revision,
+        thread_id: page_thread_id,
     })
 }
 
@@ -1109,6 +1221,7 @@ impl AgentAdapter for CodexAdapter {
                     SessionBinding {
                         directory: canonical.clone(),
                         model: model.id.clone(),
+                        generation: CODEX_RECOVERY_GENERATION,
                     },
                 );
                 state.confirmed = true;
@@ -1147,35 +1260,88 @@ impl AgentAdapter for CodexAdapter {
                     "codex mcp injection is not supported".into(),
                 ));
             }
-            let Some(binding) = self
-                .state_lock()
-                .sessions
-                .get(&request.native_session_id)
-                .cloned()
-            else {
-                self.invalidate_capabilities();
-                return Err(AdapterError::SessionNotOwned(
-                    "codex session is not owned by this live process".into(),
-                ));
-            };
             let canonical =
                 validate_allowed_directory(&self.config.allowed_directories, &request.directory)?;
-            if canonical != binding.directory {
+            if !valid_label(&request.model.id, crate::adapter::MAX_MODEL_LABEL_CHARS) {
+                self.invalidate_capabilities();
+                return Err(AdapterError::InvalidModelSelection {
+                    model: "invalid".into(),
+                    detail: "model id is invalid".into(),
+                });
+            }
+            if !valid_label(
+                &request.model.variant,
+                crate::adapter::MAX_MODEL_VARIANT_CHARS,
+            ) {
+                self.invalidate_capabilities();
+                return Err(AdapterError::InvalidModelSelection {
+                    model: request.model.id.clone(),
+                    detail: "variant is invalid".into(),
+                });
+            }
+            if request.model.provider_id != crate::adapter::PROVIDER_ID_CODEX {
                 self.invalidate_capabilities();
                 return Err(AdapterError::SessionBindingChanged(
-                    "codex session directory binding changed".into(),
+                    "codex session model provider changed".into(),
                 ));
             }
-            if request.model.provider_id != crate::adapter::PROVIDER_ID_CODEX
-                || request.model.id != binding.model
-            {
+            let existing_binding = {
+                self.state_lock()
+                    .sessions
+                    .get(&request.native_session_id)
+                    .cloned()
+            };
+            if let Some(binding) = existing_binding {
+                // Same-process ownership compatibility (#96). Cross-process
+                // adoption takes the real resume/paged-history recovery path.
+                if canonical != binding.directory {
+                    self.invalidate_capabilities();
+                    return Err(AdapterError::SessionBindingChanged(
+                        "codex session directory binding changed".into(),
+                    ));
+                }
+                if request.model.id != binding.model
+                    || binding.generation != CODEX_RECOVERY_GENERATION
+                {
+                    self.invalidate_capabilities();
+                    return Err(AdapterError::SessionBindingChanged(
+                        "codex session model binding changed".into(),
+                    ));
+                }
+                return Ok(Some(self.capabilities.clone()));
+            }
+            let recovery_request = RecoveryRequest {
+                native_session_id: request.native_session_id.clone(),
+                binding: RecoveryBinding {
+                    canonical_directory: canonical.clone(),
+                    model: request.model.id.clone(),
+                    generation: CODEX_RECOVERY_GENERATION,
+                },
+                current_generation: CODEX_RECOVERY_GENERATION,
+                expectation: RecoveryExpectation::new(Vec::new()),
+                page_size: RECOVERY_DEFAULT_PAGE_SIZE,
+            };
+            let outcome = RecoveryMachine::new(recovery_request)
+                .verify_resume_only(&self.client)
+                .await;
+            if outcome.state != RecoveryState::Verified {
                 self.invalidate_capabilities();
-                return Err(AdapterError::SessionBindingChanged(
-                    "codex session model binding changed".into(),
-                ));
+                let error = outcome.adapter_error().unwrap_or_else(|| {
+                    AdapterError::Protocol("codex session recovery failed".into())
+                });
+                if outcome.state == RecoveryState::Failed {
+                    self.cleanup.shutdown_and_cleanup().await;
+                }
+                return Err(error);
             }
-            // #96 only confirms ownership inside the live PerSession process.
-            // Cross-process adoption and paged history replay belong to #101.
+            self.state_lock().sessions.insert(
+                request.native_session_id.clone(),
+                SessionBinding {
+                    directory: canonical,
+                    model: request.model.id.clone(),
+                    generation: CODEX_RECOVERY_GENERATION,
+                },
+            );
             Ok(Some(self.capabilities.clone()))
         })
     }
@@ -1260,6 +1426,14 @@ impl AgentAdapter for CodexAdapter {
                         .await);
                 }
             };
+            if self
+                .record_expected_turn(native_session_id, &turn_id)
+                .is_err()
+            {
+                return Err(self
+                    .protocol_failure("codex recovery expectation could not be recorded")
+                    .await);
+            }
             {
                 let mut state = self.state_lock();
                 state.active_turn = Some(turn_id.clone());
@@ -1371,13 +1545,103 @@ impl AgentAdapter for CodexAdapter {
 
     fn recover_turn<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _turn_handle: &'a NativeTurnHandle,
+        native_session_id: &'a str,
+        turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
         Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex history recovery is owned by #101".into(),
-            ))
+            self.ensure_live()?;
+            let Some(binding) = self.state_lock().sessions.get(native_session_id).cloned() else {
+                self.invalidate_capabilities();
+                return Err(AdapterError::SessionNotOwned(
+                    "codex session is not owned by this adapter".into(),
+                ));
+            };
+            let expectation = match self.load_recovery_expectation(native_session_id) {
+                Ok(expectation) => expectation,
+                Err(_) => {
+                    self.invalidate_capabilities();
+                    return Err(self
+                        .protocol_failure("codex recovery expectation could not be loaded")
+                        .await);
+                }
+            };
+            let recovery_request = RecoveryRequest {
+                native_session_id: native_session_id.to_owned(),
+                binding: RecoveryBinding {
+                    canonical_directory: binding.directory.clone(),
+                    model: binding.model.clone(),
+                    generation: binding.generation,
+                },
+                current_generation: binding.generation,
+                expectation,
+                page_size: RECOVERY_DEFAULT_PAGE_SIZE,
+            };
+            let mut outcome = RecoveryMachine::new(recovery_request)
+                .run(&self.client)
+                .await;
+            if outcome.state != RecoveryState::Verified {
+                self.invalidate_capabilities();
+                let error = outcome
+                    .adapter_error()
+                    .unwrap_or_else(|| AdapterError::Protocol("codex turn recovery failed".into()));
+                if outcome.state == RecoveryState::Failed {
+                    self.cleanup.shutdown_and_cleanup().await;
+                }
+                return Err(error);
+            }
+            if let Some(history) = outcome.history.as_deref_mut()
+                && let Err(failure) = hydrate_full_turn_items(
+                    &self.client,
+                    history,
+                    native_session_id,
+                    turn_handle.as_str(),
+                )
+                .await
+            {
+                self.invalidate_capabilities();
+                let error = failure.adapter_error().unwrap_or_else(|| {
+                    AdapterError::Protocol("codex turn recovery items failed".into())
+                });
+                if failure.state == RecoveryState::Failed {
+                    self.cleanup.shutdown_and_cleanup().await;
+                }
+                return Err(error);
+            }
+            let Some(history) = outcome.history.as_ref() else {
+                self.invalidate_capabilities();
+                return Err(self
+                    .protocol_failure("codex turn recovery verified without history")
+                    .await);
+            };
+            let result = match recover_turn_from_history(history, native_session_id, turn_handle) {
+                Ok(result) => result,
+                Err(failure) => {
+                    self.invalidate_capabilities();
+                    let error = failure.adapter_error().unwrap_or_else(|| {
+                        AdapterError::Protocol("codex turn recovery requires verification".into())
+                    });
+                    if failure.state == RecoveryState::Failed {
+                        self.cleanup.shutdown_and_cleanup().await;
+                    }
+                    return Err(error);
+                }
+            };
+            let store = match self.recovery_store() {
+                Ok(store) => store,
+                Err(_) => {
+                    self.invalidate_capabilities();
+                    return Err(self
+                        .protocol_failure("codex recovery expectation store is unavailable")
+                        .await);
+                }
+            };
+            if persist_expectation(&store, native_session_id, history).is_err() {
+                self.invalidate_capabilities();
+                return Err(self
+                    .protocol_failure("codex recovery expectation could not be persisted")
+                    .await);
+            }
+            Ok(result)
         })
     }
 

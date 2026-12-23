@@ -4,10 +4,12 @@
 //! and item IDs, upstream error text, stderr, credentials and raw frames stay
 //! inside the adapter and never cross public events or logs.
 
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterFuture, MAX_MODEL_LABEL_CHARS, MAX_MODEL_VARIANT_CHARS,
@@ -122,6 +124,10 @@ pub struct CodexInstanceConfig {
     pub server_request_policy: ApprovalFailClosedPolicy,
     pub request_timeout: Duration,
     pub turn_timeout: Duration,
+    /// Chat sessions use a deterministic per-(instance, session) controlled
+    /// directory that survives shutdown for cross-process recovery (#101).
+    /// Direct construction and Probe launches keep temporary cleanup.
+    pub persistent_session: bool,
 }
 
 impl CodexInstanceConfig {
@@ -145,6 +151,7 @@ impl CodexInstanceConfig {
             server_request_policy: ApprovalFailClosedPolicy::Decline,
             request_timeout: Duration::from_secs(30),
             turn_timeout: Duration::from_secs(180),
+            persistent_session: false,
         }
     }
 }
@@ -159,6 +166,10 @@ pub struct CodexSessionEnvironment {
     pub tmp: PathBuf,
     pub auth_link: PathBuf,
     pub auth_source: PathBuf,
+    /// True for Chat persistent directories; shutdown keeps `codex-home`.
+    pub persistent: bool,
+    /// True when this launch created the directory (rollback removes it).
+    pub created: bool,
 }
 
 fn normalized_absolute(path: &Path) -> bool {
@@ -171,18 +182,131 @@ fn normalized_absolute(path: &Path) -> bool {
 fn set_private_dir(path: &Path) -> Result<(), AdapterError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
+        builder.mode(0o700);
         builder.create(path).map_err(|_| {
             AdapterError::StartFailed("codex session directory could not be created".into())
         })?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|_| {
+            AdapterError::StartFailed("codex session directory permissions could not be set".into())
+        })?;
+        let meta = std::fs::symlink_metadata(path).map_err(|_| {
+            AdapterError::StartFailed("codex session directory could not be inspected".into())
+        })?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.permissions().mode() & 0o777 != 0o700
+        {
+            return Err(AdapterError::StartFailed(
+                "codex session directory is not a controlled private directory".into(),
+            ));
+        }
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(path).map_err(|_| {
+        std::fs::create_dir(path).map_err(|_| {
             AdapterError::StartFailed("codex session directory could not be created".into())
         })?;
+    }
+    Ok(())
+}
+
+/// Validate (and optionally create) every intermediate parent directory from
+/// canonical `base_root` down to `session_root` before any file/symlink is
+/// created. Existing parents must be real 0700 directories canonically inside
+/// `base_root`; symlinks and permission drift fail closed.
+fn ensure_controlled_parents(
+    base_root: &Path,
+    session_root: &Path,
+    create_missing: bool,
+) -> Result<(), AdapterError> {
+    let parent = session_root.parent().ok_or_else(|| {
+        AdapterError::StartFailed("codex session directory has no controlled parent".into())
+    })?;
+    if !parent.starts_with(base_root) {
+        return Err(AdapterError::StartFailed(
+            "codex session directory is outside the controlled root".into(),
+        ));
+    }
+    if parent == base_root {
+        return Ok(());
+    }
+    let relative = parent.strip_prefix(base_root).map_err(|_| {
+        AdapterError::StartFailed("codex session directory is outside the controlled root".into())
+    })?;
+    let mut current = base_root.to_path_buf();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<(), AdapterError> {
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return Err(AdapterError::StartFailed(
+                    "codex session parent path is invalid".into(),
+                ));
+            };
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    validate_parent_directory(&current, &meta, base_root)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !create_missing {
+                        return Err(AdapterError::StartFailed(
+                            "codex session parent directory is missing".into(),
+                        ));
+                    }
+                    set_private_dir(&current)?;
+                    created.push(current.clone());
+                    let meta = std::fs::symlink_metadata(&current).map_err(|_| {
+                        AdapterError::StartFailed(
+                            "codex session parent directory could not be inspected".into(),
+                        )
+                    })?;
+                    validate_parent_directory(&current, &meta, base_root)?;
+                }
+                Err(_) => {
+                    return Err(AdapterError::StartFailed(
+                        "codex session parent directory could not be inspected".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for directory in created.into_iter().rev() {
+            let _ = std::fs::remove_dir(&directory);
+        }
+    }
+    result
+}
+
+fn validate_parent_directory(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    base_root: &Path,
+) -> Result<(), AdapterError> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AdapterError::StartFailed(
+            "codex session parent directory is not a controlled private directory".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(AdapterError::StartFailed(
+                "codex session parent directory permissions changed".into(),
+            ));
+        }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| {
+        AdapterError::StartFailed("codex session parent directory is not accessible".into())
+    })?;
+    if canonical != path || !canonical.starts_with(base_root) {
+        return Err(AdapterError::StartFailed(
+            "codex session parent directory escapes the controlled root".into(),
+        ));
     }
     Ok(())
 }
@@ -227,46 +351,7 @@ impl CodexSessionEnvironment {
         #[cfg(test)] fail_after: Option<PrepareStage>,
         #[cfg(not(test))] _fail_after: Option<()>,
     ) -> Result<Self, AdapterError> {
-        if !config.base_root.is_absolute() {
-            return Err(AdapterError::StartFailed(
-                "codex instance root must be absolute".into(),
-            ));
-        }
-        let base_root = std::fs::canonicalize(&config.base_root).map_err(|_| {
-            AdapterError::StartFailed("codex instance root is not accessible".into())
-        })?;
-        if !normalized_absolute(&config.session_root)
-            || config.session_root == config.base_root
-            || !config.session_root.starts_with(&config.base_root)
-            || !config.session_root.starts_with(&base_root)
-        {
-            return Err(AdapterError::StartFailed(
-                "codex session directory is outside the controlled root".into(),
-            ));
-        }
-        let auth_source = config.auth_source.clone().ok_or_else(|| {
-            AdapterError::LoginUnavailable("codex auth mount is not configured".into())
-        })?;
-        let canonical_auth = std::fs::canonicalize(&auth_source).map_err(|_| {
-            AdapterError::LoginUnavailable("codex auth mount is unavailable".into())
-        })?;
-        if !normalized_absolute(&auth_source)
-            || canonical_auth != auth_source
-            || !canonical_auth.is_file()
-            || canonical_auth.file_name().and_then(|name| name.to_str()) != Some("auth.json")
-        {
-            return Err(AdapterError::LoginUnavailable(
-                "codex auth mount is not a canonical auth.json file".into(),
-            ));
-        }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let home = std::fs::canonicalize(&home).unwrap_or(home);
-            if canonical_auth == home || home.starts_with(&canonical_auth) {
-                return Err(AdapterError::LoginUnavailable(
-                    "codex auth mount must not reference the host home directory".into(),
-                ));
-            }
-        }
+        let (base_root, canonical_auth) = validate_isolated_locations(config)?;
 
         match std::fs::symlink_metadata(&config.session_root) {
             Ok(_) => {
@@ -281,6 +366,7 @@ impl CodexSessionEnvironment {
                 ));
             }
         }
+        ensure_controlled_parents(&base_root, &config.session_root, true)?;
 
         let created = (|| -> Result<Self, AdapterError> {
             set_private_dir(&config.session_root)?;
@@ -298,7 +384,13 @@ impl CodexSessionEnvironment {
                 return Err(AdapterError::StartFailed("injected prepare failure".into()));
             }
             set_private_dir(&tmp)?;
-            for sub in [".config", ".cache", ".local/share", ".local/state"] {
+            for sub in [
+                ".config",
+                ".cache",
+                ".local",
+                ".local/share",
+                ".local/state",
+            ] {
                 set_private_dir(&home.join(sub))?;
             }
             #[cfg(test)]
@@ -333,6 +425,8 @@ impl CodexSessionEnvironment {
                 tmp,
                 auth_link,
                 auth_source: canonical_auth,
+                persistent: false,
+                created: true,
             })
         })();
         match created {
@@ -344,11 +438,387 @@ impl CodexSessionEnvironment {
         }
     }
 
+    /// Create or reopen the controlled persistent directory used by Chat
+    /// sessions. New directories carry an opaque instance/path/auth digest
+    /// metadata file; reopen accepts only this instance's 0700 non-symlink
+    /// directories and the declared read-only auth symlink.
+    pub fn prepare_or_reopen(config: &CodexInstanceConfig) -> Result<Self, AdapterError> {
+        let (base_root, canonical_auth) = validate_isolated_locations(config)?;
+        match std::fs::symlink_metadata(&config.session_root) {
+            Ok(_) => Self::reopen_persistent(config, &base_root, &canonical_auth),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::create_persistent(config, &base_root, &canonical_auth)
+            }
+            Err(_) => Err(AdapterError::StartFailed(
+                "codex session directory could not be inspected".into(),
+            )),
+        }
+    }
+
+    fn create_persistent(
+        config: &CodexInstanceConfig,
+        base_root: &Path,
+        canonical_auth: &Path,
+    ) -> Result<Self, AdapterError> {
+        ensure_controlled_parents(base_root, &config.session_root, true)?;
+        let created = (|| -> Result<Self, AdapterError> {
+            set_private_dir(&config.session_root)?;
+            let home = config.session_root.join("home");
+            let codex_home = config.session_root.join("codex-home");
+            let tmp = config.session_root.join("tmp");
+            set_private_dir(&home)?;
+            set_private_dir(&codex_home)?;
+            set_private_dir(&tmp)?;
+            for sub in [
+                ".config",
+                ".cache",
+                ".local",
+                ".local/share",
+                ".local/state",
+            ] {
+                set_private_dir(&home.join(sub))?;
+            }
+            let auth_link = codex_home.join("auth.json");
+            if std::fs::symlink_metadata(&auth_link).is_ok() {
+                return Err(AdapterError::StartFailed(
+                    "codex auth mount destination already exists".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(canonical_auth, &auth_link).map_err(|_| {
+                    AdapterError::StartFailed(
+                        "codex auth read-only link could not be created".into(),
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(AdapterError::Unsupported(
+                    "codex auth read-only link requires unix".into(),
+                ));
+            }
+            let canonical_session = std::fs::canonicalize(&config.session_root).map_err(|_| {
+                AdapterError::StartFailed("codex session directory is not accessible".into())
+            })?;
+            if canonical_session != config.session_root {
+                return Err(AdapterError::StartFailed(
+                    "codex session directory is not a controlled directory".into(),
+                ));
+            }
+            let digest = session_metadata_digest(config, &canonical_session, canonical_auth)?;
+            write_session_metadata(&config.session_root.join(SESSION_METADATA_FILE), &digest)?;
+            Ok(Self {
+                base_root: base_root.to_path_buf(),
+                session_root: config.session_root.clone(),
+                home,
+                codex_home,
+                tmp,
+                auth_link,
+                auth_source: canonical_auth.to_path_buf(),
+                persistent: true,
+                created: true,
+            })
+        })();
+        match created {
+            Ok(environment) => Ok(environment),
+            Err(error) => {
+                remove_session_tree(base_root, &config.session_root);
+                Err(error)
+            }
+        }
+    }
+
+    fn reopen_persistent(
+        config: &CodexInstanceConfig,
+        base_root: &Path,
+        canonical_auth: &Path,
+    ) -> Result<Self, AdapterError> {
+        ensure_controlled_parents(base_root, &config.session_root, false)?;
+        let meta = std::fs::symlink_metadata(&config.session_root).map_err(|_| {
+            AdapterError::StartFailed("codex session directory could not be inspected".into())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(AdapterError::StartFailed(
+                "codex session directory is not a controlled directory".into(),
+            ));
+        }
+        let canonical_session = std::fs::canonicalize(&config.session_root).map_err(|_| {
+            AdapterError::StartFailed("codex session directory is not accessible".into())
+        })?;
+        if canonical_session != config.session_root {
+            return Err(AdapterError::StartFailed(
+                "codex session directory is not a controlled directory".into(),
+            ));
+        }
+        let home = config.session_root.join("home");
+        let codex_home = config.session_root.join("codex-home");
+        let tmp = config.session_root.join("tmp");
+        let mut controlled = vec![
+            config.session_root.clone(),
+            home.clone(),
+            codex_home.clone(),
+            tmp.clone(),
+        ];
+        for sub in [
+            ".config",
+            ".cache",
+            ".local",
+            ".local/share",
+            ".local/state",
+        ] {
+            controlled.push(home.join(sub));
+        }
+        for directory in &controlled {
+            validate_private_control_dir(directory)?;
+        }
+        let recovery_dir = config.session_root.join("recovery");
+        match std::fs::symlink_metadata(&recovery_dir) {
+            Ok(_) => validate_private_control_dir(&recovery_dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(AdapterError::StartFailed(
+                    "codex recovery directory could not be inspected".into(),
+                ));
+            }
+        }
+        let auth_link = codex_home.join("auth.json");
+        let auth_meta = std::fs::symlink_metadata(&auth_link).map_err(|_| {
+            AdapterError::StartFailed("codex auth link is missing or inaccessible".into())
+        })?;
+        if !auth_meta.file_type().is_symlink() {
+            return Err(AdapterError::StartFailed(
+                "codex auth mount is not a read-only symlink".into(),
+            ));
+        }
+        let auth_target = std::fs::read_link(&auth_link).map_err(|_| {
+            AdapterError::StartFailed("codex auth link could not be inspected".into())
+        })?;
+        if auth_target != canonical_auth {
+            return Err(AdapterError::StartFailed(
+                "codex auth symlink target changed".into(),
+            ));
+        }
+        if !canonical_auth.is_file() {
+            return Err(AdapterError::LoginUnavailable(
+                "codex auth mount is unavailable".into(),
+            ));
+        }
+        let digest = session_metadata_digest(config, &canonical_session, canonical_auth)?;
+        validate_session_metadata(&config.session_root.join(SESSION_METADATA_FILE), &digest)?;
+        Ok(Self {
+            base_root: base_root.to_path_buf(),
+            session_root: config.session_root.clone(),
+            home,
+            codex_home,
+            tmp,
+            auth_link,
+            auth_source: canonical_auth.to_path_buf(),
+            persistent: true,
+            created: false,
+        })
+    }
+
     /// Remove only this session's controlled directory after the process has
     /// stopped. Never follows a symlink and never removes the base root.
     pub fn cleanup(&self) {
         remove_session_tree(&self.base_root, &self.session_root);
     }
+
+    /// Roll back a failed launch. Temporary directories and newly created
+    /// persistent directories are removed; an existing persistent directory
+    /// is preserved so a failed reopen cannot destroy prior history.
+    pub fn cleanup_on_failure(&self) {
+        if !self.persistent || self.created {
+            self.cleanup();
+        }
+    }
+
+    /// Cleanup after a successful/aborted process shutdown. Persistent Chat
+    /// directories keep `codex-home` and metadata for cross-process recovery.
+    pub fn cleanup_after_shutdown(&self) {
+        if !self.persistent {
+            self.cleanup();
+        }
+    }
+}
+
+const SESSION_METADATA_FILE: &str = ".clowder-session.json";
+
+fn validate_isolated_locations(
+    config: &CodexInstanceConfig,
+) -> Result<(PathBuf, PathBuf), AdapterError> {
+    if !config.base_root.is_absolute() {
+        return Err(AdapterError::StartFailed(
+            "codex instance root must be absolute".into(),
+        ));
+    }
+    let base_root = std::fs::canonicalize(&config.base_root)
+        .map_err(|_| AdapterError::StartFailed("codex instance root is not accessible".into()))?;
+    if !normalized_absolute(&config.session_root)
+        || config.session_root == config.base_root
+        || !config.session_root.starts_with(&config.base_root)
+        || !config.session_root.starts_with(&base_root)
+    {
+        return Err(AdapterError::StartFailed(
+            "codex session directory is outside the controlled root".into(),
+        ));
+    }
+    let auth_source = config.auth_source.clone().ok_or_else(|| {
+        AdapterError::LoginUnavailable("codex auth mount is not configured".into())
+    })?;
+    let canonical_auth = std::fs::canonicalize(&auth_source)
+        .map_err(|_| AdapterError::LoginUnavailable("codex auth mount is unavailable".into()))?;
+    if !normalized_absolute(&auth_source)
+        || canonical_auth != auth_source
+        || !canonical_auth.is_file()
+        || canonical_auth.file_name().and_then(|name| name.to_str()) != Some("auth.json")
+    {
+        return Err(AdapterError::LoginUnavailable(
+            "codex auth mount is not a canonical auth.json file".into(),
+        ));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home = std::fs::canonicalize(&home).unwrap_or(home);
+        if canonical_auth == home || home.starts_with(&canonical_auth) {
+            return Err(AdapterError::LoginUnavailable(
+                "codex auth mount must not reference the host home directory".into(),
+            ));
+        }
+    }
+    Ok((base_root, canonical_auth))
+}
+
+fn validate_private_control_dir(path: &Path) -> Result<(), AdapterError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        AdapterError::StartFailed("codex controlled directory is missing or inaccessible".into())
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AdapterError::StartFailed(
+            "codex controlled directory is not a private directory".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(AdapterError::StartFailed(
+                "codex controlled directory permissions changed".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn session_metadata_digest(
+    config: &CodexInstanceConfig,
+    canonical_session: &Path,
+    canonical_auth: &Path,
+) -> Result<String, AdapterError> {
+    let session_text = canonical_session.to_str().ok_or_else(|| {
+        AdapterError::StartFailed("codex session directory is not valid UTF-8".into())
+    })?;
+    let auth_text = canonical_auth.to_str().ok_or_else(|| {
+        AdapterError::LoginUnavailable("codex auth mount is not valid UTF-8".into())
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"clowder-codex-session-metadata-v1\0");
+    hasher.update(config.instance_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_text.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(auth_text.as_bytes());
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn write_session_metadata(path: &Path, digest: &str) -> Result<(), AdapterError> {
+    let bytes = serde_json::to_vec(&json!({"version": 1, "digest": digest})).map_err(|_| {
+        AdapterError::StartFailed("codex session metadata could not be encoded".into())
+    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|_| {
+        AdapterError::StartFailed("codex session metadata could not be created".into())
+    })?;
+    if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
+        return Err(AdapterError::StartFailed(
+            "codex session metadata could not be written".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_session_metadata(path: &Path, expected_digest: &str) -> Result<(), AdapterError> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| {
+                AdapterError::StartFailed(
+                    "codex session metadata is missing or inaccessible".into(),
+                )
+            })?;
+        let meta = file.metadata().map_err(|_| {
+            AdapterError::StartFailed("codex session metadata could not be inspected".into())
+        })?;
+        if !meta.file_type().is_file()
+            || meta.len() > 4096
+            || meta.permissions().mode() & 0o777 != 0o600
+        {
+            return Err(AdapterError::StartFailed(
+                "codex session metadata is not a private regular file".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| {
+                AdapterError::StartFailed("codex session metadata could not be read".into())
+            })?;
+        if bytes.len() > 4096 {
+            return Err(AdapterError::StartFailed(
+                "codex session metadata exceeded its bound".into(),
+            ));
+        }
+        bytes
+    };
+    #[cfg(not(unix))]
+    let bytes = {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| {
+            AdapterError::StartFailed("codex session metadata is missing or inaccessible".into())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+            return Err(AdapterError::StartFailed(
+                "codex session metadata is not a private regular file".into(),
+            ));
+        }
+        std::fs::read(path).map_err(|_| {
+            AdapterError::StartFailed("codex session metadata could not be read".into())
+        })?
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| AdapterError::StartFailed("codex session metadata is malformed".into()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| AdapterError::StartFailed("codex session metadata is malformed".into()))?;
+    let version = object.get("version").and_then(Value::as_u64);
+    let digest = object.get("digest").and_then(Value::as_str);
+    if object.len() != 2 || version != Some(1) || digest != Some(expected_digest) {
+        return Err(AdapterError::StartFailed(
+            "codex session metadata does not belong to this instance".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,6 +857,15 @@ mod prepare_rollback_tests {
         let work = tempfile::tempdir().unwrap();
         let sibling = work.path().join("root").join("sessions").join("keep-me");
         std::fs::create_dir_all(&sibling).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                sibling.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
         let sentinel = sibling.join("keep.txt");
         std::fs::write(&sentinel, b"keep").unwrap();
         for stage in [
@@ -476,17 +955,17 @@ impl CodexModel {
     }
 }
 
-/// Explicit fail-closed capability matrix for Codex 0.179.0 (#96).
+/// Explicit fail-closed capability matrix for Codex 0.179.0 (#96/#101).
 ///
-/// PD02 has no active-turn steer; #96 has no interrupt (owned by #109), no
-/// interactive approval (owned by #105), no history recovery (#101) and no
-/// independent native `config_options` wire (D5).
+/// #101 wires real paged history recovery (`supports_history_replay=true`).
+/// PD02 has no active-turn steer; interrupt is owned by #109, interactive
+/// approval by #105, and native `config_options` wire is unsupported (D5).
 pub fn codex_capabilities() -> AdapterCapabilities {
     AdapterCapabilities {
         interactions: Vec::new(),
         supports_interrupt: false,
         supports_permission_reject_message: false,
-        supports_history_replay: false,
+        supports_history_replay: true,
         supports_steer: false,
         supports_tool_injection: false,
         supports_config_options: false,
@@ -552,6 +1031,8 @@ pub struct ThreadTurnsPage {
     pub turns: Vec<CodexTurnSummary>,
     pub next_cursor: Option<String>,
     pub backwards_cursor: Option<String>,
+    pub items_revision: Option<String>,
+    pub thread_id: Option<String>,
 }
 
 /// Wire facts captured from `thread/turns/list` for validation and tests.
