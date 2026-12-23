@@ -2726,6 +2726,209 @@ async fn delegation_result_projection_writes_parent_once() {
     assert_eq!(count, 1);
 }
 
+#[tokio::test]
+async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    let (mut ws, _) = connect_daemon(&server, &fixture, &cred).await;
+    let terminal_sends = Arc::new(AtomicUsize::new(0));
+    let sends_clone = Arc::clone(&terminal_sends);
+    let env_clone = env_id.clone();
+    let daemon = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws.next().await {
+            let Ok(text) = msg.into_text() else {
+                continue;
+            };
+            if text.trim() == "ping" {
+                let _ = ws
+                    .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                    .await;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match val.get("type").and_then(Value::as_str) {
+                Some("target_request") => {
+                    let req: TargetRequest = serde_json::from_value(val).unwrap();
+                    let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
+                        TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: env_clone.clone(),
+                            action: req.action,
+                            ok: true,
+                            instances: vec![TargetInstanceView {
+                                id: "opencode-work".into(),
+                                tool: "opencode".into(),
+                                tool_label: "OpenCode".into(),
+                                system_account: "dev_os".into(),
+                                status: "available".into(),
+                                supports_delegation: true,
+                            }],
+                            instance_id: None,
+                            directory: None,
+                            canonical_directory: None,
+                            models: Vec::new(),
+                            interactions: Vec::new(),
+                            supports_interrupt: true,
+                            supports_delegation: true,
+                            capabilities: None,
+                            error: None,
+                        }
+                    } else {
+                        TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: env_clone.clone(),
+                            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                            ok: true,
+                            instances: Vec::new(),
+                            instance_id: req.instance_id,
+                            directory: req.directory,
+                            canonical_directory: Some("/workspace".into()),
+                            models: Vec::new(),
+                            interactions: vec!["permission".into()],
+                            supports_interrupt: true,
+                            supports_delegation: true,
+                            capabilities: None,
+                            error: None,
+                        }
+                    };
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                }
+                Some(DELEGATION_SUBMIT_TYPE) => {
+                    let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
+                    let ack = DelegationSubmitAck {
+                        message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+                        delegation_id: submit.delegation_id.clone(),
+                        child_request_id: submit.child_request_id.clone(),
+                        child_session_id: submit.child_session_id.clone(),
+                        environment_id: env_clone.clone(),
+                        connection_generation: submit.connection_generation,
+                        ok: true,
+                        error: None,
+                        interactions: vec!["permission".into()],
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                    };
+                    let _ = ws
+                        .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                        .await;
+                    for _ in 0..2 {
+                        let terminal = DelegationEventFrame {
+                            message_type: DELEGATION_EVENT_TYPE.into(),
+                            delegation_id: submit.delegation_id.clone(),
+                            child_request_id: submit.child_request_id.clone(),
+                            child_session_id: submit.child_session_id.clone(),
+                            environment_id: env_clone.clone(),
+                            connection_generation: submit.connection_generation,
+                            event_id: format!("{}:1", submit.child_request_id),
+                            daemon_seq: 1,
+                            event: DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Succeeded,
+                                error_code: None,
+                                summary: Some(DelegationResultSummary {
+                                    text: "Duplicate terminal proof".into(),
+                                    truncated: false,
+                                    error_code: None,
+                                }),
+                            },
+                        };
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                serde_json::to_string(&terminal).unwrap().into(),
+                            ))
+                            .await;
+                        sends_clone.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "dup-terminal-proj")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "Fix bug twice",
+            "wait_timeout_secs": 5,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    let dlg_id = body["delegation_id"].as_str().unwrap();
+    assert_eq!(body["state"], "succeeded");
+    assert_eq!(body["result_delivery_state"], "delivered");
+    assert_eq!(body["result_summary"]["text"], "Duplicate terminal proof");
+    // Wait until the fake daemon actually sent both duplicate terminal frames
+    // and the Server connection loop had a chance to process the duplicate.
+    for _ in 0..100 {
+        if terminal_sends.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(terminal_sends.load(Ordering::SeqCst), 2);
+
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let (_, again) = store
+        .project_delegation_result_to_parent(dlg_id, 999)
+        .unwrap()
+        .unwrap();
+    assert!(again.is_none());
+    let conn = Connection::open(&fixture.db).unwrap();
+    let expected_eid = format!("{dlg_id}:result");
+    let parent_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = 'ses_parent0123456789abcdef01' AND event_id = ?1",
+            params![expected_eid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        parent_rows, 1,
+        "duplicate terminal must project parent result once"
+    );
+    let daemon_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND event_id = ?2",
+            params![
+                dlg_id,
+                format!("{}:1", body["child_request_id"].as_str().unwrap_or(""))
+            ],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    assert!(daemon_rows <= 1);
+    daemon.abort();
+}
+
 // =========================================================================
 // 20. G4: Event 512 FIFO retention and exact K=0/1/2 410 cursor_expired matrix
 // =========================================================================

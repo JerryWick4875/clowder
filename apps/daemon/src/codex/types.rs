@@ -960,6 +960,8 @@ impl CodexModel {
 /// #101 wires real paged history recovery (`supports_history_replay=true`).
 /// PD02 has no active-turn steer; interrupt is owned by #109, interactive
 /// approval by #105, and native `config_options` wire is unsupported (D5).
+/// `supports_delegation` stays `false` in this frozen constructor; #104 can
+/// publish it only through `CodexAdapter::capabilities()` after `state.confirmed`.
 pub fn codex_capabilities() -> AdapterCapabilities {
     AdapterCapabilities {
         interactions: Vec::new(),
@@ -970,6 +972,7 @@ pub fn codex_capabilities() -> AdapterCapabilities {
         supports_tool_injection: false,
         supports_config_options: false,
         config_options: Vec::new(),
+        supports_delegation: false,
     }
 }
 

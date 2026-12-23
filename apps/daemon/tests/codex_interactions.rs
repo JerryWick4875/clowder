@@ -63,6 +63,8 @@ fn make_project(work: &TempDir) -> PathBuf {
 fn expected_capabilities() -> AdapterCapabilities {
     let mut capabilities = codex_capabilities();
     capabilities.interactions = vec!["permission".to_owned()];
+    // Confirmed adapter capabilities publish delegation through the #104 gate.
+    capabilities.supports_delegation = true;
     capabilities
 }
 

@@ -22,6 +22,9 @@ use crate::error::DaemonError;
 use crate::state;
 use crate::tls;
 use clowder_daemon::chat::ChatService;
+use clowder_daemon::delegation::{
+    DelegationInbound, DelegationService, parse_delegation_inbound_text,
+};
 use clowder_daemon::files::FileService;
 use clowder_daemon::git::GitService;
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
@@ -200,6 +203,7 @@ async fn connect_once(
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let (chat_out_tx, mut chat_out_rx) = mpsc::channel::<Message>(256);
+    let (delegation_out_tx, mut delegation_out_rx) = mpsc::channel::<Message>(64);
     let chat_generation = if ready.sync_required {
         chat.attach_bounded_outbound_for_sync_with_server_generation(
             chat_out_tx.clone(),
@@ -216,6 +220,13 @@ async fn connect_once(
         .await
         .set_connection_generation(chat_generation);
     let server_generation = ready.connection_generation;
+    // Connection-scoped delegation outbox and replay window; disconnect drops
+    // every unconfirmed row and never reuses the ordinary chat channel.
+    let delegation = Arc::new(DelegationService::new(
+        Arc::clone(&chat),
+        server_generation,
+        delegation_out_tx,
+    ));
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut probe_tasks: JoinSet<()> = JoinSet::new();
     let mut file_tasks: JoinSet<()> = JoinSet::new();
@@ -242,6 +253,20 @@ async fn connect_once(
             }
             chat_outgoing = chat_out_rx.recv() => {
                 match chat_outgoing {
+                    Some(message) => {
+                        if send_outbound(OUTBOUND_SEND_TIMEOUT, sink.send(message))
+                            .await
+                            .is_err()
+                        {
+                            eprintln!("中心服务出站写入超时或失败，正在重连…");
+                            return Ok(());
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+            delegation_outgoing = delegation_out_rx.recv() => {
+                match delegation_outgoing {
                     Some(message) => {
                         if send_outbound(OUTBOUND_SEND_TIMEOUT, sink.send(message))
                             .await
@@ -289,12 +314,31 @@ async fn connect_once(
                     }
                     Some(Ok(Message::Text(text))) => {
                         last_rx = tokio::time::Instant::now();
+                        // Stage 1 strict delegation decode before any side-effect
+                        // dispatch: malformed/unknown/invalid frames collapse to
+                        // Ignore and keep the connection alive with zero effects.
+                        let delegation_inbound = parse_delegation_inbound_text(text.as_str());
+                        let delegation_handled = match delegation_inbound {
+                            DelegationInbound::Submit(submit) => {
+                                delegation.spawn_submit(submit);
+                                true
+                            }
+                            DelegationInbound::EventAck(ack) => {
+                                delegation.handle_event_ack(ack);
+                                true
+                            }
+                            DelegationInbound::SyncRequestIgnored => {
+                                delegation.handle_sync_request();
+                                true
+                            }
+                            DelegationInbound::Ignore => false,
+                        };
                         if text.trim() == "ping" {
                             let pong = serde_json::json!({ "type": "pong" }).to_string();
                             if out_tx.send(Message::Text(pong.into())).is_err() {
                                 return Ok(());
                             }
-                        } else if let Ok(request) = serde_json::from_str::<TargetRequest>(text.as_str())
+                        } else if !delegation_handled && let Ok(request) = serde_json::from_str::<TargetRequest>(text.as_str())
                             && request.message_type == TARGET_REQUEST_TYPE
                         {
                             // Target probing may start an isolated tool process; keep the
@@ -429,6 +473,7 @@ async fn connect_once(
         }
     }
     }.await;
+    delegation.disconnect().await;
     chat.detach_outbound(chat_generation);
     let _ = cancel_tx.send(true);
     probe_tasks.abort_all();

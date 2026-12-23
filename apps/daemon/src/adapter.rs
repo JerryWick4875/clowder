@@ -763,6 +763,11 @@ pub struct AdapterCapabilities {
     pub supports_config_options: bool,
     /// Advertised configuration options (empty when unsupported).
     pub config_options: Vec<ConfigOptionSpec>,
+    /// Whether this adapter can execute a delegated child turn. This bit is
+    /// intentionally excluded from `TargetCapabilityProjection`; target views,
+    /// target responses, submit ACKs and sync status carry it as a separate
+    /// wire field. Defaults to fail-closed `false`.
+    pub supports_delegation: bool,
 }
 
 impl AdapterCapabilities {
@@ -821,6 +826,7 @@ impl AdapterCapabilities {
                 && session.supports_tool_injection,
             supports_config_options,
             config_options,
+            supports_delegation: self.supports_delegation && session.supports_delegation,
         }
         .sanitized()
     }

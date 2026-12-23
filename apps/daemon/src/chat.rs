@@ -20,12 +20,14 @@ use clowder_protocol::{
     ChatSubmit, ChatSyncBatch, ChatSyncDone, ChatSyncEvent, ChatSyncRequest, ChatSyncSessionCursor,
     ChatSyncSessionState, ChatSyncSessionStatus, DAEMON_WS_MAX_MESSAGE_BYTES,
     InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
-    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, PermissionResource, QuestionField,
-    QuestionOption, StopOutcome, TargetCapabilityProjection, canonical_chat_references,
+    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, MAX_DELEGATION_REFERENCES_JSON_BYTES,
+    MAX_DELEGATION_TASK_TEXT_BYTES, PermissionResource, QuestionField, QuestionOption, StopOutcome,
+    TOOL_CODEX, TargetCapabilityProjection, canonical_chat_references, parse_chat_references_json,
     validate_chat_event_ack, validate_chat_reference, validate_chat_stop,
     validate_chat_sync_request, validate_interaction_event, validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -40,7 +42,7 @@ use crate::adapter::{
 use crate::git::{ReferenceVerificationEngine, ReferenceVerifyError};
 use crate::opencode::{
     AdapterError, AdapterEvent, FormInfo, FormState, ModelSelection, PermissionDecision,
-    PermissionRequest, ToolState, TurnStatus, resolve_resource_in_directory,
+    PermissionRequest, ToolState, TurnResult, TurnStatus, resolve_resource_in_directory,
 };
 use crate::targets::{InstanceCapabilitiesCache, InstanceDef, current_system_account};
 
@@ -119,6 +121,44 @@ fn valid_model_label(value: &str, max_chars: usize) -> bool {
         && value.trim() == value
         && value.chars().count() <= max_chars
         && !value.chars().any(char::is_control)
+}
+
+async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
+/// Remove only the deterministic Codex child session directory after the
+/// PerSession child adapter has been shut down for a failed/aborted child.
+/// Successful child Session directories stay for normal continuation/recovery.
+fn cleanup_codex_child_directory(def: &InstanceDef, child_session_id: &str) {
+    let Ok(base) = std::fs::canonicalize(&def.root) else {
+        return;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"clowder-codex-chat-session-v1\0");
+    hasher.update(def.id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(child_session_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    let path = base
+        .join("sessions")
+        .join(format!("session-{}", &hex[..32]));
+    if !path.starts_with(&base) {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_dir_all(&path);
+    }
 }
 
 fn sanitize_action(raw: &str) -> String {
@@ -1104,6 +1144,41 @@ impl ChatStore {
         tx.commit().map_err(|_| ChatStoreError::QueryFailed)
     }
 
+    /// Deterministically close an already-accepted child request when its
+    /// success ACK or first Status frame could not be delivered. Rolls back a
+    /// session mapping newly created by the same accepted write so no stale
+    /// native mapping survives a PerSession cleanup.
+    fn finish_failed_after_accept(
+        &self,
+        request_id: &str,
+        error: &str,
+        session: Option<&SessionRow>,
+    ) -> Result<bool, ChatStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        let changed = tx
+            .execute(
+                "UPDATE chat_requests SET status = 'failed', error = ?1, updated_at = ?2
+                 WHERE request_id = ?3 AND status = 'accepted'",
+                params![error, Self::now(), request_id],
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        if changed == 1
+            && let Some(session) = session
+        {
+            tx.execute(
+                "DELETE FROM chat_sessions
+                 WHERE clowder_session_id = ?1 AND native_session_id = ?2",
+                params![session.clowder_session_id, session.native_session_id],
+            )
+            .map_err(|_| ChatStoreError::QueryFailed)?;
+        }
+        tx.commit().map_err(|_| ChatStoreError::QueryFailed)?;
+        Ok(changed == 1)
+    }
+
     fn record_failed_new(&self, request: &RequestRow, error: &str) -> Result<(), ChatStoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
@@ -1526,6 +1601,98 @@ pub struct ChatTurnOptions {
     pub mcp_injection: Option<McpInjection>,
 }
 
+/// Child-only submit input for the delegation execution seam. It deliberately
+/// does not carry a reply channel and never enters ordinary `chat_ack` /
+/// `chat_event` paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildChatSubmit {
+    pub child_request_id: String,
+    pub child_session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+    pub expected_system_account: String,
+    pub allow_create_session: bool,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub task_text: String,
+}
+
+/// Persisted child session row returned by `begin_delegation_child` only when
+/// a brand-new native mapping was created. `finish_delegation_child_accepted`
+/// inserts this row atomically with the accepted request update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationChildSession {
+    pub clowder_session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub native_session_id: String,
+    pub directory: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Result of the pre-ACK child write phase. `native_session_id` stays only in
+/// the local store/adapter seam and never crosses public delegation frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationChildWrite {
+    pub native_session_id: String,
+    pub session_row: Option<DelegationChildSession>,
+}
+
+/// Validated local target projection returned by the child preflight check.
+#[derive(Debug, Clone)]
+pub struct DelegationChildTarget {
+    pub def: InstanceDef,
+    pub canonical_directory: PathBuf,
+    pub model: ModelSelection,
+}
+
+/// Input for one delegation child turn. The cancellation receiver lets a WSS
+/// disconnect stop the turn and release adapter resources without emitting a
+/// terminal event on the dead connection.
+#[derive(Debug, Clone)]
+pub struct DelegationChildTurn {
+    pub child_request_id: String,
+    pub child_session_id: String,
+    pub environment_id: String,
+    pub instance_id: String,
+    pub directory: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub task_text: String,
+    pub native_session_id: String,
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Redacted failure classes of the child-only ChatService seam. Callers map
+/// these onto the frozen delegation error whitelist; raw adapter details never
+/// cross this boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatError {
+    InvalidRequest,
+    EnvironmentMismatch,
+    ExecutionAccountMismatch,
+    TargetUnavailable,
+    CapabilityUnsupported,
+    RequestKeyConflict,
+    SessionMappingMissing,
+    QueryFailed,
+    LimitExceeded,
+    Cancelled,
+}
+
+/// Boxed callback result used by the child turn event sink so the delegation
+/// service can bound and enqueue events asynchronously without touching the
+/// ordinary chat outbound channel.
+pub type DelegationEventCallback =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ChatError>> + Send>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ActiveRequestKey {
     session_id: String,
@@ -1820,6 +1987,727 @@ impl ChatService {
     pub fn clear_instance_capabilities(&self, instance_id: &str) {
         self.instance_capabilities
             .clear_instance_current(instance_id);
+    }
+
+    pub(crate) fn delegation_environment_id(&self) -> &str {
+        &self.environment_id
+    }
+
+    pub(crate) fn delegation_paired_system_account(&self) -> &str {
+        &self.paired_system_account
+    }
+
+    pub(crate) fn delegation_account_status(&self) -> Result<&str, ChatError> {
+        if self.account_error.is_some() {
+            return Err(ChatError::ExecutionAccountMismatch);
+        }
+        let Some(actual) = self.actual_account.as_deref() else {
+            return Err(ChatError::ExecutionAccountMismatch);
+        };
+        if self.paired_system_account != actual {
+            return Err(ChatError::ExecutionAccountMismatch);
+        }
+        Ok(actual)
+    }
+
+    pub(crate) fn delegation_has_request(&self, request_id: &str) -> Result<bool, ChatError> {
+        self.store
+            .find_request(request_id)
+            .map(|row| row.is_some())
+            .map_err(|_| ChatError::QueryFailed)
+    }
+
+    /// No-side-effect validation of a child submit before any pending request
+    /// row, session creation/adoption or adapter launch happens.
+    pub async fn delegation_preflight(
+        &self,
+        submit: &ChildChatSubmit,
+    ) -> Result<DelegationChildTarget, ChatError> {
+        if submit.environment_id != self.environment_id {
+            return Err(ChatError::EnvironmentMismatch);
+        }
+        let actual = self.delegation_account_status()?;
+        if submit.expected_system_account != self.paired_system_account {
+            return Err(ChatError::ExecutionAccountMismatch);
+        }
+        if !valid_request_id(&submit.child_request_id)
+            || !valid_opaque(&submit.child_session_id, MAX_ID_CHARS)
+            || !valid_directory(&submit.directory)
+            || !valid_model_label(&submit.provider_id, 256)
+            || !valid_model_label(&submit.model_id, 256)
+            || !valid_model_label(&submit.variant, 128)
+            || submit.task_text.trim().is_empty()
+            || submit.task_text.len() > MAX_DELEGATION_TASK_TEXT_BYTES
+            || submit.task_text.contains('\0')
+        {
+            return Err(ChatError::InvalidRequest);
+        }
+        let Some(def) = self
+            .definitions
+            .iter()
+            .find(|item| item.id == submit.instance_id)
+            .cloned()
+        else {
+            return Err(ChatError::TargetUnavailable);
+        };
+        if def
+            .system_account
+            .as_deref()
+            .is_some_and(|account| account != actual)
+        {
+            return Err(ChatError::ExecutionAccountMismatch);
+        }
+        let Some(factory) = self.adapter_registry.get(&def.tool) else {
+            return Err(ChatError::TargetUnavailable);
+        };
+        if !factory.is_available(&def) {
+            return Err(ChatError::TargetUnavailable);
+        }
+        let model = ModelSelection::new(
+            submit.provider_id.clone(),
+            submit.model_id.clone(),
+            submit.variant.clone(),
+        );
+        let canonical = match factory.validate_directory(&def, Path::new(&submit.directory)) {
+            Ok(path) => path,
+            Err(AdapterError::InvalidDirectory(_)) => return Err(ChatError::InvalidRequest),
+            Err(_) => return Err(ChatError::QueryFailed),
+        };
+        if canonical.to_str() != Some(submit.directory.as_str()) {
+            return Err(ChatError::InvalidRequest);
+        }
+        let stored_session = self
+            .store
+            .find_session(&submit.child_session_id)
+            .map_err(|_| ChatError::QueryFailed)?;
+        match stored_session {
+            Some(session) => {
+                let binding_matches = session.environment_id == submit.environment_id
+                    && session.instance_id == submit.instance_id
+                    && session.directory == submit.directory
+                    && session.provider_id == submit.provider_id
+                    && session.model_id == submit.model_id
+                    && session.variant == submit.variant;
+                if !binding_matches {
+                    return Err(ChatError::SessionMappingMissing);
+                }
+            }
+            None if !submit.allow_create_session => {
+                return Err(ChatError::SessionMappingMissing);
+            }
+            None => {}
+        }
+        let effective = self
+            .instance_capabilities
+            .effective_for_session_current(&submit.instance_id, &submit.child_session_id);
+        if !effective.supports_delegation {
+            return Err(ChatError::CapabilityUnsupported);
+        }
+        Ok(DelegationChildTarget {
+            def,
+            canonical_directory: canonical,
+            model,
+        })
+    }
+
+    fn map_delegation_adapter_error(error: &AdapterError) -> ChatError {
+        match error {
+            AdapterError::InvalidDirectory(_) => ChatError::InvalidRequest,
+            AdapterError::SessionNotOwned(_) => ChatError::RequestKeyConflict,
+            AdapterError::Unsupported(_)
+            | AdapterError::InvalidModelSelection { .. }
+            | AdapterError::ModelUnavailable { .. } => ChatError::CapabilityUnsupported,
+            AdapterError::NotInstalled => ChatError::TargetUnavailable,
+            _ => ChatError::QueryFailed,
+        }
+    }
+
+    fn revalidate_delegation_directory(
+        &self,
+        def: &InstanceDef,
+        directory: &str,
+        expected: &Path,
+    ) -> Result<(), ChatError> {
+        let Some(factory) = self.adapter_registry.get(&def.tool) else {
+            return Err(ChatError::TargetUnavailable);
+        };
+        match factory.validate_directory(def, Path::new(directory)) {
+            Ok(canonical) if canonical == expected && canonical.to_str() == Some(directory) => {
+                Ok(())
+            }
+            Ok(_) | Err(AdapterError::InvalidDirectory(_)) => Err(ChatError::InvalidRequest),
+            Err(_) => Err(ChatError::QueryFailed),
+        }
+    }
+
+    /// Begin (or adopt) the child mapping and persist the pending request row.
+    /// The caller must later call `finish_delegation_child_accepted` or
+    /// `finish_delegation_child_failed`; no chat_ack/chat_event is emitted here
+    /// and ordinary reference content verification is intentionally bypassed.
+    pub async fn begin_delegation_child(
+        &self,
+        submit: ChildChatSubmit,
+        canonical_references_json: &str,
+    ) -> Result<DelegationChildWrite, ChatError> {
+        if canonical_references_json.len() > MAX_DELEGATION_REFERENCES_JSON_BYTES
+            || canonical_references_json.contains('\0')
+            || parse_chat_references_json(canonical_references_json).is_err()
+        {
+            return Err(ChatError::InvalidRequest);
+        }
+        if self.delegation_has_request(&submit.child_request_id)? {
+            return Err(ChatError::RequestKeyConflict);
+        }
+        let target = self.delegation_preflight(&submit).await?;
+        let now = ChatStore::now();
+        let request = RequestRow {
+            request_id: submit.child_request_id.clone(),
+            clowder_session_id: submit.child_session_id.clone(),
+            environment_id: submit.environment_id.clone(),
+            instance_id: submit.instance_id.clone(),
+            _native_session_id: None,
+            inbox_id: None,
+            directory: submit.directory.clone(),
+            provider_id: submit.provider_id.clone(),
+            model_id: submit.model_id.clone(),
+            variant: submit.variant.clone(),
+            text: submit.task_text.clone(),
+            references_json: canonical_references_json.to_owned(),
+            status: "pending".to_owned(),
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        match self.store.begin_request(&request) {
+            Ok(BeginOutcome::Created) => {}
+            Ok(BeginOutcome::Existing(_)) => return Err(ChatError::RequestKeyConflict),
+            Err(_) => return Err(ChatError::QueryFailed),
+        }
+        let launch_options = AdapterLaunchOptions::default();
+        let session_lock = self.session_lock(&submit.child_session_id).await;
+        let _session_guard = session_lock.lock().await;
+        let stored_session = self
+            .store
+            .find_session(&submit.child_session_id)
+            .map_err(|_| ChatError::QueryFailed)?;
+        let (native_session_id, session_row) = if let Some(session) = stored_session {
+            let binding_matches = session.environment_id == submit.environment_id
+                && session.instance_id == submit.instance_id
+                && session.directory == submit.directory
+                && session.provider_id == submit.provider_id
+                && session.model_id == submit.model_id
+                && session.variant == submit.variant;
+            if !binding_matches {
+                return Err(ChatError::SessionMappingMissing);
+            }
+            let (adapter, ephemeral) = self
+                .adapter_for(
+                    &target.def,
+                    &target.model,
+                    Some(&submit.child_session_id),
+                    &launch_options,
+                )
+                .await
+                .map_err(|error| Self::map_delegation_adapter_error(&error))?;
+            if let Err(error) = self.revalidate_delegation_directory(
+                &target.def,
+                &submit.directory,
+                &target.canonical_directory,
+            ) {
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return Err(error);
+            }
+            let adopt_generation = self.instance_capabilities.current_generation();
+            match adapter
+                .adopt_session(SessionAdoptRequest {
+                    native_session_id: session.native_session_id.clone(),
+                    directory: target.canonical_directory.clone(),
+                    model: target.model.clone(),
+                    config_options: Vec::new(),
+                    mcp_injection: None,
+                })
+                .await
+            {
+                Ok(Some(caps)) => {
+                    self.instance_capabilities.set_session(
+                        adopt_generation,
+                        &submit.instance_id,
+                        &submit.child_session_id,
+                        caps,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if ephemeral {
+                        adapter.shutdown().await;
+                    }
+                    return Err(Self::map_delegation_adapter_error(&error));
+                }
+            }
+            if !self
+                .instance_capabilities
+                .effective_for_session_current(&submit.instance_id, &submit.child_session_id)
+                .supports_delegation
+            {
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return Err(ChatError::CapabilityUnsupported);
+            }
+            (session.native_session_id.clone(), None)
+        } else {
+            if !submit.allow_create_session {
+                return Err(ChatError::SessionMappingMissing);
+            }
+            let (adapter, ephemeral) = self
+                .adapter_for(
+                    &target.def,
+                    &target.model,
+                    Some(&submit.child_session_id),
+                    &launch_options,
+                )
+                .await
+                .map_err(|error| Self::map_delegation_adapter_error(&error))?;
+            if let Err(error) = self.revalidate_delegation_directory(
+                &target.def,
+                &submit.directory,
+                &target.canonical_directory,
+            ) {
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return Err(error);
+            }
+            let create_generation = self.instance_capabilities.current_generation();
+            let outcome = match adapter
+                .create_session(SessionCreateRequest {
+                    directory: target.canonical_directory.clone(),
+                    model: target.model.clone(),
+                    config_options: Vec::new(),
+                    mcp_injection: None,
+                })
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if ephemeral {
+                        adapter.shutdown().await;
+                    }
+                    return Err(Self::map_delegation_adapter_error(&error));
+                }
+            };
+            let info = outcome.info;
+            if !valid_opaque(&info.id, MAX_ID_CHARS) {
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return Err(ChatError::QueryFailed);
+            }
+            if let Some(caps) = outcome.capabilities {
+                self.instance_capabilities.set_session(
+                    create_generation,
+                    &submit.instance_id,
+                    &submit.child_session_id,
+                    caps,
+                );
+            }
+            if !self
+                .instance_capabilities
+                .effective_for_session_current(&submit.instance_id, &submit.child_session_id)
+                .supports_delegation
+            {
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return Err(ChatError::CapabilityUnsupported);
+            }
+            let created_at = ChatStore::now();
+            let session_row = DelegationChildSession {
+                clowder_session_id: submit.child_session_id.clone(),
+                environment_id: submit.environment_id.clone(),
+                instance_id: submit.instance_id.clone(),
+                native_session_id: info.id.clone(),
+                directory: submit.directory.clone(),
+                provider_id: submit.provider_id.clone(),
+                model_id: submit.model_id.clone(),
+                variant: submit.variant.clone(),
+                created_at,
+                updated_at: created_at,
+            };
+            (info.id, Some(session_row))
+        };
+        Ok(DelegationChildWrite {
+            native_session_id,
+            session_row,
+        })
+    }
+
+    /// Atomically commit the accepted request row and, when a new mapping was
+    /// created, its `chat_sessions` row. Called after the submit capability
+    /// intersection re-check and before the single success ACK is emitted.
+    pub fn finish_delegation_child_accepted(
+        &self,
+        request_id: &str,
+        native_session_id: &str,
+        session_row: Option<&DelegationChildSession>,
+    ) -> Result<(), ChatError> {
+        let internal = session_row.map(Self::delegation_session_row);
+        self.store
+            .finish_accepted(request_id, native_session_id, internal.as_ref())
+            .map_err(|_| ChatError::QueryFailed)
+    }
+
+    fn delegation_session_row(session: &DelegationChildSession) -> SessionRow {
+        SessionRow {
+            clowder_session_id: session.clowder_session_id.clone(),
+            environment_id: session.environment_id.clone(),
+            instance_id: session.instance_id.clone(),
+            native_session_id: session.native_session_id.clone(),
+            directory: session.directory.clone(),
+            provider_id: session.provider_id.clone(),
+            model_id: session.model_id.clone(),
+            variant: session.variant.clone(),
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+        }
+    }
+
+    /// Deterministically fail an accepted child request when the single success
+    /// ACK or the following Status(running) event cannot be sent before the
+    /// turn opens. The accepted row transitions to `failed`, a newly created
+    /// session mapping is rolled back, and child-only PerSession resources are
+    /// detached/shut down with isolated directory cleanup while shared
+    /// LongLivedShared adapters are never shut down.
+    pub async fn finish_delegation_child_failed_after_accept(
+        &self,
+        request_id: &str,
+        error: &str,
+        session_row: Option<&DelegationChildSession>,
+    ) -> Result<(), ChatError> {
+        let row = self
+            .store
+            .find_request(request_id)
+            .map_err(|_| ChatError::QueryFailed)?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let internal = session_row.map(Self::delegation_session_row);
+        if row.status == "accepted" {
+            self.store
+                .finish_failed_after_accept(request_id, error, internal.as_ref())
+                .map_err(|_| ChatError::QueryFailed)?;
+        }
+        let model = ModelSelection::new(
+            row.provider_id.clone(),
+            row.model_id.clone(),
+            row.variant.clone(),
+        );
+        if let Some(def) = self
+            .definitions
+            .iter()
+            .find(|def| def.id == row.instance_id)
+            .cloned()
+        {
+            self.teardown_delegation_child_adapter(&def, &model, &row.clowder_session_id, true)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Deterministically fail a pre-ACK pending child request and release
+    /// child-only PerSession resources without touching shared adapters.
+    pub async fn finish_delegation_child_failed(
+        &self,
+        request_id: &str,
+        error: &str,
+    ) -> Result<(), ChatError> {
+        let row = self
+            .store
+            .find_request(request_id)
+            .map_err(|_| ChatError::QueryFailed)?;
+        if let Some(row) = row
+            && row.status == "pending"
+        {
+            self.store
+                .finish_failed(request_id, error)
+                .map_err(|_| ChatError::QueryFailed)?;
+            let model = ModelSelection::new(
+                row.provider_id.clone(),
+                row.model_id.clone(),
+                row.variant.clone(),
+            );
+            if let Some(def) = self
+                .definitions
+                .iter()
+                .find(|def| def.id == row.instance_id)
+                .cloned()
+            {
+                self.teardown_delegation_child_adapter(&def, &model, &row.clowder_session_id, true)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn teardown_delegation_child_adapter(
+        &self,
+        def: &InstanceDef,
+        model: &ModelSelection,
+        child_session_id: &str,
+        cleanup_codex_dir: bool,
+    ) {
+        let Some(factory) = self.adapter_registry.get(&def.tool) else {
+            return;
+        };
+        match factory.process_policy() {
+            ProcessLifecyclePolicy::PerSession => {
+                let key = factory.adapter_cache_key(
+                    def,
+                    AdapterPurpose::Chat,
+                    Some(model),
+                    Some(child_session_id),
+                );
+                let removed = self.adapters.lock().await.remove(&key);
+                if let Some(adapter) = removed {
+                    adapter.shutdown().await;
+                }
+                if cleanup_codex_dir && def.tool == TOOL_CODEX {
+                    cleanup_codex_child_directory(def, child_session_id);
+                }
+            }
+            ProcessLifecyclePolicy::PerTurn | ProcessLifecyclePolicy::LongLivedShared => {
+                // LongLivedShared adapters are shared with ordinary chat and
+                // other children and must never be shut down from a child path.
+            }
+        }
+    }
+
+    async fn finish_delegation_turn_resources(
+        &self,
+        def: &InstanceDef,
+        model: &ModelSelection,
+        child_session_id: &str,
+        adapter: &std::sync::Arc<dyn AgentAdapter>,
+        ephemeral: bool,
+        cleanup_failure: bool,
+    ) {
+        if ephemeral {
+            adapter.shutdown().await;
+            return;
+        }
+        self.teardown_delegation_child_adapter(def, model, child_session_id, cleanup_failure)
+            .await;
+    }
+
+    async fn abort_delegation_long_lived_turn(
+        &self,
+        adapter: &std::sync::Arc<dyn AgentAdapter>,
+        native_session_id: &str,
+        turn_handle: &NativeTurnHandle,
+    ) {
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(2),
+            adapter.interrupt(native_session_id, turn_handle),
+        )
+        .await;
+        let _ = bounded;
+    }
+
+    /// Run one child turn through the existing adapter seam, mapping adapter
+    /// events into the caller sink without emitting any chat_ack/chat_event.
+    /// Permission/Question are never auto-answered and never enter the ordinary
+    /// interaction wait path; they immediately abort and teardown per policy.
+    pub async fn run_delegation_child_turn<F>(
+        &self,
+        child: DelegationChildTurn,
+        mut event_sink: F,
+    ) -> Result<TurnResult, ChatError>
+    where
+        F: FnMut(AdapterEvent) -> DelegationEventCallback,
+    {
+        if *child.cancel.borrow() {
+            return Err(ChatError::Cancelled);
+        }
+        let Some(def) = self
+            .definitions
+            .iter()
+            .find(|item| item.id == child.instance_id)
+            .cloned()
+        else {
+            return Err(ChatError::TargetUnavailable);
+        };
+        let Some(factory) = self.adapter_registry.get(&def.tool) else {
+            return Err(ChatError::TargetUnavailable);
+        };
+        let policy = factory.process_policy();
+        let model = ModelSelection::new(
+            child.provider_id.clone(),
+            child.model_id.clone(),
+            child.variant.clone(),
+        );
+        let launch_options = AdapterLaunchOptions::default();
+        let turn_lock = self
+            .native_turn_lock(&child.instance_id, &child.native_session_id)
+            .await;
+        let _turn_guard = turn_lock.lock().await;
+        let (adapter, ephemeral) = self
+            .adapter_for(&def, &model, Some(&child.child_session_id), &launch_options)
+            .await
+            .map_err(|_| ChatError::QueryFailed)?;
+        let effort = if child.variant.is_empty() || child.variant == "default" {
+            None
+        } else {
+            Some(child.variant.clone())
+        };
+        let mut turn = match adapter
+            .open_turn(
+                &child.native_session_id,
+                TurnRequest {
+                    text: child.task_text.clone(),
+                    model: model.clone(),
+                    effort,
+                    config_options: Vec::new(),
+                },
+            )
+            .await
+        {
+            Ok(turn) => turn,
+            Err(_) => {
+                self.finish_delegation_turn_resources(
+                    &def,
+                    &model,
+                    &child.child_session_id,
+                    &adapter,
+                    ephemeral,
+                    true,
+                )
+                .await;
+                return Err(ChatError::QueryFailed);
+            }
+        };
+        let turn_handle = turn.turn_handle().clone();
+        let _ = self
+            .store
+            .record_request_inbox(&child.child_request_id, turn_handle.as_str());
+        let mut cancel_rx = child.cancel.clone();
+        let mut failure: Option<ChatError> = None;
+        loop {
+            if *cancel_rx.borrow() {
+                failure = Some(ChatError::Cancelled);
+                break;
+            }
+            let next_future = tokio::time::timeout(self.turn_timeout, turn.next_event());
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    failure = Some(ChatError::Cancelled);
+                    break;
+                }
+                result = next_future => match result {
+                    Ok(Ok(Some(event))) => {
+                        match event {
+                            AdapterEvent::PermissionAsked(_) | AdapterEvent::FormCreated(_) => {
+                                failure = Some(ChatError::QueryFailed);
+                                break;
+                            }
+                            AdapterEvent::ExecutionSucceeded { .. }
+                            | AdapterEvent::ExecutionFailed { .. }
+                            | AdapterEvent::ExecutionInterrupted { .. } => break,
+                            AdapterEvent::TextDelta { .. }
+                            | AdapterEvent::TextEnded { .. }
+                            | AdapterEvent::ToolInputStarted { .. }
+                            | AdapterEvent::ToolCalled { .. }
+                            | AdapterEvent::ToolSuccess { .. }
+                            | AdapterEvent::ToolFailed { .. } => {
+                                if let Err(error) = event_sink(event).await {
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if turn.terminal().is_some() {
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        if turn.terminal().is_some() {
+                            break;
+                        }
+                        failure = Some(ChatError::QueryFailed);
+                        break;
+                    }
+                    Ok(Err(_)) => {
+                        failure = Some(ChatError::QueryFailed);
+                        break;
+                    }
+                    Err(_) => {
+                        failure = Some(ChatError::QueryFailed);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            let stop_failure = matches!(
+                error,
+                ChatError::QueryFailed | ChatError::LimitExceeded | ChatError::Cancelled
+            );
+            if stop_failure {
+                if policy == ProcessLifecyclePolicy::LongLivedShared {
+                    self.abort_delegation_long_lived_turn(
+                        &adapter,
+                        &child.native_session_id,
+                        &turn_handle,
+                    )
+                    .await;
+                } else if policy == ProcessLifecyclePolicy::PerSession {
+                    self.teardown_delegation_child_adapter(
+                        &def,
+                        &model,
+                        &child.child_session_id,
+                        true,
+                    )
+                    .await;
+                }
+                let _ = turn.finish(None);
+                self.finish_delegation_turn_resources(
+                    &def,
+                    &model,
+                    &child.child_session_id,
+                    &adapter,
+                    ephemeral,
+                    true,
+                )
+                .await;
+                return Err(error);
+            }
+            let _ = turn.finish(None);
+            self.finish_delegation_turn_resources(
+                &def,
+                &model,
+                &child.child_session_id,
+                &adapter,
+                ephemeral,
+                true,
+            )
+            .await;
+            return Err(error);
+        }
+        let turn_result = turn.finish(None);
+        let success = turn_result.status.is_success();
+        self.finish_delegation_turn_resources(
+            &def,
+            &model,
+            &child.child_session_id,
+            &adapter,
+            ephemeral,
+            !success,
+        )
+        .await;
+        Ok(turn_result)
     }
 
     /// Publish the current WSS outbound queue. The returned generation is a

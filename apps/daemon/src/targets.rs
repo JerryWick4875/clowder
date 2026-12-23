@@ -797,6 +797,10 @@ impl TargetRegistry {
                     .adapter_registry
                     .get(&item.def.tool)
                     .is_some_and(|factory| factory.is_available(&item.def));
+                let supports_delegation = available
+                    && self
+                        .probed_capabilities(&item.def.id)
+                        .is_some_and(|caps| caps.supports_delegation);
                 TargetInstanceView {
                     id: item.def.id.clone(),
                     tool: item.def.tool.clone(),
@@ -810,7 +814,7 @@ impl TargetRegistry {
                     } else {
                         "not_installed".to_owned()
                     },
-                    supports_delegation: false,
+                    supports_delegation,
                 }
             })
             .collect();
@@ -1069,28 +1073,35 @@ impl TargetRegistry {
             })
             .collect();
 
-        let (interactions, supports_interrupt, capabilities) = match probe.capabilities {
-            Some(caps) => {
-                let sanitized = caps.sanitized();
-                let interactions = sanitized.interactions.clone();
-                let supports_interrupt = sanitized.supports_interrupt;
-                let projection = self.projection_generation().map(|generation| {
-                    project_capabilities(
-                        &self.instances[index].def.tool,
-                        &instance_id,
-                        generation,
-                        &sanitized,
-                        CapabilitySource::Probe,
+        let (interactions, supports_interrupt, supports_delegation, capabilities) =
+            match probe.capabilities {
+                Some(caps) => {
+                    let sanitized = caps.sanitized();
+                    let interactions = sanitized.interactions.clone();
+                    let supports_interrupt = sanitized.supports_interrupt;
+                    let supports_delegation = sanitized.supports_delegation;
+                    let projection = self.projection_generation().map(|generation| {
+                        project_capabilities(
+                            &self.instances[index].def.tool,
+                            &instance_id,
+                            generation,
+                            &sanitized,
+                            CapabilitySource::Probe,
+                        )
+                    });
+                    self.record_capabilities(probe_generation, &instance_id, sanitized);
+                    (
+                        interactions,
+                        supports_interrupt,
+                        supports_delegation,
+                        projection,
                     )
-                });
-                self.record_capabilities(probe_generation, &instance_id, sanitized);
-                (interactions, supports_interrupt, projection)
-            }
-            None => {
-                self.clear_capabilities(probe_generation, &instance_id);
-                (Vec::new(), false, None)
-            }
-        };
+                }
+                None => {
+                    self.clear_capabilities(probe_generation, &instance_id);
+                    (Vec::new(), false, false, None)
+                }
+            };
 
         TargetResponse {
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
@@ -1105,7 +1116,7 @@ impl TargetRegistry {
             models,
             interactions,
             supports_interrupt,
-            supports_delegation: false,
+            supports_delegation,
             capabilities,
             error: None,
         }

@@ -47,6 +47,8 @@ fn unique_suffix() -> String {
 fn expected_codex_capabilities() -> AdapterCapabilities {
     let mut capabilities = codex_capabilities();
     capabilities.interactions = vec!["permission".to_owned()];
+    // Confirmed adapter capabilities publish delegation through the #104 gate.
+    capabilities.supports_delegation = true;
     capabilities
 }
 
@@ -1075,8 +1077,10 @@ async fn codex_supports_steer_is_false_and_rejects_active_steer() {
     let (adapter, handle, state, project) =
         prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
     assert!(!adapter.capabilities().supports_steer);
+    assert!(!adapter.capabilities().supports_delegation);
     let candidate = ModelSelection::new("codex", "gpt-6.3-astra", "default");
     adapter.probe_directory(&project).await.unwrap();
+    assert!(adapter.capabilities().supports_delegation);
     let session = adapter
         .create_session(SessionCreateRequest {
             directory: project,
