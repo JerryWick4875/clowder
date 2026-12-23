@@ -5,12 +5,13 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 6 is the single current schema: it contains the accounts, owner
+/// Version 7 is the single current schema: it contains the accounts, owner
 /// capabilities, external tokens, login sessions, environments, environment
 /// identities, pairing invitations, owner-scoped bots, persisted chat state
-/// and deduplication indexes. Databases with any other version are rejected as-is; there is no
-/// migration or rollback path between schema versions.
-pub const SCHEMA_VERSION: i64 = 6;
+/// (including canonical chat references) and deduplication indexes. Databases
+/// with any other version are rejected as-is; there is no migration or
+/// rollback path between schema versions.
+pub const SCHEMA_VERSION: i64 = 7;
 
 const V1_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS accounts (
@@ -112,6 +113,7 @@ const V3_SCHEMA_SQL: &str = "
         model_id TEXT NOT NULL,
         variant TEXT NOT NULL,
         text TEXT NOT NULL,
+        references_json TEXT NOT NULL CHECK (length(references_json) <= 32768),
         state TEXT NOT NULL CHECK (state IN ('submitting', 'accepted', 'failed', 'uncertain')),
         error TEXT,
         attempt_id TEXT NOT NULL,
@@ -259,6 +261,7 @@ const CHAT_REQUESTS_TABLE_DEF: &str = "CREATE TABLE chat_requests (
     model_id TEXT NOT NULL,
     variant TEXT NOT NULL,
     text TEXT NOT NULL,
+    references_json TEXT NOT NULL CHECK (length(references_json) <= 32768),
     state TEXT NOT NULL CHECK (state IN ('submitting', 'accepted', 'failed', 'uncertain')),
     error TEXT,
     attempt_id TEXT NOT NULL,
@@ -565,11 +568,10 @@ pub struct DeviceConfirmation<'a> {
     pub now: i64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub struct BearerControlAuth<'a> {
     pub token_id: &'a str,
-    pub required: crate::token::Capability,
-    pub additional: Option<crate::token::Capability>,
+    pub capabilities: Vec<crate::token::Capability>,
 }
 
 #[derive(Debug, Clone)]
@@ -763,6 +765,7 @@ pub struct ChatRequestRecord {
     pub model_id: String,
     pub variant: String,
     pub text: String,
+    pub references_json: String,
     pub state: String,
     pub error: Option<String>,
     pub attempt_id: String,
@@ -1347,6 +1350,7 @@ impl Store {
             ("model_id", "TEXT", true, false, 0),
             ("variant", "TEXT", true, false, 0),
             ("text", "TEXT", true, false, 0),
+            ("references_json", "TEXT", true, false, 0),
             ("state", "TEXT", true, false, 0),
             ("error", "TEXT", false, false, 0),
             ("attempt_id", "TEXT", true, false, 0),
@@ -2145,6 +2149,9 @@ impl Store {
         let Some(authorization) = authorization else {
             return Ok(());
         };
+        if authorization.capabilities.is_empty() {
+            return Err(StoreError::TokenScopeExceeded);
+        }
         let (creation_scope, owner_capabilities) = tx
             .query_row(
                 "SELECT t.creation_scope, a.capabilities
@@ -2160,14 +2167,62 @@ impl Store {
             .intersection(&Self::parse_capabilities(&owner_capabilities)?)
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
-        if !effective_scope.contains(&authorization.required)
-            || authorization
-                .additional
-                .is_some_and(|required| !effective_scope.contains(&required))
+        if authorization
+            .capabilities
+            .iter()
+            .any(|required| !effective_scope.contains(required))
         {
             return Err(StoreError::TokenScopeExceeded);
         }
         Ok(())
+    }
+
+    /// Recheck live Bearer capabilities implied by a persisted request that is
+    /// being replayed (idempotency hit or request_id hit). This runs before any
+    /// fingerprint comparison so an unauthorized caller cannot probe
+    /// `idempotency_conflict` or replay a reference/Bot request without the
+    /// required scopes.
+    fn authorize_existing_chat_scope_tx(
+        tx: &Connection,
+        account_id: i64,
+        token_id: Option<&str>,
+        existing: &ChatRequestRecord,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let Some(token_id) = token_id else {
+            return Ok(());
+        };
+        let bot_id: Option<String> = tx
+            .query_row(
+                "SELECT s.bot_id
+                 FROM chat_requests r
+                 JOIN chat_sessions s
+                   ON s.id = r.session_id AND s.account_id = r.account_id
+                 WHERE r.request_id = ?1 AND r.account_id = ?2",
+                params![existing.request_id, existing.account_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let mut capabilities = Vec::new();
+        if existing.references_json != "[]" {
+            capabilities.push(crate::token::Capability::Files);
+        }
+        if bot_id.is_some() {
+            capabilities.push(crate::token::Capability::Bot);
+        }
+        if capabilities.is_empty() {
+            return Ok(());
+        }
+        Self::authorize_bearer_control_tx(
+            tx,
+            account_id,
+            Some(BearerControlAuth {
+                token_id,
+                capabilities,
+            }),
+            now,
+        )
     }
 
     fn parse_external_token(
@@ -3576,12 +3631,12 @@ impl Store {
         let sql = if account_id.is_some() {
             "SELECT request_id, session_id, account_id, environment_id, instance_id,
                     directory, canonical_directory, provider_id, model_id, variant,
-                    text, state, error, attempt_id, created_at, updated_at
+                    text, references_json, state, error, attempt_id, created_at, updated_at
              FROM chat_requests WHERE request_id = ?1 AND account_id = ?2"
         } else {
             "SELECT request_id, session_id, account_id, environment_id, instance_id,
                     directory, canonical_directory, provider_id, model_id, variant,
-                    text, state, error, attempt_id, created_at, updated_at
+                    text, references_json, state, error, attempt_id, created_at, updated_at
              FROM chat_requests WHERE request_id = ?1"
         };
         let row = |row: &rusqlite::Row<'_>| {
@@ -3597,11 +3652,12 @@ impl Store {
                 model_id: row.get(8)?,
                 variant: row.get(9)?,
                 text: row.get(10)?,
-                state: row.get(11)?,
-                error: row.get(12)?,
-                attempt_id: row.get(13)?,
-                created_at: row.get(14)?,
-                updated_at: row.get(15)?,
+                references_json: row.get(11)?,
+                state: row.get(12)?,
+                error: row.get(13)?,
+                attempt_id: row.get(14)?,
+                created_at: row.get(15)?,
+                updated_at: row.get(16)?,
             })
         };
         let record = if let Some(account_id) = account_id {
@@ -3717,19 +3773,20 @@ impl Store {
                 model_id: row.get(8)?,
                 variant: row.get(9)?,
                 text: row.get(10)?,
-                state: row.get(11)?,
-                error: row.get(12)?,
-                attempt_id: row.get(13)?,
-                created_at: row.get(14)?,
-                updated_at: row.get(15)?,
+                references_json: row.get(11)?,
+                state: row.get(12)?,
+                error: row.get(13)?,
+                attempt_id: row.get(14)?,
+                created_at: row.get(15)?,
+                updated_at: row.get(16)?,
             })
         };
         Ok(conn
             .query_row(
                 "SELECT r.request_id, r.session_id, r.account_id, r.environment_id,
                         r.instance_id, r.directory, r.canonical_directory, r.provider_id,
-                        r.model_id, r.variant, r.text, r.state, r.error, r.attempt_id,
-                        r.created_at, r.updated_at
+                        r.model_id, r.variant, r.text, r.references_json, r.state, r.error,
+                        r.attempt_id, r.created_at, r.updated_at
                  FROM chat_requests r
                  JOIN chat_sessions s ON s.id = r.session_id
                  WHERE r.session_id = ?1 AND s.account_id = ?2 AND r.account_id = ?2
@@ -4050,6 +4107,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(
             &tx,
             request.account_id,
@@ -4067,12 +4125,19 @@ impl Store {
                 )
                 .optional()?;
             if let Some((stored_fingerprint, mapped_request_id)) = mapped {
-                if stored_fingerprint != fingerprint {
-                    return Err(StoreError::IdempotencyConflict);
-                }
                 let existing =
                     Self::read_chat_request(&tx, &mapped_request_id, Some(request.account_id))?
                         .ok_or(StoreError::RequestConflict)?;
+                Self::authorize_existing_chat_scope_tx(
+                    &tx,
+                    request.account_id,
+                    token_id,
+                    &existing,
+                    request.updated_at,
+                )?;
+                if stored_fingerprint != fingerprint {
+                    return Err(StoreError::IdempotencyConflict);
+                }
                 tx.commit()?;
                 return Ok(StartChatRequestResult::IdempotencyHit(existing));
             }
@@ -4081,6 +4146,13 @@ impl Store {
             if existing.account_id != request.account_id {
                 return Err(StoreError::RequestConflict);
             }
+            Self::authorize_existing_chat_scope_tx(
+                &tx,
+                request.account_id,
+                token_id,
+                &existing,
+                request.updated_at,
+            )?;
             tx.commit()?;
             return Ok(StartChatRequestResult::RequestIdHit(existing));
         }
@@ -4133,8 +4205,8 @@ impl Store {
             "INSERT INTO chat_requests
                 (request_id, session_id, account_id, environment_id, instance_id,
                  directory, canonical_directory, provider_id, model_id, variant,
-                 text, state, error, attempt_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'submitting', NULL, ?12, ?13, ?14)",
+                 text, references_json, state, error, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'submitting', NULL, ?13, ?14, ?15)",
             params![
                 request.request_id,
                 request.session_id,
@@ -4147,6 +4219,7 @@ impl Store {
                 request.model_id,
                 request.variant,
                 request.text,
+                request.references_json,
                 request.attempt_id,
                 request.created_at,
                 request.updated_at
@@ -4561,6 +4634,26 @@ impl Store {
         Ok(session)
     }
 
+    /// True when a persisted session already has at least one non-failed
+    /// request (a valid continuation target rather than a first-turn ghost).
+    pub fn chat_session_has_effective_request(
+        &self,
+        session_id: &str,
+        account_id: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM chat_sessions s
+                 JOIN chat_requests r ON r.session_id = s.id AND r.account_id = s.account_id
+                 WHERE s.id = ?1 AND s.account_id = ?2 AND r.state != 'failed'
+             )",
+            params![session_id, account_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// True only for the first request persisted for a session; Server uses
     /// this to decide whether the Daemon may create the initial native mapping.
     pub fn is_first_chat_request(
@@ -4590,7 +4683,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT request_id, session_id, account_id, environment_id, instance_id,
                     directory, canonical_directory, provider_id, model_id, variant,
-                    text, state, error, attempt_id, created_at, updated_at
+                    text, references_json, state, error, attempt_id, created_at, updated_at
              FROM chat_requests WHERE session_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![session_id], |row| {
@@ -4606,11 +4699,12 @@ impl Store {
                 model_id: row.get(8)?,
                 variant: row.get(9)?,
                 text: row.get(10)?,
-                state: row.get(11)?,
-                error: row.get(12)?,
-                attempt_id: row.get(13)?,
-                created_at: row.get(14)?,
-                updated_at: row.get(15)?,
+                references_json: row.get(11)?,
+                state: row.get(12)?,
+                error: row.get(13)?,
+                attempt_id: row.get(14)?,
+                created_at: row.get(15)?,
+                updated_at: row.get(16)?,
             })
         })?;
         let mut requests = Vec::new();
@@ -5767,8 +5861,7 @@ mod chat_state_tests {
         let revoked = store.create_bot(NewBot {
             authorization: Some(BearerControlAuth {
                 token_id: "tok_bot",
-                required: crate::token::Capability::Bot,
-                additional: None,
+                capabilities: vec![crate::token::Capability::Bot],
             }),
             ..new_bot("bot_revoked", 1, "revoked")
         });
@@ -5794,8 +5887,7 @@ mod chat_state_tests {
         let reduced = store.create_bot(NewBot {
             authorization: Some(BearerControlAuth {
                 token_id: "tok_reduced",
-                required: crate::token::Capability::Bot,
-                additional: None,
+                capabilities: vec![crate::token::Capability::Bot],
             }),
             ..new_bot("bot_reduced", 1, "reduced")
         });
@@ -5860,6 +5952,8 @@ mod chat_state_tests {
             attempt_id: "att_bot_a".into(),
             created_at: 2,
             updated_at: 2,
+
+            references_json: "[]".to_owned(),
         };
         store
             .start_chat_request(&session, &request, true, None, None)
@@ -6046,6 +6140,8 @@ mod chat_state_tests {
             attempt_id: "att_initial".into(),
             created_at: now,
             updated_at: now,
+
+            references_json: "[]".to_owned(),
         };
         let result = store
             .start_chat_request(&session, &request, true, None, None)
@@ -6109,6 +6205,8 @@ mod chat_state_tests {
             attempt_id: "att_bob".into(),
             created_at: row.created_at,
             updated_at: row.updated_at,
+
+            references_json: "[]".to_owned(),
         };
         let err = store
             .start_chat_request(&bob_session, &bob_request, true, None, None)
@@ -6850,5 +6948,333 @@ mod chat_state_tests {
         assert_eq!(needs, 1);
         assert_eq!(reason.as_deref(), Some("native_missing"));
         assert_eq!(real_terminal_count, 0);
+    }
+    #[test]
+    fn empty_bearer_capabilities_fail_closed_with_scope_exceeded() {
+        let (_dir, store) = bot_fixture();
+        let result = store.create_bot(NewBot {
+            authorization: Some(BearerControlAuth {
+                token_id: "missing_token",
+                capabilities: Vec::new(),
+            }),
+            ..new_bot("bot_empty_caps", 1, "empty-caps")
+        });
+        assert!(matches!(result, Err(StoreError::TokenScopeExceeded)));
+        assert!(store.list_bots_for_account(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn idempotency_and_request_id_hits_recheck_live_files_scope_before_fingerprint() {
+        let (_dir, store) = bot_fixture();
+        let write_only =
+            std::collections::BTreeSet::from([crate::token::Capability::WriteSessions]);
+        let files_scopes = std::collections::BTreeSet::from([
+            crate::token::Capability::WriteSessions,
+            crate::token::Capability::Files,
+        ]);
+        for (id, hash, scopes) in [
+            ("tok_write_only", [21u8; 32], write_only),
+            ("tok_files_ok", [22u8; 32], files_scopes),
+        ] {
+            store
+                .create_external_token(NewExternalToken {
+                    id,
+                    token_hash: &hash,
+                    account_id: 1,
+                    name: id,
+                    selection: &crate::token::ScopeSelection::Explicit(scopes),
+                    caller_token_id: None,
+                    now: 1,
+                })
+                .unwrap();
+        }
+        let session = ChatSessionRecord {
+            id: "ses_scope_files_01".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        let references_json = "[{\"kind\":\"file\"}]";
+        let seed = ChatRequestRecord {
+            request_id: "req_scope_files_seed1".into(),
+            session_id: session.id.clone(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            text: "seed".into(),
+            references_json: references_json.into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_scope_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(&session, &seed, true, None, Some(("file-key", "fp-A")))
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+        let retry = ChatRequestRecord {
+            request_id: "req_scope_files_retry1".into(),
+            attempt_id: "att_scope_retry".into(),
+            ..seed.clone()
+        };
+        let denied = store.start_chat_request(
+            &session,
+            &retry,
+            false,
+            Some(BearerControlAuth {
+                token_id: "tok_write_only",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            }),
+            Some(("file-key", "fp-B")),
+        );
+        assert!(matches!(denied, Err(StoreError::TokenScopeExceeded)));
+
+        let allowed_conflict = store.start_chat_request(
+            &session,
+            &retry,
+            false,
+            Some(BearerControlAuth {
+                token_id: "tok_files_ok",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            }),
+            Some(("file-key", "fp-B")),
+        );
+        assert!(matches!(
+            allowed_conflict,
+            Err(StoreError::IdempotencyConflict)
+        ));
+        let allowed_hit = store
+            .start_chat_request(
+                &session,
+                &retry,
+                false,
+                Some(BearerControlAuth {
+                    token_id: "tok_files_ok",
+                    capabilities: vec![crate::token::Capability::WriteSessions],
+                }),
+                Some(("file-key", "fp-A")),
+            )
+            .unwrap();
+        match allowed_hit {
+            StartChatRequestResult::IdempotencyHit(record) => {
+                assert_eq!(record.request_id, seed.request_id);
+            }
+            other => panic!("expected idempotency hit, got {other:?}"),
+        }
+
+        // RequestIdHit also rechecks Files scope on the persisted references.
+        let existing_retry = ChatRequestRecord {
+            attempt_id: "att_scope_request_hit".into(),
+            ..seed.clone()
+        };
+        let denied_request_id = store.start_chat_request(
+            &session,
+            &existing_retry,
+            false,
+            Some(BearerControlAuth {
+                token_id: "tok_write_only",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            }),
+            None,
+        );
+        assert!(matches!(
+            denied_request_id,
+            Err(StoreError::TokenScopeExceeded)
+        ));
+    }
+
+    #[test]
+    fn idempotency_and_request_id_hits_recheck_live_bot_scope_for_bot_sessions() {
+        let (_dir, store) = bot_fixture();
+        let bot = store
+            .create_bot(new_bot("bot_scope", 1, "scope-bot"))
+            .unwrap();
+        let write_only =
+            std::collections::BTreeSet::from([crate::token::Capability::WriteSessions]);
+        let bot_scopes = std::collections::BTreeSet::from([
+            crate::token::Capability::WriteSessions,
+            crate::token::Capability::Bot,
+        ]);
+        for (id, hash, scopes) in [
+            ("tok_bot_write_only", [23u8; 32], write_only),
+            ("tok_bot_ok", [24u8; 32], bot_scopes),
+        ] {
+            store
+                .create_external_token(NewExternalToken {
+                    id,
+                    token_hash: &hash,
+                    account_id: 1,
+                    name: id,
+                    selection: &crate::token::ScopeSelection::Explicit(scopes),
+                    caller_token_id: None,
+                    now: 1,
+                })
+                .unwrap();
+        }
+        let snapshot = serde_json::json!({
+            "bot_id": bot.id,
+            "version": bot.version,
+            "environment_id": bot.environment_id,
+            "instance_id": bot.instance_id,
+            "directory": bot.directory,
+            "canonical_directory": bot.canonical_directory,
+            "connection_generation": bot.connection_generation,
+            "provider_id": bot.provider_id,
+            "model_id": bot.model_id,
+            "variant": bot.variant,
+            "prompt": bot.prompt
+        })
+        .to_string();
+        let session = ChatSessionRecord {
+            id: "ses_scope_bot_01".into(),
+            account_id: 1,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: Some(bot.id.clone()),
+            bot_snapshot: Some(snapshot),
+        };
+        let seed = ChatRequestRecord {
+            request_id: "req_scope_bot_seed0001".into(),
+            session_id: session.id.clone(),
+            account_id: 1,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            text: "seed bot".into(),
+            references_json: "[]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bot_scope_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(&session, &seed, true, None, Some(("bot-key", "fp-A")))
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+        let retry = ChatRequestRecord {
+            request_id: "req_scope_bot_retry001".into(),
+            attempt_id: "att_bot_scope_retry".into(),
+            ..seed.clone()
+        };
+        let denied = store.start_chat_request(
+            &session,
+            &retry,
+            false,
+            Some(BearerControlAuth {
+                token_id: "tok_bot_write_only",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            }),
+            Some(("bot-key", "fp-B")),
+        );
+        assert!(matches!(denied, Err(StoreError::TokenScopeExceeded)));
+
+        let allowed_conflict = store.start_chat_request(
+            &session,
+            &retry,
+            false,
+            Some(BearerControlAuth {
+                token_id: "tok_bot_ok",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            }),
+            Some(("bot-key", "fp-B")),
+        );
+        assert!(matches!(
+            allowed_conflict,
+            Err(StoreError::IdempotencyConflict)
+        ));
+        let allowed_hit = store
+            .start_chat_request(
+                &session,
+                &retry,
+                false,
+                Some(BearerControlAuth {
+                    token_id: "tok_bot_ok",
+                    capabilities: vec![crate::token::Capability::WriteSessions],
+                }),
+                Some(("bot-key", "fp-A")),
+            )
+            .unwrap();
+        assert!(matches!(
+            allowed_hit,
+            StartChatRequestResult::IdempotencyHit(_)
+        ));
+
+        let existing_retry = ChatRequestRecord {
+            attempt_id: "att_bot_scope_request_hit".into(),
+            ..seed.clone()
+        };
+        let denied_request_id = store.start_chat_request(
+            &session,
+            &existing_retry,
+            false,
+            Some(BearerControlAuth {
+                token_id: "tok_bot_write_only",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            }),
+            None,
+        );
+        assert!(matches!(
+            denied_request_id,
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        let request_id_hit = store
+            .start_chat_request(
+                &session,
+                &existing_retry,
+                false,
+                Some(BearerControlAuth {
+                    token_id: "tok_bot_ok",
+                    capabilities: vec![crate::token::Capability::WriteSessions],
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            request_id_hit,
+            StartChatRequestResult::RequestIdHit(_)
+        ));
     }
 }

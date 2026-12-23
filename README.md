@@ -26,7 +26,7 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
   --ca-cert ./ca.pem
 ```
 
-`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v4，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录与直聊会话/消息状态；`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。当前只支持默认回滚日志模式；检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。当前不提供迁移或回滚流程。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
+`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v7，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话/消息状态与引用；`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。当前只支持默认回滚日志模式；检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。当前不提供迁移或回滚流程。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
 
 根目录的 `Cargo.lock` 由整个工作区共用。用 `cargo fmt --all` 格式化 Rust 代码，`cargo clippy --workspace --all-targets -- -D warnings` 检查所有目标。工具链和依赖的分工见 [ADR-0012](docs/adr/0012-rust-workspace.md)。
 

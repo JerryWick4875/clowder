@@ -21,9 +21,9 @@ use clowder_protocol::{
     ChatSyncSessionState, ChatSyncSessionStatus, DAEMON_WS_MAX_MESSAGE_BYTES,
     InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
     MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, PermissionResource, QuestionField,
-    QuestionOption, StopOutcome, TargetCapabilityProjection, validate_chat_event_ack,
-    validate_chat_stop, validate_chat_sync_request, validate_interaction_event,
-    validate_interaction_reply,
+    QuestionOption, StopOutcome, TargetCapabilityProjection, canonical_chat_references,
+    validate_chat_event_ack, validate_chat_reference, validate_chat_stop,
+    validate_chat_sync_request, validate_interaction_event, validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc;
@@ -37,6 +37,7 @@ use crate::adapter::{
     NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest,
     TurnRequest, project_capabilities,
 };
+use crate::git::{ReferenceVerificationEngine, ReferenceVerifyError};
 use crate::opencode::{
     AdapterError, AdapterEvent, FormInfo, FormState, ModelSelection, PermissionDecision,
     PermissionRequest, ToolState, TurnStatus, resolve_resource_in_directory,
@@ -251,6 +252,7 @@ struct RequestRow {
     model_id: String,
     variant: String,
     text: String,
+    references_json: String,
     status: String,
     error: Option<String>,
     created_at: i64,
@@ -267,7 +269,7 @@ struct BufferedEventRow {
 }
 
 impl RequestRow {
-    fn matches_submit(&self, submit: &ChatSubmit) -> bool {
+    fn matches_submit(&self, submit: &ChatSubmit, references_json: &str) -> bool {
         self.clowder_session_id == submit.session_id
             && self.environment_id == submit.environment_id
             && self.instance_id == submit.instance_id
@@ -276,6 +278,7 @@ impl RequestRow {
             && self.model_id == submit.model_id
             && self.variant == submit.variant
             && self.text == submit.text
+            && self.references_json == references_json
     }
 }
 
@@ -315,6 +318,7 @@ const CHAT_REQUESTS_TABLE_SQL: &str = "CREATE TABLE chat_requests (
         model_id TEXT NOT NULL,
         variant TEXT NOT NULL,
         text TEXT NOT NULL,
+        references_json TEXT NOT NULL CHECK (length(references_json) <= 32768),
         status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'failed')),
         error TEXT,
         created_at INTEGER NOT NULL,
@@ -364,6 +368,7 @@ const SCHEMA_SQL: &str = "
         model_id TEXT NOT NULL,
         variant TEXT NOT NULL,
         text TEXT NOT NULL,
+        references_json TEXT NOT NULL CHECK (length(references_json) <= 32768),
         status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'failed')),
         error TEXT,
         created_at INTEGER NOT NULL,
@@ -678,7 +683,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|_| ChatStoreError::InvalidSchema)?;
-    if version != 3 {
+    if version != 4 {
         return Err(ChatStoreError::UnsupportedSchema);
     }
     let mut stmt = conn
@@ -775,6 +780,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
             ("model_id", "TEXT", true, 0),
             ("variant", "TEXT", true, 0),
             ("text", "TEXT", true, 0),
+            ("references_json", "TEXT", true, 0),
             ("status", "TEXT", true, 0),
             ("error", "TEXT", false, 0),
             ("created_at", "INTEGER", true, 0),
@@ -836,16 +842,17 @@ fn read_request_row(row: &rusqlite::Row<'_>) -> Result<RequestRow, rusqlite::Err
         model_id: row.get(8)?,
         variant: row.get(9)?,
         text: row.get(10)?,
-        status: row.get(11)?,
-        error: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        references_json: row.get(11)?,
+        status: row.get(12)?,
+        error: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
 const REQUEST_SELECT: &str = "SELECT request_id, clowder_session_id, environment_id, instance_id,
             native_session_id, inbox_id, directory, provider_id, model_id, variant,
-            text, status, error, created_at, updated_at
+            text, references_json, status, error, created_at, updated_at
      FROM chat_requests";
 
 fn mark_session_buffer_truncated(
@@ -991,7 +998,7 @@ impl ChatStore {
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 tx.execute_batch(SCHEMA_SQL)
                     .map_err(|_| ChatStoreError::InitFailed)?;
-                tx.execute_batch("PRAGMA user_version = 3;")
+                tx.execute_batch("PRAGMA user_version = 4;")
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 validate_schema(&tx)?;
                 tx.commit().map_err(|_| ChatStoreError::InitFailed)?;
@@ -1061,8 +1068,8 @@ impl ChatStore {
             "INSERT INTO chat_requests
                 (request_id, clowder_session_id, environment_id, instance_id,
                  native_session_id, inbox_id, directory, provider_id, model_id, variant,
-                 text, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?11)",
+                 text, references_json, status, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11, ?12)",
             params![
                 request.request_id,
                 request.clowder_session_id,
@@ -1073,6 +1080,7 @@ impl ChatStore {
                 request.model_id,
                 request.variant,
                 request.text,
+                request.references_json,
                 request.created_at,
                 request.updated_at
             ],
@@ -1105,8 +1113,8 @@ impl ChatStore {
             "INSERT OR IGNORE INTO chat_requests
                 (request_id, clowder_session_id, environment_id, instance_id,
                  native_session_id, inbox_id, directory, provider_id, model_id, variant,
-                 text, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, 'failed', ?10, ?11, ?12)",
+                 text, references_json, status, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, 'failed', ?11, ?12, ?13)",
             params![
                 request.request_id,
                 request.clowder_session_id,
@@ -1117,6 +1125,7 @@ impl ChatStore {
                 request.model_id,
                 request.variant,
                 request.text,
+                request.references_json,
                 error,
                 request.created_at,
                 request.updated_at
@@ -1509,7 +1518,7 @@ impl ChatStore {
 /// Optional per-turn execution parameters projected through `ChatService` into
 /// `AgentAdapter::create_session` / `adopt_session` / `open_turn` without
 /// altering the existing `ChatSubmit` protocol frame or local `chat.sqlite`
-/// schema v3.
+/// schema v4.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatTurnOptions {
     pub effort: Option<String>,
@@ -1643,6 +1652,8 @@ pub struct ChatService {
     interaction_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     turn_timeout: Duration,
     pending_wait: Duration,
+    reference_engine: ReferenceVerificationEngine,
+    reference_verify_budget: Duration,
 }
 
 impl ChatService {
@@ -1663,6 +1674,7 @@ impl ChatService {
             paired_system_account: paired,
             actual_account,
             account_error,
+            reference_engine: ReferenceVerificationEngine::new(definitions.clone()),
             definitions,
             adapter_registry: std::sync::Arc::new(AdapterRegistry::with_builtin_tools()),
             instance_capabilities: CapabilitiesCache::new(),
@@ -1697,6 +1709,7 @@ impl ChatService {
             interaction_locks: tokio::sync::Mutex::new(HashMap::new()),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             pending_wait: DEFAULT_PENDING_WAIT,
+            reference_verify_budget: Duration::from_secs(20),
         })
     }
 
@@ -1936,6 +1949,23 @@ impl ChatService {
     pub fn with_pending_wait(mut self, wait: Duration) -> Self {
         self.pending_wait = wait;
         self
+    }
+
+    /// Test-only injection of the fixed read-only Git binary used by the
+    /// reference verification engine; production keeps the restricted default.
+    pub fn with_git_binary(mut self, binary: PathBuf) -> Self {
+        self.reference_engine = self.reference_engine.with_git_binary(binary);
+        self
+    }
+
+    pub fn with_reference_verify_budget(mut self, budget: Duration) -> Self {
+        self.reference_verify_budget = budget;
+        self
+    }
+
+    fn current_server_generation(&self) -> Option<u64> {
+        let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        outbound.server_generation
     }
 
     /// Bounded local event spill limits; tests can use smaller windows without
@@ -3241,7 +3271,12 @@ impl ChatService {
         false
     }
 
-    fn request_row(submit: &ChatSubmit, native: Option<String>, now: i64) -> RequestRow {
+    fn request_row(
+        submit: &ChatSubmit,
+        native: Option<String>,
+        now: i64,
+        references_json: &str,
+    ) -> RequestRow {
         RequestRow {
             request_id: submit.request_id.clone(),
             clowder_session_id: submit.session_id.clone(),
@@ -3254,11 +3289,112 @@ impl ChatService {
             model_id: submit.model_id.clone(),
             variant: submit.variant.clone(),
             text: submit.text.clone(),
+            references_json: references_json.to_owned(),
             status: "pending".to_owned(),
             error: None,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    async fn verify_references_for_submit(
+        &self,
+        submit: &ChatSubmit,
+        session: &SessionRow,
+        references: &[clowder_protocol::ChatReference],
+    ) -> Result<(), ReferenceVerifyError> {
+        if references.is_empty() {
+            return Ok(());
+        }
+        let actual = self.actual_account.as_deref();
+        let Some(server_generation) = self.current_server_generation() else {
+            return Err(ReferenceVerifyError::RequestConflict);
+        };
+        if server_generation == 0
+            || self.account_error.is_some()
+            || actual.is_none()
+            || self.paired_system_account != actual.unwrap_or_default()
+            || submit.session_id != session.clowder_session_id
+            || submit.environment_id != session.environment_id
+            || submit.instance_id != session.instance_id
+            || submit.directory != session.directory
+        {
+            return Err(ReferenceVerifyError::RequestConflict);
+        }
+        for reference in references {
+            if validate_chat_reference(reference).is_err() {
+                return Err(ReferenceVerifyError::InvalidRequest);
+            }
+            // validate_chat_reference above already enforces the protocol's
+            // opaque account format; do not duplicate that rule here.
+            let binding = &reference.binding;
+            if binding.session_id != submit.session_id
+                || binding.environment_id != submit.environment_id
+                || binding.instance_id != submit.instance_id
+                || binding.system_account != self.paired_system_account
+                || binding.system_account != actual.unwrap_or_default()
+                || binding.connection_generation != server_generation
+                || binding.root != submit.directory
+                || submit.directory != session.directory
+            {
+                return Err(ReferenceVerifyError::RequestConflict);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + self.reference_verify_budget;
+        let result: Result<(), ReferenceVerifyError> = async {
+            for reference in references {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ReferenceVerifyError::QueryFailed);
+                }
+                match reference.kind {
+                    clowder_protocol::ReferenceKind::File => {
+                        self.reference_engine
+                            .verify_file_reference(
+                                &submit.instance_id,
+                                &submit.session_id,
+                                Path::new(&submit.directory),
+                                &reference.path,
+                                &reference.digest,
+                                remaining,
+                            )
+                            .await?
+                    }
+                    clowder_protocol::ReferenceKind::Diff => {
+                        let Some(scope) = reference.diff_scope else {
+                            return Err(ReferenceVerifyError::InvalidRequest);
+                        };
+                        let Some(baseline) = reference.baseline.as_deref() else {
+                            return Err(ReferenceVerifyError::InvalidRequest);
+                        };
+                        if baseline != scope.baseline_str() {
+                            return Err(ReferenceVerifyError::InvalidRequest);
+                        }
+                        self.reference_engine
+                            .verify_diff_reference(
+                                &submit.instance_id,
+                                &submit.session_id,
+                                Path::new(&submit.directory),
+                                scope,
+                                &reference.path,
+                                baseline,
+                                &reference.digest,
+                                remaining,
+                            )
+                            .await?
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = &result {
+            eprintln!(
+                "chat reference verification rejected ({})",
+                error.ack_code()
+            );
+        }
+        result
     }
 
     fn validate_identity(&self, submit: &ChatSubmit) -> Result<(), &'static str> {
@@ -3981,8 +4117,9 @@ impl ChatService {
         replies: &mpsc::UnboundedSender<Message>,
         submit: &ChatSubmit,
         existing: RequestRow,
+        references_json: &str,
     ) {
-        if !existing.matches_submit(submit) {
+        if !existing.matches_submit(submit, references_json) {
             self.send_ack(
                 replies,
                 self.ack_frame(submit, false, Some("request_conflict")),
@@ -4011,8 +4148,9 @@ impl ChatService {
         replies: &mpsc::UnboundedSender<Message>,
         submit: &ChatSubmit,
         existing: RequestRow,
+        references_json: &str,
     ) {
-        if !existing.matches_submit(submit) {
+        if !existing.matches_submit(submit, references_json) {
             self.send_ack(
                 replies,
                 self.ack_frame(submit, false, Some("request_conflict")),
@@ -4020,19 +4158,19 @@ impl ChatService {
             return;
         }
         if existing.status != "pending" {
-            self.respond_row(replies, submit, existing);
+            self.respond_row(replies, submit, existing, references_json);
             return;
         }
         let deadline = tokio::time::Instant::now() + self.pending_wait;
         loop {
             if tokio::time::Instant::now() >= deadline {
-                self.respond_row(replies, submit, existing);
+                self.respond_row(replies, submit, existing, references_json);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
             match self.store.find_request(&submit.request_id) {
                 Ok(Some(row)) if row.status != "pending" => {
-                    self.respond_row(replies, submit, row);
+                    self.respond_row(replies, submit, row, references_json);
                     return;
                 }
                 Ok(Some(_)) => {}
@@ -4079,8 +4217,27 @@ impl ChatService {
             self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
             return;
         }
+        let (canonical_references, references_json) =
+            match canonical_chat_references(&submit.references) {
+                Ok(parsed) => parsed,
+                Err(code) => {
+                    // Structurally invalid references cannot be normalized. Never
+                    // persist a synthetic "[]" failed row that would later match an
+                    // empty-references retransmit; existing request IDs are handled
+                    // as a conflict, while a new ID stays unrecorded like
+                    // validate_identity failures.
+                    let reply =
+                        if matches!(self.store.find_request(&submit.request_id), Ok(Some(_))) {
+                            "request_conflict"
+                        } else {
+                            code
+                        };
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(reply)));
+                    return;
+                }
+            };
         if let Err(code) = self.validate_binding_fields(&submit) {
-            let row = Self::request_row(&submit, None, ChatStore::now());
+            let row = Self::request_row(&submit, None, ChatStore::now(), &references_json);
             let _ = self.store.record_failed_new(&row, code);
             self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
             return;
@@ -4089,7 +4246,8 @@ impl ChatService {
         // current directory/instance availability checks (B03).
         match self.store.find_request(&submit.request_id) {
             Ok(Some(existing)) => {
-                self.respond_existing(&replies, &submit, existing).await;
+                self.respond_existing(&replies, &submit, existing, &references_json)
+                    .await;
                 return;
             }
             Ok(None) => {}
@@ -4101,10 +4259,11 @@ impl ChatService {
                 return;
             }
         }
-        let request = Self::request_row(&submit, None, ChatStore::now());
+        let request = Self::request_row(&submit, None, ChatStore::now(), &references_json);
         match self.store.begin_request(&request) {
             Ok(BeginOutcome::Existing(existing)) => {
-                self.respond_existing(&replies, &submit, *existing).await;
+                self.respond_existing(&replies, &submit, *existing, &references_json)
+                    .await;
                 return;
             }
             Ok(BeginOutcome::Created) => {}
@@ -4163,6 +4322,16 @@ impl ChatService {
                         &replies,
                         self.ack_frame(&submit, false, Some("session_mismatch")),
                     );
+                    return;
+                }
+                if let Err(error) = self
+                    .verify_references_for_submit(&submit, &session, &canonical_references)
+                    .await
+                {
+                    let code = error.ack_code();
+                    let _ = self.store.finish_failed(&submit.request_id, code);
+                    drop(session_guard);
+                    self.send_ack(&replies, self.ack_frame(&submit, false, Some(code)));
                     return;
                 }
                 // Verify upstream native session existence and directory/model
@@ -4248,6 +4417,17 @@ impl ChatService {
                     ephemeral.then_some(adapter),
                 )
             } else {
+                if !canonical_references.is_empty() {
+                    let _ = self
+                        .store
+                        .finish_failed(&submit.request_id, "request_conflict");
+                    drop(session_guard);
+                    self.send_ack(
+                        &replies,
+                        self.ack_frame(&submit, false, Some("request_conflict")),
+                    );
+                    return;
+                }
                 if !submit.allow_create_session {
                     let _ = self
                         .store
@@ -4604,7 +4784,7 @@ impl ChatService {
             }
         };
         // Persist the opaque native turn handle locally in the existing
-        // `inbox_id` column (schema v3 unchanged) so later interrupts or
+        // `inbox_id` column (schema v4) so later interrupts or
         // conservative history recovery can correlate this round without ever
         // exposing the handle on public wire frames.
         let turn_handle = turn.turn_handle().clone();
@@ -5187,6 +5367,8 @@ mod wire_fallback_tests {
             model_id: "model".into(),
             variant: "default".into(),
             text: "controlled".into(),
+
+            references: Vec::new(),
         };
         let accepted = service.send_event(
             &submit,

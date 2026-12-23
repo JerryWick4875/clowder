@@ -37,11 +37,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clowder_protocol::{
-    GIT_ACTION_DIFF, GIT_ACTION_STATUS, GIT_CONFIG_SCAN_MAX_BYTES, GIT_DIFF_MAX_BYTES,
-    GIT_MAX_CONCURRENT_GLOBAL, GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS,
-    GIT_REQUEST_TYPE, GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GIT_STATUS_MAX_ENTRIES,
-    GitChangeKind, GitContentKind, GitDiffScope, GitRepoInfo, GitRequest, GitResponse,
-    GitStatusEntry, is_valid_chat_request_id, is_valid_instance_id, validate_relative_file_path,
+    FILE_MAX_CONCURRENT_GLOBAL, FILE_MAX_CONCURRENT_PER_SESSION, GIT_ACTION_DIFF,
+    GIT_ACTION_STATUS, GIT_CONFIG_SCAN_MAX_BYTES, GIT_DIFF_MAX_BYTES, GIT_MAX_CONCURRENT_GLOBAL,
+    GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS, GIT_REQUEST_TYPE,
+    GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GIT_STATUS_MAX_ENTRIES, GitChangeKind,
+    GitContentKind, GitDiffScope, GitRepoInfo, GitRequest, GitResponse, GitStatusEntry,
+    is_valid_chat_request_id, is_valid_instance_id, validate_relative_file_path,
 };
 use sha2::{Digest, Sha256};
 
@@ -3544,6 +3545,317 @@ enum GitOpOutcome {
     Diff(GitDiffOutcome),
 }
 
+/// Sanitized secondary-reference verification failure categories. They fold
+/// onto the existing `ChatAck.error` whitelist and never leak paths, contents,
+/// native ids, stderr or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReferenceVerifyError {
+    InvalidRequest,
+    RequestConflict,
+    QueryFailed,
+}
+
+impl ReferenceVerifyError {
+    pub(crate) fn ack_code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::RequestConflict => "request_conflict",
+            Self::QueryFailed => "query_failed",
+        }
+    }
+}
+
+fn file_reference_error(error: FileOpError) -> ReferenceVerifyError {
+    match error {
+        FileOpError::PermissionDenied
+        | FileOpError::SymlinkNotAllowed
+        | FileOpError::NonRegularFile
+        | FileOpError::NotADirectory => ReferenceVerifyError::InvalidRequest,
+        FileOpError::InvalidDirectory | FileOpError::FileNotFound => {
+            ReferenceVerifyError::RequestConflict
+        }
+        FileOpError::Unreadable | FileOpError::Cancelled | FileOpError::UnsupportedPlatform => {
+            ReferenceVerifyError::QueryFailed
+        }
+    }
+}
+
+fn git_reference_error(error: GitOpError) -> ReferenceVerifyError {
+    match error {
+        GitOpError::NotAGitRepository
+        | GitOpError::GitMetadataOutsideRoot
+        | GitOpError::GitConfigForbidden
+        | GitOpError::SymlinkNotAllowed
+        | GitOpError::PermissionDenied
+        | GitOpError::InvalidGitMetadata => ReferenceVerifyError::InvalidRequest,
+        GitOpError::InvalidDirectory => ReferenceVerifyError::RequestConflict,
+        GitOpError::GitUnavailable
+        | GitOpError::GitFailed
+        | GitOpError::Timeout
+        | GitOpError::UnsupportedPlatform => ReferenceVerifyError::QueryFailed,
+    }
+}
+
+/// Acyclic, read-only verification engine shared by ChatService with the same
+/// pinned-root and Git primitives used by FileService/GitService. It never
+/// holds or references `Arc<ChatService>`.
+pub(crate) struct ReferenceVerificationEngine {
+    definitions: Vec<InstanceDef>,
+    pinned_workspace_roots: HashMap<String, Vec<PinnedAllowedRoot>>,
+    pinned_metadata_roots: HashMap<String, Vec<PinnedAllowedRoot>>,
+    git_binary: PathBuf,
+    file_timeout: Duration,
+    git_timeout: Duration,
+    concurrency: Arc<GitConcurrencyTracker>,
+}
+
+impl ReferenceVerificationEngine {
+    pub(crate) fn new(definitions: Vec<InstanceDef>) -> Self {
+        let pinned_workspace_roots: HashMap<String, Vec<PinnedAllowedRoot>> = definitions
+            .iter()
+            .map(|def| (def.id.clone(), pin_roots(&def.allowed_directories)))
+            .collect();
+        let pinned_metadata_roots: HashMap<String, Vec<PinnedAllowedRoot>> = definitions
+            .iter()
+            .map(|def| {
+                let mut combined = def.allowed_directories.clone();
+                combined.extend(def.allowed_git_metadata_roots.iter().cloned());
+                (def.id.clone(), pin_roots(&combined))
+            })
+            .collect();
+        Self {
+            definitions,
+            pinned_workspace_roots,
+            pinned_metadata_roots,
+            git_binary: PathBuf::from(DEFAULT_GIT_BINARY),
+            file_timeout: Duration::from_secs(clowder_protocol::FILE_REQUEST_TIMEOUT_SECS),
+            git_timeout: Duration::from_secs(clowder_protocol::GIT_REQUEST_TIMEOUT_SECS),
+            concurrency: Arc::new(GitConcurrencyTracker::new(
+                FILE_MAX_CONCURRENT_PER_SESSION.min(GIT_MAX_CONCURRENT_PER_SESSION),
+                FILE_MAX_CONCURRENT_GLOBAL.min(GIT_MAX_CONCURRENT_GLOBAL),
+            )),
+        }
+    }
+
+    pub(crate) fn with_git_binary(mut self, binary: PathBuf) -> Self {
+        self.git_binary = binary;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_concurrency_limits(
+        mut self,
+        max_per_session: usize,
+        max_global: usize,
+    ) -> Self {
+        self.concurrency = Arc::new(GitConcurrencyTracker::new(max_per_session, max_global));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_worker_counts(&self, session_id: &str) -> (usize, usize) {
+        self.concurrency.counts(session_id)
+    }
+
+    pub(crate) async fn verify_file_reference(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+        canonical_root: &Path,
+        path: &str,
+        expected_digest: &str,
+        remaining_budget: Duration,
+    ) -> Result<(), ReferenceVerifyError> {
+        if self
+            .definitions
+            .iter()
+            .all(|definition| definition.id != instance_id)
+        {
+            return Err(ReferenceVerifyError::RequestConflict);
+        }
+        if validate_relative_file_path(path, false).is_err() {
+            return Err(ReferenceVerifyError::InvalidRequest);
+        }
+        let pinned_roots = self
+            .pinned_workspace_roots
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        if pinned_roots.is_empty() {
+            return Err(ReferenceVerifyError::QueryFailed);
+        }
+        let Some(permit) = self.concurrency.try_acquire(session_id) else {
+            return Err(ReferenceVerifyError::QueryFailed);
+        };
+        let root = canonical_root.to_path_buf();
+        let relative = path.to_owned();
+        let expected = expected_digest.to_owned();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+        let worker = Arc::clone(&cancelled);
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if worker.load(Ordering::Acquire) {
+                return Err(ReferenceVerifyError::QueryFailed);
+            }
+            let outcome = crate::files::safe_read_file_pinned(
+                &root,
+                &pinned_roots,
+                &relative,
+                clowder_protocol::FILE_READ_MAX_BYTES,
+                &worker,
+            )
+            .map_err(file_reference_error)?;
+            match outcome {
+                crate::files::ReadFileOutcome::Text {
+                    complete,
+                    truncated,
+                    digest,
+                    ..
+                } if complete && !truncated => match digest {
+                    Some(digest) if digest == expected => Ok(()),
+                    Some(_) => Err(ReferenceVerifyError::RequestConflict),
+                    None => Err(ReferenceVerifyError::InvalidRequest),
+                },
+                crate::files::ReadFileOutcome::Text { .. }
+                | crate::files::ReadFileOutcome::Binary { .. }
+                | crate::files::ReadFileOutcome::InvalidUtf8 { .. } => {
+                    Err(ReferenceVerifyError::InvalidRequest)
+                }
+            }
+        });
+        let timeout = remaining_budget.min(self.file_timeout);
+        match tokio::time::timeout(timeout, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ReferenceVerifyError::QueryFailed),
+            Err(_) => {
+                cancelled.store(true, Ordering::Release);
+                Err(ReferenceVerifyError::QueryFailed)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn verify_diff_reference(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+        canonical_root: &Path,
+        scope: GitDiffScope,
+        path: &str,
+        expected_baseline: &str,
+        expected_digest: &str,
+        remaining_budget: Duration,
+    ) -> Result<(), ReferenceVerifyError> {
+        if self
+            .definitions
+            .iter()
+            .all(|definition| definition.id != instance_id)
+        {
+            return Err(ReferenceVerifyError::RequestConflict);
+        }
+        if expected_baseline != scope.baseline_str()
+            || validate_relative_file_path(path, true).is_err()
+        {
+            return Err(ReferenceVerifyError::InvalidRequest);
+        }
+        let pinned_workspace_roots = self
+            .pinned_workspace_roots
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        let pinned_metadata_roots = self
+            .pinned_metadata_roots
+            .get(instance_id)
+            .cloned()
+            .unwrap_or_default();
+        if pinned_workspace_roots.is_empty() || pinned_metadata_roots.is_empty() {
+            return Err(ReferenceVerifyError::QueryFailed);
+        }
+        let Some(permit) = self.concurrency.try_acquire(session_id) else {
+            return Err(ReferenceVerifyError::QueryFailed);
+        };
+        let root = canonical_root.to_path_buf();
+        let relative = path.to_owned();
+        let expected = expected_digest.to_owned();
+        let baseline = expected_baseline.to_owned();
+        let git_binary = self.git_binary.clone();
+        let timeout_dur = remaining_budget.min(self.git_timeout);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+        let worker = Arc::clone(&cancelled);
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let deadline = Instant::now() + timeout_dur;
+            #[cfg(target_os = "linux")]
+            {
+                let repo = linux_git::resolve_and_validate_repo(
+                    &root,
+                    &pinned_workspace_roots,
+                    &pinned_metadata_roots,
+                    deadline,
+                    &worker,
+                )
+                .map_err(git_reference_error)?;
+                let ctx = GitExecCtx {
+                    git_binary: &git_binary,
+                    deadline,
+                    cancelled: &worker,
+                    #[cfg(test)]
+                    after_reverify_hook: None,
+                };
+                let diff = execute_git_diff(
+                    &ctx,
+                    &repo,
+                    scope,
+                    &relative,
+                    clowder_protocol::GIT_DIFF_MAX_BYTES,
+                )
+                .map_err(git_reference_error)?;
+                if !diff.complete
+                    || diff.truncated
+                    || diff.content_kind != GitContentKind::Diff
+                    || diff.binary
+                    || diff.baseline != baseline
+                {
+                    return Err(ReferenceVerifyError::InvalidRequest);
+                }
+                match diff.digest {
+                    Some(digest) if digest == expected => Ok(()),
+                    Some(_) => Err(ReferenceVerifyError::RequestConflict),
+                    None => Err(ReferenceVerifyError::InvalidRequest),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (
+                    root,
+                    relative,
+                    expected,
+                    baseline,
+                    git_binary,
+                    timeout_dur,
+                    worker,
+                    deadline,
+                    pinned_workspace_roots,
+                    pinned_metadata_roots,
+                );
+                Err(ReferenceVerifyError::QueryFailed)
+            }
+        });
+        let await_timeout =
+            (timeout_dur + Duration::from_millis(250)).min(remaining_budget.max(Duration::ZERO));
+        match tokio::time::timeout(await_timeout, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ReferenceVerifyError::QueryFailed),
+            Err(_) => {
+                cancelled.store(true, Ordering::Release);
+                Err(ReferenceVerifyError::QueryFailed)
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct GitExecCtx<'a> {
     git_binary: &'a Path,
@@ -5571,5 +5883,224 @@ mod unit_tests {
                 Some(GitOpError::GitFailed)
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod reference_engine_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn clean_git(dir: &Path, args: &[&str]) {
+        let output = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run clean git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn setup() -> (tempfile::TempDir, ReferenceVerificationEngine, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let allowed = temp.path().join("allowed");
+        let workspace = allowed.join("project");
+        let instance_root = temp.path().join("instance-root");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&instance_root).unwrap();
+        let allowed = std::fs::canonicalize(&allowed).unwrap();
+        let workspace = std::fs::canonicalize(&workspace).unwrap();
+        let definition = InstanceDef {
+            id: "opencode-work".into(),
+            tool: "opencode".into(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
+            binary: PathBuf::from("/bin/false"),
+            root: instance_root,
+            allowed_directories: vec![allowed],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: Some(current_system_account().unwrap()),
+        };
+        (
+            temp,
+            ReferenceVerificationEngine::new(vec![definition]),
+            workspace,
+        )
+    }
+
+    #[tokio::test]
+    async fn reference_engine_enforces_concurrency_limit_and_releases_permits() {
+        let (temp, engine, workspace) = setup();
+        let tracker = Arc::new(GitConcurrencyTracker::new(1, 2));
+        let first = tracker.try_acquire("session-a").expect("first permit");
+        assert!(tracker.try_acquire("session-a").is_none());
+        let second = tracker.try_acquire("session-b").expect("second session");
+        assert!(tracker.try_acquire("session-c").is_none());
+        assert_eq!(tracker.counts("session-a"), (1, 2));
+        drop(first);
+        assert_eq!(tracker.counts("session-a"), (0, 1));
+        assert!(tracker.try_acquire("session-c").is_some());
+        drop(second);
+        let engine = engine.with_concurrency_limits(1, 1);
+        std::fs::write(workspace.join("note.txt"), "bounded permit\n").unwrap();
+        let digest = sha256_hex(b"bounded permit\n");
+        let held = engine
+            .concurrency
+            .try_acquire("other_session")
+            .expect("global permit");
+        let blocked = engine
+            .verify_file_reference(
+                "opencode-work",
+                "session-a",
+                &workspace,
+                "note.txt",
+                &digest,
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(blocked, Err(ReferenceVerifyError::QueryFailed));
+        assert_eq!(engine.active_worker_counts("session-a"), (0, 1));
+        drop(held);
+        let ok = engine
+            .verify_file_reference(
+                "opencode-work",
+                "session-a",
+                &workspace,
+                "note.txt",
+                &digest,
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(ok, Ok(()));
+        assert_eq!(engine.active_worker_counts("session-a"), (0, 0));
+        drop(temp);
+    }
+
+    #[tokio::test]
+    async fn reference_engine_zero_budget_fails_closed_and_releases_worker() {
+        let (temp, engine, workspace) = setup();
+        clean_git(&workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("tracked.txt"), "line1\n").unwrap();
+        clean_git(&workspace, &["add", "tracked.txt"]);
+        clean_git(&workspace, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(workspace.join("tracked.txt"), "line2\n").unwrap();
+        let slow = temp.path().join("slow-git-zero.sh");
+        std::fs::write(&slow, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = engine.with_git_binary(slow);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.verify_diff_reference(
+                "opencode-work",
+                "session-zero",
+                &workspace,
+                GitDiffScope::Unstaged,
+                "",
+                "index_to_worktree",
+                &"a".repeat(64),
+                Duration::from_millis(1),
+            ),
+        )
+        .await
+        .expect("zero/small budget must finish before 2s");
+        assert_eq!(result, Err(ReferenceVerifyError::QueryFailed));
+        for _ in 0..150 {
+            if engine.active_worker_counts("session-zero") == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.active_worker_counts("session-zero"), (0, 0));
+        drop(temp);
+    }
+
+    #[tokio::test]
+    async fn reference_engine_cancels_slow_git_worker_on_budget_and_future_drop() {
+        let (temp, engine, workspace) = setup();
+        clean_git(&workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("tracked.txt"), "line1\n").unwrap();
+        clean_git(&workspace, &["add", "tracked.txt"]);
+        clean_git(&workspace, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(workspace.join("tracked.txt"), "line2\n").unwrap();
+        let slow = temp.path().join("slow-git.sh");
+        std::fs::write(&slow, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = engine.with_git_binary(slow).with_concurrency_limits(1, 1);
+        let digest = "a".repeat(64);
+
+        // Internal deadline is truncated to remaining_budget and cancels/reaps
+        // the blocked process group before returning fail-closed.
+        let budgeted = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.verify_diff_reference(
+                "opencode-work",
+                "session-slow",
+                &workspace,
+                GitDiffScope::Unstaged,
+                "",
+                "index_to_worktree",
+                &digest,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("budget bound must finish before 2s");
+        assert_eq!(budgeted, Err(ReferenceVerifyError::QueryFailed));
+        for _ in 0..150 {
+            if engine.active_worker_counts("session-slow") == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.active_worker_counts("session-slow"), (0, 0));
+
+        // Dropping the outer future also sets CancelOnDrop immediately instead
+        // of leaving the git child alive for the full 5s git timeout.
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(100),
+            engine.verify_diff_reference(
+                "opencode-work",
+                "session-slow",
+                &workspace,
+                GitDiffScope::Unstaged,
+                "",
+                "index_to_worktree",
+                &digest,
+                Duration::from_secs(5),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err(), "outer future should be dropped");
+        for _ in 0..150 {
+            if engine.active_worker_counts("session-slow") == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.active_worker_counts("session-slow"), (0, 0));
+        drop(temp);
     }
 }

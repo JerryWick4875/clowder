@@ -735,6 +735,8 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
         model_id: "fake-model-1".into(),
         variant: "high".into(),
         text: "hello fake adapter".into(),
+
+        references: Vec::new(),
     };
     let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
     let ack = recv_type(&mut rx, "chat_ack").await;
@@ -822,6 +824,8 @@ async fn opaque_handle_reaches_interrupt() {
         model_id: "fake-model-1".into(),
         variant: "high".into(),
         text: "long running task".into(),
+
+        references: Vec::new(),
     };
     let turn_task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
     let ack = recv_type(&mut rx, "chat_ack").await;
@@ -984,6 +988,8 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         model_id: "fake-model-1".into(),
         variant: "medium".into(),
         text: "first turn".into(),
+
+        references: Vec::new(),
     };
     let t1 = tokio::spawn(Arc::clone(&chat).handle_submit_with_options(
         submit1,
@@ -1029,6 +1035,8 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         model_id: "fake-model-1".into(),
         variant: "medium".into(),
         text: "second turn".into(),
+
+        references: Vec::new(),
     };
     let t2 = tokio::spawn(Arc::clone(&chat).handle_submit_with_options(
         submit2,
@@ -1156,6 +1164,8 @@ async fn approval_question_round_trip_through_chat_service() {
         model_id: "fake-model-1".into(),
         variant: "default".into(),
         text: "exercise approval and question".into(),
+
+        references: Vec::new(),
     };
     let turn_task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
     let ack = recv_type(&mut rx, "chat_ack").await;
@@ -1701,6 +1711,8 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
             model_id: "fake-model-1".into(),
             variant: "default".into(),
             text: "one shot".into(),
+
+            references: Vec::new(),
         };
         let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
         assert_eq!(recv_type(&mut rx, "chat_ack").await["ok"], json!(true));
@@ -1787,6 +1799,8 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
             model_id: "fake-model-1".into(),
             variant: "default".into(),
             text: format!("run {ses_id}"),
+
+            references: Vec::new(),
         };
         chat.spawn_submit(make_submit("req_ps_session_0001", "clw_ps_1"), tx1.clone());
         chat.spawn_submit(make_submit("req_ps_session_0002", "clw_ps_2"), tx1.clone());
@@ -2089,6 +2103,8 @@ async fn recovery_id_mismatch_and_unsupported_history_replay_enter_needs_verific
                 model_id: "fake-model-1".into(),
                 variant: "default".into(),
                 text: "interrupted by restart".into(),
+
+                references: Vec::new(),
             },
             tx.clone(),
         );
@@ -2464,6 +2480,8 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
         model_id: "fake-model-1".into(),
         variant: "high".into(),
         text: "hello projection".into(),
+
+        references: Vec::new(),
     };
     let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit.clone(), tx.clone()));
     let ack = recv_type(&mut rx, "chat_ack").await;
@@ -2553,6 +2571,8 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
         model_id: "fake-model-1".into(),
         variant: "high".into(),
         text: "hello after switch".into(),
+
+        references: Vec::new(),
     };
     let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit2, tx2.clone()));
     let ack = recv_type(&mut rx2, "chat_ack").await;

@@ -1,6 +1,7 @@
 //! Clowder Server library: local account initialization and HTTPS service.
 
 pub mod auth;
+mod chat_references;
 pub mod cli;
 pub mod config;
 pub mod db;

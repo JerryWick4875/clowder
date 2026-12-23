@@ -113,6 +113,8 @@ fn submit(canonical: &Path) -> ChatSubmit {
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "run until stopped".into(),
+
+        references: Vec::new(),
     }
 }
 
@@ -406,6 +408,8 @@ async fn daemon_stop_during_cold_continuation_waits_for_adapter_and_forwards() {
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "continue while adapter is cold".into(),
+
+        references: Vec::new(),
     };
     let continuation_task = tokio::spawn({
         let chat = Arc::clone(&chat);
