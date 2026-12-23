@@ -409,7 +409,7 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn current_v7_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar() {
+async fn current_v8_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar() {
     let fixture = Fixture::new();
     let db = &fixture.db;
     #[cfg(unix)]
@@ -453,24 +453,29 @@ async fn current_v7_schema_is_created_by_init_with_auth_chat_token_tables_indexe
         assert_eq!(has_claim_token, 2);
         (version, tables, indexes)
     };
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(
         tables,
         vec![
             "accounts",
             "bots",
+            "cancel_operation_targets",
+            "cancel_operations",
             "chat_events",
             "chat_idempotency",
             "chat_interactions",
             "chat_requests",
             "chat_session_recovery",
             "chat_sessions",
+            "delegation_events",
+            "delegations",
             "device_codes",
             "environment_identities",
             "environments",
             "external_tokens",
             "login_sessions",
             "pairing_invitations",
+            "queued_supplements",
         ]
     );
     assert_eq!(
@@ -478,6 +483,10 @@ async fn current_v7_schema_is_created_by_init_with_auth_chat_token_tables_indexe
         vec![
             "idx_bots_account",
             "idx_bots_account_name",
+            "idx_cancel_operation_targets_delegation",
+            "idx_cancel_operations_idem",
+            "idx_cancel_operations_root",
+            "idx_cancel_operations_target",
             "idx_chat_events_session_daemon_seq",
             "idx_chat_events_session_event_id",
             "idx_chat_idempotency_account",
@@ -486,6 +495,15 @@ async fn current_v7_schema_is_created_by_init_with_auth_chat_token_tables_indexe
             "idx_chat_requests_session",
             "idx_chat_sessions_account",
             "idx_chat_sessions_bot",
+            "idx_delegation_events_daemon_seq",
+            "idx_delegation_events_event_id",
+            "idx_delegations_account_parent",
+            "idx_delegations_account_root",
+            "idx_delegations_child_session",
+            "idx_delegations_idempotency",
+            "idx_delegations_parent_delegation",
+            "idx_delegations_result_event_id",
+            "idx_delegations_target_env_state",
             "idx_device_codes_expires",
             "idx_environment_identities_credential",
             "idx_external_tokens_account",
@@ -493,6 +511,11 @@ async fn current_v7_schema_is_created_by_init_with_auth_chat_token_tables_indexe
             "idx_pairing_invitations_claim_token",
             "idx_pairing_invitations_created",
             "idx_pairing_invitations_token",
+            "idx_queued_supplements_child_session",
+            "idx_queued_supplements_fifo",
+            "idx_queued_supplements_idem",
+            "idx_queued_supplements_materialized_request",
+            "idx_queued_supplements_state",
         ]
     );
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
@@ -547,7 +570,7 @@ async fn current_v7_schema_is_created_by_init_with_auth_chat_token_tables_indexe
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     drop(conn);
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
 }
@@ -683,7 +706,7 @@ async fn foreign_malformed_and_unsafe_database_paths_are_rejected_without_writin
         conn.execute_batch(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT);
              INSERT INTO accounts (id, username) VALUES (1, 'keep');
-             PRAGMA user_version = 7;",
+             PRAGMA user_version = 8;",
         )
         .unwrap();
     }

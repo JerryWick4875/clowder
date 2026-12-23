@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod delegation;
+pub use delegation::*;
+
 /// Protocol revision reported for local diagnostics, independent of package versions.
 pub const PROTOCOL_VERSION: u16 = 1;
 
@@ -153,6 +156,10 @@ pub struct TargetInstanceView {
     pub tool_label: String,
     pub system_account: String,
     pub status: String,
+    /// Whether this instance advertises delegation capability. Older Daemons
+    /// omit this field and fail closed as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_delegation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +494,10 @@ pub struct TargetResponse {
     /// Older Daemons omit this field and therefore remain fail-closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_interrupt: bool,
+    /// Whether the checked instance supports delegation execution. Older
+    /// Daemons omit this field and therefore remain fail-closed (`false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_delegation: bool,
     /// Tri-state capability projection for `check_directory`. Omitted by older
     /// Daemons and by every `!ok` response; consumers project `blocked`.
     #[serde(
@@ -3947,6 +3958,7 @@ mod capability_tests {
             models: Vec::new(),
             interactions: vec!["permission".into()],
             supports_interrupt: true,
+            supports_delegation: false,
             capabilities: Some(projection.clone()),
             error: None,
         };

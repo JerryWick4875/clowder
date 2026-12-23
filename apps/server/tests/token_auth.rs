@@ -281,7 +281,7 @@ async fn bearer_cookie_conflict_and_browser_mutation_csrf_are_enforced() {
 }
 
 #[tokio::test]
-async fn capability_catalog_registers_bot_scope_and_reserved_delegation() {
+async fn capability_catalog_registers_bot_and_delegation_scopes() {
     let fixture = Fixture::new();
     let server = fixture.start();
     let client = fixture.client();
@@ -304,6 +304,7 @@ async fn capability_catalog_registers_bot_scope_and_reserved_delegation() {
         "manage_tokens",
         "files",
         "bot",
+        "delegation",
     ] {
         assert!(
             entries
@@ -313,6 +314,8 @@ async fn capability_catalog_registers_bot_scope_and_reserved_delegation() {
     }
     let bot = create_token(&server, &client, &cookie, &csrf, json!(["bot"])).await;
     assert_eq!(bot.status(), 201);
+    let delegation = create_token(&server, &client, &cookie, &csrf, json!(["delegation"])).await;
+    assert_eq!(delegation.status(), 201);
     let explicit_all = create_token(
         &server,
         &client,
@@ -325,13 +328,14 @@ async fn capability_catalog_registers_bot_scope_and_reserved_delegation() {
             "control_stop",
             "manage_tokens",
             "files",
-            "bot"
+            "bot",
+            "delegation"
         ]),
     )
     .await;
     assert_eq!(explicit_all.status(), 201);
     let explicit_all = explicit_all.json::<Value>().await.unwrap();
-    assert_eq!(explicit_all["token"]["scopes"].as_array().unwrap().len(), 7);
+    assert_eq!(explicit_all["token"]["scopes"].as_array().unwrap().len(), 8);
     let all = create_token(&server, &client, &cookie, &csrf, json!("all")).await;
     assert_eq!(all.status(), 201);
     let all = all.json::<Value>().await.unwrap();
@@ -342,19 +346,19 @@ async fn capability_catalog_registers_bot_scope_and_reserved_delegation() {
             .iter()
             .any(|scope| scope == "bot")
     );
-    for name in ["delegation"] {
-        assert!(
-            entries
-                .iter()
-                .any(|entry| { entry["name"] == name && entry["implemented"] == false })
-        );
-        let reserved = create_token(&server, &client, &cookie, &csrf, json!([name])).await;
-        assert_eq!(reserved.status(), 422);
-        assert_eq!(
-            reserved.json::<Value>().await.unwrap(),
-            json!({"error": "invalid_scope"})
-        );
-    }
+    assert!(
+        all["token"]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|scope| scope == "delegation")
+    );
+    let unknown = create_token(&server, &client, &cookie, &csrf, json!(["unknown_scope"])).await;
+    assert_eq!(unknown.status(), 422);
+    assert_eq!(
+        unknown.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_scope"})
+    );
 }
 
 #[tokio::test]

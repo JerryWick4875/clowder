@@ -5,6 +5,8 @@ mod chat_references;
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod delegation;
+pub mod delegation_db;
 pub mod error;
 pub mod init;
 pub mod limiter;

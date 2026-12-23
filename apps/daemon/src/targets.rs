@@ -139,6 +139,7 @@ pub fn query_failed_response(request: &TargetRequest) -> TargetResponse {
         models: Vec::new(),
         interactions: Vec::new(),
         supports_interrupt: false,
+        supports_delegation: false,
         capabilities: None,
         error: Some("query_failed".to_owned()),
     }
@@ -720,6 +721,7 @@ impl TargetRegistry {
             models: Vec::new(),
             interactions: Vec::new(),
             supports_interrupt: false,
+            supports_delegation: false,
             capabilities: None,
             error: Some(error.to_owned()),
         }
@@ -808,6 +810,7 @@ impl TargetRegistry {
                     } else {
                         "not_installed".to_owned()
                     },
+                    supports_delegation: false,
                 }
             })
             .collect();
@@ -824,6 +827,7 @@ impl TargetRegistry {
             models: Vec::new(),
             interactions: Vec::new(),
             supports_interrupt: false,
+            supports_delegation: false,
             capabilities: None,
             error: None,
         }
@@ -1101,6 +1105,7 @@ impl TargetRegistry {
             models,
             interactions,
             supports_interrupt,
+            supports_delegation: false,
             capabilities,
             error: None,
         }

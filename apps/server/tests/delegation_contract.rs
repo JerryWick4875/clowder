@@ -1,0 +1,5925 @@
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use clowder_protocol::{
+    ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CALL_TYPE, DELEGATION_CANCEL_ACK_TYPE,
+    DELEGATION_CANCEL_TYPE, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE,
+    DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE,
+    DELEGATION_SYNC_BATCH_TYPE, DELEGATION_SYNC_DONE_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
+    DaemonReady, DelegationAuthoritativeState, DelegationCall, DelegationCallAction,
+    DelegationCancel, DelegationCancelAck, DelegationCancelAckOutcome, DelegationCancelScope,
+    DelegationChatReferenceWire, DelegationDaemonStatus, DelegationEventAck, DelegationEventData,
+    DelegationEventFrame, DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
+    DelegationResultDeliveryState, DelegationResultSummary, DelegationState, DelegationSubmit,
+    DelegationSubmitAck, DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone,
+    DelegationSyncEvent, DelegationSyncRequest, DelegationSyncState, DelegationSyncStatus,
+    DelegationTargetSpec, DelegationTargetStatus, DelegationTargetSummary, DelegationTerminalState,
+    DelegationVerificationReason, FILE_ACTION_READ, FILE_RESPONSE_TYPE, FileContentKind,
+    FileRequest, FileResponse, FileSessionBinding, GitDiffScope, MAX_DELEGATION_HTTP_BODY_BYTES,
+    MAX_DELEGATION_LIST_TARGETS, MAX_DELEGATION_REFERENCE_JSON_BYTES, MAX_DELEGATION_REFERENCES,
+    MAX_DELEGATION_REFERENCES_JSON_BYTES, MAX_DELEGATION_RESULT_FRAME_BYTES,
+    MAX_DELEGATION_RESULT_SUMMARY_BYTES, ReferenceKind, TARGET_ACTION_CHECK_DIRECTORY,
+    TARGET_ACTION_LIST_INSTANCES, TARGET_RESPONSE_TYPE, TargetInstanceView, TargetRequest,
+    TargetResponse, canonical_chat_references, canonical_delegation_fingerprint_json,
+    canonical_delegation_references, compare_chat_references, compute_delegation_fingerprint,
+    parse_chat_references_json, validate_delegation_call, validate_delegation_cancel,
+    validate_delegation_cancel_ack, validate_delegation_event_ack, validate_delegation_event_frame,
+    validate_delegation_result, validate_delegation_result_summary, validate_delegation_submit,
+    validate_delegation_submit_ack, validate_delegation_sync_batch, validate_delegation_sync_done,
+    validate_delegation_sync_request,
+};
+use clowder_server::db::{SCHEMA_VERSION, Store, StoreError};
+use clowder_server::delegation_db::{DelegationDbError, NewDelegation, StartDelegationResult};
+use clowder_server::presence::Presence;
+use clowder_server::targets::TargetBroker;
+use common::*;
+use futures_util::{SinkExt, StreamExt};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+type DaemonWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn sha256_hex_ref(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+async fn pair_daemon(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    device_name: &str,
+    system_account: &str,
+) -> (String, String) {
+    let created = client
+        .post(server.url("/api/pairing/invitations"))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let created: Value = created.json().await.unwrap();
+    let invitation_id = created["invitation"]["id"].as_str().unwrap().to_owned();
+    let invite = created["code"].as_str().unwrap().to_owned();
+
+    let claimed = client
+        .post(server.url("/api/daemon/pairing/claim"))
+        .json(&json!({
+            "invite": invite,
+            "device_name": device_name,
+            "system_account": system_account,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claimed.status(), 200);
+    let claimed: Value = claimed.json().await.unwrap();
+    let claim_credential = claimed["claim_credential"].as_str().unwrap().to_owned();
+
+    let approved = client
+        .post(server.url(&format!("/api/pairing/{invitation_id}/approve")))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 200);
+
+    let completed = client
+        .post(server.url("/api/daemon/pairing/complete"))
+        .json(&json!({ "claim_credential": claim_credential }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), 200);
+    let completed: Value = completed.json().await.unwrap();
+    (
+        completed["environment_id"].as_str().unwrap().to_owned(),
+        completed["credential"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn connect_daemon(
+    server: &TestServer,
+    fixture: &Fixture,
+    credential: &str,
+) -> (DaemonWs, DaemonReady) {
+    let mut request = format!("wss://{}/api/daemon/ws", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {credential}").parse().unwrap(),
+    );
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
+    let connector = tokio_tungstenite::Connector::Rustls(rustls_client_config(&fixture.ca.ca_der));
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(config),
+        false,
+        Some(connector),
+    )
+    .await
+    .expect("daemon ws connect");
+    let first = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("daemon_ready timeout")
+        .expect("daemon_ready frame")
+        .expect("daemon_ready ok");
+    let text = first.into_text().expect("daemon_ready text");
+    let ready: DaemonReady = serde_json::from_str(&text).expect("parse daemon_ready");
+    (ws, ready)
+}
+
+fn seed_parent_session(
+    db: &Path,
+    session_id: &str,
+    account_id: i64,
+    environment_id: &str,
+    instance_id: &str,
+    directory: &str,
+) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    conn.execute(
+        "INSERT INTO chat_sessions
+            (id, account_id, environment_id, instance_id, directory, canonical_directory,
+             provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'anthropic', 'claude-sonnet', '', 100, 100, NULL, NULL)",
+        params![
+            session_id,
+            account_id,
+            environment_id,
+            instance_id,
+            directory
+        ],
+    )
+    .unwrap();
+}
+
+async fn create_token(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    name: &str,
+    scopes: Value,
+) -> (String, String) {
+    let resp = client
+        .post(server.url("/api/tokens"))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .json(&json!({"name": name, "scopes": scopes}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "create token {name} failed");
+    let body: Value = resp.json().await.unwrap();
+    (
+        body["token"]["id"].as_str().unwrap().to_owned(),
+        body["secret"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn set_owner_capabilities(db: &Path, account_id: i64, capabilities: &[&str]) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE accounts SET capabilities = ?1 WHERE id = ?2",
+        params![serde_json::to_string(capabilities).unwrap(), account_id],
+    )
+    .unwrap();
+}
+
+#[derive(Clone)]
+struct FakeTargetConfig {
+    env_id: String,
+    system_account: String,
+    instance_id: String,
+    canonical_directory: String,
+    supports_delegation: bool,
+    accept_submit: bool,
+    reject_error: Option<String>,
+    emit_terminal: bool,
+    terminal_summary: Option<DelegationResultSummary>,
+}
+
+/// Spawn a fake target Daemon responding to `target_request`, `delegation_submit`,
+/// and `ping` frames. Returns received submit counter and join handle.
+fn spawn_fake_target_daemon(
+    mut ws: DaemonWs,
+    cfg: FakeTargetConfig,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&submit_count);
+    let handle = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws.next().await {
+            let Ok(text) = msg.into_text() else {
+                continue;
+            };
+            if text.trim() == "ping" {
+                let _ = ws
+                    .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                    .await;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match val.get("type").and_then(|v| v.as_str()) {
+                Some("target_request") => {
+                    let req: TargetRequest = serde_json::from_value(val).unwrap();
+                    let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
+                        TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: cfg.env_id.clone(),
+                            action: req.action,
+                            ok: true,
+                            instances: vec![TargetInstanceView {
+                                id: cfg.instance_id.clone(),
+                                tool: "opencode".into(),
+                                tool_label: "OpenCode".into(),
+                                system_account: cfg.system_account.clone(),
+                                status: "available".into(),
+                                supports_delegation: cfg.supports_delegation,
+                            }],
+                            instance_id: None,
+                            directory: None,
+                            canonical_directory: None,
+                            models: Vec::new(),
+                            interactions: Vec::new(),
+                            supports_interrupt: true,
+                            supports_delegation: cfg.supports_delegation,
+                            capabilities: None,
+                            error: None,
+                        }
+                    } else {
+                        let account_ok = req.expected_system_account.as_deref()
+                            == Some(cfg.system_account.as_str());
+                        let env_ok = req.environment_id == cfg.env_id;
+                        TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: cfg.env_id.clone(),
+                            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                            ok: account_ok && env_ok,
+                            instances: Vec::new(),
+                            instance_id: req.instance_id,
+                            directory: req.directory,
+                            canonical_directory: (account_ok && env_ok)
+                                .then(|| cfg.canonical_directory.clone()),
+                            models: Vec::new(),
+                            interactions: vec!["permission".into()],
+                            supports_interrupt: true,
+                            supports_delegation: cfg.supports_delegation,
+                            capabilities: None,
+                            error: if !env_ok {
+                                Some("environment_mismatch".into())
+                            } else if !account_ok {
+                                Some("execution_account_mismatch".into())
+                            } else {
+                                None
+                            },
+                        }
+                    };
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                }
+                Some(DELEGATION_SUBMIT_TYPE) => {
+                    count_clone.fetch_add(1, Ordering::SeqCst);
+                    let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
+                    let env_ok = submit.environment_id == cfg.env_id;
+                    let acct_ok = submit.expected_system_account == cfg.system_account;
+                    let ok = cfg.accept_submit && env_ok && acct_ok;
+                    let error = if !env_ok {
+                        Some("environment_mismatch".into())
+                    } else if !acct_ok {
+                        Some("execution_account_mismatch".into())
+                    } else if !cfg.accept_submit {
+                        cfg.reject_error
+                            .clone()
+                            .or_else(|| Some("target_unavailable".into()))
+                    } else {
+                        None
+                    };
+                    let ack = DelegationSubmitAck {
+                        message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+                        delegation_id: submit.delegation_id.clone(),
+                        child_request_id: submit.child_request_id.clone(),
+                        child_session_id: submit.child_session_id.clone(),
+                        environment_id: cfg.env_id.clone(),
+                        connection_generation: submit.connection_generation,
+                        ok,
+                        error,
+                        interactions: vec!["permission".into()],
+                        supports_interrupt: true,
+                        supports_delegation: cfg.supports_delegation,
+                    };
+                    let _ = ws
+                        .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                        .await;
+                    if ok && cfg.emit_terminal {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let ev = DelegationEventFrame {
+                            message_type: DELEGATION_EVENT_TYPE.into(),
+                            delegation_id: submit.delegation_id.clone(),
+                            child_request_id: submit.child_request_id.clone(),
+                            child_session_id: submit.child_session_id.clone(),
+                            environment_id: cfg.env_id.clone(),
+                            connection_generation: submit.connection_generation,
+                            event_id: format!("{}:1", submit.child_request_id),
+                            daemon_seq: 1,
+                            event: DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Succeeded,
+                                error_code: None,
+                                summary: cfg.terminal_summary.clone().or_else(|| {
+                                    Some(DelegationResultSummary {
+                                        text: "Child completed cleanly".into(),
+                                        truncated: false,
+                                        error_code: None,
+                                    })
+                                }),
+                            },
+                        };
+                        let _ = ws
+                            .send(WsMessage::Text(serde_json::to_string(&ev).unwrap().into()))
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    (submit_count, handle)
+}
+
+fn spawn_fake_parent_file_responder(
+    mut ws: DaemonWs,
+    env_id: String,
+    generation: u64,
+    file_path: String,
+    file_content: String,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&read_count);
+    let digest = sha256_hex_ref(file_content.as_bytes());
+    let handle = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws.next().await {
+            let Ok(text) = msg.into_text() else {
+                continue;
+            };
+            if text.trim() == "ping" {
+                let _ = ws
+                    .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                    .await;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if val.get("type").and_then(|v| v.as_str()) == Some("file_request") {
+                count_clone.fetch_add(1, Ordering::SeqCst);
+                let req: FileRequest = serde_json::from_value(val).unwrap();
+                let resp = if req.action == FILE_ACTION_READ && req.path == file_path {
+                    FileResponse {
+                        message_type: FILE_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        session_id: req.session_id,
+                        environment_id: env_id.clone(),
+                        instance_id: req.instance_id,
+                        connection_generation: generation,
+                        root: req.root,
+                        action: req.action,
+                        path: req.path,
+                        ok: true,
+                        complete: true,
+                        truncated: false,
+                        truncation_reason: None,
+                        content_kind: Some(FileContentKind::Text),
+                        nodes: Vec::new(),
+                        content: Some(file_content.clone()),
+                        size_bytes: Some(file_content.len() as u64),
+                        digest: Some(digest.clone()),
+                        error: None,
+                    }
+                } else {
+                    FileResponse {
+                        message_type: FILE_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        session_id: req.session_id,
+                        environment_id: env_id.clone(),
+                        instance_id: req.instance_id,
+                        connection_generation: generation,
+                        root: req.root,
+                        action: req.action,
+                        path: req.path,
+                        ok: false,
+                        complete: false,
+                        truncated: false,
+                        truncation_reason: None,
+                        content_kind: None,
+                        nodes: Vec::new(),
+                        content: None,
+                        size_bytes: None,
+                        digest: None,
+                        error: Some("file_not_found".into()),
+                    }
+                };
+                let _ = ws
+                    .send(WsMessage::Text(
+                        serde_json::to_string(&resp).unwrap().into(),
+                    ))
+                    .await;
+            }
+        }
+    });
+    (read_count, handle)
+}
+
+fn target_body(env_id: &str, system_account: &str, directory: &str) -> Value {
+    json!({
+        "environment_id": env_id,
+        "instance_id": "opencode-work",
+        "system_account": system_account,
+        "directory": directory,
+        "provider_id": "anthropic",
+        "model_id": "claude-sonnet",
+        "variant": "",
+    })
+}
+
+fn make_file_reference_json(binding: FileSessionBinding, path: &str, digest: &str) -> Value {
+    json!({
+        "kind": "file",
+        "path": path,
+        "digest": digest,
+        "binding": binding,
+        "diff_scope": null,
+        "baseline": null,
+    })
+}
+
+fn seed_account_and_env(
+    db: &Path,
+    account_id: i64,
+    username: &str,
+    env_id: &str,
+    system_account: &str,
+) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO accounts (id, username, password_hash, created_at)
+         VALUES (?1, ?2, 'hash', 1)",
+        params![account_id, username],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO environments (id, name, created_at) VALUES (?1, 'devbox', 1)",
+        params![env_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO environment_identities
+            (environment_id, device_name, system_account, status, created_at)
+         VALUES (?1, 'devbox', ?2, 'active', 1)",
+        params![env_id, system_account],
+    )
+    .unwrap();
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest as _;
+    hasher.update(format!("{account_id}:{env_id}").as_bytes());
+    let tok_hash = hasher.finalize().to_vec();
+    let inv_id = format!("pair_{env_id}");
+    conn.execute(
+        "INSERT OR IGNORE INTO pairing_invitations
+            (id, token_hash, created_by_account_id, created_at, expires_at, status,
+             device_name, system_account, consumed_at, environment_id)
+         VALUES (?1, ?2, ?3, 1, 9999999999, 'consumed', 'devbox', ?4, 2, ?5)",
+        params![inv_id, tok_hash, account_id, system_account, env_id],
+    )
+    .unwrap();
+}
+
+// =========================================================================
+// 1. Protocol 11 frames & nested DTOs roundtrip + bounds
+// =========================================================================
+#[test]
+fn delegation_protocol_all_11_frames_and_nested_dtos_roundtrip_and_bounds() {
+    let call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_0123456789abcdef0123456".into(),
+        environment_id: "env_parent0123456789".into(),
+        connection_generation: 2,
+        parent_session_id: "ses_parent0123456789abcdef01".into(),
+        expected_system_account: "owneruser".into(),
+        action: DelegationCallAction::ListTargets,
+        request_key: None,
+        delegation_id: None,
+        target: None,
+        task_text: None,
+        wait_timeout_secs: None,
+        references: None,
+    };
+    validate_delegation_call(&call).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DelegationCall>(&serde_json::to_string(&call).unwrap()).unwrap(),
+        call
+    );
+
+    let result = DelegationResult {
+        message_type: DELEGATION_RESULT_TYPE.into(),
+        call_id: call.call_id.clone(),
+        environment_id: call.environment_id.clone(),
+        connection_generation: 2,
+        parent_session_id: call.parent_session_id.clone(),
+        ok: true,
+        delegation_id: None,
+        state: None,
+        result_delivery_state: None,
+        summary: None,
+        targets: Some(vec![DelegationTargetSummary {
+            environment_id: "env_target0123456789".into(),
+            device_name: "workbox".into(),
+            system_account: "devuser".into(),
+            instance_id: "opencode-work".into(),
+            tool: "opencode".into(),
+            status: DelegationTargetStatus::Online,
+            supports_delegation: true,
+        }]),
+        next_action: None,
+        error: None,
+    };
+    validate_delegation_result(&result).unwrap();
+
+    let submit = DelegationSubmit {
+        message_type: DELEGATION_SUBMIT_TYPE.into(),
+        delegation_id: "dlg_0123456789abcdef01234567".into(),
+        child_request_id: "creq_0123456789abcdef0123456".into(),
+        child_session_id: "ses_child0123456789abcdef012".into(),
+        parent_session_id: "ses_parent0123456789abcdef01".into(),
+        environment_id: "env_target0123456789".into(),
+        instance_id: "opencode-work".into(),
+        directory: "/workspace/repo".into(),
+        expected_system_account: "devuser".into(),
+        connection_generation: 3,
+        allow_create_session: true,
+        provider_id: "anthropic".into(),
+        model_id: "claude-sonnet".into(),
+        variant: "".into(),
+        task_text: "Check tests".into(),
+        references: Vec::new(),
+    };
+    validate_delegation_submit(&submit).unwrap();
+
+    let submit_ack = DelegationSubmitAck {
+        message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+        delegation_id: submit.delegation_id.clone(),
+        child_request_id: submit.child_request_id.clone(),
+        child_session_id: submit.child_session_id.clone(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 3,
+        ok: true,
+        error: None,
+        interactions: vec!["permission".into()],
+        supports_interrupt: true,
+        supports_delegation: true,
+    };
+    assert!(validate_delegation_submit_ack(&submit_ack));
+
+    let event = DelegationEventFrame {
+        message_type: DELEGATION_EVENT_TYPE.into(),
+        delegation_id: submit.delegation_id.clone(),
+        child_request_id: submit.child_request_id.clone(),
+        child_session_id: submit.child_session_id.clone(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 3,
+        event_id: format!("{}:1", submit.child_request_id),
+        daemon_seq: 1,
+        event: DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    };
+    validate_delegation_event_frame(&event).unwrap();
+
+    let event_ack = DelegationEventAck {
+        message_type: DELEGATION_EVENT_ACK_TYPE.into(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 3,
+        delegation_id: submit.delegation_id.clone(),
+        child_request_id: submit.child_request_id.clone(),
+        child_session_id: submit.child_session_id.clone(),
+        event_id: event.event_id.clone(),
+        through_daemon_seq: 1,
+    };
+    assert!(validate_delegation_event_ack(&event_ack));
+
+    let sync_req = DelegationSyncRequest {
+        message_type: DELEGATION_SYNC_REQUEST_TYPE.into(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 4,
+        expected_system_account: "devuser".into(),
+        sync_round_id: "dsync_0123456789abcdef012345".into(),
+        chunk_index: 0,
+        chunk_count: 1,
+        final_chunk: true,
+        delegations: vec![DelegationSyncCursor {
+            delegation_id: submit.delegation_id.clone(),
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            child_confirmed: true,
+            last_daemon_seq: 1,
+            state: DelegationState::Waiting,
+            needs_verification: false,
+        }],
+    };
+    assert!(validate_delegation_sync_request(&sync_req));
+
+    let sync_batch = DelegationSyncBatch {
+        message_type: DELEGATION_SYNC_BATCH_TYPE.into(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 4,
+        expected_system_account: "devuser".into(),
+        verified_delegation_id: None,
+        events: vec![DelegationSyncEvent {
+            delegation_id: submit.delegation_id.clone(),
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            event_id: format!("{}:2", submit.child_request_id),
+            daemon_seq: 2,
+            event: DelegationEventData::ResultSummary {
+                summary: DelegationResultSummary {
+                    text: "ok".into(),
+                    truncated: false,
+                    error_code: None,
+                },
+            },
+        }],
+    };
+    assert!(validate_delegation_sync_batch(&sync_batch));
+
+    let sync_done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 4,
+        expected_system_account: "devuser".into(),
+        delegations: vec![DelegationSyncStatus {
+            delegation_id: submit.delegation_id.clone(),
+            sync_state: DelegationSyncState::NeedsVerification,
+            reason: Some(DelegationVerificationReason::DaemonRestarted),
+            authoritative_state: None,
+            child_confirmed: true,
+            supports_delegation: false,
+        }],
+    };
+    assert!(validate_delegation_sync_done(&sync_done));
+
+    let cancel = DelegationCancel {
+        message_type: DELEGATION_CANCEL_TYPE.into(),
+        cancel_id: "can_0123456789abcdef01234567".into(),
+        delegation_id: submit.delegation_id.clone(),
+        child_request_id: submit.child_request_id.clone(),
+        child_session_id: submit.child_session_id.clone(),
+        environment_id: submit.environment_id.clone(),
+        connection_generation: 4,
+        expected_system_account: "devuser".into(),
+        scope: DelegationCancelScope::Child,
+    };
+    validate_delegation_cancel(&cancel).unwrap();
+
+    let cancel_ack = DelegationCancelAck {
+        message_type: DELEGATION_CANCEL_ACK_TYPE.into(),
+        cancel_id: cancel.cancel_id.clone(),
+        delegation_id: cancel.delegation_id.clone(),
+        environment_id: cancel.environment_id.clone(),
+        connection_generation: 4,
+        ok: false,
+        outcome: DelegationCancelAckOutcome::Rejected,
+        error: Some("generation_mismatch".into()),
+    };
+    assert!(validate_delegation_cancel_ack(&cancel_ack));
+}
+
+// =========================================================================
+// 2. G3: Unknown field / unknown frame / unknown enum / malformed JSON / binary matrix
+// =========================================================================
+#[tokio::test]
+async fn delegation_unknown_field_and_frame_policy_matrix() {
+    // All 11 delegation frames reject unknown fields at protocol layer.
+    let bad_frames = [
+        json!({"type": DELEGATION_CALL_TYPE, "call_id": "call_0123456789abcdef0123456", "environment_id": "env_1", "connection_generation": 1, "parent_session_id": "ses_parent0123456789abcdef01", "expected_system_account": "alice", "action": "list_targets", "extra": 1}),
+        json!({"type": DELEGATION_RESULT_TYPE, "call_id": "call_0123456789abcdef0123456", "environment_id": "env_1", "connection_generation": 1, "parent_session_id": "ses_parent0123456789abcdef01", "ok": true, "extra": 1}),
+        json!({"type": DELEGATION_SUBMIT_TYPE, "delegation_id": "dlg_0123456789abcdef01234567", "child_request_id": "creq_0123456789abcdef0123456", "child_session_id": "ses_child0123456789abcdef012", "parent_session_id": "ses_parent0123456789abcdef01", "environment_id": "env_1", "instance_id": "opencode", "directory": "/w", "expected_system_account": "alice", "connection_generation": 1, "allow_create_session": true, "provider_id": "a", "model_id": "b", "variant": "", "task_text": "hi", "extra": 1}),
+        json!({"type": DELEGATION_SUBMIT_ACK_TYPE, "delegation_id": "dlg_0123456789abcdef01234567", "child_request_id": "creq_0123456789abcdef0123456", "child_session_id": "ses_child0123456789abcdef012", "environment_id": "env_1", "connection_generation": 1, "ok": true, "extra": 1}),
+        json!({"type": DELEGATION_EVENT_TYPE, "delegation_id": "dlg_0123456789abcdef01234567", "child_request_id": "creq_0123456789abcdef0123456", "child_session_id": "ses_child0123456789abcdef012", "environment_id": "env_1", "connection_generation": 1, "event_id": "creq_0123456789abcdef0123456:1", "daemon_seq": 1, "event": {"kind": "status", "state": "running"}, "extra": 1}),
+        json!({"type": DELEGATION_EVENT_ACK_TYPE, "environment_id": "env_1", "connection_generation": 1, "delegation_id": "dlg_0123456789abcdef01234567", "child_request_id": "creq_0123456789abcdef0123456", "child_session_id": "ses_child0123456789abcdef012", "event_id": "creq_0123456789abcdef0123456:1", "through_daemon_seq": 1, "extra": 1}),
+        json!({"type": DELEGATION_SYNC_REQUEST_TYPE, "environment_id": "env_1", "connection_generation": 1, "expected_system_account": "alice", "sync_round_id": "dsync_0123456789abcdef012345", "chunk_index": 0, "chunk_count": 1, "final_chunk": true, "delegations": [], "extra": 1}),
+        json!({"type": DELEGATION_SYNC_BATCH_TYPE, "environment_id": "env_1", "connection_generation": 1, "expected_system_account": "alice", "events": [], "extra": 1}),
+        json!({"type": DELEGATION_SYNC_DONE_TYPE, "environment_id": "env_1", "connection_generation": 1, "expected_system_account": "alice", "delegations": [], "extra": 1}),
+        json!({"type": DELEGATION_CANCEL_TYPE, "cancel_id": "can_0123456789abcdef01234567", "delegation_id": "dlg_0123456789abcdef01234567", "child_request_id": "creq_0123456789abcdef0123456", "child_session_id": "ses_child0123456789abcdef012", "environment_id": "env_1", "connection_generation": 1, "expected_system_account": "alice", "scope": "child", "extra": 1}),
+        json!({"type": DELEGATION_CANCEL_ACK_TYPE, "cancel_id": "can_0123456789abcdef01234567", "delegation_id": "dlg_0123456789abcdef01234567", "environment_id": "env_1", "connection_generation": 1, "ok": true, "outcome": "cancelled", "extra": 1}),
+    ];
+    assert!(serde_json::from_value::<DelegationCall>(bad_frames[0].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationResult>(bad_frames[1].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationSubmit>(bad_frames[2].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationSubmitAck>(bad_frames[3].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationEventFrame>(bad_frames[4].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationEventAck>(bad_frames[5].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationSyncRequest>(bad_frames[6].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationSyncBatch>(bad_frames[7].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationSyncDone>(bad_frames[8].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationCancel>(bad_frames[9].clone()).is_err());
+    assert!(serde_json::from_value::<DelegationCancelAck>(bad_frames[10].clone()).is_err());
+
+    // Live WSS connection survives unknown frame type, malformed JSON, binary frame,
+    // unknown enum, and recognized delegation frame with unknown field, with 0 DB writes & 0 ACKs.
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev", "alice_os").await;
+    let (mut ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    assert!(ready.connection_generation.unwrap() > 0);
+
+    // Send malformed JSON, unknown type, binary frame, unknown enum, and unknown field on delegation_call.
+    ws.send(WsMessage::Text("{not json".into())).await.unwrap();
+    ws.send(WsMessage::Text(
+        json!({"type": "future_unknown_frame", "x": 1})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMessage::Binary(vec![0xde, 0xad, 0xbe, 0xef].into()))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(bad_frames[0].to_string().into()))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(bad_frames[4].to_string().into()))
+        .await
+        .unwrap();
+
+    // Connection must stay alive on the same generation and answer ping/pong.
+    ws.send(WsMessage::Text("ping".into())).await.unwrap();
+    let mut got_pong = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(txt) = msg.into_text()
+        {
+            if txt.contains("\"pong\"") {
+                got_pong = true;
+                break;
+            }
+            assert!(
+                !txt.contains("delegation_event_ack") && !txt.contains("delegation_result"),
+                "malformed delegation frames must produce zero ACKs/results: {txt}"
+            );
+        }
+    }
+    assert!(
+        got_pong,
+        "WSS connection must stay alive after rejected frames"
+    );
+
+    let conn = Connection::open(&fixture.db).unwrap();
+    let dlg_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    let ev_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegation_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dlg_count, 0);
+    assert_eq!(ev_count, 0);
+
+    // HTTP POST /api/delegations with unknown field returns 400 invalid_request and 0 writes.
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    let resp = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "unk-field-test")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "hello",
+            "unknown_extra": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_request"})
+    );
+}
+
+// =========================================================================
+// 3. Scope enforces owner capability and token intersection
+// =========================================================================
+#[tokio::test]
+async fn delegation_scope_enforces_owner_and_intersection() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, _) = pair_daemon(&server, &client, &cookie, &csrf, "dev", "alice_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    let (_, only_dlg) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "only-dlg",
+        json!(["delegation"]),
+    )
+    .await;
+    let (_, only_write) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "only-write",
+        json!(["write_sessions"]),
+    )
+    .await;
+    let (_, dlg_and_read) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "dlg-read",
+        json!(["delegation", "read_targets"]),
+    )
+    .await;
+    let (_, dlg_and_write) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "dlg-write",
+        json!(["delegation", "write_sessions"]),
+    )
+    .await;
+
+    let body = json!({
+        "parent_session_id": "ses_parent0123456789abcdef01",
+        "target": target_body(&env_id, "alice_os", "/workspace"),
+        "task_text": "run check",
+    });
+
+    // Missing write_sessions or missing delegation -> 403 forbidden.
+    for secret in [&only_dlg, &only_write, &dlg_and_read] {
+        let r = client
+            .post(server.url("/api/delegations"))
+            .bearer_auth(secret)
+            .header("Idempotency-Key", "scope-test")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(
+            r.json::<Value>().await.unwrap(),
+            json!({"error": "forbidden"})
+        );
+    }
+
+    // Read without read_targets -> 403; with delegation + read_targets -> 404 (authorized).
+    let r = client
+        .get(server.url("/api/delegations/dlg_0123456789abcdef01234567"))
+        .bearer_auth(&only_dlg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = client
+        .get(server.url("/api/delegations/dlg_0123456789abcdef01234567"))
+        .bearer_auth(&dlg_and_read)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Strip delegation from owner capabilities -> both Bearer and Browser become 403 forbidden!
+    set_owner_capabilities(&fixture.db, 1, &["read_targets", "write_sessions"]);
+    let r = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&dlg_and_write)
+        .header("Idempotency-Key", "scope-owner-revoked")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "scope-owner-browser")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+// =========================================================================
+// 4. Capability unknown/false/blocked fails closed; true allows
+// =========================================================================
+#[tokio::test]
+async fn delegation_capability_unknown_or_false_fails_closed() {
+    // Unit-level 4-state TargetBroker gate (None, Some(false), blocked, Some(true)).
+    let presence = Arc::new(Presence::new());
+    let broker = TargetBroker::new(Arc::clone(&presence));
+    let conn = broker.connect("env_cap").unwrap();
+    let gen1 = conn.generation;
+    assert_eq!(broker.delegation_capability("env_cap", gen1, "oc"), None);
+    assert!(!broker.supports_delegation("env_cap", gen1, "oc"));
+
+    broker.set_delegation_capability("env_cap", gen1, "oc", false);
+    assert_eq!(
+        broker.delegation_capability("env_cap", gen1, "oc"),
+        Some(false)
+    );
+    assert!(!broker.supports_delegation("env_cap", gen1, "oc"));
+
+    broker.set_delegation_capability("env_cap", gen1, "oc", true);
+    assert!(broker.supports_delegation("env_cap", gen1, "oc"));
+
+    // Blocked overrides true and rejects subsequent true updates.
+    broker.set_instance_capabilities_blocked("env_cap", gen1, "oc");
+    assert!(!broker.supports_delegation("env_cap", gen1, "oc"));
+    broker.set_delegation_capability("env_cap", gen1, "oc", true);
+    assert!(!broker.supports_delegation("env_cap", gen1, "oc"));
+
+    // Clear resets back to None (fail-closed) and allows clean re-probe.
+    broker.clear_instance_capabilities("env_cap", gen1, "oc");
+    assert!(!broker.supports_delegation("env_cap", gen1, "oc"));
+    broker.set_delegation_capability("env_cap", gen1, "oc", true);
+    assert!(broker.supports_delegation("env_cap", gen1, "oc"));
+
+    // Generation bump clears old capability fail-closed.
+    let conn2 = broker.connect("env_cap").unwrap();
+    assert!(!broker.supports_delegation("env_cap", conn2.generation, "oc"));
+    assert!(!broker.supports_delegation("env_cap", gen1, "oc"));
+    drop(conn);
+    drop(conn2);
+
+    // End-to-end HTTP: Daemon with supports_delegation=false returns 422 capability_unsupported & 0 DB rows.
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev", "alice_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    let (ws, _) = connect_daemon(&server, &fixture, &cred).await;
+    let (submits, _h) = spawn_fake_target_daemon(
+        ws,
+        FakeTargetConfig {
+            env_id: env_id.clone(),
+            system_account: "alice_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: false,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "cap-false")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "capability_unsupported"})
+    );
+    assert_eq!(submits.load(Ordering::SeqCst), 0);
+    let conn = Connection::open(&fixture.db).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+// =========================================================================
+// 5. Fake Daemon rejects env and execution account mismatch
+// =========================================================================
+#[tokio::test]
+async fn delegation_fake_daemon_rejects_env_and_account_mismatch() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev", "devuser").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    let (ws, _) = connect_daemon(&server, &fixture, &cred).await;
+    let (_submits, _h) = spawn_fake_target_daemon(
+        ws,
+        FakeTargetConfig {
+            env_id: env_id.clone(),
+            system_account: "other_os_account".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    // Wrong system_account in request rejected by Server -> 409 execution_account_mismatch.
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "acct-mismatch-server")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "wrong_user", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "execution_account_mismatch"})
+    );
+
+    // Server matches pairing ("devuser") but Daemon's effective OS account is "other_os_account"
+    // -> Daemon rejects check_directory with execution_account_mismatch -> 409!
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "acct-mismatch-daemon")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "devuser", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "execution_account_mismatch"})
+    );
+}
+
+// =========================================================================
+// 6. NB-04: HTTP create succeeds WITHOUT parent WSS using target generation fencing
+// =========================================================================
+#[tokio::test]
+async fn delegation_http_create_succeeds_without_parent_wss_using_target_generation_fencing() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    // Parent env is paired (active) but NEVER connects WSS (offline!).
+    let (parent_env, _parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent-box", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target-box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/parent",
+    );
+
+    let (target_ws, target_ready) = connect_daemon(&server, &fixture, &target_cred).await;
+    let target_gen = target_ready.connection_generation.unwrap();
+    let (submits, _h) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace/repo".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "nb04-offline-parent")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/repo"),
+            "task_text": "Investigate issue",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["caller_kind"], "http_browser");
+    assert_eq!(body["state"], "running");
+    assert!(body["child_session_id"].is_string());
+    assert_eq!(submits.load(Ordering::SeqCst), 1);
+
+    let conn = Connection::open(&fixture.db).unwrap();
+    let (p_env, t_gen): (Option<String>, i64) = conn
+        .query_row(
+            "SELECT parent_environment_id, target_connection_generation FROM delegations WHERE id = ?1",
+            params![body["delegation_id"].as_str().unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        p_env.is_none(),
+        "HTTP create must persist parent_environment_id = NULL"
+    );
+    assert_eq!(t_gen as u64, target_gen);
+}
+
+// =========================================================================
+// 7. HTTP create enforces CSRF, Bearer scopes, rejects cross-account / forged parent
+// =========================================================================
+#[tokio::test]
+async fn delegation_http_create_enforces_csrf_bearer_scopes_and_rejects_cross_account_or_forged_parent()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, _) = pair_daemon(&server, &client, &cookie, &csrf, "box", "alice_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    // Seed a second account + its session to test cross-account 404 isolation.
+    seed_account_and_env(&fixture.db, 2, "bob", "env_bob_0123456789", "bob_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_bob0123456789abcdef01234",
+        2,
+        "env_bob_0123456789",
+        "opencode-work",
+        "/bob",
+    );
+
+    let payload = json!({
+        "parent_session_id": "ses_parent0123456789abcdef01",
+        "target": target_body(&env_id, "alice_os", "/workspace"),
+        "task_text": "hello",
+    });
+
+    // Missing CSRF -> 403 invalid_csrf.
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("Idempotency-Key", "csrf-miss")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Cross-origin -> 403 cross_origin.
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "origin-bad")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Bearer + Cookie conflict -> 401 bearer_cookie_conflict.
+    let (_, secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "dlg-w",
+        json!(["delegation", "write_sessions"]),
+    )
+    .await;
+    let r = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&secret)
+        .header("Cookie", &cookie)
+        .header("Idempotency-Key", "bc-conflict")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "bearer_cookie_conflict"})
+    );
+
+    // Cross-account parent session -> 404 not_found (no cross-account enumeration).
+    let r = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&secret)
+        .header("Idempotency-Key", "cross-acct-parent")
+        .json(&json!({
+            "parent_session_id": "ses_bob0123456789abcdef01234",
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "not_found"})
+    );
+
+    // Cross-account target environment -> 404 not_found.
+    let r = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&secret)
+        .header("Idempotency-Key", "cross-acct-target")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body("env_bob_0123456789", "bob_os", "/bob"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "not_found"})
+    );
+}
+
+// =========================================================================
+// 8. HTTP create fences target generation race & rejects revoked parent env
+// =========================================================================
+#[tokio::test]
+async fn delegation_http_create_fences_target_generation_race_and_rejects_revoked_parent_env() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, _) = pair_daemon(&server, &client, &cookie, &csrf, "parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &parent_env,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // Revoke parent environment -> 409 environment_revoked.
+    let rev = client
+        .post(server.url(&format!("/api/environments/{parent_env}/revoke")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), 200);
+
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "revoked-parent")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "environment_revoked"})
+    );
+
+    // Active parent env + target generation swap mid-probe -> 409 generation_mismatch, 0 DB writes.
+    let (parent_env2, _) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent2", "owner_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef02",
+        1,
+        &parent_env2,
+        "opencode-work",
+        "/workspace",
+    );
+    let (mut ws1, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let client_req = client.clone();
+    let url = server.url("/api/delegations");
+    let origin = server.origin();
+    let cookie_c = cookie.clone();
+    let csrf_c = csrf.clone();
+    let target_env_c = target_env.clone();
+    let http_task = tokio::spawn(async move {
+        client_req
+            .post(url)
+            .header("Cookie", cookie_c)
+            .header("Origin", origin)
+            .header("X-CSRF-Token", csrf_c)
+            .header("Idempotency-Key", "gen-race")
+            .json(&json!({
+                "parent_session_id": "ses_parent0123456789abcdef02",
+                "target": target_body(&target_env_c, "dev_os", "/workspace"),
+                "task_text": "hello",
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    // Wait for check_directory on ws1, then reconnect ws2 BEFORE answering ws1!
+    let _req_msg = tokio::time::timeout(Duration::from_secs(5), ws1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (_ws2, ready2) = connect_daemon(&server, &fixture, &target_cred).await;
+    assert!(ready2.connection_generation.unwrap() >= 2);
+    let resp = http_task.await.unwrap();
+    assert_eq!(resp.status(), 409);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        matches!(
+            body["error"].as_str(),
+            Some("generation_mismatch" | "environment_offline")
+        ),
+        "unexpected race error: {body}"
+    );
+    let conn = Connection::open(&fixture.db).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+// =========================================================================
+// 9 & 10. R4: Non-empty references require Files scope; idempotency rechecks Files
+// without re-reading online; Bearer detail hides references without Files scope
+// =========================================================================
+#[tokio::test]
+async fn delegation_http_nonempty_references_require_files_scope_and_idempotency_rechecks_files_without_reread()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/workspace/parent",
+    );
+
+    let (parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let parent_gen = parent_ready.connection_generation.unwrap();
+    let file_content = "fn main() {}\n".to_owned();
+    let digest = sha256_hex_ref(file_content.as_bytes());
+    let (parent_reads, parent_handle) = spawn_fake_parent_file_responder(
+        parent_ws,
+        parent_env.clone(),
+        parent_gen,
+        "src/main.rs".into(),
+        file_content,
+    );
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let (target_submits, _th) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace/target".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    let (_, no_files_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "no-files",
+        json!(["delegation", "write_sessions"]),
+    )
+    .await;
+    let (_, with_files_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "with-files",
+        json!(["delegation", "write_sessions", "files"]),
+    )
+    .await;
+
+    let ref_json = make_file_reference_json(
+        FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: parent_env.clone(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owner_os".into(),
+            connection_generation: parent_gen,
+            root: "/workspace/parent".into(),
+        },
+        "src/main.rs",
+        &digest,
+    );
+    let payload = json!({
+        "parent_session_id": "ses_parent0123456789abcdef01",
+        "target": target_body(&target_env, "dev_os", "/workspace/target"),
+        "task_text": "Review src/main.rs",
+        "references": [ref_json],
+    });
+
+    // External Bearer without Files scope -> 403 forbidden, 0 online reads, 0 DB writes!
+    let r = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&no_files_secret)
+        .header("Idempotency-Key", "r4-no-files")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "forbidden"})
+    );
+    assert_eq!(parent_reads.load(Ordering::SeqCst), 0);
+
+    // External Bearer WITH delegation + write_sessions + files -> 202 and exactly 1 parent read!
+    let r = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&with_files_secret)
+        .header("Idempotency-Key", "r4-idem-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let created: Value = r.json().await.unwrap();
+    assert_eq!(created["references"].as_array().unwrap().len(), 1);
+    assert_eq!(parent_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(target_submits.load(Ordering::SeqCst), 1);
+
+    // Disconnect parent environment now: idempotent retry must NOT re-read parent online!
+    parent_handle.abort();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let retry = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&with_files_secret)
+        .header("Idempotency-Key", "r4-idem-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 202);
+    let retry_body: Value = retry.json().await.unwrap();
+    assert_eq!(retry_body["delegation_id"], created["delegation_id"]);
+    assert_eq!(parent_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(target_submits.load(Ordering::SeqCst), 1);
+
+    // Strip Files from owner capabilities: idempotency hit MUST recheck Files first -> 403 forbidden!
+    set_owner_capabilities(
+        &fixture.db,
+        1,
+        &["read_targets", "write_sessions", "delegation"],
+    );
+    let denied_retry = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&with_files_secret)
+        .header("Idempotency-Key", "r4-idem-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_retry.status(), 403);
+    assert_eq!(
+        denied_retry.json::<Value>().await.unwrap(),
+        json!({"error": "forbidden"})
+    );
+    assert_eq!(parent_reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn delegation_bearer_detail_hides_references_without_files_scope() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/workspace/parent",
+    );
+    let (parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let parent_gen = parent_ready.connection_generation.unwrap();
+    let content = "hello world\n".to_owned();
+    let digest = sha256_hex_ref(content.as_bytes());
+    let (_pr, _ph) = spawn_fake_parent_file_responder(
+        parent_ws,
+        parent_env.clone(),
+        parent_gen,
+        "README.md".into(),
+        content,
+    );
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let (_ts, _th) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace/target".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    let ref_json = make_file_reference_json(
+        FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: parent_env.clone(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owner_os".into(),
+            connection_generation: parent_gen,
+            root: "/workspace/parent".into(),
+        },
+        "README.md",
+        &digest,
+    );
+    let created = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "detail-hide-test")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/target"),
+            "task_text": "Read README",
+            "references": [ref_json],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 202);
+    let created_body: Value = created.json().await.unwrap();
+    let dlg_id = created_body["delegation_id"].as_str().unwrap();
+
+    let (_, bearer_no_files) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "read-no-files",
+        json!(["delegation", "read_targets"]),
+    )
+    .await;
+    let (_, bearer_with_files) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "read-with-files",
+        json!(["delegation", "read_targets", "files"]),
+    )
+    .await;
+
+    // Bearer without Files -> 200 OK and `references` key is omitted!
+    let r = client
+        .get(server.url(&format!("/api/delegations/{dlg_id}")))
+        .bearer_auth(&bearer_no_files)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body_no_files: Value = r.json().await.unwrap();
+    assert!(
+        body_no_files.get("references").is_none(),
+        "Bearer without Files must omit references: {body_no_files}"
+    );
+
+    // Bearer with Files -> 200 OK and `references` array present.
+    let r = client
+        .get(server.url(&format!("/api/delegations/{dlg_id}")))
+        .bearer_auth(&bearer_with_files)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body_with_files: Value = r.json().await.unwrap();
+    assert_eq!(body_with_files["references"].as_array().unwrap().len(), 1);
+
+    // Browser Cookie -> 200 OK and `references` array present.
+    let r = client
+        .get(server.url(&format!("/api/delegations/{dlg_id}")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body_browser: Value = r.json().await.unwrap();
+    assert_eq!(body_browser["references"].as_array().unwrap().len(), 1);
+}
+
+// =========================================================================
+// 11. R4: Non-empty references verify online parent & reject offline/binding mismatch
+// =========================================================================
+#[tokio::test]
+async fn delegation_nonempty_references_verify_online_parent_and_reject_offline_or_binding_mismatch()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/workspace/parent",
+    );
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let (_ts, _th) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace/target".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    let content = "alpha\n".to_owned();
+    let digest = sha256_hex_ref(content.as_bytes());
+    let ref_gen1 = make_file_reference_json(
+        FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: parent_env.clone(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owner_os".into(),
+            connection_generation: 1,
+            root: "/workspace/parent".into(),
+        },
+        "a.txt",
+        &digest,
+    );
+
+    // 1. Parent offline + non-empty references -> 409 environment_offline!
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "parent-offline-ref")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/target"),
+            "task_text": "Inspect a.txt",
+            "references": [ref_gen1],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "environment_offline"})
+    );
+
+    // 2. Empty references still succeed with offline parent (NB-04 preserved!).
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "parent-offline-empty")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/target"),
+            "task_text": "No refs needed",
+            "references": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+
+    // 3. Connect parent env; wrong generation in binding -> 409 request_conflict.
+    let (parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let parent_gen = parent_ready.connection_generation.unwrap();
+    let (_pr, _ph) = spawn_fake_parent_file_responder(
+        parent_ws,
+        parent_env.clone(),
+        parent_gen,
+        "a.txt".into(),
+        content,
+    );
+    let wrong_gen_ref = make_file_reference_json(
+        FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: parent_env.clone(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owner_os".into(),
+            connection_generation: parent_gen + 99,
+            root: "/workspace/parent".into(),
+        },
+        "a.txt",
+        &digest,
+    );
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "wrong-gen-ref")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/target"),
+            "task_text": "Inspect a.txt",
+            "references": [wrong_gen_ref],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "request_conflict"})
+    );
+
+    // 4. Stale digest mismatch -> 409 request_conflict.
+    let wrong_digest_ref = make_file_reference_json(
+        FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: parent_env.clone(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owner_os".into(),
+            connection_generation: parent_gen,
+            root: "/workspace/parent".into(),
+        },
+        "a.txt",
+        &"0".repeat(64),
+    );
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "stale-digest-ref")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/target"),
+            "task_text": "Inspect a.txt",
+            "references": [wrong_digest_ref],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "request_conflict"})
+    );
+
+    // 5. Invalid path structure -> 400 invalid_request.
+    let bad_path_ref = make_file_reference_json(
+        FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: parent_env.clone(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owner_os".into(),
+            connection_generation: parent_gen,
+            root: "/workspace/parent".into(),
+        },
+        "../secret.txt",
+        &digest,
+    );
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "bad-path-ref")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&target_env, "dev_os", "/workspace/target"),
+            "task_text": "Inspect secret",
+            "references": [bad_path_ref],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_request"})
+    );
+}
+
+// =========================================================================
+// 12. WSS delegation_call rejects forged parent_session_id binding
+// =========================================================================
+#[tokio::test]
+async fn delegation_call_rejects_forged_parent_session_binding() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_a, cred_a) = pair_daemon(&server, &client, &cookie, &csrf, "box-a", "user_a").await;
+    let (env_b, _) = pair_daemon(&server, &client, &cookie, &csrf, "box-b", "user_b").await;
+    // Session belongs to env_b, NOT env_a!
+    seed_parent_session(
+        &fixture.db,
+        "ses_envb0123456789abcdef0123",
+        1,
+        &env_b,
+        "opencode-b",
+        "/b",
+    );
+
+    let (mut ws_a, ready_a) = connect_daemon(&server, &fixture, &cred_a).await;
+    let gen_a = ready_a.connection_generation.unwrap();
+    let call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_forged0123456789abcdef0".into(),
+        environment_id: env_a.clone(),
+        connection_generation: gen_a,
+        parent_session_id: "ses_envb0123456789abcdef0123".into(),
+        expected_system_account: "user_a".into(),
+        action: DelegationCallAction::ListTargets,
+        request_key: None,
+        delegation_id: None,
+        target: None,
+        task_text: None,
+        wait_timeout_secs: None,
+        references: None,
+    };
+    ws_a.send(WsMessage::Text(
+        serde_json::to_string(&call).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut reply: Option<DelegationResult> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(500), ws_a.next()).await
+            && let Ok(txt) = msg.into_text()
+            && txt.contains(DELEGATION_RESULT_TYPE)
+        {
+            reply = Some(serde_json::from_str(&txt).unwrap());
+            break;
+        }
+    }
+    let reply = reply.expect("expected delegation_result error frame");
+    assert!(!reply.ok);
+    assert_eq!(reply.error.as_deref(), Some("binding_mismatch"));
+}
+
+// =========================================================================
+// 13. NB-01: Child session creation & continuation verify snapshot + env_identity
+// =========================================================================
+#[test]
+fn delegation_child_session_creation_and_continuation_verify_snapshot_and_env_identity() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_parent_012345", "owner_os");
+    seed_account_and_env(&fixture.db, 1, "alice", "env_target_012345", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_parent_012345",
+        "opencode-p",
+        "/parent",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "a".repeat(64);
+    let created = match store
+        .create_delegation(
+            NewDelegation {
+                id: "dlg_nb01_0123456789abcdef01",
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "nb01-key",
+                fingerprint: &fp,
+                target_environment_id: "env_target_012345",
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/work",
+                target_canonical_directory: "/work",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "Check NB-01",
+                references_json: "[]",
+                child_request_id: "creq_nb01_0123456789abcdef0",
+                reserved_child_session_id: "ses_child_nb01_0123456789ab",
+                target_connection_generation: 2,
+            },
+            None,
+            100,
+        )
+        .unwrap()
+    {
+        StartDelegationResult::Created(d) => d,
+        _ => panic!("expected created"),
+    };
+    assert!(created.child_session_id.is_none());
+    // Before confirmation, continuation consistency check returns BindingMismatch.
+    assert_eq!(
+        store.verify_delegation_child_consistency(&created.id, 1),
+        Err(DelegationDbError::BindingMismatch)
+    );
+
+    // Atomic confirm creates chat_sessions (7 target columns) and backfills child_session_id.
+    let confirmed = store
+        .confirm_delegation_child_session(
+            &created.id,
+            &created.child_request_id,
+            &created.reserved_child_session_id,
+            2,
+            105,
+        )
+        .unwrap();
+    assert_eq!(
+        confirmed.child_session_id.as_deref(),
+        Some("ses_child_nb01_0123456789ab")
+    );
+    assert!(
+        store
+            .verify_delegation_child_consistency(&created.id, 1)
+            .is_ok()
+    );
+
+    // Tampering target directory on chat_sessions -> BindingMismatch.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE chat_sessions SET directory = '/tampered' WHERE id = 'ses_child_nb01_0123456789ab'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.verify_delegation_child_consistency(&created.id, 1),
+        Err(DelegationDbError::BindingMismatch)
+    );
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE chat_sessions SET directory = '/work' WHERE id = 'ses_child_nb01_0123456789ab'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Mutating environment_identities.system_account -> ExecutionAccountMismatch.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET system_account = 'drifted' WHERE environment_id = 'env_target_012345'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.verify_delegation_child_consistency(&created.id, 1),
+        Err(DelegationDbError::ExecutionAccountMismatch)
+    );
+
+    // Revoking target environment -> EnvironmentRevoked.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET status = 'revoked', system_account = 'dev_os' WHERE environment_id = 'env_target_012345'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.verify_delegation_child_consistency(&created.id, 1),
+        Err(DelegationDbError::EnvironmentRevoked)
+    );
+    // Cross-account -> NotFound.
+    assert_eq!(
+        store.verify_delegation_child_consistency(&created.id, 2),
+        Err(DelegationDbError::NotFound)
+    );
+}
+
+// =========================================================================
+// 14. Cross-table binding rejects forged account / parent / root / child
+// =========================================================================
+#[test]
+fn delegation_cross_table_binding_rejects_forged_account_parent_root_and_child() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_a_0123456789", "alice_os");
+    seed_account_and_env(&fixture.db, 2, "bob", "env_b_0123456789", "bob_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_a_parent_0123456789abcde",
+        1,
+        "env_a_0123456789",
+        "opencode-work",
+        "/a",
+    );
+    seed_parent_session(
+        &fixture.db,
+        "ses_b_parent_0123456789abcde",
+        2,
+        "env_b_0123456789",
+        "opencode-work",
+        "/b",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "b".repeat(64);
+    let d1 = match store
+        .create_delegation(
+            NewDelegation {
+                id: "dlg_tree1_0123456789abcdef0",
+                account_id: 1,
+                parent_session_id: "ses_a_parent_0123456789abcde",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "t1",
+                fingerprint: &fp,
+                target_environment_id: "env_a_0123456789",
+                target_instance_id: "opencode-work",
+                target_system_account: "alice_os",
+                target_directory: "/a",
+                target_canonical_directory: "/a",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "root 1",
+                references_json: "[]",
+                child_request_id: "creq_tree1_0123456789abcdef",
+                reserved_child_session_id: "ses_tree1_child_0123456789ab",
+                target_connection_generation: 1,
+            },
+            None,
+            100,
+        )
+        .unwrap()
+    {
+        StartDelegationResult::Created(d) => d,
+        _ => panic!(),
+    };
+    store
+        .confirm_delegation_child_session(
+            &d1.id,
+            &d1.child_request_id,
+            &d1.reserved_child_session_id,
+            1,
+            101,
+        )
+        .unwrap();
+
+    let d2 = match store
+        .create_delegation(
+            NewDelegation {
+                id: "dlg_tree2_0123456789abcdef0",
+                account_id: 1,
+                parent_session_id: "ses_a_parent_0123456789abcde",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "t2",
+                fingerprint: &fp,
+                target_environment_id: "env_a_0123456789",
+                target_instance_id: "opencode-work",
+                target_system_account: "alice_os",
+                target_directory: "/a",
+                target_canonical_directory: "/a",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "root 2",
+                references_json: "[]",
+                child_request_id: "creq_tree2_0123456789abcdef",
+                reserved_child_session_id: "ses_tree2_child_0123456789ab",
+                target_connection_generation: 1,
+            },
+            None,
+            102,
+        )
+        .unwrap()
+    {
+        StartDelegationResult::Created(d) => d,
+        _ => panic!(),
+    };
+
+    // Cancel targeting nodes from a different root_delegation_id -> BindingMismatch.
+    assert_eq!(
+        store.record_cancel_operation(
+            "can_crossroot_0123456789abc",
+            1,
+            &d1.id,
+            &[&d1.id, &d2.id],
+            DelegationCancelScope::Tree,
+            DelegationPrincipalKind::ParentSession,
+            "ses_a_parent_0123456789abcde",
+            1,
+            "cancel-k1",
+            110,
+        ),
+        Err(DelegationDbError::BindingMismatch)
+    );
+
+    // Cancel with stale controller epoch -> StaleControllerEpoch.
+    assert_eq!(
+        store.record_cancel_operation(
+            "can_staleepoch_0123456789ab",
+            1,
+            &d1.id,
+            &[&d1.id],
+            DelegationCancelScope::Child,
+            DelegationPrincipalKind::ParentSession,
+            "ses_a_parent_0123456789abcde",
+            99,
+            "cancel-k2",
+            110,
+        ),
+        Err(DelegationDbError::StaleControllerEpoch)
+    );
+
+    // Enqueue supplement with mismatched child_session_id -> BindingMismatch.
+    assert_eq!(
+        store.enqueue_delegation_supplement(
+            "qsup_forged_0123456789abcde",
+            1,
+            &d1.id,
+            "ses_a_parent_0123456789abcde",
+            DelegationPrincipalKind::ParentSession,
+            "ses_a_parent_0123456789abcde",
+            1,
+            "q-k1",
+            "follow up",
+            110,
+        ),
+        Err(DelegationDbError::BindingMismatch)
+    );
+}
+
+// =========================================================================
+// 15. Idempotency reuses same fingerprint across generation change; param change -> 409
+// =========================================================================
+#[tokio::test]
+async fn delegation_idempotency_reuses_same_fingerprint_across_generation_change() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    let (ws1, ready1) = connect_daemon(&server, &fixture, &cred).await;
+    let (submits1, h1) = spawn_fake_target_daemon(
+        ws1,
+        FakeTargetConfig {
+            env_id: env_id.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    let payload = json!({
+        "parent_session_id": "ses_parent0123456789abcdef01",
+        "target": target_body(&env_id, "dev_os", "/workspace"),
+        "task_text": "Same task",
+    });
+    let first = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "gen-invariant-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 202);
+    let first_body: Value = first.json().await.unwrap();
+    assert_eq!(submits1.load(Ordering::SeqCst), 1);
+
+    // Reconnect Daemon so connection_generation advances (G -> G+1).
+    h1.abort();
+    let (ws2, ready2) = connect_daemon(&server, &fixture, &cred).await;
+    assert!(ready2.connection_generation.unwrap() > ready1.connection_generation.unwrap());
+    let (submits2, _h2) = spawn_fake_target_daemon(
+        ws2,
+        FakeTargetConfig {
+            env_id: env_id.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false,
+            terminal_summary: None,
+        },
+    );
+
+    // Same key + same params after generation change -> reuses original delegation, 0 new submits!
+    let second = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "gen-invariant-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 202);
+    let second_body: Value = second.json().await.unwrap();
+    assert_eq!(second_body["delegation_id"], first_body["delegation_id"]);
+    assert_eq!(submits2.load(Ordering::SeqCst), 0);
+
+    // Same key + changed task_text -> 409 idempotency_conflict!
+    let conflict = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "gen-invariant-key")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "Different task",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap(),
+        json!({"error": "idempotency_conflict"})
+    );
+}
+
+// =========================================================================
+// 16 & 17. R1 Fingerprint covers all 8 target fields + exact golden vector
+// =========================================================================
+#[test]
+fn delegation_fingerprint_covers_all_eight_target_fields_including_system_account() {
+    let base = DelegationFingerprintParams {
+        parent_session_id: "ses_parent0123456789abcdef01",
+        target_environment_id: "env_0123456789abcdef",
+        target_instance_id: "opencode-work",
+        target_system_account: "devuser",
+        target_directory: "/workspace/repo",
+        target_canonical_directory: "/workspace/repo",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "Test 8 target fields",
+        references: &[],
+    };
+    let base_fp = compute_delegation_fingerprint(base).unwrap();
+    let variants = [
+        DelegationFingerprintParams {
+            target_environment_id: "env_other",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_instance_id: "opencode-2",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_system_account: "devuser2",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_directory: "/workspace/other",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_canonical_directory: "/real/other",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_provider_id: "openai",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_model_id: "gpt-5",
+            ..base
+        },
+        DelegationFingerprintParams {
+            target_variant: "high",
+            ..base
+        },
+    ];
+    for variant in variants {
+        assert_ne!(compute_delegation_fingerprint(variant).unwrap(), base_fp);
+    }
+}
+
+#[test]
+fn delegation_fingerprint_golden_vector_strips_generations_and_is_order_invariant() {
+    const GOLDEN: &str = "1faf4613fb6ea79951a4ecde9cd081503f341bfa1e2de3dc35e5e507bbbfd406";
+    let ref_file = |connection_generation: u64| ChatReference {
+        kind: ReferenceKind::File,
+        path: "src/lib.rs".into(),
+        digest: "a".repeat(64),
+        binding: FileSessionBinding {
+            account: "owner".into(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: "env_parent0123456789".into(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owneruser".into(),
+            connection_generation,
+            root: "/workspace/parent".into(),
+        },
+        diff_scope: None,
+        baseline: None,
+    };
+    let ref_diff = |connection_generation: u64| ChatReference {
+        kind: ReferenceKind::Diff,
+        path: "src/lib.rs".into(),
+        digest: "b".repeat(64),
+        binding: FileSessionBinding {
+            account: "owner".into(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: "env_parent0123456789".into(),
+            instance_id: "opencode-parent".into(),
+            system_account: "owneruser".into(),
+            connection_generation,
+            root: "/workspace/parent".into(),
+        },
+        diff_scope: Some(GitDiffScope::Staged),
+        baseline: Some("head_to_index".into()),
+    };
+
+    let refs_a = vec![ref_file(7), ref_diff(19)];
+    let params = DelegationFingerprintParams {
+        parent_session_id: "ses_parent0123456789abcdef01",
+        target_environment_id: "env_0123456789abcdef",
+        target_instance_id: "opencode-work",
+        target_system_account: "devuser",
+        target_directory: "/workspace/repo",
+        target_canonical_directory: "/workspace/repo",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "Inspect the failing test",
+        references: &refs_a,
+    };
+    let canonical_json = canonical_delegation_fingerprint_json(params).unwrap();
+    // Cross-verify protocol pure-Rust SHA-256 against `sha2::Sha256`.
+    assert_eq!(sha256_hex_ref(&canonical_json), GOLDEN);
+    assert_eq!(compute_delegation_fingerprint(params).unwrap(), GOLDEN);
+
+    // Order swap & generation swap preserve exact GOLDEN SHA.
+    let refs_b = vec![ref_diff(7), ref_file(19)];
+    assert_eq!(
+        compute_delegation_fingerprint(DelegationFingerprintParams {
+            references: &refs_b,
+            ..params
+        })
+        .unwrap(),
+        GOLDEN
+    );
+    let refs_c = vec![ref_file(999), ref_diff(1)];
+    assert_eq!(
+        compute_delegation_fingerprint(DelegationFingerprintParams {
+            references: &refs_c,
+            ..params
+        })
+        .unwrap(),
+        GOLDEN
+    );
+}
+
+// =========================================================================
+// 18. HTTP requires Idempotency-Key header and rejects body request_key
+// =========================================================================
+#[tokio::test]
+async fn delegation_http_requires_idempotency_header_and_rejects_body_request_key() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, _) = pair_daemon(&server, &client, &cookie, &csrf, "box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // Missing header -> 400 invalid_idempotency_key.
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_idempotency_key"})
+    );
+
+    // Duplicate Idempotency-Key headers -> 400 invalid_idempotency_key.
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "k1")
+        .header("Idempotency-Key", "k2")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "hello",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_idempotency_key"})
+    );
+
+    // Body carrying `request_key` or `connection_generation` -> 400 invalid_request.
+    for extra_key in ["request_key", "connection_generation"] {
+        let mut body = json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "hello",
+        });
+        body[extra_key] = if extra_key == "connection_generation" {
+            json!(1)
+        } else {
+            json!("body-key")
+        };
+        let r = client
+            .post(server.url("/api/delegations"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("Idempotency-Key", "valid-header-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(
+            r.json::<Value>().await.unwrap(),
+            json!({"error": "invalid_request"})
+        );
+    }
+}
+
+// =========================================================================
+// 19. Normal result projection writes parent chat_events strictly once
+// =========================================================================
+#[tokio::test]
+async fn delegation_result_projection_writes_parent_once() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    let (ws, _) = connect_daemon(&server, &fixture, &cred).await;
+    let (_submits, _h) = spawn_fake_target_daemon(
+        ws,
+        FakeTargetConfig {
+            env_id: env_id.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: true,
+            terminal_summary: Some(DelegationResultSummary {
+                text: "Root cause fixed".into(),
+                truncated: false,
+                error_code: None,
+            }),
+        },
+    );
+
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "proj-once")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "Fix bug",
+            "wait_timeout_secs": 5,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    let dlg_id = body["delegation_id"].as_str().unwrap();
+    assert_eq!(body["state"], "succeeded");
+    assert_eq!(body["result_delivery_state"], "delivered");
+    assert_eq!(body["result_summary"]["text"], "Root cause fixed");
+
+    // Re-invoking project_delegation_result_to_parent must remain strictly idempotent (1 row).
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let (_, second_ev) = store
+        .project_delegation_result_to_parent(dlg_id, 999)
+        .unwrap()
+        .unwrap();
+    assert!(second_ev.is_none());
+
+    let conn = Connection::open(&fixture.db).unwrap();
+    let expected_eid = format!("{dlg_id}:result");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = 'ses_parent0123456789abcdef01' AND event_id = ?1",
+            params![expected_eid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+// =========================================================================
+// 20. G4: Event 512 FIFO retention and exact K=0/1/2 410 cursor_expired matrix
+// =========================================================================
+#[tokio::test]
+async fn delegation_events_512_fifo_retention_and_k0_k1_k2_410_cursor_expired() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_fifo_01234567", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_fifo_01234567",
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "c".repeat(64);
+    let dlg_id = "dlg_fifo_0123456789abcdef01";
+    store
+        .create_delegation(
+            NewDelegation {
+                id: dlg_id,
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "fifo-key",
+                fingerprint: &fp,
+                target_environment_id: "env_fifo_01234567",
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "FIFO test",
+                references_json: "[]",
+                child_request_id: "creq_fifo_0123456789abcdef0",
+                reserved_child_session_id: "ses_child_fifo_0123456789ab",
+                target_connection_generation: 1,
+            },
+            None,
+            100,
+        )
+        .unwrap();
+
+    store
+        .confirm_delegation_child_session(
+            dlg_id,
+            "creq_fifo_0123456789abcdef0",
+            "ses_child_fifo_0123456789ab",
+            1,
+            100,
+        )
+        .unwrap();
+
+    // Write 512 events -> window is [1..=512]; K=0, 1, 2 all return 200.
+    for i in 1..=512i64 {
+        let payload = json!({"kind": "progress", "summary": format!("step {i}")}).to_string();
+        store
+            .append_server_delegation_event(dlg_id, "progress", &payload, 100 + i)
+            .unwrap();
+    }
+
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, _csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+
+    for (k, expected_first) in [(0, 1), (1, 2), (2, 3)] {
+        let r = client
+            .get(server.url(&format!(
+                "/api/delegations/{dlg_id}/events?after_seq={k}&limit=5"
+            )))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "at 512 events after_seq={k}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["min_available_seq"], 1);
+        assert_eq!(body["last_seq"], 512);
+        assert_eq!(body["events"][0]["seq"], expected_first);
+    }
+
+    // Write 513th event -> FIFO evicts seq=1, window is [2..=513], row count stays 512!
+    let payload513 = json!({"kind": "progress", "summary": "step 513"}).to_string();
+    store
+        .append_server_delegation_event(dlg_id, "progress", &payload513, 700)
+        .unwrap();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+                params![dlg_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 512);
+    }
+
+    // K=0 -> 200 starting at seq=2
+    let r0 = client
+        .get(server.url(&format!(
+            "/api/delegations/{dlg_id}/events?after_seq=0&limit=5"
+        )))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), 200);
+    let b0: Value = r0.json().await.unwrap();
+    assert_eq!(b0["min_available_seq"], 2);
+    assert_eq!(b0["last_seq"], 513);
+    assert_eq!(b0["events"][0]["seq"], 2);
+
+    // K=1 -> 410 cursor_expired (min=2, last=513)
+    let r1 = client
+        .get(server.url(&format!(
+            "/api/delegations/{dlg_id}/events?after_seq=1&limit=5"
+        )))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 410);
+    assert_eq!(
+        r1.json::<Value>().await.unwrap(),
+        json!({"error": "cursor_expired", "min_available_seq": 2, "last_seq": 513})
+    );
+
+    // K=2 -> 200 starting at seq=3
+    let r2 = client
+        .get(server.url(&format!(
+            "/api/delegations/{dlg_id}/events?after_seq=2&limit=5"
+        )))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let b2: Value = r2.json().await.unwrap();
+    assert_eq!(b2["events"][0]["seq"], 3);
+}
+
+// =========================================================================
+// 21. G4: Size boundaries reject without truncation/trimming & redact secrets
+// =========================================================================
+#[test]
+fn delegation_size_boundaries_reject_without_truncation_or_trimming_and_redact_secrets() {
+    // 1. result_summary: 16,384 B (including multi-byte UTF-8) passes; 16,385 B rejects!
+    let base_len = serde_json::to_vec(&DelegationResultSummary {
+        text: String::new(),
+        truncated: false,
+        error_code: None,
+    })
+    .unwrap()
+    .len();
+    let max_text_bytes = MAX_DELEGATION_RESULT_SUMMARY_BYTES - base_len;
+    // Use 3-byte UTF-8 chars ('中') + ASCII filler to hit exact byte boundary.
+    let multibyte_count = (max_text_bytes / 3) - 1;
+    let rem = max_text_bytes - multibyte_count * 3;
+    let exact_text = format!("{}{}", "中".repeat(multibyte_count), "x".repeat(rem));
+    assert_eq!(exact_text.len(), max_text_bytes);
+    let exact_summary = DelegationResultSummary {
+        text: exact_text.clone(),
+        truncated: false,
+        error_code: None,
+    };
+    assert_eq!(
+        serde_json::to_vec(&exact_summary).unwrap().len(),
+        MAX_DELEGATION_RESULT_SUMMARY_BYTES
+    );
+    validate_delegation_result_summary(&exact_summary).unwrap();
+
+    let over_summary = DelegationResultSummary {
+        text: format!("{exact_text}y"),
+        truncated: false,
+        error_code: None,
+    };
+    assert_eq!(
+        serde_json::to_vec(&over_summary).unwrap().len(),
+        MAX_DELEGATION_RESULT_SUMMARY_BYTES + 1
+    );
+    assert_eq!(
+        validate_delegation_result_summary(&over_summary).unwrap_err(),
+        "limit_exceeded"
+    );
+
+    // 2. delegation_result targets: 64 compact accepted; 65 rejected limit_exceeded; 64 huge -> frame_too_large.
+    let make_target = |i: usize, dev_len: usize| DelegationTargetSummary {
+        environment_id: format!("env_{i:016}"),
+        device_name: "d".repeat(dev_len),
+        system_account: "devuser".into(),
+        instance_id: format!("inst-{i:04}"),
+        tool: "opencode".into(),
+        status: DelegationTargetStatus::Online,
+        supports_delegation: true,
+    };
+    let make_res = |targets: Vec<DelegationTargetSummary>| DelegationResult {
+        message_type: DELEGATION_RESULT_TYPE.into(),
+        call_id: "call_0123456789abcdef0123456".into(),
+        environment_id: "env_parent0123456789".into(),
+        connection_generation: 1,
+        parent_session_id: "ses_parent0123456789abcdef01".into(),
+        ok: true,
+        delegation_id: None,
+        state: None,
+        result_delivery_state: None,
+        summary: None,
+        targets: Some(targets),
+        next_action: None,
+        error: None,
+    };
+    let compact_64 = make_res(
+        (0..MAX_DELEGATION_LIST_TARGETS)
+            .map(|i| make_target(i, 4))
+            .collect(),
+    );
+    assert!(serde_json::to_vec(&compact_64).unwrap().len() <= MAX_DELEGATION_RESULT_FRAME_BYTES);
+    validate_delegation_result(&compact_64).unwrap();
+
+    let over_65 = make_res(
+        (0..MAX_DELEGATION_LIST_TARGETS + 1)
+            .map(|i| make_target(i, 4))
+            .collect(),
+    );
+    assert_eq!(
+        validate_delegation_result(&over_65).unwrap_err(),
+        "limit_exceeded"
+    );
+
+    // 64 targets with long fields exceeding 32,768 B -> frame_too_large (never trimmed/paginated).
+    let oversized_64 = make_res(
+        (0..MAX_DELEGATION_LIST_TARGETS)
+            .map(|i| DelegationTargetSummary {
+                environment_id: format!("env_{i:060}"),
+                device_name: "d".repeat(128),
+                system_account: "s".repeat(64),
+                instance_id: format!("i{:063}", i),
+                tool: "t".repeat(64),
+                status: DelegationTargetStatus::Online,
+                supports_delegation: true,
+            })
+            .collect(),
+    );
+    assert!(serde_json::to_vec(&oversized_64).unwrap().len() > MAX_DELEGATION_RESULT_FRAME_BYTES);
+    assert_eq!(
+        validate_delegation_result(&oversized_64).unwrap_err(),
+        "frame_too_large"
+    );
+}
+
+// =========================================================================
+// 22. R2-A: Reference size & HTTP body bounds + exact error mapping
+// =========================================================================
+#[tokio::test]
+async fn delegation_reference_size_and_http_body_bounds_and_error_mapping() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, _) = pair_daemon(&server, &client, &cookie, &csrf, "box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // 1. HTTP body 81,920 B accepted by body limit; 81,921 B -> 413 frame_too_large!
+    let mut base_bytes = serde_json::to_vec(&json!({
+        "parent_session_id": "ses_parent0123456789abcdef01",
+        "target": target_body(&env_id, "dev_os", "/workspace"),
+        "task_text": "hello",
+    }))
+    .unwrap();
+    let pad_81920 = MAX_DELEGATION_HTTP_BODY_BYTES - base_bytes.len();
+    base_bytes.extend(std::iter::repeat_n(b' ', pad_81920));
+    assert_eq!(base_bytes.len(), MAX_DELEGATION_HTTP_BODY_BYTES);
+    let r_exact = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "body-81920")
+        .header("Content-Type", "application/json")
+        .body(base_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    // Passes body limit (reaches offline target check -> 409, NOT 413).
+    assert_ne!(r_exact.status(), 413);
+
+    base_bytes.push(b' ');
+    assert_eq!(base_bytes.len(), MAX_DELEGATION_HTTP_BODY_BYTES + 1);
+    let r_over = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "body-81921")
+        .header("Content-Type", "application/json")
+        .body(base_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_over.status(), 413);
+    assert_eq!(
+        r_over.json::<Value>().await.unwrap(),
+        json!({"error": "frame_too_large"})
+    );
+
+    // 2. Reference count 9 -> 422 limit_exceeded; 8 valid passes outer normalization.
+    let make_ref = |idx: usize, root_len: usize, path_len: usize| ChatReference {
+        kind: ReferenceKind::File,
+        path: format!("f{idx}/{}", "p".repeat(path_len)),
+        digest: "d".repeat(64),
+        binding: FileSessionBinding {
+            account: "alice".into(),
+            session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: env_id.clone(),
+            instance_id: "opencode-work".into(),
+            system_account: "dev_os".into(),
+            connection_generation: 1,
+            root: format!("/{}", "r".repeat(root_len)),
+        },
+        diff_scope: None,
+        baseline: None,
+    };
+    let eight: Vec<ChatReference> = (0..MAX_DELEGATION_REFERENCES)
+        .map(|i| make_ref(i, 10, 5))
+        .collect();
+    assert!(canonical_delegation_references(&eight).is_ok());
+    let nine: Vec<ChatReference> = (0..MAX_DELEGATION_REFERENCES + 1)
+        .map(|i| make_ref(i, 10, 5))
+        .collect();
+    assert_eq!(
+        canonical_delegation_references(&nine).unwrap_err(),
+        "limit_exceeded"
+    );
+
+    // HTTP 9 references -> 422 limit_exceeded.
+    let r_nine = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "refs-nine")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "hello",
+            "references": nine,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nine.status(), 422);
+    assert_eq!(
+        r_nine.json::<Value>().await.unwrap(),
+        json!({"error": "limit_exceeded"})
+    );
+
+    // 3. Single reference exact 8,192 B passes; 8,193 B -> limit_exceeded.
+    // Note: path max is 4096 and root max is 4096, so combining both hits 8192/8193!
+    let mut big_ref = make_ref(0, 4090, 3600);
+    let current_len = serde_json::to_vec(&big_ref).unwrap().len();
+    let delta = MAX_DELEGATION_REFERENCE_JSON_BYTES - current_len;
+    big_ref.path.push_str(&"q".repeat(delta));
+    assert_eq!(
+        serde_json::to_vec(&big_ref).unwrap().len(),
+        MAX_DELEGATION_REFERENCE_JSON_BYTES
+    );
+    assert!(canonical_delegation_references(&[big_ref.clone()]).is_ok());
+    big_ref.path.push('z');
+    assert_eq!(
+        serde_json::to_vec(&big_ref).unwrap().len(),
+        MAX_DELEGATION_REFERENCE_JSON_BYTES + 1
+    );
+    assert_eq!(
+        canonical_delegation_references(&[big_ref]).unwrap_err(),
+        "limit_exceeded"
+    );
+
+    // 4. Total references array > 32,768 B (each <= 8,192 B) -> 422 limit_exceeded.
+    let mut total_over: Vec<ChatReference> = (0..8).map(|i| make_ref(i, 3950, 200)).collect();
+    let total_json = serde_json::to_string(&total_over).unwrap();
+    assert!(total_json.len() > MAX_DELEGATION_REFERENCES_JSON_BYTES);
+    assert_eq!(
+        canonical_delegation_references(&total_over).unwrap_err(),
+        "limit_exceeded"
+    );
+    // Shrink to <= 32,768 B -> accepted.
+    for r in &mut total_over {
+        r.binding.root = format!("/{}", "r".repeat(3500));
+    }
+    let (_, ok_json) = canonical_delegation_references(&total_over).unwrap();
+    assert!(ok_json.len() <= MAX_DELEGATION_REFERENCES_JSON_BYTES);
+
+    // 5. Duplicate logical target (kind, path, diff_scope) -> 409 request_conflict.
+    let dup = vec![make_ref(0, 10, 5), {
+        let mut r = make_ref(0, 10, 5);
+        r.digest = "e".repeat(64);
+        r
+    }];
+    let r_dup = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "refs-dup")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "hello",
+            "references": dup,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_dup.status(), 409);
+    assert_eq!(
+        r_dup.json::<Value>().await.unwrap(),
+        json!({"error": "request_conflict"})
+    );
+}
+
+// =========================================================================
+// 23. R3: Layered wrappers (HTTP/WSS strict, raw ChatReference ADR-0028 compat)
+// =========================================================================
+#[tokio::test]
+async fn delegation_references_layered_wrappers_and_persistence_canonicalization() {
+    // 1. Raw protocol ChatReference & FileSessionBinding keep ADR-0028 forward-compat (ignore unknown fields).
+    let raw_with_extra = json!({
+        "kind": "file",
+        "path": "src/lib.rs",
+        "digest": "a".repeat(64),
+        "binding": {
+            "account": "alice",
+            "session_id": "ses_parent0123456789abcdef01",
+            "environment_id": "env_0123456789abcdef",
+            "instance_id": "opencode-work",
+            "system_account": "dev_os",
+            "connection_generation": 2,
+            "root": "/workspace",
+            "future_compat_field": "ok"
+        },
+        "diff_scope": null,
+        "baseline": null,
+        "future_outer": true
+    });
+    let raw_parsed: ChatReference = serde_json::from_value(raw_with_extra.clone()).unwrap();
+    assert_eq!(raw_parsed.path, "src/lib.rs");
+
+    // 2. WSS DelegationChatReferenceWire rejects unknown fields on outer and binding!
+    assert!(serde_json::from_value::<DelegationChatReferenceWire>(raw_with_extra).is_err());
+
+    // 3. Persistence canonicalization uses #94 canonical_chat_references & parse_chat_references_json,
+    // while fingerprint strictly strips generation (distinct from compare_chat_references).
+    let mut r_gen2 = raw_parsed.clone();
+    r_gen2.binding.connection_generation = 2;
+    let mut r_gen10 = raw_parsed;
+    r_gen10.binding.connection_generation = 10;
+    assert_eq!(
+        compare_chat_references(&r_gen2, &r_gen10),
+        std::cmp::Ordering::Less
+    );
+    let (_, persisted_json) = canonical_chat_references(&[r_gen2.clone()]).unwrap();
+    assert!(persisted_json.contains("\"connection_generation\":2"));
+    assert!(parse_chat_references_json(&persisted_json).is_ok());
+
+    let fp2 = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: "ses_parent0123456789abcdef01",
+        target_environment_id: "env_0123456789abcdef",
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/workspace",
+        target_canonical_directory: "/workspace",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "hi",
+        references: &[r_gen2],
+    })
+    .unwrap();
+    let fp10 = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: "ses_parent0123456789abcdef01",
+        target_environment_id: "env_0123456789abcdef",
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/workspace",
+        target_canonical_directory: "/workspace",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "hi",
+        references: &[r_gen10],
+    })
+    .unwrap();
+    assert_eq!(fp2, fp10);
+
+    // 4. HTTP ChatReferenceHttp rejects unknown field -> 400 invalid_request.
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, _) = pair_daemon(&server, &client, &cookie, &csrf, "box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    let r = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "http-ref-unknown")
+        .json(&json!({
+            "parent_session_id": "ses_parent0123456789abcdef01",
+            "target": target_body(&env_id, "dev_os", "/workspace"),
+            "task_text": "hello",
+            "references": [{
+                "kind": "file",
+                "path": "a.rs",
+                "digest": "a".repeat(64),
+                "binding": {
+                    "account": "alice",
+                    "session_id": "ses_parent0123456789abcdef01",
+                    "environment_id": env_id,
+                    "instance_id": "opencode-work",
+                    "system_account": "dev_os",
+                    "connection_generation": 1,
+                    "root": "/workspace",
+                    "sneaky": true
+                },
+                "diff_scope": null,
+                "baseline": null
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_request"})
+    );
+}
+
+// =========================================================================
+// 24. NB-08: DDL CHECKs & code-level validation reject bad charset / control / hex
+// =========================================================================
+#[test]
+fn delegation_ddl_checks_and_code_validation_reject_bad_charset_control_chars_and_hex() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_chk_0123456789", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_chk_0123456789",
+        "opencode-work",
+        "/workspace",
+    );
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+
+    let try_insert =
+        |id: &str, fp: &str, inst: &str, req_key: &str, caller_kind: &str, caller_id: &str| {
+            conn.execute(
+                "INSERT INTO delegations (
+                id, account_id, parent_session_id, parent_delegation_id, root_delegation_id,
+                depth, caller_kind, caller_id, parent_environment_id, request_key, fingerprint,
+                target_environment_id, target_instance_id, target_system_account, target_directory,
+                target_canonical_directory, target_provider_id, target_model_id, target_variant,
+                task_text, references_json, child_request_id, reserved_child_session_id,
+                child_session_id, child_confirmed_at, target_connection_generation, state,
+                uncertain_reason, needs_verification, error_code, result_delivery_state,
+                result_event_id, result_summary_json, result_delivered_at, last_event_seq,
+                last_daemon_seq, controller_kind, controller_id, controller_epoch,
+                created_at, updated_at, terminal_at
+             ) VALUES (
+                ?1, 1, 'ses_parent0123456789abcdef01', NULL, ?1,
+                1, ?5, ?6, NULL, ?4, ?2,
+                'env_chk_0123456789', ?3, 'dev_os', '/workspace',
+                '/workspace', 'anthropic', 'claude-sonnet', '',
+                'check', '[]', 'creq_chk_0123456789abcdef01', 'ses_chk_child_0123456789abcd',
+                NULL, NULL, 1, 'submitting',
+                NULL, 0, NULL, 'none',
+                NULL, NULL, NULL, 0,
+                0, 'parent_session', 'ses_parent0123456789abcdef01', 1,
+                1, 1, NULL
+             )",
+                params![id, fp, inst, req_key, caller_kind, caller_id],
+            )
+        };
+
+    let good_fp = "0123456789abcdef".repeat(4);
+    // Uppercase hex in fingerprint -> rejected by DDL CHECK.
+    assert!(
+        try_insert(
+            "dlg_chk_0123456789abcdef01",
+            &"A".repeat(64),
+            "opencode",
+            "k1",
+            "http_browser",
+            "account:1"
+        )
+        .is_err()
+    );
+    // Bad instance_id ".." -> rejected by DDL CHECK.
+    assert!(
+        try_insert(
+            "dlg_chk_0123456789abcdef01",
+            &good_fp,
+            "..",
+            "k1",
+            "http_browser",
+            "account:1"
+        )
+        .is_err()
+    );
+    // Control char \x07 in request_key -> rejected by DDL CHECK.
+    assert!(
+        try_insert(
+            "dlg_chk_0123456789abcdef01",
+            &good_fp,
+            "opencode",
+            "bad\x07key",
+            "http_browser",
+            "account:1"
+        )
+        .is_err()
+    );
+    // cli_user caller_kind -> rejected by DDL CHECK.
+    assert!(
+        try_insert(
+            "dlg_chk_0123456789abcdef01",
+            &good_fp,
+            "opencode",
+            "k1",
+            "cli_user",
+            "account:1"
+        )
+        .is_err()
+    );
+    // Bad charset in delegation id -> rejected by DDL CHECK.
+    assert!(
+        try_insert(
+            "dlg_bad!0123456789abcdef01",
+            &good_fp,
+            "opencode",
+            "k1",
+            "http_browser",
+            "account:1"
+        )
+        .is_err()
+    );
+
+    // Code-level guard rejects Unicode C1 control char (U+0085) & Unicode NBSP (\u{00A0}) trim!
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    for bad_key in [
+        "key\u{0085}c1",
+        "\u{00A0}leading_nbsp",
+        "trailing_ideographic\u{3000}",
+    ] {
+        let err = store.create_delegation(
+            NewDelegation {
+                id: "dlg_code_0123456789abcdef01",
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: bad_key,
+                fingerprint: &good_fp,
+                target_environment_id: "env_chk_0123456789",
+                target_instance_id: "opencode",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "hello",
+                references_json: "[]",
+                child_request_id: "creq_code_0123456789abcdef0",
+                reserved_child_session_id: "ses_code_child_0123456789ab",
+                target_connection_generation: 1,
+            },
+            None,
+            100,
+        );
+        assert_eq!(err.unwrap_err(), DelegationDbError::InvalidRequest);
+    }
+}
+
+// =========================================================================
+// 25. R4 / G5: v8 delegations.references_json BLOB byte CHECK + NUL + tampered schema
+// =========================================================================
+#[test]
+fn delegation_v8_references_json_check_enforces_blob_bytes_and_rejects_nul_or_tampered_schema() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_r4_0123456789", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_r4_0123456789",
+        "opencode-work",
+        "/workspace",
+    );
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    let fp = "1".repeat(64);
+
+    let try_ref_json = |id: &str, key: &str, creq: &str, rcs: &str, refs_json: &str| {
+        conn.execute(
+            "INSERT INTO delegations (
+                id, account_id, parent_session_id, parent_delegation_id, root_delegation_id,
+                depth, caller_kind, caller_id, parent_environment_id, request_key, fingerprint,
+                target_environment_id, target_instance_id, target_system_account, target_directory,
+                target_canonical_directory, target_provider_id, target_model_id, target_variant,
+                task_text, references_json, child_request_id, reserved_child_session_id,
+                child_session_id, child_confirmed_at, target_connection_generation, state,
+                uncertain_reason, needs_verification, error_code, result_delivery_state,
+                result_event_id, result_summary_json, result_delivered_at, last_event_seq,
+                last_daemon_seq, controller_kind, controller_id, controller_epoch,
+                created_at, updated_at, terminal_at
+             ) VALUES (
+                ?1, 1, 'ses_parent0123456789abcdef01', NULL, ?1,
+                1, 'http_browser', 'account:1', NULL, ?2, ?3,
+                'env_r4_0123456789', 'opencode-work', 'dev_os', '/workspace',
+                '/workspace', 'anthropic', 'claude-sonnet', '',
+                'check', ?4, ?5, ?6,
+                NULL, NULL, 1, 'submitting',
+                NULL, 0, NULL, 'none',
+                NULL, NULL, NULL, 0,
+                0, 'parent_session', 'ses_parent0123456789abcdef01', 1,
+                1, 1, NULL
+             )",
+            params![id, key, fp, refs_json, creq, rcs],
+        )
+    };
+
+    // 1 B rejected (< 2)
+    assert!(
+        try_ref_json(
+            "dlg_r4_a_0123456789abcdef0",
+            "k1",
+            "creq_r4_a_0123456789abcdef",
+            "ses_r4_a_0123456789abcdef0",
+            "["
+        )
+        .is_err()
+    );
+    // 32,768 B passes
+    let exact_32k = format!("[{}]", "a".repeat(32766));
+    assert_eq!(exact_32k.len(), 32768);
+    assert!(
+        try_ref_json(
+            "dlg_r4_b_0123456789abcdef0",
+            "k2",
+            "creq_r4_b_0123456789abcdef",
+            "ses_r4_b_0123456789abcdef0",
+            &exact_32k
+        )
+        .is_ok()
+    );
+    // 32,769 B ASCII rejected
+    let over_ascii = format!("[{}]", "a".repeat(32767));
+    assert_eq!(over_ascii.len(), 32769);
+    assert!(
+        try_ref_json(
+            "dlg_r4_c_0123456789abcdef0",
+            "k3",
+            "creq_r4_c_0123456789abcdef",
+            "ses_r4_c_0123456789abcdef0",
+            &over_ascii
+        )
+        .is_err()
+    );
+    // Multi-byte UTF-8: char count 10,925 <= 32,768 but UTF-8 byte len = 32,769 -> REJECTED by CAST(... AS BLOB)!
+    let multibyte = format!("[{}]", "中".repeat(10922) + "x");
+    assert!(multibyte.chars().count() < 32768);
+    assert_eq!(multibyte.len(), 32769);
+    assert!(
+        try_ref_json(
+            "dlg_r4_d_0123456789abcdef0",
+            "k4",
+            "creq_r4_d_0123456789abcdef",
+            "ses_r4_d_0123456789abcdef0",
+            &multibyte
+        )
+        .is_err()
+    );
+    // Embedded NUL byte rejected!
+    assert!(
+        try_ref_json(
+            "dlg_r4_e_0123456789abcdef0",
+            "k5",
+            "creq_r4_e_0123456789abcdef",
+            "ses_r4_e_0123456789abcdef0",
+            "[\0]"
+        )
+        .is_err()
+    );
+    drop(conn);
+
+    // Tampered v8 DB (modifying references_json CHECK) rejected untouched with identical SHA-256!
+    let tampered = fixture.dir.path().join("tampered-v8-refs.db");
+    std::fs::copy(&fixture.db, &tampered).unwrap();
+    {
+        let c = Connection::open(&tampered).unwrap();
+        c.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+             SET sql = replace(sql, 'BETWEEN 2 AND 32768', 'BETWEEN 0 AND 65536')
+             WHERE type = 'table' AND name = 'delegations';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&tampered).unwrap();
+    let hash_before = sha256_hex_ref(&before);
+    assert!(matches!(
+        Store::open_initialized(&tampered),
+        Err(StoreError::InvalidSchema)
+    ));
+    assert_eq!(
+        sha256_hex_ref(&std::fs::read(&tampered).unwrap()),
+        hash_before
+    );
+}
+
+// =========================================================================
+// 26. NB-06: Unified cancel scope rejects current_turn on wire & forbids tree_node
+// =========================================================================
+#[test]
+fn delegation_cancel_scope_unified_enum_rejects_current_turn_on_wire_and_forbids_tree_node() {
+    assert!(serde_json::from_value::<DelegationCancelScope>(json!("tree_node")).is_err());
+    for valid in ["current_turn", "child", "tree"] {
+        assert!(serde_json::from_value::<DelegationCancelScope>(json!(valid)).is_ok());
+    }
+    let cancel_ct = DelegationCancel {
+        message_type: DELEGATION_CANCEL_TYPE.into(),
+        cancel_id: "can_0123456789abcdef01234567".into(),
+        delegation_id: "dlg_0123456789abcdef01234567".into(),
+        child_request_id: "creq_0123456789abcdef0123456".into(),
+        child_session_id: "ses_child0123456789abcdef012".into(),
+        environment_id: "env_0123456789abcdef".into(),
+        connection_generation: 1,
+        expected_system_account: "dev_os".into(),
+        scope: DelegationCancelScope::CurrentTurn,
+    };
+    assert_eq!(
+        validate_delegation_cancel(&cancel_ct).unwrap_err(),
+        "invalid_request"
+    );
+
+    // DDL cancel_operations.scope allows current_turn|child|tree and rejects tree_node.
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_c_0123456789", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_c_0123456789",
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "2".repeat(64);
+    store
+        .create_delegation(
+            NewDelegation {
+                id: "dlg_can_0123456789abcdef01",
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "can-key",
+                fingerprint: &fp,
+                target_environment_id: "env_c_0123456789",
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "cancel check",
+                references_json: "[]",
+                child_request_id: "creq_can_0123456789abcdef01",
+                reserved_child_session_id: "ses_can_child_0123456789abcd",
+                target_connection_generation: 1,
+            },
+            None,
+            100,
+        )
+        .unwrap();
+    store
+        .record_cancel_operation(
+            "can_ct_0123456789abcdef0123",
+            1,
+            "dlg_can_0123456789abcdef01",
+            &["dlg_can_0123456789abcdef01"],
+            DelegationCancelScope::CurrentTurn,
+            DelegationPrincipalKind::ParentSession,
+            "ses_parent0123456789abcdef01",
+            1,
+            "idem-ct",
+            105,
+        )
+        .unwrap();
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO cancel_operations
+                (cancel_id, account_id, root_delegation_id, target_delegation_id, scope,
+                 requested_by_controller_kind, requested_by_controller_id, expected_controller_epoch,
+                 idempotency_key, status, created_at, updated_at)
+             VALUES ('can_bad_0123456789abcdef012', 1, 'dlg_can_0123456789abcdef01',
+                     'dlg_can_0123456789abcdef01', 'tree_node', 'parent_session',
+                     'ses_parent0123456789abcdef01', 1, 'idem-bad', 'accepted', 1, 1)",
+            [],
+        )
+        .is_err()
+    );
+}
+
+// =========================================================================
+// 27. G5: Restart converges lifecycle vs delivery uncertain distinctly without replay
+// =========================================================================
+#[test]
+fn delegation_restart_converges_lifecycle_and_delivery_uncertain_distinctly_without_replay() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_rec_0123456789", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_rec_0123456789",
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "3".repeat(64);
+
+    // 1. Delegation A stays in `submitting` at crash time.
+    let dlg_sub = "dlg_sub_0123456789abcdef01";
+    store
+        .create_delegation(
+            NewDelegation {
+                id: dlg_sub,
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "sub-key",
+                fingerprint: &fp,
+                target_environment_id: "env_rec_0123456789",
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "submitting crash",
+                references_json: "[]",
+                child_request_id: "creq_sub_0123456789abcdef01",
+                reserved_child_session_id: "ses_sub_child_0123456789abcd",
+                target_connection_generation: 1,
+            },
+            None,
+            100,
+        )
+        .unwrap();
+
+    // 2. Delegation B reached terminal `succeeded`, entered `delivering`, crashed BEFORE parent chat_events write.
+    let dlg_del = "dlg_del_0123456789abcdef01";
+    store
+        .create_delegation(
+            NewDelegation {
+                id: dlg_del,
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "del-key",
+                fingerprint: &fp,
+                target_environment_id: "env_rec_0123456789",
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "delivering crash",
+                references_json: "[]",
+                child_request_id: "creq_del_0123456789abcdef01",
+                reserved_child_session_id: "ses_del_child_0123456789abcd",
+                target_connection_generation: 1,
+            },
+            None,
+            101,
+        )
+        .unwrap();
+    store
+        .confirm_delegation_child_session(
+            dlg_del,
+            "creq_del_0123456789abcdef01",
+            "ses_del_child_0123456789abcd",
+            1,
+            102,
+        )
+        .unwrap();
+    store
+        .append_daemon_delegation_event(
+            &DelegationEventFrame {
+                message_type: DELEGATION_EVENT_TYPE.into(),
+                delegation_id: dlg_del.into(),
+                child_request_id: "creq_del_0123456789abcdef01".into(),
+                child_session_id: "ses_del_child_0123456789abcd".into(),
+                environment_id: "env_rec_0123456789".into(),
+                connection_generation: 1,
+                event_id: "creq_del_0123456789abcdef01:1".into(),
+                daemon_seq: 1,
+                event: DelegationEventData::Terminal {
+                    state: DelegationTerminalState::Succeeded,
+                    error_code: None,
+                    summary: Some(DelegationResultSummary {
+                        text: "Done".into(),
+                        truncated: false,
+                        error_code: None,
+                    }),
+                },
+            },
+            103,
+        )
+        .unwrap();
+    assert!(
+        store
+            .begin_delegation_result_delivery(dlg_del, 104)
+            .unwrap()
+    );
+
+    // Simulate Server restart recovery.
+    let report = store.recover_delegations_on_startup(200).unwrap();
+    assert_eq!(report.converged_submitting, 1);
+    assert_eq!(report.converged_delivering_to_uncertain, 1);
+    assert_eq!(report.converged_delivering_to_delivered, 0);
+
+    // Check A: lifecycle uncertain (`state = 'uncertain'`, `terminal_at IS NULL`, `result_delivery_state = 'none'`).
+    let rec_a = store
+        .find_delegation_for_account(dlg_sub, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_a.state, DelegationState::Uncertain);
+    assert_eq!(rec_a.uncertain_reason.as_deref(), Some("server_restarted"));
+    assert!(rec_a.needs_verification);
+    assert!(rec_a.terminal_at.is_none());
+    assert_eq!(
+        rec_a.result_delivery_state,
+        DelegationResultDeliveryState::None
+    );
+
+    // Check B: delivery uncertain (authoritative terminal `state = 'succeeded'` MUST NOT regress!).
+    let rec_b = store
+        .find_delegation_for_account(dlg_del, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_b.state, DelegationState::Succeeded);
+    assert!(rec_b.terminal_at.is_some());
+    assert_eq!(
+        rec_b.result_delivery_state,
+        DelegationResultDeliveryState::Uncertain
+    );
+    assert_eq!(
+        rec_b.uncertain_reason.as_deref(),
+        Some("result_delivery_unconfirmed")
+    );
+    assert!(rec_b.needs_verification);
+}
+
+// =========================================================================
+// 28. Sync wait timeout returns bounded uncertain handle with next_action
+// =========================================================================
+#[tokio::test]
+async fn delegation_sync_wait_timeout_returns_bounded_uncertain_handle() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/parent",
+    );
+
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let (_submits, _th) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: false, // Never finishes within 1s sync wait!
+            terminal_summary: None,
+        },
+    );
+
+    let (mut parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_wait_0123456789abcdef01".into(),
+        environment_id: parent_env.clone(),
+        connection_generation: parent_ready.connection_generation.unwrap(),
+        parent_session_id: "ses_parent0123456789abcdef01".into(),
+        expected_system_account: "owner_os".into(),
+        action: DelegationCallAction::DelegateTask,
+        request_key: Some("sync-timeout-key".into()),
+        delegation_id: None,
+        target: Some(DelegationTargetSpec {
+            environment_id: target_env.clone(),
+            instance_id: "opencode-work".into(),
+            system_account: "dev_os".into(),
+            directory: "/workspace".into(),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+        }),
+        task_text: Some("Long running child".into()),
+        wait_timeout_secs: Some(1),
+        references: None,
+    };
+    parent_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&call).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut reply: Option<DelegationResult> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(500), parent_ws.next()).await
+            && let Ok(txt) = msg.into_text()
+            && txt.contains(DELEGATION_RESULT_TYPE)
+        {
+            reply = Some(serde_json::from_str(&txt).unwrap());
+            break;
+        }
+    }
+    let reply = reply.expect("expected bounded delegation_result after sync wait timeout");
+    assert!(reply.ok);
+    assert!(reply.delegation_id.is_some());
+    assert_eq!(reply.state, Some(DelegationState::Uncertain));
+    assert_eq!(reply.next_action.as_deref(), Some("get_delegation"));
+}
+
+// =========================================================================
+// 29. Stale generation & late events do not regress terminal state
+// =========================================================================
+#[test]
+fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
+    let fixture = Fixture::new();
+    seed_account_and_env(&fixture.db, 1, "alice", "env_late_012345678", "dev_os");
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent0123456789abcdef01",
+        1,
+        "env_late_012345678",
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "4".repeat(64);
+    let dlg_id = "dlg_late_0123456789abcdef01";
+    store
+        .create_delegation(
+            NewDelegation {
+                id: dlg_id,
+                account_id: 1,
+                parent_session_id: "ses_parent0123456789abcdef01",
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key: "late-key",
+                fingerprint: &fp,
+                target_environment_id: "env_late_012345678",
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "late events",
+                references_json: "[]",
+                child_request_id: "creq_late_0123456789abcdef0",
+                reserved_child_session_id: "ses_late_child_0123456789ab",
+                target_connection_generation: 3,
+            },
+            None,
+            100,
+        )
+        .unwrap();
+    store
+        .confirm_delegation_child_session(
+            dlg_id,
+            "creq_late_0123456789abcdef0",
+            "ses_late_child_0123456789ab",
+            3,
+            101,
+        )
+        .unwrap();
+
+    // Stale generation (2 != 3) event rejected with GenerationMismatch.
+    let stale_ev = DelegationEventFrame {
+        message_type: DELEGATION_EVENT_TYPE.into(),
+        delegation_id: dlg_id.into(),
+        child_request_id: "creq_late_0123456789abcdef0".into(),
+        child_session_id: "ses_late_child_0123456789ab".into(),
+        environment_id: "env_late_012345678".into(),
+        connection_generation: 2,
+        event_id: "creq_late_0123456789abcdef0:1".into(),
+        daemon_seq: 1,
+        event: DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    };
+    assert_eq!(
+        store
+            .append_daemon_delegation_event(&stale_ev, 102)
+            .unwrap_err(),
+        DelegationDbError::GenerationMismatch
+    );
+
+    // Valid running <-> waiting roundtrip then terminal succeeded.
+    for (seq, ev) in [
+        (
+            1,
+            DelegationEventData::Status {
+                state: DelegationDaemonStatus::Waiting,
+            },
+        ),
+        (
+            2,
+            DelegationEventData::Status {
+                state: DelegationDaemonStatus::Running,
+            },
+        ),
+        (
+            3,
+            DelegationEventData::Terminal {
+                state: DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        ),
+    ] {
+        store
+            .append_daemon_delegation_event(
+                &DelegationEventFrame {
+                    message_type: DELEGATION_EVENT_TYPE.into(),
+                    delegation_id: dlg_id.into(),
+                    child_request_id: "creq_late_0123456789abcdef0".into(),
+                    child_session_id: "ses_late_child_0123456789ab".into(),
+                    environment_id: "env_late_012345678".into(),
+                    connection_generation: 3,
+                    event_id: format!("creq_late_0123456789abcdef0:{seq}"),
+                    daemon_seq: seq,
+                    event: ev,
+                },
+                105 + seq as i64,
+            )
+            .unwrap();
+    }
+
+    // Late non-terminal and conflicting terminal events do NOT regress succeeded.
+    let late = DelegationEventFrame {
+        message_type: DELEGATION_EVENT_TYPE.into(),
+        delegation_id: dlg_id.into(),
+        child_request_id: "creq_late_0123456789abcdef0".into(),
+        child_session_id: "ses_late_child_0123456789ab".into(),
+        environment_id: "env_late_012345678".into(),
+        connection_generation: 3,
+        event_id: "creq_late_0123456789abcdef0:4".into(),
+        daemon_seq: 4,
+        event: DelegationEventData::Terminal {
+            state: DelegationTerminalState::Failed,
+            error_code: Some("internal_error".into()),
+            summary: None,
+        },
+    };
+    let _ = store.append_daemon_delegation_event(&late, 120).unwrap();
+    let rec = store
+        .find_delegation_for_account(dlg_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, DelegationState::Succeeded);
+    assert!(rec.error_code.is_none());
+
+    // Sync done cannot regress terminal either.
+    let done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: "env_late_012345678".into(),
+        connection_generation: 4,
+        expected_system_account: "dev_os".into(),
+        delegations: vec![DelegationSyncStatus {
+            delegation_id: dlg_id.into(),
+            sync_state: DelegationSyncState::Synced,
+            reason: None,
+            authoritative_state: Some(DelegationAuthoritativeState::Running),
+            child_confirmed: true,
+            supports_delegation: true,
+        }],
+    };
+    store
+        .apply_delegation_sync_done("env_late_012345678", 4, &done, 130)
+        .unwrap();
+    let rec = store
+        .find_delegation_for_account(dlg_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, DelegationState::Succeeded);
+}
+
+// =========================================================================
+// 30. G5: Schema v8 validates 5 delegation tables, unchanged chat_sessions,
+// and rejects v7/v6 untouched with identical SHA-256 & mode
+// =========================================================================
+#[test]
+fn server_schema_v8_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
+ {
+    assert_eq!(SCHEMA_VERSION, 8);
+    let fixture = Fixture::new();
+    let conn = Connection::open(&fixture.db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 8);
+
+    // Verify chat_sessions still has exact 7 target columns and NO system_account column.
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info('chat_sessions')")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!cols.iter().any(|c| c == "system_account"));
+    assert_eq!(
+        cols,
+        vec![
+            "id",
+            "account_id",
+            "environment_id",
+            "instance_id",
+            "directory",
+            "canonical_directory",
+            "provider_id",
+            "model_id",
+            "variant",
+            "created_at",
+            "updated_at",
+            "bot_id",
+            "bot_snapshot",
+        ]
+    );
+
+    // Verify 5 delegation tables have 14 ON DELETE CASCADE FKs and 0 SET NULL FKs.
+    let mut cascade_count = 0usize;
+    let mut set_null_count = 0usize;
+    for table in [
+        "delegations",
+        "delegation_events",
+        "cancel_operations",
+        "cancel_operation_targets",
+        "queued_supplements",
+    ] {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA foreign_key_list('{table}')"))
+            .unwrap();
+        let actions: Vec<String> = stmt
+            .query_map([], |r| r.get(6))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for action in actions {
+            if action.eq_ignore_ascii_case("CASCADE") {
+                cascade_count += 1;
+            } else if action.eq_ignore_ascii_case("SET NULL") {
+                set_null_count += 1;
+            }
+        }
+    }
+    assert_eq!(cascade_count, 14);
+    assert_eq!(set_null_count, 0);
+    drop(conn);
+
+    // Reject v7, v6, and future v9 untouched with exact SHA-256 and Unix mode preserved!
+    for ver in [6i64, 7i64, 9i64] {
+        let copy = fixture.dir.path().join(format!("schema-v{ver}.db"));
+        std::fs::copy(&fixture.db, &copy).unwrap();
+        {
+            let c = Connection::open(&copy).unwrap();
+            c.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                .unwrap();
+        }
+        #[cfg(unix)]
+        let mode_before = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777
+        };
+        let hash_before = sha256_hex_ref(&std::fs::read(&copy).unwrap());
+        assert!(matches!(
+            Store::open_initialized(&copy),
+            Err(StoreError::UnsupportedSchema(found)) if found == ver
+        ));
+        assert_eq!(sha256_hex_ref(&std::fs::read(&copy).unwrap()), hash_before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+                mode_before
+            );
+        }
+    }
+}
+
+// Helper: build depth 1 -> 2 -> 3 delegation tree with events, cancels, chat_requests & materialized supplements.
+fn seed_full_depth_3_topology(db: &Path) {
+    seed_account_and_env(db, 1, "alice", "env_cas_0123456789", "dev_os");
+    seed_parent_session(
+        db,
+        "ses_root_parent_0123456789ab",
+        1,
+        "env_cas_0123456789",
+        "opencode-work",
+        "/workspace",
+    );
+    seed_parent_session(
+        db,
+        "ses_unrelated_0123456789abcd",
+        1,
+        "env_cas_0123456789",
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(db).unwrap();
+    let fp = "5".repeat(64);
+    let specs = [
+        (
+            "dlg_d1_0123456789abcdef012",
+            "ses_root_parent_0123456789ab",
+            "creq_d1_0123456789abcdef01",
+            "ses_d1_child_0123456789abc",
+            "k-d1",
+        ),
+        (
+            "dlg_d2_0123456789abcdef012",
+            "ses_d1_child_0123456789abc",
+            "creq_d2_0123456789abcdef01",
+            "ses_d2_child_0123456789abc",
+            "k-d2",
+        ),
+        (
+            "dlg_d3_0123456789abcdef012",
+            "ses_d2_child_0123456789abc",
+            "creq_d3_0123456789abcdef01",
+            "ses_d3_child_0123456789abc",
+            "k-d3",
+        ),
+    ];
+    for (idx, (id, parent_ses, creq, child_ses, key)) in specs.iter().enumerate() {
+        store
+            .create_delegation(
+                NewDelegation {
+                    id,
+                    account_id: 1,
+                    parent_session_id: parent_ses,
+                    caller_kind: DelegationPrincipalKind::HttpBrowser,
+                    caller_id: "account:1",
+                    parent_environment_id: None,
+                    request_key: key,
+                    fingerprint: &fp,
+                    target_environment_id: "env_cas_0123456789",
+                    target_instance_id: "opencode-work",
+                    target_system_account: "dev_os",
+                    target_directory: "/workspace",
+                    target_canonical_directory: "/workspace",
+                    target_provider_id: "anthropic",
+                    target_model_id: "claude-sonnet",
+                    target_variant: "",
+                    task_text: "cascade tree",
+                    references_json: "[]",
+                    child_request_id: creq,
+                    reserved_child_session_id: child_ses,
+                    target_connection_generation: 1,
+                },
+                None,
+                100 + idx as i64,
+            )
+            .unwrap();
+        store
+            .confirm_delegation_child_session(id, creq, child_ses, 1, 110 + idx as i64)
+            .unwrap();
+        store
+            .append_server_delegation_event(
+                id,
+                "progress",
+                r#"{"kind":"progress","summary":"running"}"#,
+                120 + idx as i64,
+            )
+            .unwrap();
+    }
+    store
+        .record_cancel_operation(
+            "can_tree_0123456789abcdef0",
+            1,
+            "dlg_d1_0123456789abcdef012",
+            &[
+                "dlg_d1_0123456789abcdef012",
+                "dlg_d2_0123456789abcdef012",
+                "dlg_d3_0123456789abcdef012",
+            ],
+            DelegationCancelScope::Tree,
+            DelegationPrincipalKind::ParentSession,
+            "ses_root_parent_0123456789ab",
+            1,
+            "can-tree-k",
+            130,
+        )
+        .unwrap();
+    store
+        .enqueue_delegation_supplement(
+            "qsup_d1_q_0123456789abcdef",
+            1,
+            "dlg_d1_0123456789abcdef012",
+            "ses_d1_child_0123456789abc",
+            DelegationPrincipalKind::ParentSession,
+            "ses_root_parent_0123456789ab",
+            1,
+            "qk-1",
+            "queued follow-up",
+            131,
+        )
+        .unwrap();
+    // Insert a chat_request and a materialized queued_supplement referencing it!
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    conn.execute(
+        "INSERT INTO chat_requests
+            (request_id, session_id, account_id, environment_id, instance_id, directory,
+             canonical_directory, provider_id, model_id, variant, text, references_json,
+             state, attempt_id, created_at, updated_at)
+         VALUES ('req_mat_0123456789abcdef01', 'ses_d1_child_0123456789abc', 1,
+                 'env_cas_0123456789', 'opencode-work', '/workspace', '/workspace',
+                 'anthropic', 'claude-sonnet', '', 'mat text', '[]', 'accepted', 'att_1', 132, 132)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO queued_supplements
+            (queue_id, account_id, delegation_id, child_session_id, seq, controller_kind,
+             controller_id, controller_epoch, idempotency_key, text, state,
+             materialized_request_id, error_code, created_at, updated_at)
+         VALUES ('qsup_d1_m_0123456789abcdef', 1, 'dlg_d1_0123456789abcdef012',
+                 'ses_d1_child_0123456789abc', 2, 'parent_session', 'ses_root_parent_0123456789ab',
+                 1, 'qk-2', 'mat follow-up', 'materialized', 'req_mat_0123456789abcdef01',
+                 NULL, 132, 132)",
+        [],
+    )
+    .unwrap();
+}
+
+fn assert_foreign_key_check_empty(conn: &Connection) {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+    let violations: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(violations.is_empty(), "FK violations: {violations:?}");
+}
+
+// =========================================================================
+// 31, 32, 33. NB-09: All 3 ON DELETE CASCADE regression tests
+// =========================================================================
+#[test]
+fn delegation_cascade_delete_parent_delegation_removes_subtree_and_children_without_touching_chat_sessions()
+ {
+    let fixture = Fixture::new();
+    seed_full_depth_3_topology(&fixture.db);
+    let mut conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    let sessions_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions_before, 5);
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "DELETE FROM delegations WHERE id = 'dlg_d1_0123456789abcdef012'",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    for table in [
+        "delegations",
+        "delegation_events",
+        "cancel_operations",
+        "cancel_operation_targets",
+        "queued_supplements",
+    ] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "{table} must be empty after parent delegation cascade"
+        );
+    }
+    let sessions_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        sessions_after, sessions_before,
+        "deleting delegation must NEVER reverse-cascade chat_sessions"
+    );
+    assert_foreign_key_check_empty(&conn);
+}
+
+#[test]
+fn delegation_cascade_delete_confirmed_child_session_removes_delegation_subtree_without_reverse_session_cascade()
+ {
+    let fixture = Fixture::new();
+    seed_full_depth_3_topology(&fixture.db);
+    let mut conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "DELETE FROM chat_sessions WHERE id = 'ses_d1_child_0123456789abc'",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    for table in [
+        "delegations",
+        "delegation_events",
+        "cancel_operations",
+        "cancel_operation_targets",
+        "queued_supplements",
+    ] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "{table} must be empty after child session cascade"
+        );
+    }
+    // Root parent and unrelated sessions must remain untouched (no reverse session cascade).
+    for kept in [
+        "ses_root_parent_0123456789ab",
+        "ses_unrelated_0123456789abcd",
+        "ses_d2_child_0123456789abc",
+        "ses_d3_child_0123456789abc",
+    ] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                params![kept],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "session {kept} must not be reverse-cascaded");
+    }
+    assert_foreign_key_check_empty(&conn);
+}
+
+#[test]
+fn delegation_cascade_delete_account_cleans_all_5_tables_including_nested_and_materialized_supplements()
+ {
+    let fixture = Fixture::new();
+    seed_full_depth_3_topology(&fixture.db);
+    let mut conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute("DELETE FROM accounts WHERE id = 1", []).unwrap();
+    tx.commit().unwrap();
+
+    for table in [
+        "accounts",
+        "chat_sessions",
+        "chat_requests",
+        "delegations",
+        "delegation_events",
+        "cancel_operations",
+        "cancel_operation_targets",
+        "queued_supplements",
+    ] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{table} must be empty after account cascade");
+    }
+    assert_foreign_key_check_empty(&conn);
+}
+
+// =========================================================================
+// 34. Non-delegation chat remains compatible without controller_epoch
+// =========================================================================
+#[tokio::test]
+async fn non_delegation_chat_remains_compatible_without_controller_epoch() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, _) = pair_daemon(&server, &client, &cookie, &csrf, "box", "alice_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_plain_chat_0123456789abc",
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    assert!(
+        store
+            .find_delegation_by_child_session("ses_plain_chat_0123456789abc")
+            .unwrap()
+            .is_none()
+    );
+    // Plain chat session detail works with no controller_epoch header/field.
+    let detail = client
+        .get(server.url("/api/sessions/ses_plain_chat_0123456789abc"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), 200);
+    // Plain chat stop without controller_epoch behaves identically to pre-v8 (409 no_active_turn, NOT stale_controller_epoch).
+    let stop = client
+        .post(server.url("/api/sessions/ses_plain_chat_0123456789abc/stop"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"request_id": "req_missing_0123456789abcdef"}))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        stop.json::<Value>().await.unwrap()["error"],
+        json!("stale_controller_epoch")
+    );
+}
+
+// =========================================================================
+// 35a. G1: Server inbound WSS 3,149,824 B accepted; 3,149,825 B closes & reconnects G->G+1
+// =========================================================================
+#[tokio::test]
+async fn delegation_wss_inbound_3149824_and_3149825() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (_env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "g1-box", "dev_os").await;
+
+    let (mut ws1, ready1) = connect_daemon(&server, &fixture, &cred).await;
+    let gen1 = ready1.connection_generation.unwrap();
+
+    // Build an exact 3,149,824-byte text frame (unknown type ignored cleanly, keeps connection alive).
+    let prefix = r#"{"type":"g1_probe","pad":""#;
+    let suffix = r#""}"#;
+    let pad_len = DAEMON_WS_MAX_MESSAGE_BYTES - prefix.len() - suffix.len();
+    let exact_frame = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+    assert_eq!(exact_frame.len(), DAEMON_WS_MAX_MESSAGE_BYTES);
+
+    ws1.send(WsMessage::Text(exact_frame.into())).await.unwrap();
+    ws1.send(WsMessage::Text("ping".into())).await.unwrap();
+    let mut got_pong = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(500), ws1.next()).await
+            && let Ok(txt) = msg.into_text()
+            && txt.contains("\"pong\"")
+        {
+            got_pong = true;
+            break;
+        }
+    }
+    assert!(got_pong, "3,149,824 B inbound frame must keep WSS alive");
+
+    // Now send 3,149,825 B -> Server must close the connection!
+    let over_frame = format!("{prefix}{}{suffix}", "b".repeat(pad_len + 1));
+    assert_eq!(over_frame.len(), DAEMON_WS_MAX_MESSAGE_BYTES + 1);
+    let _ = ws1.send(WsMessage::Text(over_frame.into())).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = ws1.next().await {
+            match item {
+                Ok(WsMessage::Close(_)) | Err(_) => return true,
+                _ => {}
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    assert!(closed, "3,149,825 B inbound frame must close connection");
+
+    // Reconnect increments generation strictly to G + 1, with 0 DB writes.
+    let (_ws2, ready2) = connect_daemon(&server, &fixture, &cred).await;
+    assert_eq!(ready2.connection_generation.unwrap(), gen1 + 1);
+    let conn = Connection::open(&fixture.db).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+// =========================================================================
+// 35b. G2: Isolated Daemon-config inbound WSS 3,149,824 B accepted / 3,149,825 B rejected
+// (read-only mirrors apps/daemon/src/connection.rs WebSocketConfig without editing apps/daemon/src/**)
+// =========================================================================
+#[tokio::test]
+async fn delegation_wss_daemon_inbound_3149824_and_3149825() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        // Connection 1: send exact 3,149,824 B, expect pong, then send 3,149,825 B.
+        let (stream1, _) = listener.accept().await.unwrap();
+        let server_cfg = WebSocketConfig::default()
+            .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES + 1024))
+            .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES + 1024));
+        let mut ws1 = tokio_tungstenite::accept_async_with_config(stream1, Some(server_cfg))
+            .await
+            .unwrap();
+        ws1.send(WsMessage::Text(
+            json!({"type": "daemon_ready", "protocol": 1, "environment_id": "env_g2", "connection_generation": 1})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let exact = "x".repeat(DAEMON_WS_MAX_MESSAGE_BYTES);
+        ws1.send(WsMessage::Text(exact.into())).await.unwrap();
+        let pong = ws1.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(pong, "pong_ok");
+        let over = "y".repeat(DAEMON_WS_MAX_MESSAGE_BYTES + 1);
+        let _ = ws1.send(WsMessage::Text(over.into())).await;
+
+        // Connection 2 (reconnect): send daemon_ready with generation G + 1 = 2.
+        let (stream2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async_with_config(stream2, Some(server_cfg))
+            .await
+            .unwrap();
+        ws2.send(WsMessage::Text(
+            json!({"type": "daemon_ready", "protocol": 1, "environment_id": "env_g2", "connection_generation": 2})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    });
+
+    // Client mirrors apps/daemon/src/connection.rs WebSocketConfig exactly.
+    let daemon_cfg = WebSocketConfig::default()
+        .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
+    let url = format!("ws://{addr}");
+    let (mut client1, _) =
+        tokio_tungstenite::connect_async_with_config(&url, Some(daemon_cfg), false)
+            .await
+            .unwrap();
+    let ready1: DaemonReady =
+        serde_json::from_str(&client1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(ready1.connection_generation, Some(1));
+
+    // Exact 3,149,824 B received cleanly by Daemon config!
+    let msg_exact = client1.next().await.unwrap().unwrap().into_text().unwrap();
+    assert_eq!(msg_exact.len(), DAEMON_WS_MAX_MESSAGE_BYTES);
+    client1
+        .send(WsMessage::Text("pong_ok".into()))
+        .await
+        .unwrap();
+
+    // 3,149,825 B triggers capacity error on Daemon inbound!
+    let over_res = client1.next().await.unwrap();
+    assert!(
+        over_res.is_err(),
+        "Daemon WebSocketConfig must reject 3,149,825 B inbound frame"
+    );
+
+    // Reconnect receives generation G + 1 = 2.
+    let (mut client2, _) =
+        tokio_tungstenite::connect_async_with_config(&url, Some(daemon_cfg), false)
+            .await
+            .unwrap();
+    let ready2: DaemonReady =
+        serde_json::from_str(&client2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(ready2.connection_generation, Some(2));
+    server_task.await.unwrap();
+}
+
+// =========================================================================
+// 37. B-SEC-01: Production list_targets enforces 64 hard cap before querying #65
+// =========================================================================
+#[tokio::test]
+async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64() {
+    // Case A: 65 active environments (63 offline + 1 online parent + 1 online env_65).
+    // env_65 is ordered strictly last and MUST NOT be queried when cap 64 is reached.
+    {
+        let fixture = Fixture::new();
+        let server = fixture.start();
+        let client = fixture.client();
+        let (cookie, csrf, _) =
+            login_ok(&server, &client, &fixture.username, &fixture.password).await;
+        let (parent_env, parent_cred) =
+            pair_daemon(&server, &client, &cookie, &csrf, "parent-box", "owner_os").await;
+        let (env65, cred65) =
+            pair_daemon(&server, &client, &cookie, &csrf, "env65-box", "dev65_os").await;
+
+        // Seed 63 offline active environments with created_at=1 (sorted before paired envs),
+        // and place env65 strictly after parent_env in ORDER BY e.created_at, e.id.
+        for i in 0..63 {
+            let id = format!("env_cap_off_{i:04}");
+            seed_account_and_env(&fixture.db, 1, &fixture.username, &id, "off_os");
+        }
+        {
+            let conn = Connection::open(&fixture.db).unwrap();
+            conn.execute(
+                "UPDATE environments SET created_at = created_at + 100 WHERE id = ?1",
+                params![&env65],
+            )
+            .unwrap();
+        }
+        seed_parent_session(
+            &fixture.db,
+            "ses_parent_cap_0123456789ab",
+            1,
+            &parent_env,
+            "opencode-parent",
+            "/workspace/parent",
+        );
+
+        let (mut parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+        let parent_gen = parent_ready.connection_generation.unwrap();
+        let (mut ws65, _) = connect_daemon(&server, &fixture, &cred65).await;
+
+        let env65_queries = Arc::new(AtomicUsize::new(0));
+        let env65_queries_clone = Arc::clone(&env65_queries);
+        let env65_id = env65.clone();
+        let h65 = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws65.next().await {
+                let Ok(text) = msg.into_text() else {
+                    continue;
+                };
+                if text.trim() == "ping" {
+                    let _ = ws65
+                        .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                        .await;
+                    continue;
+                }
+                if let Ok(req) = serde_json::from_str::<TargetRequest>(&text)
+                    && req.action == TARGET_ACTION_LIST_INSTANCES
+                {
+                    env65_queries_clone.fetch_add(1, Ordering::SeqCst);
+                    let resp = TargetResponse {
+                        message_type: TARGET_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        environment_id: env65_id.clone(),
+                        action: req.action,
+                        ok: true,
+                        instances: vec![TargetInstanceView {
+                            id: "opencode-65".into(),
+                            tool: "opencode".into(),
+                            tool_label: "OpenCode".into(),
+                            system_account: "dev65_os".into(),
+                            status: "available".into(),
+                            supports_delegation: true,
+                        }],
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        models: Vec::new(),
+                        interactions: Vec::new(),
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                        capabilities: None,
+                        error: None,
+                    };
+                    let _ = ws65
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                }
+            }
+        });
+
+        let send_list_call = |call_id: &str| DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.into(),
+            environment_id: parent_env.clone(),
+            connection_generation: parent_gen,
+            parent_session_id: "ses_parent_cap_0123456789ab".into(),
+            expected_system_account: "owner_os".into(),
+            action: DelegationCallAction::ListTargets,
+            request_key: None,
+            delegation_id: None,
+            target: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+
+        // Call #1 (65 active targets: 63 offline + parent_env(1) + env65(1)) -> limit_exceeded,
+        // and env65 MUST NOT be queried (count == 0).
+        parent_ws
+            .send(WsMessage::Text(
+                serde_json::to_string(&send_list_call("call_cap65_0123456789abcd"))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut reply: Option<(DelegationResult, usize)> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(400), parent_ws.next()).await
+                && let Ok(txt) = msg.into_text()
+            {
+                if txt.trim() == "ping" {
+                    let _ = parent_ws
+                        .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                        .await;
+                } else if let Ok(req) = serde_json::from_str::<TargetRequest>(&txt)
+                    && req.action == TARGET_ACTION_LIST_INSTANCES
+                {
+                    let resp = TargetResponse {
+                        message_type: TARGET_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        environment_id: parent_env.clone(),
+                        action: req.action,
+                        ok: true,
+                        instances: vec![TargetInstanceView {
+                            id: "opencode-parent".into(),
+                            tool: "opencode".into(),
+                            tool_label: "OpenCode".into(),
+                            system_account: "owner_os".into(),
+                            status: "available".into(),
+                            supports_delegation: true,
+                        }],
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        models: Vec::new(),
+                        interactions: Vec::new(),
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                        capabilities: None,
+                        error: None,
+                    };
+                    let _ = parent_ws
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                } else if txt.contains(DELEGATION_RESULT_TYPE) {
+                    let len = txt.len();
+                    reply = Some((serde_json::from_str(&txt).unwrap(), len));
+                    break;
+                }
+            }
+        }
+        let (res, raw_len) = reply.expect("expected delegation_result for 65-env list_targets");
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("limit_exceeded"));
+        assert!(res.targets.is_none());
+        assert!(raw_len <= MAX_DELEGATION_RESULT_FRAME_BYTES);
+        assert_eq!(
+            env65_queries.load(Ordering::SeqCst),
+            0,
+            "65th environment must NEVER be queried once 64 hard cap is reached"
+        );
+
+        // Revoke 1 offline env -> exact 64 targets (62 offline + parent(1) + env65(1)) -> succeeds!
+        {
+            let conn = Connection::open(&fixture.db).unwrap();
+            conn.execute(
+                "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = 'env_cap_off_0000'",
+                [],
+            )
+            .unwrap();
+        }
+        parent_ws
+            .send(WsMessage::Text(
+                serde_json::to_string(&send_list_call("call_cap64_0123456789abcd"))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut reply64: Option<(DelegationResult, usize)> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(400), parent_ws.next()).await
+                && let Ok(txt) = msg.into_text()
+            {
+                if txt.trim() == "ping" {
+                    let _ = parent_ws
+                        .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                        .await;
+                } else if let Ok(req) = serde_json::from_str::<TargetRequest>(&txt)
+                    && req.action == TARGET_ACTION_LIST_INSTANCES
+                {
+                    let resp = TargetResponse {
+                        message_type: TARGET_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        environment_id: parent_env.clone(),
+                        action: req.action,
+                        ok: true,
+                        instances: vec![TargetInstanceView {
+                            id: "opencode-parent".into(),
+                            tool: "opencode".into(),
+                            tool_label: "OpenCode".into(),
+                            system_account: "owner_os".into(),
+                            status: "available".into(),
+                            supports_delegation: true,
+                        }],
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        models: Vec::new(),
+                        interactions: Vec::new(),
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                        capabilities: None,
+                        error: None,
+                    };
+                    let _ = parent_ws
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                } else if txt.contains(DELEGATION_RESULT_TYPE) {
+                    let len = txt.len();
+                    reply64 = Some((serde_json::from_str(&txt).unwrap(), len));
+                    break;
+                }
+            }
+        }
+        let (res64, raw_len64) =
+            reply64.expect("expected delegation_result for 64-env list_targets");
+        assert!(res64.ok);
+        assert_eq!(
+            res64.targets.as_ref().unwrap().len(),
+            MAX_DELEGATION_LIST_TARGETS
+        );
+        assert!(raw_len64 <= MAX_DELEGATION_RESULT_FRAME_BYTES);
+        assert_eq!(env65_queries.load(Ordering::SeqCst), 1);
+        h65.abort();
+    }
+
+    // Case B: Single online environment returning 65 instances -> limit_exceeded & bounded response.
+    {
+        let fixture = Fixture::new();
+        let server = fixture.start();
+        let client = fixture.client();
+        let (cookie, csrf, _) =
+            login_ok(&server, &client, &fixture.username, &fixture.password).await;
+        let (parent_env, parent_cred) =
+            pair_daemon(&server, &client, &cookie, &csrf, "parent-box", "owner_os").await;
+        seed_parent_session(
+            &fixture.db,
+            "ses_parent_inst65_012345678",
+            1,
+            &parent_env,
+            "opencode-00",
+            "/workspace/parent",
+        );
+
+        let (mut parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+        let parent_gen = parent_ready.connection_generation.unwrap();
+
+        let call = DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: "call_inst65_0123456789abc".into(),
+            environment_id: parent_env.clone(),
+            connection_generation: parent_gen,
+            parent_session_id: "ses_parent_inst65_012345678".into(),
+            expected_system_account: "owner_os".into(),
+            action: DelegationCallAction::ListTargets,
+            request_key: None,
+            delegation_id: None,
+            target: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+        parent_ws
+            .send(WsMessage::Text(
+                serde_json::to_string(&call).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut reply: Option<(DelegationResult, usize)> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(400), parent_ws.next()).await
+                && let Ok(txt) = msg.into_text()
+            {
+                if txt.trim() == "ping" {
+                    let _ = parent_ws
+                        .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                        .await;
+                } else if let Ok(req) = serde_json::from_str::<TargetRequest>(&txt)
+                    && req.action == TARGET_ACTION_LIST_INSTANCES
+                {
+                    let instances = (0..65)
+                        .map(|i| TargetInstanceView {
+                            id: format!("opencode-{i:02}"),
+                            tool: "opencode".into(),
+                            tool_label: "OpenCode".into(),
+                            system_account: "owner_os".into(),
+                            status: "available".into(),
+                            supports_delegation: true,
+                        })
+                        .collect();
+                    let resp = TargetResponse {
+                        message_type: TARGET_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        environment_id: parent_env.clone(),
+                        action: req.action,
+                        ok: true,
+                        instances,
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        models: Vec::new(),
+                        interactions: Vec::new(),
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                        capabilities: None,
+                        error: None,
+                    };
+                    let _ = parent_ws
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                } else if txt.contains(DELEGATION_RESULT_TYPE) {
+                    let len = txt.len();
+                    reply = Some((serde_json::from_str(&txt).unwrap(), len));
+                    break;
+                }
+            }
+        }
+        let (res, raw_len) = reply.expect("expected delegation_result for 65-instance env");
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("limit_exceeded"));
+        assert!(res.targets.is_none());
+        assert!(raw_len <= MAX_DELEGATION_RESULT_FRAME_BYTES);
+    }
+}
+
+// =========================================================================
+// 38. B-COR-02: Same-generation capability refresh true -> false/omitted clears cache fail-closed
+// =========================================================================
+#[tokio::test]
+async fn delegation_list_targets_same_generation_true_to_false_clears_capability_cache_fail_closed()
+{
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent-box", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target-box", "dev_os").await;
+    seed_parent_session(
+        &fixture.db,
+        "ses_parent_capflip_01234567",
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/workspace/parent",
+    );
+
+    let (mut parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let parent_gen = parent_ready.connection_generation.unwrap();
+    let (mut target_ws, target_ready) = connect_daemon(&server, &fixture, &target_cred).await;
+    let target_gen = target_ready.connection_generation.unwrap();
+
+    // Mode: 0 = explicit supports_delegation: true; 1 = explicit false; 2 = omitted (legacy default false).
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_clone = Arc::clone(&mode);
+    let target_env_clone = target_env.clone();
+    let target_handle = tokio::spawn(async move {
+        while let Some(Ok(msg)) = target_ws.next().await {
+            let Ok(text) = msg.into_text() else {
+                continue;
+            };
+            if text.trim() == "ping" {
+                let _ = target_ws
+                    .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                    .await;
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<TargetRequest>(&text) else {
+                continue;
+            };
+            let current_mode = mode_clone.load(Ordering::SeqCst);
+            if req.action == TARGET_ACTION_LIST_INSTANCES {
+                let mut instance_json = json!({
+                    "id": "opencode-work",
+                    "tool": "opencode",
+                    "tool_label": "OpenCode",
+                    "system_account": "dev_os",
+                    "status": "available",
+                });
+                if current_mode == 0 {
+                    instance_json["supports_delegation"] = json!(true);
+                } else if current_mode == 1 {
+                    instance_json["supports_delegation"] = json!(false);
+                }
+                // current_mode == 2 intentionally omits supports_delegation.
+                let resp = json!({
+                    "type": TARGET_RESPONSE_TYPE,
+                    "request_id": req.request_id,
+                    "environment_id": target_env_clone,
+                    "action": req.action,
+                    "ok": true,
+                    "instances": [instance_json],
+                    "supports_interrupt": true,
+                });
+                let _ = target_ws
+                    .send(WsMessage::Text(resp.to_string().into()))
+                    .await;
+            } else if req.action == TARGET_ACTION_CHECK_DIRECTORY {
+                let resp = TargetResponse {
+                    message_type: TARGET_RESPONSE_TYPE.into(),
+                    request_id: req.request_id,
+                    environment_id: target_env_clone.clone(),
+                    action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                    ok: true,
+                    instances: Vec::new(),
+                    instance_id: req.instance_id,
+                    directory: req.directory,
+                    canonical_directory: Some("/workspace".into()),
+                    models: Vec::new(),
+                    interactions: vec!["permission".into()],
+                    supports_interrupt: true,
+                    supports_delegation: current_mode == 0,
+                    capabilities: None,
+                    error: None,
+                };
+                let _ = target_ws
+                    .send(WsMessage::Text(
+                        serde_json::to_string(&resp).unwrap().into(),
+                    ))
+                    .await;
+            }
+        }
+    });
+
+    async fn run_list_targets(
+        ws: &mut DaemonWs,
+        call_id: &str,
+        p_env: &str,
+        p_gen: u64,
+    ) -> DelegationResult {
+        let call = DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.into(),
+            environment_id: p_env.to_owned(),
+            connection_generation: p_gen,
+            parent_session_id: "ses_parent_capflip_01234567".into(),
+            expected_system_account: "owner_os".into(),
+            action: DelegationCallAction::ListTargets,
+            request_key: None,
+            delegation_id: None,
+            target: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&call).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+                && let Ok(txt) = msg.into_text()
+            {
+                if txt.trim() == "ping" {
+                    let _ = ws
+                        .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                        .await;
+                } else if let Ok(req) = serde_json::from_str::<TargetRequest>(&txt)
+                    && req.action == TARGET_ACTION_LIST_INSTANCES
+                {
+                    let resp = TargetResponse {
+                        message_type: TARGET_RESPONSE_TYPE.into(),
+                        request_id: req.request_id,
+                        environment_id: p_env.to_owned(),
+                        action: req.action,
+                        ok: true,
+                        instances: vec![TargetInstanceView {
+                            id: "opencode-parent".into(),
+                            tool: "opencode".into(),
+                            tool_label: "OpenCode".into(),
+                            system_account: "owner_os".into(),
+                            status: "available".into(),
+                            supports_delegation: false,
+                        }],
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        models: Vec::new(),
+                        interactions: Vec::new(),
+                        supports_interrupt: true,
+                        supports_delegation: false,
+                        capabilities: None,
+                        error: None,
+                    };
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&resp).unwrap().into(),
+                        ))
+                        .await;
+                } else if txt.contains(DELEGATION_RESULT_TYPE) {
+                    return serde_json::from_str::<DelegationResult>(&txt).unwrap();
+                }
+            }
+        }
+        panic!("timed out waiting for delegation_result for {call_id}");
+    }
+
+    // 1. Initial directory on generation G reports supports_delegation: true -> projected true.
+    let res1 = run_list_targets(
+        &mut parent_ws,
+        "call_flip_true_0123456789a",
+        &parent_env,
+        parent_gen,
+    )
+    .await;
+    assert!(res1.ok);
+    let t1 = res1
+        .targets
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
+        .expect("target instance present");
+    assert_eq!(t1.status, DelegationTargetStatus::Online);
+    assert!(t1.supports_delegation);
+
+    // 2. Same generation G flips to explicit false -> MUST clear stale true immediately!
+    mode.store(1, Ordering::SeqCst);
+    let res2 = run_list_targets(
+        &mut parent_ws,
+        "call_flip_false_0123456789",
+        &parent_env,
+        parent_gen,
+    )
+    .await;
+    assert!(res2.ok);
+    let t2 = res2
+        .targets
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
+        .expect("target instance present");
+    assert_eq!(t2.status, DelegationTargetStatus::Online);
+    assert!(
+        !t2.supports_delegation,
+        "same-generation true -> false must overwrite cached true and project false"
+    );
+
+    // 3. Flip back to true, then omit supports_delegation (legacy default false) -> MUST clear true!
+    mode.store(0, Ordering::SeqCst);
+    let res3 = run_list_targets(
+        &mut parent_ws,
+        "call_flip_true2_0123456789",
+        &parent_env,
+        parent_gen,
+    )
+    .await;
+    assert!(
+        res3.targets
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
+            .unwrap()
+            .supports_delegation
+    );
+    mode.store(2, Ordering::SeqCst);
+    let res4 = run_list_targets(
+        &mut parent_ws,
+        "call_flip_omit_0123456789a",
+        &parent_env,
+        parent_gen,
+    )
+    .await;
+    assert!(
+        !res4
+            .targets
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
+            .unwrap()
+            .supports_delegation,
+        "same-generation true -> omitted must clear cached true fail-closed"
+    );
+
+    // 4. Confirm target generation never changed (still target_gen) and POST /api/delegations fails closed.
+    let envs: Value = client
+        .get(server.url("/api/environments"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let live_gen = envs["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(target_env.as_str()))
+        .unwrap()["connection_generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        live_gen, target_gen,
+        "test must stay on the exact same generation"
+    );
+
+    let create_resp = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "cap-flip-fail-closed")
+        .json(&json!({
+            "parent_session_id": "ses_parent_capflip_01234567",
+            "target": target_body(&target_env, "dev_os", "/workspace"),
+            "task_text": "Must fail closed after true->false on same gen",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 422);
+    assert_eq!(
+        create_resp.json::<Value>().await.unwrap(),
+        json!({"error": "capability_unsupported"})
+    );
+    target_handle.abort();
+}
+
+// =========================================================================
+// 39. B-SEC-06 regression: WSS GetDelegation binds parent_session_id and
+//     parent_environment_id across same-account environments & reconnects
+// =========================================================================
+#[tokio::test]
+async fn delegation_wss_get_delegation_binds_parent_session_and_environment_across_reconnects() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+
+    // Same account (account_id = 1): two parent environments A & B + one target environment.
+    let (env_a, cred_a) = pair_daemon(&server, &client, &cookie, &csrf, "box-a", "user_a").await;
+    let (env_b, cred_b) = pair_daemon(&server, &client, &cookie, &csrf, "box-b", "user_b").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "box-target", "dev_os").await;
+
+    let ses_a1 = "ses_bsec06_a1_0123456789abcd";
+    let ses_a2 = "ses_bsec06_a2_0123456789abcd";
+    let ses_b1 = "ses_bsec06_b1_0123456789abcd";
+    seed_parent_session(&fixture.db, ses_a1, 1, &env_a, "opencode-a", "/work/a1");
+    seed_parent_session(&fixture.db, ses_a2, 1, &env_a, "opencode-a", "/work/a2");
+    seed_parent_session(&fixture.db, ses_b1, 1, &env_b, "opencode-b", "/work/b1");
+
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let canary_summary = "bsec06-env-b-only-summary-canary";
+    let (_submits, target_handle) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: true,
+            terminal_summary: Some(DelegationResultSummary {
+                text: canary_summary.into(),
+                error_code: None,
+                truncated: false,
+            }),
+        },
+    );
+
+    let (mut ws_a, ready_a) = connect_daemon(&server, &fixture, &cred_a).await;
+    let gen_a = ready_a.connection_generation.unwrap();
+    let (mut ws_b, ready_b) = connect_daemon(&server, &fixture, &cred_b).await;
+    let gen_b1 = ready_b.connection_generation.unwrap();
+
+    async fn send_delegation_call_and_read_raw(
+        ws: &mut DaemonWs,
+        call: &DelegationCall,
+    ) -> (String, DelegationResult) {
+        ws.send(WsMessage::Text(serde_json::to_string(call).unwrap().into()))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+                && let Ok(txt) = msg.into_text()
+            {
+                if txt.trim() == "ping" {
+                    let _ = ws
+                        .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                        .await;
+                    continue;
+                }
+                if txt.contains(DELEGATION_RESULT_TYPE) {
+                    let parsed: DelegationResult = serde_json::from_str(&txt).unwrap();
+                    if parsed.call_id == call.call_id {
+                        return (txt.to_string(), parsed);
+                    }
+                }
+            }
+        }
+        panic!("timed out waiting for delegation_result {}", call.call_id);
+    }
+
+    // 1. Create dlg_b_wss via env_b WSS DelegateTask (persisted parent_environment_id = Some(env_b)).
+    let create_b_call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_bsec06_create_b_0123456".into(),
+        environment_id: env_b.clone(),
+        connection_generation: gen_b1,
+        parent_session_id: ses_b1.into(),
+        expected_system_account: "user_b".into(),
+        action: DelegationCallAction::DelegateTask,
+        request_key: Some("bsec06-wss-b".into()),
+        delegation_id: None,
+        target: Some(DelegationTargetSpec {
+            environment_id: target_env.clone(),
+            instance_id: "opencode-work".into(),
+            system_account: "dev_os".into(),
+            directory: "/workspace".into(),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+        }),
+        task_text: Some("Run task for env B".into()),
+        wait_timeout_secs: Some(5),
+        references: None,
+    };
+    let (_, created_b) = send_delegation_call_and_read_raw(&mut ws_b, &create_b_call).await;
+    assert!(created_b.ok);
+    let dlg_b_wss = created_b.delegation_id.expect("dlg_b_wss id");
+    assert_eq!(created_b.state, Some(DelegationState::Succeeded));
+
+    // 2. Create dlg_b_http via HTTP POST on ses_b1 (persisted parent_environment_id = NULL).
+    let http_resp = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "bsec06-http-b")
+        .json(&json!({
+            "parent_session_id": ses_b1,
+            "target": target_body(&target_env, "dev_os", "/workspace"),
+            "task_text": "Run HTTP task for env B",
+            "wait_timeout_secs": 5,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), 200);
+    let http_body: Value = http_resp.json().await.unwrap();
+    let dlg_b_http = http_body["delegation_id"].as_str().unwrap().to_owned();
+
+    // 3. Create dlg_a_wss via env_a WSS DelegateTask on ses_a1 (for same-env cross-session test).
+    let create_a_call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_bsec06_create_a_0123456".into(),
+        environment_id: env_a.clone(),
+        connection_generation: gen_a,
+        parent_session_id: ses_a1.into(),
+        expected_system_account: "user_a".into(),
+        action: DelegationCallAction::DelegateTask,
+        request_key: Some("bsec06-wss-a".into()),
+        delegation_id: None,
+        target: Some(DelegationTargetSpec {
+            environment_id: target_env.clone(),
+            instance_id: "opencode-work".into(),
+            system_account: "dev_os".into(),
+            directory: "/workspace".into(),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+        }),
+        task_text: Some("Run task for env A".into()),
+        wait_timeout_secs: Some(5),
+        references: None,
+    };
+    let (_, created_a) = send_delegation_call_and_read_raw(&mut ws_a, &create_a_call).await;
+    assert!(created_a.ok);
+    let dlg_a_wss = created_a.delegation_id.expect("dlg_a_wss id");
+
+    // 4. Create dlg_b_err (failed with error_code = "target_unavailable") and
+    //    dlg_b_summary_err (failed with summary.error_code = "child_tool_failed")
+    //    on ses_b1 to verify neither record.error_code nor summary.error_code leaks.
+    let dlg_b_err = "dlg_bsec06_err_0123456789abc";
+    let dlg_b_summary_err = "dlg_bsec06_serr_0123456789ab";
+    {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        let fp = "a".repeat(64);
+        store
+            .create_delegation(
+                NewDelegation {
+                    id: dlg_b_err,
+                    account_id: 1,
+                    parent_session_id: ses_b1,
+                    caller_kind: DelegationPrincipalKind::ParentSession,
+                    caller_id: ses_b1,
+                    parent_environment_id: Some(&env_b),
+                    request_key: "bsec06-err-b",
+                    fingerprint: &fp,
+                    target_environment_id: &target_env,
+                    target_instance_id: "opencode-work",
+                    target_system_account: "dev_os",
+                    target_directory: "/workspace",
+                    target_canonical_directory: "/workspace",
+                    target_provider_id: "anthropic",
+                    target_model_id: "claude-sonnet",
+                    target_variant: "",
+                    task_text: "Failed delegation on env B",
+                    references_json: "[]",
+                    child_request_id: "creq_bsec06_err_0123456789ab",
+                    reserved_child_session_id: "ses_bsec06_cerr_0123456789ab",
+                    target_connection_generation: 1,
+                },
+                None,
+                1_700_000_100,
+            )
+            .unwrap();
+        store
+            .fail_delegation_submit(
+                dlg_b_err,
+                "creq_bsec06_err_0123456789ab",
+                1,
+                "target_unavailable",
+                1_700_000_101,
+            )
+            .unwrap();
+
+        store
+            .create_delegation(
+                NewDelegation {
+                    id: dlg_b_summary_err,
+                    account_id: 1,
+                    parent_session_id: ses_b1,
+                    caller_kind: DelegationPrincipalKind::ParentSession,
+                    caller_id: ses_b1,
+                    parent_environment_id: Some(&env_b),
+                    request_key: "bsec06-serr-b",
+                    fingerprint: &fp,
+                    target_environment_id: &target_env,
+                    target_instance_id: "opencode-work",
+                    target_system_account: "dev_os",
+                    target_directory: "/workspace",
+                    target_canonical_directory: "/workspace",
+                    target_provider_id: "anthropic",
+                    target_model_id: "claude-sonnet",
+                    target_variant: "",
+                    task_text: "Failed delegation with summary error_code on env B",
+                    references_json: "[]",
+                    child_request_id: "creq_bsec06_serr_0123456789a",
+                    reserved_child_session_id: "ses_bsec06_cserr_0123456789a",
+                    target_connection_generation: 1,
+                },
+                None,
+                1_700_000_102,
+            )
+            .unwrap();
+        store
+            .confirm_delegation_child_session(
+                dlg_b_summary_err,
+                "creq_bsec06_serr_0123456789a",
+                "ses_bsec06_cserr_0123456789a",
+                1,
+                1_700_000_103,
+            )
+            .unwrap();
+        store
+            .append_daemon_delegation_event(
+                &DelegationEventFrame {
+                    message_type: DELEGATION_EVENT_TYPE.into(),
+                    delegation_id: dlg_b_summary_err.into(),
+                    child_request_id: "creq_bsec06_serr_0123456789a".into(),
+                    child_session_id: "ses_bsec06_cserr_0123456789a".into(),
+                    environment_id: target_env.clone(),
+                    connection_generation: 1,
+                    event_id: "creq_bsec06_serr_0123456789a:1".into(),
+                    daemon_seq: 1,
+                    event: DelegationEventData::Terminal {
+                        state: DelegationTerminalState::Failed,
+                        error_code: None,
+                        summary: Some(DelegationResultSummary {
+                            text: canary_summary.into(),
+                            error_code: Some("query_failed".into()),
+                            truncated: false,
+                        }),
+                    },
+                },
+                1_700_000_104,
+            )
+            .unwrap();
+    }
+
+    // Snapshot DB counts & delegation rows BEFORE unauthorized probes.
+    #[derive(Debug, PartialEq, Eq)]
+    struct DelegationRowSnapshot {
+        id: String,
+        state: String,
+        result_delivery_state: String,
+        error_code: Option<String>,
+        result_summary_json: Option<String>,
+        last_event_seq: i64,
+        updated_at: i64,
+    }
+    let snapshot_db = || -> (i64, i64, i64, Vec<DelegationRowSnapshot>) {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let dlg_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+            .unwrap();
+        let ev_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delegation_events", [], |r| r.get(0))
+            .unwrap();
+        let chat_ev_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_events", [], |r| r.get(0))
+            .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, state, result_delivery_state, error_code, result_summary_json,
+                        last_event_seq, updated_at
+                 FROM delegations ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DelegationRowSnapshot {
+                    id: r.get(0)?,
+                    state: r.get(1)?,
+                    result_delivery_state: r.get(2)?,
+                    error_code: r.get(3)?,
+                    result_summary_json: r.get(4)?,
+                    last_event_seq: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (dlg_cnt, ev_cnt, chat_ev_cnt, rows)
+    };
+    let db_before = snapshot_db();
+    assert_eq!(db_before.0, 5);
+
+    let assert_uniform_denied =
+        |raw: &str, res: &DelegationResult, expected_err: &str, forbidden_id: &str| {
+            assert!(!res.ok);
+            assert_eq!(res.error.as_deref(), Some(expected_err));
+            assert!(res.delegation_id.is_none());
+            assert!(res.state.is_none());
+            assert!(res.result_delivery_state.is_none());
+            assert!(res.summary.is_none());
+            assert!(res.targets.is_none());
+            assert!(res.next_action.is_none());
+            assert!(
+                !raw.contains(forbidden_id),
+                "raw leaked delegation_id: {raw}"
+            );
+            assert!(!raw.contains(canary_summary), "raw leaked summary: {raw}");
+            assert!(
+                !raw.contains("target_unavailable"),
+                "raw leaked error_code: {raw}"
+            );
+            assert!(
+                !raw.contains("query_failed"),
+                "raw leaked summary error_code: {raw}"
+            );
+            assert!(!raw.contains("\"succeeded\""), "raw leaked state: {raw}");
+            assert!(
+                !raw.contains("\"failed\""),
+                "raw leaked failed state: {raw}"
+            );
+            assert!(
+                !raw.contains("\"delivered\""),
+                "raw leaked delivery state: {raw}"
+            );
+            assert!(!raw.contains("references"), "raw leaked references: {raw}");
+        };
+
+    // 5. Cross-environment attacks from authenticated env_a (same account, valid ses_a1):
+    //    (a) env_b WSS-created delegation (parent_environment_id = Some(env_b))
+    //    (b) env_b HTTP-created delegation (parent_environment_id = NULL)
+    //    (c) env_b failed delegation (has record.error_code = "target_unavailable")
+    //    (d) env_b failed delegation (has summary.error_code = "child_tool_failed")
+    //    (e) non-existent delegation ID (must match (a)-(d) verbatim: zero existence oracle)
+    for (label, call_id, target_dlg_id) in [
+        (
+            "cross-env-wss",
+            "call_bsec06_atk_wss_0123456",
+            dlg_b_wss.as_str(),
+        ),
+        (
+            "cross-env-http",
+            "call_bsec06_atk_http_012345",
+            dlg_b_http.as_str(),
+        ),
+        ("cross-env-err", "call_bsec06_atk_err_0123456", dlg_b_err),
+        (
+            "cross-env-serr",
+            "call_bsec06_atk_serr_012345",
+            dlg_b_summary_err,
+        ),
+        (
+            "nonexistent",
+            "call_bsec06_atk_none_012345",
+            "dlg_nonexistent0123456789ab",
+        ),
+    ] {
+        let call = DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.into(),
+            environment_id: env_a.clone(),
+            connection_generation: gen_a,
+            parent_session_id: ses_a1.into(),
+            expected_system_account: "user_a".into(),
+            action: DelegationCallAction::GetDelegation,
+            request_key: None,
+            delegation_id: Some(target_dlg_id.into()),
+            target: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+        let (raw, reply) = send_delegation_call_and_read_raw(&mut ws_a, &call).await;
+        assert_uniform_denied(&raw, &reply, "not_found", target_dlg_id);
+        assert_eq!(reply.parent_session_id, ses_a1, "case {label}");
+    }
+
+    // 6. Cross-environment attack spoofing env_b's parent_session_id from env_a -> binding_mismatch.
+    let spoof_call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_bsec06_atk_spoof_01234".into(),
+        environment_id: env_a.clone(),
+        connection_generation: gen_a,
+        parent_session_id: ses_b1.into(),
+        expected_system_account: "user_a".into(),
+        action: DelegationCallAction::GetDelegation,
+        request_key: None,
+        delegation_id: Some(dlg_b_wss.clone()),
+        target: None,
+        task_text: None,
+        wait_timeout_secs: None,
+        references: None,
+    };
+    let (spoof_raw, spoof_reply) = send_delegation_call_and_read_raw(&mut ws_a, &spoof_call).await;
+    assert_uniform_denied(&spoof_raw, &spoof_reply, "binding_mismatch", &dlg_b_wss);
+
+    // 7. Same-environment cross-session isolation: ses_a2 on env_a cannot read ses_a1's dlg_a_wss.
+    let same_env_other_ses = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_bsec06_atk_ses_0123456".into(),
+        environment_id: env_a.clone(),
+        connection_generation: gen_a,
+        parent_session_id: ses_a2.into(),
+        expected_system_account: "user_a".into(),
+        action: DelegationCallAction::GetDelegation,
+        request_key: None,
+        delegation_id: Some(dlg_a_wss.clone()),
+        target: None,
+        task_text: None,
+        wait_timeout_secs: None,
+        references: None,
+    };
+    let (other_ses_raw, other_ses_reply) =
+        send_delegation_call_and_read_raw(&mut ws_a, &same_env_other_ses).await;
+    assert_uniform_denied(&other_ses_raw, &other_ses_reply, "not_found", &dlg_a_wss);
+
+    // 8. Verify ZERO DB side effects / no accidental deletion or mutation after all denied calls.
+    let db_after_attacks = snapshot_db();
+    assert_eq!(
+        db_after_attacks, db_before,
+        "denied WSS GetDelegation calls must produce zero DB mutations or deletions"
+    );
+
+    // 9. Legitimate reads by owning env_b + ses_b1 succeed (WSS, HTTP, and failed-with-summary rows).
+    for (call_id, dlg_id, expected_state, expected_summary_err) in [
+        (
+            "call_bsec06_ok_wss_01234567",
+            dlg_b_wss.as_str(),
+            DelegationState::Succeeded,
+            None,
+        ),
+        (
+            "call_bsec06_ok_http_0123456",
+            dlg_b_http.as_str(),
+            DelegationState::Succeeded,
+            None,
+        ),
+        (
+            "call_bsec06_ok_serr_0123456",
+            dlg_b_summary_err,
+            DelegationState::Failed,
+            Some("query_failed"),
+        ),
+    ] {
+        let call = DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.into(),
+            environment_id: env_b.clone(),
+            connection_generation: gen_b1,
+            parent_session_id: ses_b1.into(),
+            expected_system_account: "user_b".into(),
+            action: DelegationCallAction::GetDelegation,
+            request_key: None,
+            delegation_id: Some(dlg_id.into()),
+            target: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+        let (_, reply) = send_delegation_call_and_read_raw(&mut ws_b, &call).await;
+        assert!(reply.ok);
+        assert_eq!(reply.delegation_id.as_deref(), Some(dlg_id));
+        assert_eq!(reply.state, Some(expected_state));
+        assert_eq!(
+            reply.summary.as_ref().map(|s| s.text.as_str()),
+            Some(canary_summary)
+        );
+        assert_eq!(
+            reply.summary.as_ref().and_then(|s| s.error_code.as_deref()),
+            expected_summary_err
+        );
+    }
+
+    // 10. Legitimate reads continue to succeed after parent Daemon reconnects on same env_b (G -> G+1).
+    drop(ws_b);
+    let (mut ws_b2, ready_b2) = connect_daemon(&server, &fixture, &cred_b).await;
+    let gen_b2 = ready_b2.connection_generation.unwrap();
+    assert!(
+        gen_b2 > gen_b1,
+        "reconnect must advance connection_generation"
+    );
+    for (call_id, dlg_id) in [
+        ("call_bsec06_reconn_wss_0123", dlg_b_wss.as_str()),
+        ("call_bsec06_reconn_http_012", dlg_b_http.as_str()),
+    ] {
+        let call = DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.into(),
+            environment_id: env_b.clone(),
+            connection_generation: gen_b2,
+            parent_session_id: ses_b1.into(),
+            expected_system_account: "user_b".into(),
+            action: DelegationCallAction::GetDelegation,
+            request_key: None,
+            delegation_id: Some(dlg_id.into()),
+            target: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+        let (_, reply) = send_delegation_call_and_read_raw(&mut ws_b2, &call).await;
+        assert!(reply.ok);
+        assert_eq!(reply.delegation_id.as_deref(), Some(dlg_id));
+        assert_eq!(reply.state, Some(DelegationState::Succeeded));
+    }
+
+    // 11. Persisted parent_environment_id mismatch guard: if a row's non-NULL
+    //     parent_environment_id does not match the current WSS environment_id,
+    //     both Store::find_delegation_for_parent_session and WSS GetDelegation deny it.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET parent_environment_id = ?1 WHERE id = ?2",
+            params![env_a, dlg_b_wss],
+        )
+        .unwrap();
+    }
+    {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        assert!(
+            store
+                .find_delegation_for_parent_session(&dlg_b_wss, 1, ses_b1, &env_b)
+                .unwrap()
+                .is_none(),
+            "persisted parent_environment_id mismatch must be rejected at DB layer"
+        );
+        assert!(
+            store
+                .find_delegation_for_parent_session(&dlg_b_wss, 1, ses_b1, &env_a)
+                .unwrap()
+                .is_none(),
+            "chat_sessions.environment_id mismatch must also be rejected at DB layer"
+        );
+    }
+    let mismatch_call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_bsec06_penv_mis_012345".into(),
+        environment_id: env_b.clone(),
+        connection_generation: gen_b2,
+        parent_session_id: ses_b1.into(),
+        expected_system_account: "user_b".into(),
+        action: DelegationCallAction::GetDelegation,
+        request_key: None,
+        delegation_id: Some(dlg_b_wss.clone()),
+        target: None,
+        task_text: None,
+        wait_timeout_secs: None,
+        references: None,
+    };
+    let (mismatch_raw, mismatch_reply) =
+        send_delegation_call_and_read_raw(&mut ws_b2, &mismatch_call).await;
+    assert_uniform_denied(&mismatch_raw, &mismatch_reply, "not_found", &dlg_b_wss);
+
+    target_handle.abort();
+}
