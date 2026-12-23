@@ -1,10 +1,15 @@
-//! ACP v1 core and Hermes adapter (#97).
+//! ACP v1 core and Hermes adapter (#97 foundation, #102 interactions/recovery).
 //!
 //! `jsonrpc` holds wire parsing/frame limits, `transport` owns the bounded
 //! stdio connection, and `hermes` implements the D3 isolated-Hermes layout,
 //! loopback credential broker, session lifecycle, capability projection and
-//! bounded cleanup. The factory keeps the historical `HermesStubFactory`
-//! registration name so #92's shared `AdapterRegistry` wiring stays untouched.
+//! bounded cleanup. The #102 private submodules are wired through `hermes`:
+//! `interaction` (permission/question projection and the bounded `-32601`
+//! wait), `recovery` (cancel state machine, persisted replay ledger,
+//! compaction/duplicate-load detection, fork quarantine) and `gateway`
+//! (ownership by isolated `HERMES_HOME`, residual tracking, bounded cleanup).
+//! The factory keeps the historical `HermesStubFactory` registration name so
+//! #92's shared `AdapterRegistry` wiring stays untouched.
 
 use std::sync::Arc;
 
@@ -12,21 +17,25 @@ use crate::adapter::{AdapterFactory, AdapterFuture, AdapterLaunchRequest, Proces
 use crate::opencode::AdapterError;
 use crate::targets::InstanceDef;
 
+pub mod gateway;
 pub mod hermes;
+pub mod interaction;
 pub mod jsonrpc;
+pub mod recovery;
 pub mod transport;
 
 pub use hermes::{
     BrokerRecord, HERMES_DISABLE_LAZY_INSTALLS_ENV, HERMES_DUMMY_API_KEY, HERMES_PROVIDER_ID,
-    HERMES_SESSIONS_DIR, HermesBroker, HermesCleanupReport, cleanup_hermes_home_processes,
-    find_hermes_home_processes, launch_hermes,
+    HERMES_SESSIONS_DIR, HermesBroker, HermesCleanupReport, HermesForkRequest, HermesLaunchOptions,
+    cleanup_hermes_home_processes, find_hermes_home_processes, launch_hermes, launch_hermes_with,
 };
 pub use jsonrpc::{
     ACP_MAX_FRAME_BYTES, ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError,
     AcpIncompleteReason, RpcErrorDetail, RpcMessage, parse_frame,
 };
 pub use transport::{
-    ACP_FRAME_CHANNEL_CAPACITY, AcpClient, AcpInitialize, AcpReply, AcpTurnFrame, AcpTurnHandle,
+    ACP_FRAME_CHANNEL_CAPACITY, ACP_MAX_REPLAY_BYTES, ACP_MAX_REPLAY_FRAMES, AcpClient,
+    AcpInitialize, AcpReply, AcpTurnFrame, AcpTurnHandle,
 };
 
 pub const TOOL_LABEL_HERMES: &str = "Hermes";

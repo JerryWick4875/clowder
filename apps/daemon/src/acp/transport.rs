@@ -1,9 +1,16 @@
-//! ACP NDJSON transport core (#97).
+//! ACP NDJSON transport core (#97, minimal #102 extensions).
 //!
 //! Owns one bounded stdio child process, enforces initialize-before-business,
 //! binds request ids per connection generation, rejects unknown server
 //! requests, ignores unknown notifications, and classifies malformed/oversize
 //! frames as safe `Incomplete` failures. It never logs raw frames or stderr.
+//!
+//! #102 adds exactly four bounded extensions: `session/fork`/`session/resume`
+//! in the request allowlist (never `session/close`), bounded retention of
+//! `session/update` replay frames on `AcpReply`, surfacing of
+//! `session/request_permission`/`elicitation/create` with minimal result/error
+//! reply methods (everything else still auto `-32601`), and an explicit
+//! opt-in to declare `elicitation.form` during `initialize`.
 
 use std::io::Read as _;
 use std::sync::Arc;
@@ -20,18 +27,38 @@ use crate::adapter::{BoundedStdioProcess, ProcessShutdownReport};
 use super::jsonrpc::{
     ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError, AcpIncompleteReason,
     RPC_METHOD_NOT_FOUND, RpcMessage, error_response_frame, notification_frame, parse_frame,
-    parse_rpc_error, request_frame,
+    parse_rpc_error, request_frame, result_response_frame,
 };
 
-/// Methods the client is allowed to send as requests in #97. Anything else
-/// fails closed locally without touching the child process.
+/// Methods the client is allowed to send as requests. Anything else fails
+/// closed locally without touching the child process.
+///
+/// #102 adds `session/fork` and `session/resume` only. `session/close` is
+/// deliberately absent: Hermes 1.0.0 answers `{}` with no effect, so the
+/// capability stays `UNSUPPORTED` and the method never reaches the wire.
 const ALLOWED_REQUEST_METHODS: &[&str] = &[
     "session/new",
     "session/load",
     "session/list",
     "session/prompt",
     "session/set_config_option",
+    "session/fork",
+    "session/resume",
 ];
+
+/// Server requests surfaced to the adapter for an explicit decision during a
+/// turn (#102 permission/question). Every other server request is rejected
+/// fail-closed with `-32601` by the transport itself and never reaches the
+/// adapter as an answerable frame.
+const SURFACED_SERVER_REQUEST_METHODS: &[&str] =
+    &["session/request_permission", "elicitation/create"];
+
+/// Bounded retention of `session/update` frames observed while a request is
+/// in flight (#102). Recovery inspects them for compaction summaries, cancelled
+/// turns and duplicate loads; hitting either bound marks the reply truncated so
+/// recovery fails closed instead of verifying a partial replay.
+pub const ACP_MAX_REPLAY_FRAMES: usize = 2048;
+pub const ACP_MAX_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bounded frame queue depth. A slow or idle consumer exerts backpressure
 /// through the child's stdout pipe instead of allowing unbounded OOM growth.
@@ -48,14 +75,40 @@ pub struct AcpInitialize {
     pub load_session: bool,
 }
 
-/// Successful business reply plus non-sensitive replay counter observed while
-/// waiting for the matching response.
+/// Successful business reply plus the bounded replay observed while waiting
+/// for the matching response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcpReply {
     pub result: Value,
     /// Count of replay-shaped `session/update` notifications observed before
     /// the response (used by the basic session/load binding check).
     pub replay_updates: usize,
+    /// Bounded `session/update` frames observed before the response (#102).
+    /// Only present for replay-bearing requests; see `replay_truncated`.
+    pub replay_frames: Vec<Value>,
+    /// True when `replay_frames` hit `ACP_MAX_REPLAY_FRAMES` or
+    /// `ACP_MAX_REPLAY_BYTES`. Consumers must treat a truncated replay as
+    /// unverifiable instead of inspecting a partial history.
+    pub replay_truncated: bool,
+}
+
+impl AcpReply {
+    /// Push one retained replay frame unless the count/byte bound is hit, in
+    /// which case the reply is marked truncated (fail-closed for recovery).
+    fn retain_replay_frame(&mut self, params: Value, retained_bytes: &mut usize) {
+        if self.replay_truncated {
+            return;
+        }
+        let size = params.to_string().len();
+        if self.replay_frames.len() >= ACP_MAX_REPLAY_FRAMES
+            || retained_bytes.saturating_add(size) > ACP_MAX_REPLAY_BYTES
+        {
+            self.replay_truncated = true;
+            return;
+        }
+        *retained_bytes = retained_bytes.saturating_add(size);
+        self.replay_frames.push(params);
+    }
 }
 
 /// Frame delivered while a turn request is active.
@@ -63,6 +116,20 @@ pub struct AcpReply {
 pub enum AcpTurnFrame {
     Update(Value),
     Response(Value),
+    /// Server request the adapter must answer explicitly through
+    /// `reply_result` / `reply_error` (`session/request_permission`,
+    /// `elicitation/create`). The transport never answers these on its own.
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Option<Value>,
+    },
+    /// A server request outside the surfaced set was rejected fail-closed with
+    /// `-32601` by the transport. Informational: the adapter must not reply
+    /// again, but it can bound how long it waits for the upstream to settle.
+    ServerRequestRejected {
+        method: String,
+    },
 }
 
 enum FrameEvent {
@@ -353,6 +420,11 @@ impl AcpClient {
         }
     }
 
+    /// Auto-reject a server request the transport does not surface. Writes the
+    /// `-32601` frame directly: this path must also work while the handshake is
+    /// still in flight (`initialized` is not yet set), so it deliberately does
+    /// not go through the public `reply_error`, which keeps its
+    /// `ensure_initialized` gate.
     async fn reject_server_request(&self, id: &Value) -> Result<(), AcpError> {
         let frame = error_response_frame(id, RPC_METHOD_NOT_FOUND, "Method not found")?;
         self.write_bytes(&frame)?;
@@ -362,9 +434,43 @@ impl AcpClient {
         Ok(())
     }
 
+    /// Answer a surfaced server request with a JSON-RPC result (#102). Only
+    /// the adapter decides when this is allowed; the transport itself never
+    /// produces a result for a server request.
+    pub fn reply_result(&self, id: &Value, result: Value) -> Result<(), AcpError> {
+        self.ensure_initialized()?;
+        let frame = result_response_frame(id, result)?;
+        self.write_bytes(&frame)
+    }
+
+    /// Answer a surfaced server request with a JSON-RPC error (#102), e.g. a
+    /// fail-closed `-32601` for a request shape the adapter cannot handle.
+    pub fn reply_error(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &'static str,
+    ) -> Result<(), AcpError> {
+        self.ensure_initialized()?;
+        let frame = error_response_frame(id, code, message)?;
+        self.write_bytes(&frame)
+    }
+
+    /// Perform the ACP v1 handshake with the default client capabilities
+    /// (`elicitation.form` not declared).
+    pub async fn initialize(&self) -> Result<AcpInitialize, AcpError> {
+        self.initialize_with_elicitation_form(false).await
+    }
+
     /// Perform the ACP v1 handshake. A missing/wrong protocol version fails
     /// closed as `Incomplete(ProtocolVersion)` and marks the connection unusable.
-    pub async fn initialize(&self) -> Result<AcpInitialize, AcpError> {
+    /// `elicitation.form` is declared only on explicit opt-in (#102); it stays
+    /// off by default so the default Hermes toolset never routes questions to
+    /// `elicitation/create`.
+    pub async fn initialize_with_elicitation_form(
+        &self,
+        elicitation_form: bool,
+    ) -> Result<AcpInitialize, AcpError> {
         if self.inner.initialized.load(Ordering::SeqCst) {
             return Err(AcpError::Protocol("already initialized"));
         }
@@ -373,14 +479,18 @@ impl AcpClient {
             return Err(AcpError::Protocol("already initialized"));
         }
         let id = self.allocate_id()?;
+        let mut client_capabilities = json!({
+            "fs": {
+                "readTextFile": false,
+                "writeTextFile": false
+            }
+        });
+        if elicitation_form && let Some(object) = client_capabilities.as_object_mut() {
+            object.insert("elicitation".to_owned(), json!({"form": true}));
+        }
         let params = json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
-            "clientCapabilities": {
-                "fs": {
-                    "readTextFile": false,
-                    "writeTextFile": false
-                }
-            },
+            "clientCapabilities": client_capabilities,
             "clientInfo": {
                 "name": "clowder-daemon",
                 "version": env!("CARGO_PKG_VERSION")
@@ -477,7 +587,13 @@ impl AcpClient {
         let _gate = self.inner.request_gate.clone().lock_owned().await;
         let id = self.send_request_bytes(method, params).await?;
         let deadline = Instant::now() + timeout;
-        let mut replay_updates = 0usize;
+        let mut reply = AcpReply {
+            result: Value::Null,
+            replay_updates: 0,
+            replay_frames: Vec::new(),
+            replay_truncated: false,
+        };
+        let mut retained_bytes = 0usize;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -489,8 +605,13 @@ impl AcpClient {
                     self.reject_server_request(&request_id).await?;
                 }
                 RpcMessage::Notification { method, params } => {
-                    if method == "session/update" && params.as_ref().is_some_and(is_replay_update) {
-                        replay_updates += 1;
+                    if method == "session/update"
+                        && let Some(params) = params
+                    {
+                        if is_replay_update(&params) {
+                            reply.replay_updates += 1;
+                        }
+                        reply.retain_replay_frame(params, &mut retained_bytes);
                     }
                 }
                 RpcMessage::Response {
@@ -509,10 +630,8 @@ impl AcpClient {
                         self.mark_closed();
                         return Err(AcpError::Incomplete(AcpIncompleteReason::MalformedFrame));
                     };
-                    return Ok(AcpReply {
-                        result,
-                        replay_updates,
-                    });
+                    reply.result = result;
+                    return Ok(reply);
                 }
             }
         }
@@ -560,8 +679,26 @@ impl AcpTurnHandle {
         self.response_id
     }
 
+    /// Answer a surfaced server request with a JSON-RPC result (#102).
+    pub fn reply_result(&self, id: &Value, result: Value) -> Result<(), AcpError> {
+        self.client.reply_result(id, result)
+    }
+
+    /// Answer a surfaced server request with a JSON-RPC error (#102).
+    pub fn reply_error(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &'static str,
+    ) -> Result<(), AcpError> {
+        self.client.reply_error(id, code, message)
+    }
+
     /// Read the next turn frame. Unknown notifications and mismatched
-    /// responses are ignored; server requests are rejected fail-closed.
+    /// responses are ignored. `session/request_permission` and
+    /// `elicitation/create` are surfaced for an explicit adapter decision;
+    /// every other server request is rejected fail-closed and reported as
+    /// `ServerRequestRejected` so the adapter can bound its wait.
     pub async fn next_frame(&mut self, timeout: Duration) -> Result<AcpTurnFrame, AcpError> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -571,8 +708,12 @@ impl AcpTurnHandle {
                 return Err(AcpError::Timeout);
             }
             match self.client.read_message(remaining).await? {
-                RpcMessage::Request { id, .. } => {
+                RpcMessage::Request { id, method, params } => {
+                    if SURFACED_SERVER_REQUEST_METHODS.contains(&method.as_str()) {
+                        return Ok(AcpTurnFrame::ServerRequest { id, method, params });
+                    }
                     self.client.reject_server_request(&id).await?;
+                    return Ok(AcpTurnFrame::ServerRequestRejected { method });
                 }
                 RpcMessage::Notification { method, params } => {
                     if method == "session/update" {

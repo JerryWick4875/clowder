@@ -255,6 +255,17 @@ pub fn error_response_frame(
     }))
 }
 
+/// JSON-RPC result response for a server request the adapter answered
+/// explicitly (#102 permission/question replies). Reuses `frame_bytes`, so the
+/// same 52,428,801-byte outgoing limit and serialization checks apply.
+pub fn result_response_frame(id: &Value, result: Value) -> Result<Vec<u8>, AcpError> {
+    frame_bytes(&json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "result": result,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +307,26 @@ mod tests {
     fn outgoing_frame_never_exceeds_limit() {
         let huge = "x".repeat(ACP_MAX_FRAME_BYTES);
         let error = request_frame(1, "session/new", Some(json!({"pad": huge}))).unwrap_err();
+        assert!(matches!(error, AcpError::InvalidParams(_)));
+    }
+
+    #[test]
+    fn result_response_frame_is_a_valid_envelope_and_bounded() {
+        let bytes = result_response_frame(&json!(7), json!({"outcome": {"outcome": "selected"}}))
+            .expect("small result frame");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.ends_with('\n'));
+        let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(
+            parse_frame(value),
+            Ok(RpcMessage::Response {
+                id: json!(7),
+                result: Some(json!({"outcome": {"outcome": "selected"}})),
+                error: None,
+            })
+        );
+        let huge = "x".repeat(ACP_MAX_FRAME_BYTES);
+        let error = result_response_frame(&json!(1), json!({"pad": huge})).unwrap_err();
         assert!(matches!(error, AcpError::InvalidParams(_)));
     }
 }
