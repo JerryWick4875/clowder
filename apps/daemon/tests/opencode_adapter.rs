@@ -171,6 +171,8 @@ async fn chat_service_opencode_non_default_variant_completes_a_turn() {
         model_id: "glm--glm-5.4".into(),
         variant: "high".into(),
         text: "non-default variant turn".into(),
+
+        references: Vec::new(),
     };
     tokio::spawn(std::sync::Arc::clone(&chat).handle_submit(submit, tx.clone()));
 

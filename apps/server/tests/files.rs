@@ -157,10 +157,10 @@ fn seed_session(
     conn.execute(
         "INSERT INTO chat_requests
             (request_id, session_id, account_id, environment_id, instance_id, directory,
-             canonical_directory, provider_id, model_id, variant, text, state, attempt_id,
-             created_at, updated_at)
+             canonical_directory, provider_id, model_id, variant, text, references_json,
+             state, attempt_id, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'litellm', 'glm--glm-5.4', 'default',
-                 'seed', 'accepted', 'att_seed', 1, 1)",
+                 'seed', '[]', 'accepted', 'att_seed', 1, 1)",
         rusqlite::params![
             format!("req_seed_{session_id}"),
             session_id,

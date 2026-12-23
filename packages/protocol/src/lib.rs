@@ -16,6 +16,11 @@ pub const DAEMON_COMPLETE_PATH: &str = "/api/daemon/pairing/complete";
 /// WSS endpoint used by an already paired Daemon.
 pub const DAEMON_WS_PATH: &str = "/api/daemon/ws";
 
+/// Daemon -> Server WebSocket upgrade capability declaration header.
+pub const DAEMON_CAPABILITIES_HEADER: &str = "x-clowder-daemon-capabilities";
+/// Known capability token declaring support for chat reference frames.
+pub const DAEMON_CAPABILITY_CHAT_REFERENCES: &str = "chat_references";
+
 /// Effective pairing invitation status values returned over HTTPS.
 pub const PAIRING_STATUS_PENDING: &str = "pending";
 pub const PAIRING_STATUS_CLAIMED: &str = "claimed";
@@ -534,6 +539,209 @@ pub struct ChatSubmit {
     pub model_id: String,
     pub variant: String,
     pub text: String,
+    /// Canonical chat references. Older Daemons omit this field and receive
+    /// only empty reference arrays from compatible Servers.
+    #[serde(default)]
+    pub references: Vec<ChatReference>,
+}
+
+/// Hard limits for chat references (design v0.3 M3).
+pub const MAX_CHAT_REFERENCES: usize = 8;
+pub const MAX_CHAT_REFERENCE_JSON_BYTES: usize = 8 * 1024;
+pub const MAX_CHAT_REFERENCES_JSON_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceKind {
+    File,
+    Diff,
+}
+
+impl ReferenceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Diff => "diff",
+        }
+    }
+}
+
+/// One complete chat reference. Null optional fields are always serialized so
+/// fingerprints and projections stay stable.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatReference {
+    pub kind: ReferenceKind,
+    pub path: String,
+    pub digest: String,
+    pub binding: FileSessionBinding,
+    pub diff_scope: Option<GitDiffScope>,
+    pub baseline: Option<String>,
+}
+
+fn valid_binding_account(value: &str) -> bool {
+    (1..=128).contains(&value.chars().count())
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+/// Structural validation of one chat reference (shape, path, digest, scope,
+/// baseline and binding field formats). Equality against live state is checked
+/// separately by Server and Daemon.
+pub fn validate_chat_reference(reference: &ChatReference) -> Result<(), &'static str> {
+    match reference.kind {
+        ReferenceKind::File => {
+            if reference.diff_scope.is_some()
+                || reference.baseline.is_some()
+                || validate_relative_file_path(&reference.path, false).is_err()
+            {
+                return Err("invalid_request");
+            }
+        }
+        ReferenceKind::Diff => {
+            let Some(scope) = reference.diff_scope else {
+                return Err("invalid_request");
+            };
+            if reference.baseline.as_deref() != Some(scope.baseline_str())
+                || validate_relative_file_path(&reference.path, true).is_err()
+            {
+                return Err("invalid_request");
+            }
+        }
+    }
+    if !is_valid_sha256_hex(&reference.digest) {
+        return Err("invalid_request");
+    }
+    let binding = &reference.binding;
+    if !valid_binding_account(&binding.account)
+        || !valid_interaction_id(&binding.session_id)
+        || !valid_interaction_id(&binding.environment_id)
+        || !is_valid_instance_id(&binding.instance_id)
+        || !valid_binding_account(&binding.system_account)
+        || binding.connection_generation == 0
+        || !valid_file_root(&binding.root)
+    {
+        return Err("invalid_request");
+    }
+    Ok(())
+}
+
+/// Exact cross-language canonical ordering:
+/// kind UTF-8 bytes, path, diff_scope, baseline, digest, binding fields in
+/// declared order, numeric connection_generation, root.
+pub fn compare_chat_references(a: &ChatReference, b: &ChatReference) -> std::cmp::Ordering {
+    a.kind
+        .as_str()
+        .as_bytes()
+        .cmp(b.kind.as_str().as_bytes())
+        .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
+        .then_with(|| {
+            a.diff_scope
+                .map(GitDiffScope::as_str)
+                .unwrap_or("")
+                .as_bytes()
+                .cmp(
+                    b.diff_scope
+                        .map(GitDiffScope::as_str)
+                        .unwrap_or("")
+                        .as_bytes(),
+                )
+        })
+        .then_with(|| {
+            a.baseline
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes()
+                .cmp(b.baseline.as_deref().unwrap_or("").as_bytes())
+        })
+        .then_with(|| a.digest.as_bytes().cmp(b.digest.as_bytes()))
+        .then_with(|| {
+            a.binding
+                .account
+                .as_bytes()
+                .cmp(b.binding.account.as_bytes())
+        })
+        .then_with(|| {
+            a.binding
+                .session_id
+                .as_bytes()
+                .cmp(b.binding.session_id.as_bytes())
+        })
+        .then_with(|| {
+            a.binding
+                .environment_id
+                .as_bytes()
+                .cmp(b.binding.environment_id.as_bytes())
+        })
+        .then_with(|| {
+            a.binding
+                .instance_id
+                .as_bytes()
+                .cmp(b.binding.instance_id.as_bytes())
+        })
+        .then_with(|| {
+            a.binding
+                .system_account
+                .as_bytes()
+                .cmp(b.binding.system_account.as_bytes())
+        })
+        .then_with(|| {
+            a.binding
+                .connection_generation
+                .cmp(&b.binding.connection_generation)
+        })
+        .then_with(|| a.binding.root.as_bytes().cmp(b.binding.root.as_bytes()))
+}
+
+/// Validate all references, reject duplicate logical targets
+/// `(kind, path, diff_scope)` with `request_conflict`, enforce per-item/total
+/// normalized JSON byte limits, sort canonically and return both the sorted
+/// array and its deterministic JSON form.
+pub fn canonical_chat_references(
+    references: &[ChatReference],
+) -> Result<(Vec<ChatReference>, String), &'static str> {
+    if references.len() > MAX_CHAT_REFERENCES {
+        return Err("invalid_request");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for reference in references {
+        validate_chat_reference(reference)?;
+        let target = (
+            reference.kind.as_str(),
+            reference.path.as_str(),
+            reference.diff_scope.map(GitDiffScope::as_str),
+        );
+        if !seen.insert(target) {
+            return Err("request_conflict");
+        }
+    }
+    let mut canonical = references.to_vec();
+    canonical.sort_by(compare_chat_references);
+    for reference in &canonical {
+        let bytes = serde_json::to_vec(reference).map_err(|_| "invalid_request")?;
+        if bytes.len() > MAX_CHAT_REFERENCE_JSON_BYTES {
+            return Err("invalid_request");
+        }
+    }
+    let json = serde_json::to_string(&canonical).map_err(|_| "invalid_request")?;
+    if json.len() > MAX_CHAT_REFERENCES_JSON_BYTES {
+        return Err("invalid_request");
+    }
+    Ok((canonical, json))
+}
+
+/// Parse and revalidate the canonical JSON persisted in both databases. Any
+/// non-canonical or out-of-policy stored value fails closed.
+pub fn parse_chat_references_json(
+    references_json: &str,
+) -> Result<Vec<ChatReference>, &'static str> {
+    let parsed: Vec<ChatReference> =
+        serde_json::from_str(references_json).map_err(|_| "invalid_request")?;
+    let (canonical, json) = canonical_chat_references(&parsed)?;
+    if json != references_json {
+        return Err("invalid_request");
+    }
+    Ok(canonical)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3910,5 +4118,207 @@ mod capability_tests {
             Some(6)
         );
         assert!(!validate_chat_sync_done(&stale));
+    }
+}
+
+#[cfg(test)]
+mod chat_reference_tests {
+    use super::*;
+
+    fn binding(generation: u64) -> FileSessionBinding {
+        FileSessionBinding {
+            account: "alice".into(),
+            session_id: "ses_000000000000000000000001".into(),
+            environment_id: "env_000000000000000000000001".into(),
+            instance_id: "opencode-work".into(),
+            system_account: "alice_os".into(),
+            connection_generation: generation,
+            root: "/workspace".into(),
+        }
+    }
+
+    fn file_reference(path: &str, generation: u64) -> ChatReference {
+        ChatReference {
+            kind: ReferenceKind::File,
+            path: path.into(),
+            digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            binding: binding(generation),
+            diff_scope: None,
+            baseline: None,
+        }
+    }
+
+    fn diff_reference(path: &str, scope: GitDiffScope, generation: u64) -> ChatReference {
+        ChatReference {
+            kind: ReferenceKind::Diff,
+            path: path.into(),
+            digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            binding: binding(generation),
+            diff_scope: Some(scope),
+            baseline: Some(scope.baseline_str().into()),
+        }
+    }
+
+    #[test]
+    fn chat_reference_wire_keeps_null_fields_and_protocol_binding_is_forward_compatible() {
+        let reference = file_reference("src/lib.rs", 1);
+        let value = serde_json::to_value(&reference).unwrap();
+        assert_eq!(value["kind"], "file");
+        assert!(value.get("diff_scope").unwrap().is_null());
+        assert!(value.get("baseline").unwrap().is_null());
+        let round_trip: ChatReference = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, reference);
+
+        // Protocol-level binding remains forward-compatible for non-HTTP frames.
+        let mut future = serde_json::to_value(binding(1)).unwrap();
+        future["future_field"] = serde_json::json!("ignored");
+        let parsed: FileSessionBinding = serde_json::from_value(future).unwrap();
+        assert_eq!(parsed, binding(1));
+
+        // Old ChatSubmit frames without references default to the empty array.
+        let legacy = serde_json::json!({
+            "type": "chat_submit",
+            "request_id": "req_000000000000000000001",
+            "session_id": "ses_000000000000000000000001",
+            "environment_id": "env_000000000000000000000001",
+            "instance_id": "opencode-work",
+            "directory": "/workspace",
+            "provider_id": "litellm",
+            "model_id": "glm",
+            "variant": "default",
+            "text": "hello"
+        });
+        let submit: ChatSubmit = serde_json::from_value(legacy).unwrap();
+        assert!(submit.references.is_empty());
+    }
+
+    #[test]
+    fn chat_reference_validation_enforces_kind_path_digest_scope_and_baseline() {
+        assert!(validate_chat_reference(&file_reference("src/lib.rs", 1)).is_ok());
+        assert!(validate_chat_reference(&diff_reference("", GitDiffScope::Staged, 1)).is_ok());
+
+        let mut bad = file_reference("", 1);
+        assert!(validate_chat_reference(&bad).is_err());
+        bad = file_reference("../escape", 1);
+        assert!(validate_chat_reference(&bad).is_err());
+        bad = file_reference(".git/config", 1);
+        assert!(validate_chat_reference(&bad).is_err());
+        bad = file_reference("src/lib.rs", 1);
+        bad.digest = "A".repeat(64);
+        assert!(validate_chat_reference(&bad).is_err());
+        bad.digest = "a".repeat(63);
+        assert!(validate_chat_reference(&bad).is_err());
+        bad = file_reference("src/lib.rs", 1);
+        bad.diff_scope = Some(GitDiffScope::Staged);
+        assert!(validate_chat_reference(&bad).is_err());
+        bad = file_reference("src/lib.rs", 1);
+        bad.baseline = Some("head_to_index".into());
+        assert!(validate_chat_reference(&bad).is_err());
+
+        let mut bad_diff = diff_reference("src/lib.rs", GitDiffScope::Unstaged, 1);
+        bad_diff.baseline = Some("head_to_index".into());
+        assert!(validate_chat_reference(&bad_diff).is_err());
+        bad_diff.baseline = None;
+        assert!(validate_chat_reference(&bad_diff).is_err());
+        bad_diff = diff_reference("src/lib.rs", GitDiffScope::Unstaged, 1);
+        bad_diff.diff_scope = None;
+        assert!(validate_chat_reference(&bad_diff).is_err());
+
+        let mut bad_binding = file_reference("src/lib.rs", 1);
+        bad_binding.binding.connection_generation = 0;
+        assert!(validate_chat_reference(&bad_binding).is_err());
+        bad_binding = file_reference("src/lib.rs", 1);
+        bad_binding.binding.account = " ".into();
+        assert!(validate_chat_reference(&bad_binding).is_err());
+        bad_binding = file_reference("src/lib.rs", 1);
+        bad_binding.binding.root = "relative".into();
+        assert!(validate_chat_reference(&bad_binding).is_err());
+    }
+
+    #[test]
+    fn chat_reference_sort_and_duplicate_rules_are_deterministic() {
+        let older = file_reference("a.txt", 2);
+        let later = file_reference("b.txt", 10);
+        let diff = diff_reference("z.txt", GitDiffScope::Staged, 1);
+        // diff sorts before file regardless of path; generation compares numerically.
+        let (canonical, json) =
+            canonical_chat_references(&[later.clone(), diff.clone(), older.clone()]).unwrap();
+        assert_eq!(
+            canonical
+                .iter()
+                .map(|r| (
+                    r.kind.as_str(),
+                    r.path.as_str(),
+                    r.binding.connection_generation
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("diff", "z.txt", 1),
+                ("file", "a.txt", 2),
+                ("file", "b.txt", 10)
+            ]
+        );
+        assert!(json.contains("\"connection_generation\":2"));
+        // Numeric (not decimal text) generation ordering: 2 < 10.
+        let gen2 = file_reference("same.txt", 2);
+        let gen10 = file_reference("same.txt", 10);
+        assert_eq!(
+            compare_chat_references(&gen2, &gen10),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_chat_references(&diff, &file_reference("a.txt", 1)),
+            std::cmp::Ordering::Less
+        );
+        // kind literal order is also validated against serde wire names.
+        let parsed: Vec<ChatReference> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, canonical);
+        assert!(parse_chat_references_json(&json).is_ok());
+
+        // Same logical target is rejected even with a different digest.
+        let mut different_digest = older.clone();
+        different_digest.digest = "0".repeat(64);
+        assert_eq!(
+            canonical_chat_references(&[older.clone(), different_digest]).unwrap_err(),
+            "request_conflict"
+        );
+        assert_eq!(
+            canonical_chat_references(&[older.clone(), older.clone()]).unwrap_err(),
+            "request_conflict"
+        );
+        // Different diff_scope is a different logical target.
+        let staged = diff_reference("z.txt", GitDiffScope::Staged, 1);
+        let unstaged = diff_reference("z.txt", GitDiffScope::Unstaged, 1);
+        assert!(canonical_chat_references(&[staged, unstaged]).is_ok());
+    }
+
+    #[test]
+    fn chat_reference_limits_enforce_count_item_and_total_bytes() {
+        let refs = (0..MAX_CHAT_REFERENCES + 1)
+            .map(|i| file_reference(&format!("f{i}.txt"), 1))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            canonical_chat_references(&refs).unwrap_err(),
+            "invalid_request"
+        );
+
+        let mut huge = file_reference("a.txt", 1);
+        huge.binding.root = format!("/{}", "a".repeat(9000));
+        assert_eq!(
+            canonical_chat_references(&[huge]).unwrap_err(),
+            "invalid_request"
+        );
+
+        // 8 individually valid references whose concatenated JSON exceeds 32 KiB.
+        let mut total = Vec::new();
+        for i in 0..8 {
+            let mut reference = file_reference(&format!("{i}.txt"), 1);
+            reference.binding.root = format!("/{}", "r".repeat(3900));
+            total.push(reference);
+        }
+        assert_eq!(
+            canonical_chat_references(&total).unwrap_err(),
+            "invalid_request"
+        );
     }
 }

@@ -49,7 +49,7 @@ fn daemon_chat_sqlite_schema_validation_rejects_old_version_and_wal_sidecars() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     for table in ["chat_outbound_events", "chat_session_buffers"] {
         let count: i64 = db
             .query_row(
@@ -79,7 +79,7 @@ fn daemon_chat_sqlite_schema_validation_rejects_old_version_and_wal_sidecars() {
     std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     drop(open_service(&current).unwrap());
 
-    for old_version in [1, 2] {
+    for old_version in [1, 2, 3] {
         let old = state_dir(&work, &format!("old-v{old_version}"));
         let old_path = old.join("chat.sqlite");
         let old_db = rusqlite::Connection::open(&old_path).unwrap();
@@ -293,6 +293,8 @@ async fn start_turn_configured(
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "continue only within the original authorization".into(),
+
+        references: Vec::new(),
     };
     let (tx, rx) = mpsc::unbounded_channel();
     let mut running = RunningTurn {
@@ -674,6 +676,8 @@ async fn daemon_local_event_buffer_enforces_bounds_and_marks_truncation_safely()
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "next authorized turn".into(),
+
+        references: Vec::new(),
     };
     let chat = Arc::clone(&running.chat);
     tokio::spawn(async move { chat.handle_submit(next_submit, next_tx).await });
@@ -768,6 +772,8 @@ async fn daemon_shared_buffer_eviction_marks_only_the_truncated_session() {
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "second independent session".into(),
+
+        references: Vec::new(),
     };
     first.chat.spawn_submit(second, first.tx.clone());
     assert_eq!(recv_type(&mut first.rx, "chat_ack").await["ok"], true);
@@ -1187,6 +1193,8 @@ async fn daemon_disconnect_during_session_create_converges_retry_without_stuck_p
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "controlled create".into(),
+
+        references: Vec::new(),
     };
     let (old_tx, mut old_rx) = mpsc::unbounded_channel();
     let old_generation = chat.attach_outbound(old_tx.clone());
@@ -1518,6 +1526,8 @@ async fn daemon_buffer_store_failure_releases_active_turn_for_next_request() {
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "must not remain blocked".into(),
+
+        references: Vec::new(),
     };
     let chat = Arc::clone(&running.chat);
     tokio::spawn(async move { chat.handle_submit(next_submit, next_tx).await });
@@ -1573,6 +1583,8 @@ async fn disconnect_during_submit_approval_and_delivery_executes_counted_operati
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "counted harmless operation".into(),
+
+        references: Vec::new(),
     };
     let (tx1, mut rx1) = mpsc::unbounded_channel();
     let gen1 = chat.attach_outbound(tx1.clone());
@@ -2231,6 +2243,8 @@ async fn recovery_allows_same_native_session_continuation_or_explains_why_contin
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "continue same native session".into(),
+
+        references: Vec::new(),
     };
 
     // 1. Valid native mapping and binding -> continuation succeeds on the SAME native session.
@@ -2736,6 +2750,8 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
             model_id: "glm--glm-5.4".into(),
             variant: "default".into(),
             text: format!("turn {request_id}"),
+
+            references: Vec::new(),
         };
         let task = tokio::spawn({
             let chat = Arc::clone(&chat);

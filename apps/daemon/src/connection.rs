@@ -101,6 +101,30 @@ where
         .map_err(|_| ())
 }
 
+fn daemon_upgrade_request(
+    url: &str,
+    credential: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, ConnectFailure> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|_| ConnectFailure::Protocol)?;
+    let authorization = HeaderValue::from_str(&format!("Bearer {credential}"))
+        .map_err(|_| ConnectFailure::Protocol)?;
+    request.headers_mut().insert(
+        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+        authorization,
+    );
+    let capabilities =
+        HeaderValue::from_static(clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES);
+    request.headers_mut().insert(
+        tokio_tungstenite::tungstenite::http::HeaderName::from_static(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+        ),
+        capabilities,
+    );
+    Ok(request)
+}
+
 async fn connect_once(
     url: &str,
     credential: &str,
@@ -135,15 +159,7 @@ async fn connect_once(
         definitions,
         Arc::clone(&chat),
     ));
-    let mut request = url
-        .into_client_request()
-        .map_err(|_| ConnectFailure::Protocol)?;
-    let authorization = HeaderValue::from_str(&format!("Bearer {credential}"))
-        .map_err(|_| ConnectFailure::Protocol)?;
-    request.headers_mut().insert(
-        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-        authorization,
-    );
+    let request = daemon_upgrade_request(url, credential)?;
     let connector = Connector::Rustls(tls_config);
     let config = WebSocketConfig::default()
         .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
@@ -553,5 +569,28 @@ mod outbound_timeout_tests {
         )
         .await;
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod chat_reference_tests {
+    use super::*;
+
+    #[test]
+    fn chat_reference_daemon_upgrade_request_declares_capability_header() {
+        let request = daemon_upgrade_request(
+            "wss://test.local/api/daemon/ws",
+            "clw_credential_0123456789abcdefghijklmnop",
+        )
+        .ok()
+        .expect("valid upgrade request");
+        assert_eq!(
+            request
+                .headers()
+                .get(clowder_protocol::DAEMON_CAPABILITIES_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES)
+        );
+        assert!(request.headers().contains_key("authorization"));
     }
 }

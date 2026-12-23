@@ -476,6 +476,7 @@ fn validated_projection(
 
 struct ConnectionEntry {
     generation: u64,
+    supports_chat_references: bool,
     outbound: mpsc::UnboundedSender<TargetOutbound>,
     pending: PendingMap,
     chat_outbound: mpsc::UnboundedSender<ChatOutbound>,
@@ -623,7 +624,12 @@ impl TargetBroker {
         }
     }
 
-    fn register_locked(&self, environment_id: &str, generation: u64) -> Option<TargetConnection> {
+    fn register_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        supports_chat_references: bool,
+    ) -> Option<TargetConnection> {
         let mut guard = self
             .connections
             .lock()
@@ -659,6 +665,7 @@ impl TargetBroker {
             environment_id.to_owned(),
             ConnectionEntry {
                 generation,
+                supports_chat_references,
                 outbound,
                 pending: Arc::clone(&pending),
                 chat_outbound,
@@ -695,17 +702,65 @@ impl TargetBroker {
     }
 
     /// Atomically register a new Presence generation and its Broker entry.
-    /// Older generations are invalidated and their waiters cancelled.
+    /// Older generations are invalidated and their waiters cancelled. The
+    /// capability bit belongs to this connection entry only and is replaced
+    /// atomically with the connection.
     pub fn connect(&self, environment_id: &str) -> Option<TargetConnection> {
+        self.connect_with_capabilities(environment_id, false)
+    }
+
+    /// Atomically register a new connection with its negotiated Upgrade
+    /// capability declaration.
+    pub fn connect_with_capabilities(
+        &self,
+        environment_id: &str,
+        supports_chat_references: bool,
+    ) -> Option<TargetConnection> {
         let _gate = self.lock_gate();
         let generation = self.presence.register(environment_id);
-        let connection = self.register_locked(environment_id, generation);
+        let connection = self.register_locked(environment_id, generation, supports_chat_references);
         if connection.is_none() {
             // Strictly increasing generations make this unreachable under the
             // shared gate, but never leave a registered Presence entry behind.
             self.presence.release(environment_id, generation);
         }
         connection
+    }
+
+    /// Three-way capability check for the exact connection generation:
+    /// - `Ok(true)` / `Ok(false)`: the current online connection IS this exact
+    ///   generation, and declares / does not declare `chat_references`.
+    /// - `Err(TargetError::GenerationMismatch)`: a newer generation is current.
+    /// - `Err(TargetError::Unavailable)`: offline or the broker entry is gone.
+    ///
+    /// Never conflates "old Daemon on the current generation lacks the
+    /// capability" with disconnect/generation replacement.
+    pub fn supports_chat_references(
+        &self,
+        environment_id: &str,
+        generation: u64,
+    ) -> Result<bool, TargetError> {
+        self.with_generation_gate(|| {
+            let current = self.presence.current_generation(environment_id);
+            match current {
+                None => return Err(TargetError::Unavailable),
+                Some(current) if current != generation => {
+                    return Err(TargetError::GenerationMismatch);
+                }
+                Some(_) => {}
+            }
+            let guard = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(environment_id) else {
+                return Err(TargetError::Unavailable);
+            };
+            if entry.generation != generation {
+                return Err(TargetError::GenerationMismatch);
+            }
+            Ok(entry.supports_chat_references)
+        })
     }
 
     /// Atomically remove the matching Broker generation and Presence entry.
@@ -2876,6 +2931,8 @@ mod chat_waiter_tests {
             model_id: "glm--glm-5.4".into(),
             variant: "default".into(),
             text: "hello".into(),
+
+            references: Vec::new(),
         };
         let first_broker = Arc::clone(&broker);
         let first_submit = submit.clone();
@@ -2941,6 +2998,8 @@ mod chat_waiter_tests {
             model_id: "glm--glm-5.4".into(),
             variant: "default".into(),
             text: "hello".into(),
+
+            references: Vec::new(),
         };
         let first_broker = Arc::clone(&broker);
         let first_submit = submit.clone();
@@ -3744,5 +3803,59 @@ mod blocked_record_tests {
         assert_eq!(good.interactions, vec!["permission".to_owned()]);
         assert!(good.supports_interrupt);
         assert_eq!(good.interrupt_capability, "supported");
+    }
+}
+
+#[cfg(test)]
+mod chat_reference_capability_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use std::sync::Arc;
+
+    #[test]
+    fn chat_reference_capability_is_tri_state_for_unsupported_offline_and_generation_mismatch() {
+        let presence = Arc::new(Presence::new());
+        let broker = TargetBroker::new(Arc::clone(&presence));
+        assert_eq!(
+            broker.supports_chat_references("env_caps", 1),
+            Err(TargetError::Unavailable)
+        );
+
+        let first = broker
+            .connect_with_capabilities("env_caps", false)
+            .expect("first connection");
+        assert_eq!(
+            broker.supports_chat_references("env_caps", first.generation),
+            Ok(false)
+        );
+        broker.release_connection("env_caps", first.generation);
+        assert_eq!(
+            broker.supports_chat_references("env_caps", first.generation),
+            Err(TargetError::Unavailable)
+        );
+
+        let second = broker
+            .connect_with_capabilities("env_caps", true)
+            .expect("second connection");
+        assert_eq!(
+            broker.supports_chat_references("env_caps", second.generation),
+            Ok(true)
+        );
+        assert_eq!(
+            broker.supports_chat_references("env_caps", first.generation),
+            Err(TargetError::GenerationMismatch)
+        );
+
+        let third = broker
+            .connect_with_capabilities("env_caps", false)
+            .expect("third connection");
+        assert_eq!(
+            broker.supports_chat_references("env_caps", third.generation),
+            Ok(false)
+        );
+        assert_eq!(
+            broker.supports_chat_references("env_caps", second.generation),
+            Err(TargetError::GenerationMismatch)
+        );
     }
 }

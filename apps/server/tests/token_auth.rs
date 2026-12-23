@@ -512,11 +512,11 @@ fn seed_accepted_request(db: &std::path::Path) {
     conn.execute(
         "INSERT INTO chat_requests
             (request_id, session_id, account_id, environment_id, instance_id, directory,
-             canonical_directory, provider_id, model_id, variant, text, state, attempt_id,
-             created_at, updated_at)
+             canonical_directory, provider_id, model_id, variant, text, references_json,
+             state, attempt_id, created_at, updated_at)
          VALUES ('req_accepted_00001', 'ses_accepted', 1, 'env_accepted', 'opencode',
                  '/tmp/work', '/tmp/work', 'provider', 'model', 'default', 'synthetic',
-                 'accepted', 'att_accepted', 1, 1)",
+                 '[]', 'accepted', 'att_accepted', 1, 1)",
         [],
     )
     .unwrap();

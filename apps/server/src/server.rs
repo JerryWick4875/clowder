@@ -10,6 +10,7 @@ use std::time::Duration;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path as AxumPath, State};
+use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,17 +21,19 @@ use clowder_protocol::{
     CHAT_ACK_TYPE, CHAT_EVENT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_INTERACTION_ACK_TYPE,
     CHAT_STOP_ACK_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, CHAT_SYNC_BATCH_TYPE,
     CHAT_SYNC_DONE_TYPE, CHAT_SYNC_REQUEST_TYPE, ChatAck, ChatEventAck, ChatEventData,
-    ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
-    ChatSyncBatch, ChatSyncDone, ChatSyncRequest, ChatSyncSessionCursor, ChatSyncSessionState,
+    ChatEventFrame, ChatInteractionAck, ChatInteractionReply, ChatReference, ChatStop, ChatStopAck,
+    ChatSubmit, ChatSyncBatch, ChatSyncDone, ChatSyncRequest, ChatSyncSessionCursor,
+    ChatSyncSessionState, DAEMON_CAPABILITIES_HEADER, DAEMON_CAPABILITY_CHAT_REFERENCES,
     DAEMON_WS_MAX_MESSAGE_BYTES, FILE_ACTION_READ, FILE_ACTION_TREE, FILE_REQUEST_TYPE,
     FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope, FileRequest, FileResponse,
     FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS, GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE,
     GitDiffScope, GitEnvelope, GitRequest, GitResponse, InteractionAnswerValue,
     InteractionDecision, InteractionKind, InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES,
     MAX_CHAT_SYNC_SESSIONS, PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse,
-    is_valid_daemon_event_identity, is_valid_instance_id, validate_chat_sync_batch,
-    validate_chat_sync_done, validate_interaction_event, validate_interaction_reply,
-    validate_relative_file_path, validate_target_capability_projection,
+    canonical_chat_references, is_valid_daemon_event_identity, is_valid_instance_id,
+    parse_chat_references_json, validate_chat_sync_batch, validate_chat_sync_done,
+    validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
+    validate_target_capability_projection,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rand::{RngCore, rngs::OsRng};
@@ -55,6 +58,7 @@ use crate::tls;
 use crate::web::{self, WebState};
 
 const LOGIN_BODY_LIMIT: usize = 8 * 1024;
+const SEND_CHAT_BODY_LIMIT: usize = 80 * 1024;
 const MAX_BOT_PROMPT_BYTES: usize = 4096;
 const RATE_LIMIT_ATTEMPTS: u32 = 5;
 const RATE_LIMIT_WINDOW_SECS: u64 = 60;
@@ -192,22 +196,16 @@ impl AuthContext {
         &self,
         required: crate::token::Capability,
     ) -> Option<crate::db::BearerControlAuth<'_>> {
-        self.bearer().map(|bearer| crate::db::BearerControlAuth {
-            token_id: bearer.token_id.as_str(),
-            required,
-            additional: None,
-        })
+        self.control_authorizations(&[required])
     }
 
-    fn control_authorization_with(
+    fn control_authorizations(
         &self,
-        required: crate::token::Capability,
-        additional: crate::token::Capability,
+        capabilities: &[crate::token::Capability],
     ) -> Option<crate::db::BearerControlAuth<'_>> {
         self.bearer().map(|bearer| crate::db::BearerControlAuth {
             token_id: bearer.token_id.as_str(),
-            required,
-            additional: Some(additional),
+            capabilities: capabilities.to_vec(),
         })
     }
 }
@@ -265,7 +263,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/bots/{id}",
             get(get_bot).patch(update_bot).delete(delete_bot),
         )
-        .route("/api/sessions", get(list_chat_sessions).post(send_chat))
+        .route(
+            "/api/sessions",
+            get(list_chat_sessions)
+                .post(send_chat.layer(DefaultBodyLimit::max(SEND_CHAT_BODY_LIMIT))),
+        )
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/requests/{id}", get(get_chat_request_state))
         .route("/api/sessions/{id}/events", get(get_chat_session_events))
@@ -2256,7 +2258,7 @@ fn validate_instance_list(
     Ok(response.instances.clone())
 }
 
-fn valid_canonical_directory(value: &str) -> bool {
+pub(crate) fn valid_canonical_directory(value: &str) -> bool {
     !value.is_empty()
         && value.chars().count() <= 4096
         && !value.chars().any(char::is_control)
@@ -2472,8 +2474,16 @@ fn chat_session_json_for_context(
     value
 }
 
-fn chat_request_json(request: &crate::db::ChatRequestRecord) -> serde_json::Value {
-    json!({
+fn chat_request_json_for_context(
+    request: &crate::db::ChatRequestRecord,
+    context: &AuthContext,
+) -> serde_json::Value {
+    // Fail closed: damaged or non-canonical stored references never project as
+    // an empty array disguising a reference request as reference-free.
+    let references = parse_chat_references_json(&request.references_json)
+        .ok()
+        .and_then(|references| serde_json::to_value(references).ok());
+    let mut value = json!({
         "request_id": request.request_id,
         "session_id": request.session_id,
         "text": request.text,
@@ -2481,7 +2491,14 @@ fn chat_request_json(request: &crate::db::ChatRequestRecord) -> serde_json::Valu
         "error": request.error,
         "created_at": request.created_at,
         "updated_at": request.updated_at,
-    })
+    });
+    if has_files_scope(context)
+        && let Some(references) = references
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("references".to_owned(), references);
+    }
+    value
 }
 
 fn chat_interaction_json(interaction: &crate::db::ChatInteractionRecord) -> serde_json::Value {
@@ -3525,7 +3542,7 @@ async fn get_chat_session(
         .unwrap_or((Vec::new(), false, "unknown", None));
     Json(json!({
         "session": chat_session_json_for_context(&detail.session, &context),
-        "requests": detail.requests.iter().map(chat_request_json).collect::<Vec<_>>(),
+        "requests": detail.requests.iter().map(|request| chat_request_json_for_context(request, &context)).collect::<Vec<_>>(),
         "events": events,
         "interactions": detail.interactions.iter().map(chat_interaction_json).collect::<Vec<_>>(),
         "latest_seq": detail.latest_seq,
@@ -3567,7 +3584,7 @@ async fn get_chat_request_state(
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
     Json(json!({
-        "request": chat_request_json(&request),
+        "request": chat_request_json_for_context(&request, &context),
         "session_id": session.id,
         "environment_id": request.environment_id,
         "connection_generation": state.presence.current_generation(&request.environment_id),
@@ -4219,6 +4236,29 @@ struct BotSessionSnapshot {
     prompt: String,
 }
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatReferenceHttp {
+    kind: clowder_protocol::ReferenceKind,
+    path: String,
+    digest: String,
+    binding: FileSessionBindingHttp,
+    diff_scope: Option<GitDiffScope>,
+    baseline: Option<String>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSessionBindingHttp {
+    account: String,
+    session_id: String,
+    environment_id: String,
+    instance_id: String,
+    system_account: String,
+    connection_generation: u64,
+    root: String,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendChatPayload {
@@ -4242,6 +4282,45 @@ struct SendChatPayload {
     #[serde(default)]
     choice: Option<String>,
     text: String,
+    #[serde(default)]
+    references: Vec<ChatReferenceHttp>,
+}
+
+fn parse_http_chat_references(
+    references: Vec<ChatReferenceHttp>,
+) -> Result<(Vec<ChatReference>, String), &'static str> {
+    let references = references
+        .into_iter()
+        .map(|reference| ChatReference {
+            kind: reference.kind,
+            path: reference.path,
+            digest: reference.digest,
+            binding: FileSessionBinding {
+                account: reference.binding.account,
+                session_id: reference.binding.session_id,
+                environment_id: reference.binding.environment_id,
+                instance_id: reference.binding.instance_id,
+                system_account: reference.binding.system_account,
+                connection_generation: reference.binding.connection_generation,
+                root: reference.binding.root,
+            },
+            diff_scope: reference.diff_scope,
+            baseline: reference.baseline,
+        })
+        .collect::<Vec<_>>();
+    canonical_chat_references(&references)
+}
+
+fn has_files_scope(context: &AuthContext) -> bool {
+    context.bearer().is_none_or(|bearer| {
+        bearer
+            .effective_scope
+            .contains(&crate::token::Capability::Files)
+    })
+}
+
+fn references_are_nonempty(references_json: &str) -> bool {
+    references_json != "[]"
 }
 
 fn new_chat_attempt_id() -> String {
@@ -4314,15 +4393,16 @@ fn bot_submission_error(bot: &crate::db::BotRecord) -> Option<Response> {
 fn chat_control_authorization<'a>(
     context: &'a AuthContext,
     bot_id: Option<&str>,
+    has_references: bool,
 ) -> Option<crate::db::BearerControlAuth<'a>> {
+    let mut capabilities = vec![crate::token::Capability::WriteSessions];
     if bot_id.is_some() {
-        context.control_authorization_with(
-            crate::token::Capability::WriteSessions,
-            crate::token::Capability::Bot,
-        )
-    } else {
-        context.control_authorization(crate::token::Capability::WriteSessions)
+        capabilities.push(crate::token::Capability::Bot);
     }
+    if has_references {
+        capabilities.push(crate::token::Capability::Files);
+    }
+    context.control_authorizations(&capabilities)
 }
 
 fn chat_daemon_error_response(code: &'static str, state: &'static str) -> Response {
@@ -4409,6 +4489,7 @@ fn payload_matches_binding(payload: &SendChatPayload, binding: &ChatTargetBindin
 
 fn chat_payload_matches_request(
     payload: &SendChatPayload,
+    references_json: &str,
     existing: &crate::db::ChatRequestRecord,
     existing_bot_id: Option<&str>,
 ) -> bool {
@@ -4419,6 +4500,7 @@ fn chat_payload_matches_request(
         (None, Some(_)) => payload.session_id.as_deref() == Some(existing.session_id.as_str()),
     };
     payload.text == existing.text
+        && references_json == existing.references_json
         && bot_matches
         && payload_matches_binding(
             payload,
@@ -4435,7 +4517,9 @@ fn chat_payload_matches_request(
         )
 }
 
-fn chat_payload_fingerprint(payload: &SendChatPayload) -> String {
+fn chat_payload_fingerprint(payload: &SendChatPayload, references_json: &str) -> String {
+    let references = serde_json::from_str::<serde_json::Value>(references_json)
+        .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
     let canonical = serde_json::json!({
         "session_id": payload.session_id,
         "environment_id": payload.environment_id,
@@ -4451,6 +4535,7 @@ fn chat_payload_fingerprint(payload: &SendChatPayload) -> String {
         "bot_id": payload.bot_id,
         "choice": payload.choice,
         "text": payload.text,
+        "references": references,
     });
     let digest = auth::hash_token(&canonical.to_string());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -4504,7 +4589,7 @@ async fn respond_existing_chat(
                 StatusCode::ACCEPTED,
                 Json(json!({
                     "session": chat_session_json_for_context(&session, context),
-                    "request": chat_request_json(&existing),
+                    "request": chat_request_json_for_context(&existing, context),
                 })),
             )
                 .into_response()
@@ -4532,7 +4617,7 @@ async fn respond_idempotent_chat(
             (
                 chat_daemon_error_status(code),
                 Json(json!({
-                    "request": chat_request_json(&existing),
+                    "request": chat_request_json_for_context(&existing, context),
                     "error": code,
                     "state": "failed",
                 })),
@@ -4542,7 +4627,7 @@ async fn respond_idempotent_chat(
         "submitting" => (
             StatusCode::CONFLICT,
             Json(json!({
-                "request": chat_request_json(&existing),
+                "request": chat_request_json_for_context(&existing, context),
                 "error": "request_in_flight",
                 "state": "submitting",
             })),
@@ -4551,7 +4636,7 @@ async fn respond_idempotent_chat(
         _ => (
             StatusCode::CONFLICT,
             Json(json!({
-                "request": chat_request_json(&existing),
+                "request": chat_request_json_for_context(&existing, context),
                 "error": "request_uncertain",
                 "state": "uncertain",
             })),
@@ -4566,6 +4651,9 @@ async fn respond_submitting_chat(
     existing: crate::db::ChatRequestRecord,
     connection_generation: Option<u64>,
 ) -> Response {
+    if references_are_nonempty(&existing.references_json) && !has_files_scope(context) {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
     if state.chat_attempts.is_active(&existing.attempt_id) {
         return respond_existing_chat(state, context, existing).await;
     }
@@ -4592,7 +4680,11 @@ async fn respond_submitting_chat(
         &existing.request_id,
         context.account_id,
         &existing.attempt_id,
-        chat_control_authorization(context, existing_session.bot_id.as_deref()),
+        chat_control_authorization(
+            context,
+            existing_session.bot_id.as_deref(),
+            references_are_nonempty(&existing.references_json),
+        ),
         now,
     ) {
         Ok(_) => {
@@ -4641,8 +4733,12 @@ async fn send_chat(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
-    let Ok(Json(payload)) = payload else {
-        return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+    let payload = match payload {
+        Ok(Json(payload)) => payload,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+        }
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_request"),
     };
     if payload.bot_id.is_some()
         && context.bearer().is_some_and(|bearer| {
@@ -4653,13 +4749,28 @@ async fn send_chat(
     {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
+    let raw_has_references = !payload.references.is_empty();
+    if raw_has_references && !has_files_scope(&context) {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let (canonical_references, references_json) =
+        match parse_http_chat_references(payload.references.clone()) {
+            Ok(parsed) => parsed,
+            Err("request_conflict") => {
+                return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+            }
+            Err(_) => {
+                return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+            }
+        };
+    let payload_has_references = !canonical_references.is_empty();
     let idempotency_key = match parse_idempotency_key(&headers) {
         Ok(value) => value,
         Err(response) => return response,
     };
     let fingerprint = idempotency_key
         .as_deref()
-        .map(|_| chat_payload_fingerprint(&payload));
+        .map(|_| chat_payload_fingerprint(&payload, &references_json));
     if let (Some(key), Some(fingerprint)) = (idempotency_key.as_deref(), fingerprint.as_deref()) {
         let mapped = match state
             .store
@@ -4669,13 +4780,6 @@ async fn send_chat(
             Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         if let Some((stored_fingerprint, mapped_request_id)) = mapped {
-            if stored_fingerprint != fingerprint {
-                return chat_error_with_state(
-                    StatusCode::CONFLICT,
-                    "idempotency_conflict",
-                    "failed",
-                );
-            }
             let existing = match state
                 .store
                 .find_chat_request_for_account(&mapped_request_id, context.account_id)
@@ -4704,6 +4808,18 @@ async fn send_chat(
                 })
             {
                 return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            if (references_are_nonempty(&existing.references_json) || payload_has_references)
+                && !has_files_scope(&context)
+            {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            if stored_fingerprint != fingerprint {
+                return chat_error_with_state(
+                    StatusCode::CONFLICT,
+                    "idempotency_conflict",
+                    "failed",
+                );
             }
             return respond_idempotent_chat(&state, &context, existing).await;
         }
@@ -4743,7 +4859,17 @@ async fn send_chat(
         {
             return error_response(StatusCode::FORBIDDEN, "forbidden");
         }
-        if !chat_payload_matches_request(&payload, &existing, existing_session.bot_id.as_deref()) {
+        if (references_are_nonempty(&existing.references_json) || payload_has_references)
+            && !has_files_scope(&context)
+        {
+            return error_response(StatusCode::FORBIDDEN, "forbidden");
+        }
+        if !chat_payload_matches_request(
+            &payload,
+            &references_json,
+            &existing,
+            existing_session.bot_id.as_deref(),
+        ) {
             return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
         }
         if idempotency_key.is_some() {
@@ -4760,7 +4886,11 @@ async fn send_chat(
                 fingerprint,
                 &existing.request_id,
                 now,
-                chat_control_authorization(&context, existing_session.bot_id.as_deref()),
+                chat_control_authorization(
+                    &context,
+                    existing_session.bot_id.as_deref(),
+                    references_are_nonempty(&existing.references_json),
+                ),
             ) {
                 return match error {
                     StoreError::IdempotencyConflict => chat_error_with_state(
@@ -4832,6 +4962,13 @@ async fn send_chat(
                 };
                 match sessions.as_slice() {
                     [session] => (session.id.clone(), true),
+                    [] if payload_has_references => {
+                        return chat_error_with_state(
+                            StatusCode::CONFLICT,
+                            "request_conflict",
+                            "failed",
+                        );
+                    }
                     [] => {
                         return chat_error_with_state(StatusCode::CONFLICT, "no_session", "failed");
                     }
@@ -4874,6 +5011,13 @@ async fn send_chat(
                     }
                 }
             {
+                if payload_has_references {
+                    return chat_error_with_state(
+                        StatusCode::CONFLICT,
+                        "request_conflict",
+                        "failed",
+                    );
+                }
                 return chat_error_with_state(StatusCode::CONFLICT, "no_session", "failed");
             }
             if !payload_matches_binding(
@@ -4891,6 +5035,11 @@ async fn send_chat(
             ) {
                 return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
+            if payload_has_references
+                && !effective_session_exists(&state, &session, context.account_id)
+            {
+                return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+            }
             (session, false)
         } else {
             if payload.session_id.is_some() {
@@ -4904,6 +5053,9 @@ async fn send_chat(
                 || payload.model.is_some()
             {
                 return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+            }
+            if payload_has_references {
+                return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
             let model = SendChatModel {
                 provider_id: bot.provider_id.clone(),
@@ -5023,6 +5175,10 @@ async fn send_chat(
         ) {
             return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
         }
+        if payload_has_references && !effective_session_exists(&state, &session, context.account_id)
+        {
+            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
+        }
         (session, false)
     } else {
         let (
@@ -5049,6 +5205,9 @@ async fn send_chat(
             || !valid_model_label(&model.variant, 128)
         {
             return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed");
+        }
+        if payload_has_references {
+            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
         }
         let record = match chat_environment_error(&state, &context, &environment_id) {
             Ok(record) => record,
@@ -5095,11 +5254,56 @@ async fn send_chat(
                 return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed");
             }
         };
-    if let Err((status, code)) = chat_environment_error(&state, &context, &session.environment_id) {
-        return chat_error_with_state(status, code, "failed");
-    }
+    let env_record = match chat_environment_error(&state, &context, &session.environment_id) {
+        Ok(record) => record,
+        Err((status, code)) => return chat_error_with_state(status, code, "failed"),
+    };
     if state.presence.current_generation(&session.environment_id) != Some(generation) {
         return chat_error_with_state(StatusCode::CONFLICT, "target_generation_mismatch", "failed");
+    }
+    if payload_has_references {
+        match state
+            .targets
+            .supports_chat_references(&session.environment_id, generation)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return chat_error_with_state(StatusCode::CONFLICT, "tool_unavailable", "failed");
+            }
+            Err(TargetError::GenerationMismatch) => {
+                return chat_error_with_state(
+                    StatusCode::CONFLICT,
+                    "target_generation_mismatch",
+                    "failed",
+                );
+            }
+            Err(TargetError::Unavailable) => {
+                return chat_error_with_state(
+                    StatusCode::CONFLICT,
+                    "environment_offline",
+                    "failed",
+                );
+            }
+            Err(_) => {
+                return chat_error_with_state(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "target_unavailable",
+                    "failed",
+                );
+            }
+        }
+        if let Err(error) = crate::chat_references::verify_new_references(
+            &state,
+            &context,
+            &session,
+            &env_record,
+            generation,
+            &canonical_references,
+        )
+        .await
+        {
+            return chat_daemon_error_response(error.code(), "failed");
+        }
     }
     let attempt_id = new_chat_attempt_id();
     // Register before the row becomes visible so a concurrent retry can never
@@ -5117,6 +5321,7 @@ async fn send_chat(
         model_id: session.model_id.clone(),
         variant: session.variant.clone(),
         text: payload.text.clone(),
+        references_json: references_json.clone(),
         state: "submitting".to_owned(),
         error: None,
         attempt_id: attempt_id.clone(),
@@ -5128,7 +5333,7 @@ async fn send_chat(
         &session,
         &request,
         create,
-        chat_control_authorization(&context, session.bot_id.as_deref()),
+        chat_control_authorization(&context, session.bot_id.as_deref(), payload_has_references),
         idempotency_key.as_deref().zip(fingerprint.as_deref()),
     ) {
         Ok(result) => result,
@@ -5181,7 +5386,7 @@ async fn send_chat(
     };
     match start_result {
         crate::db::StartChatRequestResult::Created(request) => {
-            dispatch_chat_request(&state, &context, &request, generation).await
+            dispatch_chat_request(&state, &context, &request, generation, false).await
         }
         crate::db::StartChatRequestResult::IdempotencyHit(request) => {
             state.chat_attempts.finish(&attempt_id);
@@ -5195,7 +5400,26 @@ async fn send_chat(
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                 }
             };
-            if !chat_payload_matches_request(&payload, &request, bot_id.as_deref()) {
+            if (references_are_nonempty(&request.references_json) || payload_has_references)
+                && !has_files_scope(&context)
+            {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            if bot_id.is_some()
+                && context.bearer().is_some_and(|bearer| {
+                    !bearer
+                        .effective_scope
+                        .contains(&crate::token::Capability::Bot)
+                })
+            {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            if !chat_payload_matches_request(
+                &payload,
+                &references_json,
+                &request,
+                bot_id.as_deref(),
+            ) {
                 return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
             respond_idempotent_chat(&state, &context, request).await
@@ -5212,7 +5436,26 @@ async fn send_chat(
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                 }
             };
-            if !chat_payload_matches_request(&payload, &request, bot_id.as_deref()) {
+            if (references_are_nonempty(&request.references_json) || payload_has_references)
+                && !has_files_scope(&context)
+            {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            if bot_id.is_some()
+                && context.bearer().is_some_and(|bearer| {
+                    !bearer
+                        .effective_scope
+                        .contains(&crate::token::Capability::Bot)
+                })
+            {
+                return error_response(StatusCode::FORBIDDEN, "forbidden");
+            }
+            if !chat_payload_matches_request(
+                &payload,
+                &references_json,
+                &request,
+                bot_id.as_deref(),
+            ) {
                 return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
             if idempotency_key.is_some() {
@@ -5229,7 +5472,11 @@ async fn send_chat(
                     fingerprint,
                     &request.request_id,
                     now,
-                    chat_control_authorization(&context, bot_id.as_deref()),
+                    chat_control_authorization(
+                        &context,
+                        bot_id.as_deref(),
+                        references_are_nonempty(&request.references_json),
+                    ),
                 ) {
                     return match error {
                         StoreError::IdempotencyConflict => chat_error_with_state(
@@ -5261,12 +5508,28 @@ async fn send_chat(
     }
 }
 
+fn effective_session_exists(
+    state: &AppState,
+    session: &crate::db::ChatSessionRecord,
+    account_id: i64,
+) -> bool {
+    matches!(
+        state
+            .store
+            .chat_session_has_effective_request(&session.id, account_id),
+        Ok(true)
+    )
+}
+
 async fn resubmit_uncertain_chat(
     state: &AppState,
     context: &AuthContext,
     existing: crate::db::ChatRequestRecord,
     connection_generation: Option<u64>,
 ) -> Response {
+    if references_are_nonempty(&existing.references_json) && !has_files_scope(context) {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
     let session = match state
         .store
         .find_chat_session_for_account(&existing.session_id, context.account_id)
@@ -5321,7 +5584,11 @@ async fn resubmit_uncertain_chat(
         &existing.request_id,
         context.account_id,
         &attempt_id,
-        chat_control_authorization(context, session.bot_id.as_deref()),
+        chat_control_authorization(
+            context,
+            session.bot_id.as_deref(),
+            references_are_nonempty(&existing.references_json),
+        ),
         now,
     ) {
         Ok(Some((claimed, row))) => (claimed, row),
@@ -5351,7 +5618,7 @@ async fn resubmit_uncertain_chat(
         state.chat_attempts.finish(&attempt_id);
         return respond_existing_chat(state, context, row).await;
     }
-    dispatch_chat_request(state, context, &row, generation).await
+    dispatch_chat_request(state, context, &row, generation, true).await
 }
 
 fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Response> {
@@ -5472,6 +5739,7 @@ async fn dispatch_chat_request(
     context: &AuthContext,
     request: &crate::db::ChatRequestRecord,
     generation: u64,
+    replayed_retry: bool,
 ) -> Response {
     state.chat_attempts.register(&request.attempt_id);
     let mut guard = ChatDispatchGuard {
@@ -5482,7 +5750,8 @@ async fn dispatch_chat_request(
         attempt_id: request.attempt_id.clone(),
         armed: true,
     };
-    let response = dispatch_chat_request_inner(state, context, request, generation).await;
+    let response =
+        dispatch_chat_request_inner(state, context, request, generation, replayed_retry).await;
     let left_current_submitting = match state
         .store
         .find_chat_request_for_account(&request.request_id, context.account_id)
@@ -5564,6 +5833,7 @@ async fn dispatch_chat_request_inner(
     context: &AuthContext,
     request: &crate::db::ChatRequestRecord,
     generation: u64,
+    replayed_retry: bool,
 ) -> Response {
     let record = match state
         .store
@@ -5594,6 +5864,97 @@ async fn dispatch_chat_request_inner(
             );
         }
     };
+    let references = match parse_chat_references_json(&request.references_json) {
+        Ok(references) => references,
+        Err(_) => {
+            let now = auth::now_unix_secs();
+            let _ = state.store.fail_chat_request(
+                &request.request_id,
+                context.account_id,
+                &request.attempt_id,
+                "invalid_request",
+                now,
+            );
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_request", "failed");
+        }
+    };
+    if !references.is_empty() {
+        match state
+            .targets
+            .supports_chat_references(&request.environment_id, generation)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                let now = auth::now_unix_secs();
+                if replayed_retry {
+                    // A retry may already have executed on the Daemon before its
+                    // ACK was lost; if the current online connection is an old
+                    // Daemon without the capability, keep it uncertain instead
+                    // of permanently marking a possibly executed turn failed.
+                    let _ = state.store.mark_chat_request_uncertain(
+                        &request.request_id,
+                        context.account_id,
+                        &request.attempt_id,
+                        "tool_unavailable",
+                        now,
+                    );
+                    return chat_error_with_state(
+                        StatusCode::CONFLICT,
+                        "tool_unavailable",
+                        "uncertain",
+                    );
+                }
+                let _ = state.store.fail_chat_request(
+                    &request.request_id,
+                    context.account_id,
+                    &request.attempt_id,
+                    "tool_unavailable",
+                    now,
+                );
+                return chat_error_with_state(StatusCode::CONFLICT, "tool_unavailable", "failed");
+            }
+            Err(TargetError::GenerationMismatch) => {
+                let now = auth::now_unix_secs();
+                let _ = state.store.mark_chat_request_uncertain(
+                    &request.request_id,
+                    context.account_id,
+                    &request.attempt_id,
+                    "target_generation_mismatch",
+                    now,
+                );
+                return match read_chat_request_or_error(state, context, &request.request_id).await {
+                    Ok(current) if current.state != "uncertain" => {
+                        respond_existing_chat(state, context, current).await
+                    }
+                    _ => chat_error_with_state(
+                        StatusCode::CONFLICT,
+                        "target_generation_mismatch",
+                        "uncertain",
+                    ),
+                };
+            }
+            Err(_) => {
+                let now = auth::now_unix_secs();
+                let _ = state.store.mark_chat_request_uncertain(
+                    &request.request_id,
+                    context.account_id,
+                    &request.attempt_id,
+                    "target_unavailable",
+                    now,
+                );
+                return match read_chat_request_or_error(state, context, &request.request_id).await {
+                    Ok(current) if current.state != "uncertain" => {
+                        respond_existing_chat(state, context, current).await
+                    }
+                    _ => chat_error_with_state(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "target_unavailable",
+                        "uncertain",
+                    ),
+                };
+            }
+        }
+    }
     let submit = ChatSubmit {
         message_type: CHAT_SUBMIT_TYPE.to_owned(),
         request_id: request.request_id.clone(),
@@ -5607,6 +5968,7 @@ async fn dispatch_chat_request_inner(
         model_id: request.model_id.clone(),
         variant: request.variant.clone(),
         text: request.text.clone(),
+        references,
     };
     let result = state
         .targets
@@ -5661,12 +6023,12 @@ async fn dispatch_chat_request_inner(
                             StatusCode::ACCEPTED,
                             Json(json!({
                                 "session": chat_session_json_for_context(&updated, context),
-                                "request": chat_request_json(&crate::db::ChatRequestRecord {
+                                "request": chat_request_json_for_context(&crate::db::ChatRequestRecord {
                                     state: "accepted".to_owned(),
                                     error: None,
                                     updated_at: now,
                                     ..request.clone()
-                                }),
+                                }, context),
                             })),
                         )
                             .into_response(),
@@ -5946,6 +6308,16 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     Some(token)
 }
 
+fn daemon_supports_chat_references(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(DAEMON_CAPABILITIES_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|token| token == DAEMON_CAPABILITY_CHAT_REFERENCES)
+}
+
 async fn daemon_websocket(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5968,11 +6340,18 @@ async fn daemon_websocket(
     };
     let environment_id = identity.environment_id;
     let system_account = identity.system_account;
+    let supports_chat_references = daemon_supports_chat_references(&headers);
     upgrade
         .max_message_size(DAEMON_WS_MAX_MESSAGE_BYTES)
         .max_frame_size(DAEMON_WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
-            handle_daemon_socket(socket, state, environment_id, system_account)
+            handle_daemon_socket(
+                socket,
+                state,
+                environment_id,
+                system_account,
+                supports_chat_references,
+            )
         })
 }
 
@@ -7402,6 +7781,7 @@ async fn handle_daemon_socket(
     state: AppState,
     environment_id: String,
     system_account: String,
+    supports_chat_references: bool,
 ) {
     // Check before and after registration. Until the connection loop subscribes
     // to presence events, broker invalidation also covers racing revocations.
@@ -7417,7 +7797,10 @@ async fn handle_daemon_socket(
             return;
         }
     }
-    let Some(connection) = state.targets.connect(&environment_id) else {
+    let Some(connection) = state
+        .targets
+        .connect_with_capabilities(&environment_id, supports_chat_references)
+    else {
         close_connection_replaced(&mut socket).await;
         return;
     };
@@ -9475,6 +9858,8 @@ mod chat_dispatch_guard_tests {
             attempt_id: "att_old".into(),
             created_at: 1,
             updated_at: 1,
+
+            references_json: "[]".to_owned(),
         };
         let result = store
             .start_chat_request(&session, &request, true, None, None)
@@ -9551,6 +9936,8 @@ mod chat_dispatch_guard_tests {
             attempt_id: "att_disarm".into(),
             created_at: 13,
             updated_at: 13,
+
+            references_json: "[]".to_owned(),
         };
         let result = store
             .start_chat_request(&session, &next, false, None, None)
@@ -9609,6 +9996,8 @@ mod chat_outbound_cancel_tests {
             model_id: "glm--glm-5.4".into(),
             variant: "default".into(),
             text: "hello".into(),
+
+            references: Vec::new(),
         }
     }
 
@@ -9921,6 +10310,8 @@ mod daemon_connection_tests {
             attempt_id: "att_bp_seed".into(),
             created_at: 1,
             updated_at: 1,
+
+            references_json: "[]".to_owned(),
         };
         let result = store
             .start_chat_request(&session, &request, true, None, None)
@@ -10289,6 +10680,8 @@ mod daemon_connection_tests {
             bot_id: None,
             choice: None,
             text: "must not dispatch after revoke".into(),
+
+            references: Vec::new(),
         };
         let mut control = spawn_control(send_chat(
             State(state),
@@ -10897,5 +11290,212 @@ mod daemon_connection_tests {
             "cancelled HTTP waiter must not discard queued stop frame"
         );
         assert!(outbound.payload.contains(CHAT_STOP_TYPE));
+    }
+
+    fn reference_request(
+        fixture: &ConnectionFixture,
+        request_id: &str,
+        generation: u64,
+    ) -> ChatRequestRecord {
+        let reference = clowder_protocol::ChatReference {
+            kind: clowder_protocol::ReferenceKind::File,
+            path: "note.txt".into(),
+            digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            binding: clowder_protocol::FileSessionBinding {
+                account: "alice".into(),
+                session_id: fixture.session_id.clone(),
+                environment_id: fixture.environment_id.clone(),
+                instance_id: "opencode-work".into(),
+                system_account: "alice".into(),
+                connection_generation: generation,
+                root: "/tmp/work".into(),
+            },
+            diff_scope: None,
+            baseline: None,
+        };
+        let (_, references_json) =
+            clowder_protocol::canonical_chat_references(&[reference]).unwrap();
+        let session = ChatSessionRecord {
+            id: fixture.session_id.clone(),
+            account_id: 1,
+            environment_id: fixture.environment_id.clone(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            canonical_directory: "/tmp/work".into(),
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            created_at: 1,
+            updated_at: 1,
+            device_name: "laptop".into(),
+            system_account: "alice".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        let request = ChatRequestRecord {
+            request_id: request_id.into(),
+            session_id: fixture.session_id.clone(),
+            account_id: 1,
+            environment_id: fixture.environment_id.clone(),
+            instance_id: "opencode-work".into(),
+            directory: "/tmp/work".into(),
+            canonical_directory: "/tmp/work".into(),
+            provider_id: "litellm".into(),
+            model_id: "glm--glm-5.4".into(),
+            variant: "default".into(),
+            text: "reference dispatch".into(),
+            references_json,
+            state: "submitting".into(),
+            error: None,
+            attempt_id: format!("att_{request_id}"),
+            created_at: 2,
+            updated_at: 2,
+        };
+        match fixture
+            .state
+            .store
+            .start_chat_request(&session, &request, false, None, None)
+            .unwrap()
+        {
+            crate::db::StartChatRequestResult::Created(record) => record,
+            other => panic!("unexpected start result: {other:?}"),
+        }
+    }
+
+    fn chat_reference_dispatch_context() -> AuthContext {
+        AuthContext {
+            account_id: 1,
+            username: "alice".into(),
+            method: AuthMethod::Browser(BrowserAuth {
+                session_id: 1,
+                csrf_token: "csrf".into(),
+            }),
+        }
+    }
+
+    async fn response_status_and_json(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn chat_reference_dispatch_old_daemon_unsupported_fails_new_request_only() {
+        let fixture = connection_fixture();
+        let context = chat_reference_dispatch_context();
+        let generation = fixture.generation;
+
+        let new_request = reference_request(&fixture, "req_cap_new_old_0001", generation);
+        let (status, body) = response_status_and_json(
+            dispatch_chat_request_inner(&fixture.state, &context, &new_request, generation, false)
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"error": "tool_unavailable", "state": "failed"})
+        );
+        let row = fixture
+            .state
+            .store
+            .find_chat_request_for_account("req_cap_new_old_0001", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.error.as_deref(), Some("tool_unavailable"));
+
+        let retry_request = reference_request(&fixture, "req_cap_retry_old_01", generation);
+        let (status, body) = response_status_and_json(
+            dispatch_chat_request_inner(&fixture.state, &context, &retry_request, generation, true)
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"error": "tool_unavailable", "state": "uncertain"})
+        );
+        let row = fixture
+            .state
+            .store
+            .find_chat_request_for_account("req_cap_retry_old_01", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "uncertain");
+        assert_eq!(row.error.as_deref(), Some("tool_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn chat_reference_dispatch_disconnect_and_generation_change_stay_uncertain() {
+        let fixture = connection_fixture();
+        let context = chat_reference_dispatch_context();
+        let generation = fixture.generation;
+
+        // Generation replacement racing with a stranded new request must not
+        // become a permanent failed/tool_unavailable row.
+        let mismatch_request = reference_request(&fixture, "req_cap_mismatch_01", generation);
+        let (status, body) = response_status_and_json(
+            dispatch_chat_request_inner(
+                &fixture.state,
+                &context,
+                &mismatch_request,
+                generation + 1,
+                false,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"error": "target_generation_mismatch", "state": "uncertain"})
+        );
+        let row = fixture
+            .state
+            .store
+            .find_chat_request_for_account("req_cap_mismatch_01", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "uncertain");
+        assert_eq!(row.error.as_deref(), Some("target_generation_mismatch"));
+
+        // Offline connection (including an uncertain replay) maps to uncertain
+        // target_unavailable, never failed/tool_unavailable.
+        fixture
+            .targets
+            .release_connection(&fixture.environment_id, generation);
+        let offline_request = reference_request(&fixture, "req_cap_offline_001", generation);
+        let (status, body) = response_status_and_json(
+            dispatch_chat_request_inner(
+                &fixture.state,
+                &context,
+                &offline_request,
+                generation,
+                true,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({"error": "target_unavailable", "state": "uncertain"})
+        );
+        let row = fixture
+            .state
+            .store
+            .find_chat_request_for_account("req_cap_offline_001", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "uncertain");
+        assert_eq!(row.error.as_deref(), Some("target_unavailable"));
     }
 }

@@ -83,6 +83,8 @@ async fn start_turn(fake: &FakeHandle, work: &TempDir) -> Running {
         model_id: "glm--glm-5.4".into(),
         variant: "default".into(),
         text: "wait for a real decision".into(),
+
+        references: Vec::new(),
     };
     let (tx, rx) = mpsc::unbounded_channel();
     let running = Running {
