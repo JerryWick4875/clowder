@@ -1,19 +1,33 @@
-//! Hermes ACP v1 adapter (#97).
+//! Hermes ACP v1 adapter (#97 foundation, #102 interactions/recovery).
 //!
-//! Delivers the #97 scope only: per-session isolated `HERMES_HOME` layout,
-//! controlled environment, read-only `installs` symlink, loopback credential
-//! broker with placeholder key, initialize/session-new/two-turn interaction,
-//! model/config capability projection, basic `session/load` cwd/session-id
-//! binding checks, fail-closed unsupported capabilities, and bounded cleanup
-//! of processes attributed by the isolated `HERMES_HOME`.
+//! Delivers the per-session isolated `HERMES_HOME` layout, controlled
+//! environment, read-only `installs` symlink, loopback credential broker with
+//! placeholder key, initialize/session-new/two-turn interaction, model/config
+//! capability projection and `session/load` binding checks (#97), plus the
+//! #102 scope wired through the private submodules:
 //!
-//! Complete cancel/interactions/compression recovery belongs to #102. This
-//! adapter advertises `supports_interrupt=false` / `interactions=[]` and
-//! rejects those operations fail-closed.
+//! - `interaction`: `session/request_permission` allow/deny (no side effects
+//!   beyond the decision, no reject message), the three mutually exclusive
+//!   clarify branches, and the daemon-bounded wait after a fail-closed
+//!   `-32601`.
+//! - `recovery`: the `session/cancel` state machine (`Running→Cancelling→
+//!   Terminal`), the persisted cancelled-turn replay ledger (project at most
+//!   once, keep the redacted `user`/`tool(failed)` records), compaction /
+//!   zero-replay / duplicate-load detection, `recover_turn`, and the
+//!   fork-orphan quarantine.
+//! - `gateway`: ownership by isolated `HERMES_HOME` + `/proc` ppid tree,
+//!   residual tracking and bounded SIGTERM→SIGKILL cleanup that never touches
+//!   other sessions or the host gateway.
+//!
+//! Capabilities follow the real Hermes 1.0.0 probe: `interactions=["permission"]`
+//! by default (`question` only with an explicit `clarify` toolset),
+//! `supports_interrupt=true`, `supports_history_replay=load_session_supported()`,
+//! `supports_permission_reject_message=false`, `supports_steer=false`,
+//! `supports_tool_injection=false`. `session/close` is never sent (it is a
+//! no-op upstream) and the adapter never claims it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read as _, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,7 +42,22 @@ use tokio::sync::{Mutex as TokioMutex, Semaphore, oneshot};
 use tokio::task::JoinSet;
 use url::Url;
 
+use crate::acp::gateway::{GatewayOwnership, GatewayResidual, cleanup_turn_descendants};
+use crate::acp::interaction::{
+    ElicitationForm, InteractionDiagnostic, ParsedPermissionRequest, PermissionOptions,
+    QuestionMode, bounded_wait_after_minus_32601, elicitation_accept_result,
+    elicitation_decline_result, elicitation_form_from_env, normalize_wire_id,
+    parse_elicitation_create, parse_permission_request, permission_card_reply,
+    permission_card_skip, permission_decision_result, permission_wait_from_env,
+    public_tool_call_id, refused_server_request_error, sanitize_permission_wait,
+};
 use crate::acp::jsonrpc::{AcpError, RpcErrorDetail};
+use crate::acp::recovery::{
+    CancelPhase, CancelTracker, CancelledToolRecord, CancelledTurnProjection, CancelledTurnRecord,
+    HERMES_CANCEL_SETTLE_GRACE, HERMES_CANCEL_TERM_GRACE, LoadConsistency, ProjectionClaim,
+    QuarantineTable, RecoveryDiagnostic, ReplayLedger, analyze_replay, failed_tool_call,
+    match_cancelled_turn, new_session_ids, session_id_sha256, text_sha256,
+};
 use crate::acp::transport::{AcpClient, AcpReply, AcpTurnFrame};
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFuture, AdapterLaunchRequest,
@@ -38,11 +67,18 @@ use crate::adapter::{
     TurnRequest, validate_allowed_directory,
 };
 use crate::opencode::{
-    AdapterError, AdapterEvent, FormDetail, ModelOption, ModelRef, ModelSelection,
-    PermissionDecision, PermissionRequest, SafeError, SafeErrorCategory, SessionInfo, TextDelta,
-    TextEnded, TurnResult, TurnStatus,
+    AdapterError, AdapterEvent, FormDetail, FormInfo, FormState, ModelOption, ModelRef,
+    ModelSelection, PermissionDecision, PermissionRequest, SafeError, SafeErrorCategory,
+    SessionInfo, TextDelta, TextEnded, ToolCall, ToolState, TurnResult, TurnStatus,
 };
 use crate::targets::{ConfigSourceKind, InstanceDef, validate_instance_def};
+
+pub use crate::acp::gateway::{
+    GATEWAY_STATE_FILE, HermesCleanupReport, HomeOwnership, classify_residual,
+    cleanup_hermes_home_processes, cleanup_hermes_home_processes_owned, find_hermes_home_processes,
+    home_operation_lock, stale_gateway_files,
+};
+pub use crate::acp::recovery::{REPLAY_LEDGER_FILE, REPLAY_LEDGER_VERSION};
 
 pub const HERMES_PROVIDER_ID: &str = "hermes";
 pub const HERMES_TOOL_ID: &str = "hermes";
@@ -182,6 +218,120 @@ fn resolve_config_default_model(path: &Path) -> Option<String> {
     None
 }
 
+/// Whether the declared read-only Hermes config explicitly enables the
+/// `clarify` toolset under `platform_toolsets.acp` (B3). Streamed line by
+/// line like `resolve_config_default_model`: only the toolset section is
+/// inspected and no other line (notably secrets) is ever retained. Both the
+/// block list and the flow form `acp: [hermes-acp, clarify]` are accepted.
+/// Same bound as `resolve_config_default_model`: an oversized config is not
+/// parsed (it may hold secrets and is streamed, never buffered whole).
+const MAX_HERMES_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn config_declares_clarify_toolset(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > MAX_HERMES_CONFIG_BYTES
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let reader = BufReader::new(file);
+    let mut in_platform_toolsets = false;
+    let mut acp_indent: Option<usize> = None;
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            return false;
+        };
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed_start.len();
+        if indent == 0 {
+            in_platform_toolsets = trimmed_start.starts_with("platform_toolsets:")
+                || trimmed_start.starts_with("platform_toolsets :");
+            acp_indent = None;
+            continue;
+        }
+        if !in_platform_toolsets {
+            continue;
+        }
+        if let Some(current) = acp_indent {
+            let is_list_item = trimmed_start.starts_with('-') || trimmed_start.starts_with('[');
+            // Block lists may sit at the key's own indentation
+            // (`acp:\n- hermes-acp`) or deeper; both are accepted as long
+            // as the line is a list item.
+            if indent >= current && is_list_item {
+                if yaml_list_items(trimmed_start.trim_start_matches(['-', '[']).trim())
+                    .iter()
+                    .any(|item| item == "clarify")
+                {
+                    return true;
+                }
+                continue;
+            }
+            acp_indent = None;
+        }
+        if let Some((key, value)) = trimmed_start.split_once(':') {
+            if key.trim() != "acp" {
+                continue;
+            }
+            let value = value.trim();
+            if !value.is_empty() {
+                if yaml_list_items(value).iter().any(|item| item == "clarify") {
+                    return true;
+                }
+                continue;
+            }
+            acp_indent = Some(indent);
+        }
+    }
+    false
+}
+
+/// Strip a trailing `# comment` that is outside quotes.
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (index, ch) in raw.char_indices() {
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '#' => return &raw[..index],
+                _ => {}
+            },
+        }
+    }
+    raw
+}
+
+/// Split a YAML flow list (`[a, b]`) or a scalar into bare item names.
+fn yaml_list_items(raw: &str) -> Vec<String> {
+    strip_yaml_comment(raw)
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|item| {
+            item.split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_owned()
+        })
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
 fn write_private_config(path: &Path, content: &str) -> Result<(), AdapterError> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
@@ -256,6 +406,7 @@ fn session_directory(
 }
 
 struct HermesLayout {
+    session_root: PathBuf,
     home: PathBuf,
     hermes_home: PathBuf,
     work: PathBuf,
@@ -341,6 +492,7 @@ fn build_layout(
         ))
     })?;
     Ok(HermesLayout {
+        session_root,
         home,
         hermes_home,
         work,
@@ -357,6 +509,7 @@ fn hermes_config_text(
     base_url: &str,
     placeholder_api_key: &str,
     default_model: Option<&str>,
+    clarify_explicit: bool,
 ) -> String {
     let mut text = String::new();
     text.push_str("model:\n");
@@ -367,7 +520,89 @@ fn hermes_config_text(
         let quoted = serde_json::to_string(model).unwrap_or_else(|_| "\"\"".to_owned());
         text.push_str(&format!("  default: {quoted}\n"));
     }
+    if clarify_explicit {
+        // Only the explicitly declared, allowlisted toolsets are projected;
+        // the isolated config never copies anything else from the source.
+        text.push_str("platform_toolsets:\n");
+        text.push_str("  acp:\n");
+        text.push_str("    - hermes-acp\n");
+        text.push_str("    - clarify\n");
+    }
     text
+}
+
+/// Capabilities as verified against real Hermes 1.0.0 (`hermes-102`):
+/// permission interactions and interrupt are supported, history replay only
+/// when the agent advertised `loadSession`, questions only on the explicit
+/// `clarify` branches, and never reject messages, steering or tool injection.
+fn hermes_capabilities(
+    options: &[ConfigOptionSpec],
+    question_mode: QuestionMode,
+    load_session: bool,
+) -> AdapterCapabilities {
+    let mut interactions = vec!["permission".to_owned()];
+    if question_mode.supported() {
+        interactions.push("question".to_owned());
+    }
+    AdapterCapabilities {
+        interactions,
+        supports_interrupt: true,
+        supports_permission_reject_message: false,
+        supports_history_replay: load_session,
+        supports_steer: false,
+        supports_tool_injection: false,
+        supports_config_options: !options.is_empty(),
+        config_options: options.to_vec(),
+    }
+}
+
+/// Daemon-side launch options for the Hermes adapter. Both fields are read
+/// from the daemon environment by default; explicit values are only used by
+/// the programmatic launch seam (tests). Neither can be influenced by a
+/// browser/client request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HermesLaunchOptions {
+    /// Local bounded wait after a fail-closed `-32601` (default 15 s, cap 30 s).
+    pub permission_wait: Option<Duration>,
+    /// Explicit opt-in to declare `elicitation.form` during `initialize`.
+    pub elicitation_form: Option<bool>,
+    /// Upper bound for one `session/prompt` turn. Can only *shorten* the
+    /// daemon default (`HERMES_PROMPT_TIMEOUT`); zero or larger values fall
+    /// back to the default. Lets tests exercise the timeout cleanup path.
+    pub prompt_timeout: Option<Duration>,
+}
+
+impl HermesLaunchOptions {
+    pub const fn from_env() -> Self {
+        Self {
+            permission_wait: None,
+            elicitation_form: None,
+            prompt_timeout: None,
+        }
+    }
+
+    fn resolved_permission_wait(self) -> Duration {
+        sanitize_permission_wait(
+            self.permission_wait
+                .or_else(|| Some(permission_wait_from_env())),
+        )
+    }
+
+    fn resolved_prompt_timeout(self) -> Duration {
+        sanitize_prompt_timeout(self.prompt_timeout)
+    }
+
+    fn resolved_elicitation_form(self) -> bool {
+        self.elicitation_form
+            .unwrap_or_else(elicitation_form_from_env)
+    }
+}
+
+/// Prompt bound that can only be shortened relative to the daemon default.
+fn sanitize_prompt_timeout(configured: Option<Duration>) -> Duration {
+    configured
+        .filter(|value| !value.is_zero() && *value <= HERMES_PROMPT_TIMEOUT)
+        .unwrap_or(HERMES_PROMPT_TIMEOUT)
 }
 
 fn map_acp_error(error: AcpError) -> AdapterError {
@@ -396,19 +631,6 @@ fn map_acp_error(error: AcpError) -> AdapterError {
         AcpError::Protocol(detail) => {
             AdapterError::Protocol(format!("hermes acp protocol error: {detail}"))
         }
-    }
-}
-
-fn capabilities_from_config_options(options: &[ConfigOptionSpec]) -> AdapterCapabilities {
-    AdapterCapabilities {
-        interactions: Vec::new(),
-        supports_interrupt: false,
-        supports_permission_reject_message: false,
-        supports_history_replay: false,
-        supports_steer: false,
-        supports_tool_injection: false,
-        supports_config_options: !options.is_empty(),
-        config_options: options.to_vec(),
     }
 }
 
@@ -678,13 +900,111 @@ struct SessionBinding {
     directory: PathBuf,
     model: ModelSelection,
     config_options: Vec<ConfigOptionSpec>,
+    /// Turns known to be persisted upstream (reached a `stopReason` response).
     turns: u32,
+    /// Prompts sent since the last verified load; a retained replay is only
+    /// reused while this is zero.
+    turns_since_load: u32,
+    /// Bounded replay frames retained by the last verified load.
+    last_replay: Option<Vec<Value>>,
+    last_replay_truncated: bool,
+}
+
+/// A server request surfaced during a turn and waiting for the user's reply.
+#[derive(Debug, Clone)]
+struct PendingInteraction {
+    turn_handle: String,
+    wire_id: Value,
+    session_id: String,
+    kind: PendingKind,
+}
+
+#[derive(Debug, Clone)]
+enum PendingKind {
+    Permission {
+        request: PermissionRequest,
+        options: PermissionOptions,
+    },
+    /// Clarify question delivered as a choice/skip permission card.
+    Card {
+        info: FormInfo,
+        options: Vec<(String, String)>,
+        skip_option_id: Option<String>,
+    },
+    /// Clarify question delivered as an `elicitation/create` string enum form.
+    Elicitation { form: ElicitationForm },
+}
+
+impl PendingKind {
+    fn public_id(&self) -> &str {
+        match self {
+            Self::Permission { request, .. } => &request.id,
+            Self::Card { info, .. } => &info.id,
+            Self::Elicitation { form } => &form.info.id,
+        }
+    }
 }
 
 #[derive(Default)]
 struct HermesState {
     bindings: HashMap<String, SessionBinding>,
     probe_cache: Option<(PathBuf, AdapterDirectoryProbe)>,
+    pending: HashMap<String, PendingInteraction>,
+    /// Live turns by opaque turn handle, for `interrupt` arbitration.
+    active_cancels: HashMap<String, Arc<CancelTracker>>,
+    /// Normalised raw JSON-RPC wire ids that were successfully registered in
+    /// each live turn (pending, replied or swept). The key is the raw wire id
+    /// with its JSON type tagged, not the public id, so reusing one id across
+    /// interaction types (`session/request_permission`, permission cards,
+    /// `elicitation/create`) is still refused in the same turn even after its
+    /// first entry left `pending`.
+    turn_request_ids: HashMap<String, HashSet<String>>,
+    quarantine: QuarantineTable,
+    /// Last private diagnostic (fixed code) for inspection; never a
+    /// public field.
+    last_diagnostic: Option<&'static str>,
+    last_residual: Option<GatewayResidual>,
+}
+
+impl HermesState {
+    /// A turn is replyable only while its tracker exists *and* is still
+    /// `Running`; a missing tracker fails closed just like a stopped one.
+    fn active_turn_running(&self, turn_handle: &str) -> bool {
+        self.active_cancels
+            .get(turn_handle)
+            .is_some_and(|tracker| tracker.phase() == CancelPhase::Running)
+    }
+
+    /// Whether a normalised raw wire id was already registered in this turn.
+    fn turn_wire_id_seen(&self, turn_handle: &str, wire_id_key: &str) -> bool {
+        self.turn_request_ids
+            .get(turn_handle)
+            .is_some_and(|ids| ids.contains(wire_id_key))
+    }
+
+    /// Validate a pending reply target under one state lock: session binding,
+    /// public id, owning session and fail-closed active turn (`Running`).
+    fn pending_reply_target(
+        &self,
+        native_session_id: &str,
+        public_id: &str,
+    ) -> Result<&PendingInteraction, AdapterError> {
+        if !self.bindings.contains_key(native_session_id) {
+            return Err(AdapterError::SessionNotOwned(
+                "hermes session is not owned by this adapter".into(),
+            ));
+        }
+        let Some(pending) = self.pending.get(public_id) else {
+            return Err(AdapterError::InteractionNotPending);
+        };
+        if pending.session_id != native_session_id {
+            return Err(AdapterError::InteractionNotPending);
+        }
+        if !self.active_turn_running(&pending.turn_handle) {
+            return Err(AdapterError::InteractionNotPending);
+        }
+        Ok(pending)
+    }
 }
 
 struct HermesAdapterInner {
@@ -693,7 +1013,23 @@ struct HermesAdapterInner {
     hermes_home: PathBuf,
     broker: TokioMutex<Option<HermesBroker>>,
     state: TokioMutex<HermesState>,
+    ledger: TokioMutex<ReplayLedger>,
+    /// Serialises whole `load_and_verify` runs (adapter = one session), so the
+    /// read-only consistency check and the compare-and-set commit of one load
+    /// can never interleave with another; the ledger CAS is scoped to this
+    /// adapter instance (the ledger is read from disk once at launch, no
+    /// cross-process re-read or `flock`).
+    load_gate: TokioMutex<()>,
     shutdown: TokioMutex<bool>,
+    /// Generation token for the isolated home. Only the current owner may run
+    /// the home-wide cleanup, so a stale generation's `Drop`/teardown never
+    /// kills a newer generation that reuses the same deterministic home.
+    ownership: HomeOwnership,
+    /// Set once `teardown_unlocked` ran.
+    torn_down: std::sync::atomic::AtomicBool,
+    permission_wait: Duration,
+    prompt_timeout: Duration,
+    question_mode: QuestionMode,
 }
 
 /// Per-session Hermes adapter. Kept under the historical `HermesStubFactory`
@@ -704,14 +1040,46 @@ pub struct HermesAdapter {
 }
 
 impl Drop for HermesAdapter {
+    /// An adapter dropped without an explicit teardown (ChatService replaced
+    /// or discarded it) is cleaned through the same gated, owner-checked
+    /// teardown as every other path — never through a raw home scan, which
+    /// could kill a newer generation that already took over the home.
     fn drop(&mut self) {
         self.inner.client.close_stdin();
-        let hermes_home = self.inner.hermes_home.clone();
-        let _ = std::thread::Builder::new()
-            .name("hermes-cleanup".into())
-            .spawn(move || {
-                let _ = cleanup_hermes_home_processes(&hermes_home, Duration::from_millis(500));
-            });
+        if self
+            .inner
+            .torn_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let cleanup = async move {
+            let _ = inner.teardown().await;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(cleanup);
+            }
+            Err(_) => {
+                // No runtime: move the ownership-bearing inner (the
+                // generation token) into the cleanup thread and run the same
+                // generation-gated entry. A captured static bool would go
+                // stale as soon as this drop releases `HomeOwnership`.
+                let inner = Arc::clone(&self.inner);
+                let _ = std::thread::Builder::new()
+                    .name("hermes-cleanup".into())
+                    .spawn(move || {
+                        let hermes_home = inner.hermes_home.clone();
+                        let generation = inner.ownership.generation();
+                        let _ = cleanup_hermes_home_processes_owned(
+                            &hermes_home,
+                            generation,
+                            Duration::from_millis(500),
+                        );
+                    });
+            }
+        }
     }
 }
 
@@ -883,10 +1251,9 @@ impl HermesAdapter {
         Ok(configs)
     }
 
-    async fn list_session_cwd(
-        &self,
-        native_session_id: &str,
-    ) -> Result<Option<PathBuf>, AdapterError> {
+    /// Every persisted session with its canonical cwd, across bounded pages.
+    async fn list_sessions(&self) -> Result<Vec<(String, PathBuf)>, AdapterError> {
+        let mut sessions: Vec<(String, PathBuf)> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         for page in 0..MAX_LIST_PAGES {
@@ -902,12 +1269,12 @@ impl HermesAdapter {
                     "hermes session/list result is malformed".into(),
                 ));
             };
-            let Some(Value::Array(sessions)) = object.get("sessions") else {
+            let Some(Value::Array(entries)) = object.get("sessions") else {
                 return Err(AdapterError::Protocol(
                     "hermes session/list is missing sessions".into(),
                 ));
             };
-            for entry in sessions {
+            for entry in entries {
                 let Some(entry) = entry.as_object() else {
                     return Err(AdapterError::Protocol(
                         "hermes session/list entry is malformed".into(),
@@ -918,9 +1285,6 @@ impl HermesAdapter {
                         "hermes session/list entry is missing sessionId".into(),
                     ));
                 };
-                if session_id != native_session_id {
-                    continue;
-                }
                 let Some(cwd) = entry.get("cwd").and_then(Value::as_str) else {
                     return Err(AdapterError::Protocol(
                         "hermes session/list entry is missing cwd".into(),
@@ -933,10 +1297,10 @@ impl HermesAdapter {
                 }
                 let cwd_path = PathBuf::from(cwd);
                 let canonical = std::fs::canonicalize(&cwd_path).unwrap_or(cwd_path);
-                return Ok(Some(canonical));
+                sessions.push((session_id.to_owned(), canonical));
             }
             let next_cursor = match object.get("nextCursor") {
-                None | Some(Value::Null) => return Ok(None),
+                None | Some(Value::Null) => return Ok(sessions),
                 Some(Value::String(text)) if valid_text(text, 1024) => text.clone(),
                 Some(_) => {
                     return Err(AdapterError::Protocol(
@@ -959,6 +1323,57 @@ impl HermesAdapter {
         Err(AdapterError::Protocol(
             "hermes session/list exceeded the pagination limit".into(),
         ))
+    }
+
+    async fn list_session_cwd(
+        &self,
+        native_session_id: &str,
+    ) -> Result<Option<PathBuf>, AdapterError> {
+        Ok(self
+            .list_sessions()
+            .await?
+            .into_iter()
+            .find(|(session_id, _)| session_id == native_session_id)
+            .map(|(_, cwd)| cwd))
+    }
+
+    fn capabilities(&self, configs: &[ConfigOptionSpec]) -> AdapterCapabilities {
+        hermes_capabilities(
+            configs,
+            self.inner.question_mode,
+            self.inner.client.load_session_supported(),
+        )
+    }
+
+    /// Fail closed on the load/adopt path, remembering the private diagnostic.
+    async fn fail_load(&self, diagnostic: RecoveryDiagnostic) -> AdapterError {
+        self.inner.state.lock().await.last_diagnostic = Some(diagnostic.code());
+        diagnostic.into_load_error()
+    }
+
+    /// Fail closed on the `recover_turn` path, remembering the diagnostic.
+    async fn fail_recovery(&self, diagnostic: RecoveryDiagnostic) -> AdapterError {
+        self.inner.state.lock().await.last_diagnostic = Some(diagnostic.code());
+        diagnostic.into_recovery_error()
+    }
+
+    async fn note_diagnostic(&self, code: &'static str) {
+        self.inner.state.lock().await.last_diagnostic = Some(code);
+    }
+
+    /// Refuse a session that is bound but quarantined, or not bound at all.
+    async fn bound_session(&self, native_session_id: &str) -> Result<SessionBinding, AdapterError> {
+        let state = self.inner.state.lock().await;
+        if state.quarantine.is_quarantined(native_session_id) {
+            return Err(RecoveryDiagnostic::SessionMappingMissing.into_load_error());
+        }
+        state
+            .bindings
+            .get(native_session_id)
+            .cloned()
+            .ok_or_else(|| {
+                AdapterError::SessionNotOwned("hermes session is not owned by this adapter".into())
+            })
     }
 
     async fn probe_directory_impl(
@@ -989,7 +1404,7 @@ impl HermesAdapter {
         let probe = match self.parse_catalog(&reply.result) {
             Ok((models, configs)) if !models.is_empty() => AdapterDirectoryProbe {
                 models,
-                capabilities: Some(capabilities_from_config_options(&configs)),
+                capabilities: Some(self.capabilities(&configs)),
             },
             _ => AdapterDirectoryProbe {
                 models: Vec::new(),
@@ -1001,6 +1416,22 @@ impl HermesAdapter {
             state.probe_cache = Some((canonical, probe.clone()));
         }
         Ok(probe)
+    }
+
+    fn new_binding(
+        directory: PathBuf,
+        model: ModelSelection,
+        config_options: Vec<ConfigOptionSpec>,
+    ) -> SessionBinding {
+        SessionBinding {
+            directory,
+            model,
+            config_options,
+            turns: 0,
+            turns_since_load: 0,
+            last_replay: None,
+            last_replay_truncated: false,
+        }
     }
 
     async fn create_session_impl(
@@ -1026,106 +1457,146 @@ impl HermesAdapter {
                 HERMES_SESSION_TIMEOUT,
             )
             .await?;
-        let Some(object) = reply.result.as_object() else {
-            return Err(AdapterError::Protocol(
-                "hermes session/new result is malformed".into(),
-            ));
-        };
-        let Some(session_id) = object.get("sessionId").and_then(Value::as_str) else {
-            return Err(AdapterError::Protocol(
-                "hermes session/new is missing sessionId".into(),
-            ));
-        };
-        if !valid_text(session_id, MAX_MODEL_STRING_CHARS) {
-            return Err(AdapterError::Protocol(
-                "hermes session/new returned an invalid sessionId".into(),
-            ));
-        }
-        let session_id = session_id.to_owned();
-        let (models, configs) = self.parse_catalog(&reply.result)?;
-        if models.is_empty() {
-            return Err(AdapterError::ModelUnavailable {
-                model: request.model.display(),
-                detail: "hermes advertised no models".into(),
-            });
-        }
-        validate_model_against_catalog(&request.model, &models)?;
-        let current_model_id = reply
-            .result
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str);
-        let configs = self
-            .ensure_model_and_variant(
-                &session_id,
-                configs,
+        let finished = self
+            .finish_created_session(
+                &reply.result,
                 &request.model,
-                &models,
-                current_model_id,
+                &directory_text,
+                &request.config_options,
             )
-            .await?;
-        let configs = self
-            .apply_overrides(&session_id, configs, &request.config_options)
-            .await?;
-        let capabilities = capabilities_from_config_options(&configs);
+            .await;
+        let (session_id, configs) = match finished {
+            Ok(finished) => finished,
+            Err(error) => {
+                self.quarantine_created_session(&reply.result).await;
+                return Err(error);
+            }
+        };
+        {
+            let mut state = self.inner.state.lock().await;
+            if state.quarantine.is_quarantined(&session_id) {
+                return Err(RecoveryDiagnostic::SessionMappingMissing.into_load_error());
+            }
+            state.bindings.insert(
+                session_id.clone(),
+                Self::new_binding(canonical, request.model.clone(), configs.clone()),
+            );
+        }
         let info = SessionInfo {
-            id: session_id.clone(),
+            id: session_id,
             model: Some(ModelRef {
                 provider_id: HERMES_PROVIDER_ID.to_owned(),
                 id: request.model.id.clone(),
                 variant: Some(request.model.variant.clone()),
             }),
-            location_directory: Some(directory_text.clone()),
+            location_directory: Some(directory_text),
             title: None,
             outcome: None,
         };
-        {
-            let mut state = self.inner.state.lock().await;
-            state.bindings.insert(
-                session_id.clone(),
-                SessionBinding {
-                    directory: canonical,
-                    model: request.model.clone(),
-                    config_options: configs,
-                    turns: 0,
-                },
-            );
-        }
         Ok(SessionCreateOutcome {
             info,
-            capabilities: Some(capabilities),
+            capabilities: Some(self.capabilities(&configs)),
         })
     }
 
-    async fn adopt_session_impl(
+    /// Shared tail of `session/new`/`session/fork`: validate the returned
+    /// session id and catalog, confirm the selected model and return the
+    /// confirmed config options.
+    /// A `session/new`/`session/fork` that answered ok but could not be
+    /// finished (catalog/model/setter failure) left a session upstream whose
+    /// zero side effects cannot be proven: quarantine it so no later
+    /// load/resume/prompt touches it (S4). Nothing is ever sent for it.
+    async fn quarantine_created_session(&self, result: &Value) {
+        let Some(session_id) = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|session_id| valid_text(session_id, MAX_MODEL_STRING_CHARS))
+        else {
+            return;
+        };
+        let mut state = self.inner.state.lock().await;
+        state.quarantine.quarantine(session_id);
+        state.last_diagnostic = Some(RecoveryDiagnostic::SessionMappingMissing.code());
+    }
+
+    async fn finish_created_session(
         &self,
-        request: SessionAdoptRequest,
-    ) -> Result<Option<AdapterCapabilities>, AdapterError> {
-        if request.mcp_injection.is_some() {
-            return Err(AdapterError::Unsupported(
-                "hermes mcp injection is not supported".into(),
+        result: &Value,
+        model: &ModelSelection,
+        _directory_text: &str,
+        overrides: &[ConfigOptionOverride],
+    ) -> Result<(String, Vec<ConfigOptionSpec>), AdapterError> {
+        let Some(object) = result.as_object() else {
+            return Err(AdapterError::Protocol(
+                "hermes session result is malformed".into(),
+            ));
+        };
+        let Some(session_id) = object.get("sessionId").and_then(Value::as_str) else {
+            return Err(AdapterError::Protocol(
+                "hermes session is missing sessionId".into(),
+            ));
+        };
+        if !valid_text(session_id, MAX_MODEL_STRING_CHARS) {
+            return Err(AdapterError::Protocol(
+                "hermes session returned an invalid sessionId".into(),
             ));
         }
-        validate_model_shape(&request.model)?;
+        let session_id = session_id.to_owned();
+        let (models, configs) = self.parse_catalog(result)?;
+        if models.is_empty() {
+            return Err(AdapterError::ModelUnavailable {
+                model: model.display(),
+                detail: "hermes advertised no models".into(),
+            });
+        }
+        validate_model_against_catalog(model, &models)?;
+        let current_model_id = result
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str);
+        let configs = self
+            .ensure_model_and_variant(&session_id, configs, model, &models, current_model_id)
+            .await?;
+        let configs = self
+            .apply_overrides(&session_id, configs, overrides)
+            .await?;
+        Ok((session_id, configs))
+    }
+
+    /// Shared verification path for `session/load` and `session/resume`
+    /// (R3/D7). Cross-cwd requests are refused before anything is sent; the
+    /// response never carries `sessionId` on Hermes 1.0.0, so the requested id
+    /// stays the binding unless the response names a different one; any
+    /// compaction evidence, zero replay, replay gap, duplicate item or
+    /// inconsistent repeated load fails closed into `NeedsVerification`.
+    async fn load_and_verify(
+        &self,
+        method: &str,
+        native_session_id: &str,
+        canonical: &Path,
+        directory_text: &str,
+        model: &ModelSelection,
+    ) -> Result<(AdapterCapabilities, Vec<Value>), AdapterError> {
+        // One load at a time per adapter: the check below and the CAS commit
+        // at the end belong to the same critical section.
+        let _load = self.inner.load_gate.lock().await;
         if !self.inner.client.load_session_supported() {
             return Err(AdapterError::Unsupported(
                 "hermes session/load is not advertised".into(),
             ));
         }
-        let native_session_id = request.native_session_id.clone();
-        if !valid_text(&native_session_id, MAX_MODEL_STRING_CHARS) {
+        if !valid_text(native_session_id, MAX_MODEL_STRING_CHARS) {
             return Err(AdapterError::SessionNotOwned(
                 "hermes native session id is invalid".into(),
             ));
         }
-        let canonical = self.canonical_directory(&request.directory).await?;
-        let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
-            return Err(AdapterError::InvalidDirectory(
-                "directory is not valid UTF-8".into(),
-            ));
-        };
+        let session_hash = session_id_sha256(native_session_id);
+        let ledger_knows_session = self.inner.ledger.lock().await.has_session(&session_hash);
         let local_binding = {
             let state = self.inner.state.lock().await;
-            state.bindings.get(&native_session_id).cloned()
+            if state.quarantine.is_quarantined(native_session_id) {
+                return Err(RecoveryDiagnostic::SessionMappingMissing.into_load_error());
+            }
+            state.bindings.get(native_session_id).cloned()
         };
         let fresh = local_binding.is_none();
         if let Some(binding) = &local_binding {
@@ -1135,7 +1606,7 @@ impl HermesAdapter {
                 ));
             }
         } else {
-            match self.list_session_cwd(&native_session_id).await? {
+            match self.list_session_cwd(native_session_id).await? {
                 Some(listed_cwd) if listed_cwd == canonical => {}
                 Some(_) => {
                     return Err(AdapterError::SessionBindingChanged(
@@ -1151,7 +1622,7 @@ impl HermesAdapter {
         }
         let reply = self
             .request(
-                "session/load",
+                method,
                 json!({
                     "sessionId": native_session_id,
                     "cwd": directory_text,
@@ -1162,22 +1633,22 @@ impl HermesAdapter {
             .await?;
         let Some(object) = reply.result.as_object() else {
             return Err(AdapterError::Protocol(
-                "hermes session/load result is malformed".into(),
+                "hermes session load result is malformed".into(),
             ));
         };
         match object.get("sessionId") {
             None | Some(Value::Null) => {
                 // Hermes 1.0.0 omits sessionId; bind to the requested id.
             }
-            Some(Value::String(returned)) if returned == &native_session_id => {}
+            Some(Value::String(returned)) if returned == native_session_id => {}
             Some(Value::String(_)) => {
                 return Err(AdapterError::SessionBindingChanged(
-                    "hermes session/load returned a different session id".into(),
+                    "hermes session load returned a different session id".into(),
                 ));
             }
             Some(_) => {
                 return Err(AdapterError::Protocol(
-                    "hermes session/load returned an invalid session id".into(),
+                    "hermes session load returned an invalid session id".into(),
                 ));
             }
         }
@@ -1188,17 +1659,73 @@ impl HermesAdapter {
             && acp_id != native_session_id
         {
             return Err(AdapterError::SessionBindingChanged(
-                "hermes session/load provenance does not match".into(),
+                "hermes session load provenance does not match".into(),
             ));
         }
-        if let Some(depth) = reply
+        // In-place compaction keeps depth 0 but is still compaction: the
+        // replay summary flag below catches it. Depth > 0 or a continuation
+        // kind is the legacy rotation shape and fails closed here.
+        match reply
             .result
             .pointer("/_meta/hermes/sessionProvenance/compressionDepth")
-            && depth.as_u64() != Some(0)
         {
-            return Err(AdapterError::Protocol(
-                "hermes compression replay is not verified".into(),
-            ));
+            None | Some(Value::Null) => {}
+            Some(depth) if depth.as_u64() == Some(0) => {}
+            Some(_) => {
+                return Err(self
+                    .fail_load(RecoveryDiagnostic::HistoryCompactionDepth)
+                    .await);
+            }
+        }
+        match reply
+            .result
+            .pointer("/_meta/hermes/sessionProvenance/sessionKind")
+        {
+            None | Some(Value::Null) => {}
+            Some(Value::String(kind)) if kind == "root" => {}
+            Some(_) => {
+                return Err(self
+                    .fail_load(RecoveryDiagnostic::HistoryCompactionContinuation)
+                    .await);
+            }
+        }
+        let summary = match analyze_replay(&reply.replay_frames, reply.replay_truncated) {
+            Ok(summary) => summary,
+            Err(diagnostic) => return Err(self.fail_load(diagnostic).await),
+        };
+        let local_turns = local_binding
+            .as_ref()
+            .map(|binding| binding.turns)
+            .unwrap_or(0);
+        let expected_replay = fresh || local_turns > 0 || ledger_knows_session;
+        if reply.replay_updates == 0 && expected_replay {
+            return Err(self.fail_load(RecoveryDiagnostic::HistoryZeroReplay).await);
+        }
+        if let Some(binding) = &local_binding
+            && (summary.segments.len() as u32) < binding.turns
+        {
+            return Err(self.fail_load(RecoveryDiagnostic::HistoryReplayGap).await);
+        }
+        // A repeated load without any turn in between must replay the same
+        // items; a changed fingerprint there is an inconsistent duplicate load.
+        // This comparison is read-only: the verified baseline fingerprint is
+        // committed only after every check below passed, so a rejected load
+        // never replaces it (a retry with the same deviant replay fails again
+        // instead of fail-opening).
+        let (consistency, baseline) = {
+            let ledger = self.inner.ledger.lock().await;
+            (
+                ledger.check_load(&session_hash, &summary.fingerprint),
+                ledger.load_baseline(&session_hash),
+            )
+        };
+        if consistency == LoadConsistency::Changed
+            && let Some(binding) = &local_binding
+            && binding.turns_since_load == 0
+        {
+            return Err(self
+                .fail_load(RecoveryDiagnostic::HistoryInconsistentLoad)
+                .await);
         }
         let entries = parse_models_field(&reply.result)?;
         let mut configs = parse_config_options_field(&reply.result)?;
@@ -1206,8 +1733,8 @@ impl HermesAdapter {
             Some(entries) => {
                 if entries.is_empty() {
                     return Err(AdapterError::ModelUnavailable {
-                        model: request.model.display(),
-                        detail: "hermes session/load advertised no models".into(),
+                        model: model.display(),
+                        detail: "hermes session load advertised no models".into(),
                     });
                 }
                 build_model_options(entries, &configs)
@@ -1215,45 +1742,256 @@ impl HermesAdapter {
             None => Vec::new(),
         };
         if !models.is_empty() {
-            validate_model_against_catalog(&request.model, &models)?;
+            validate_model_against_catalog(model, &models)?;
             let current_model_id = reply
                 .result
                 .pointer("/models/currentModelId")
                 .and_then(Value::as_str);
             configs = self
                 .ensure_model_and_variant(
-                    &native_session_id,
+                    native_session_id,
                     configs,
-                    &request.model,
+                    model,
                     &models,
                     current_model_id,
                 )
                 .await?;
         }
-        let local_turns = local_binding.as_ref().map(|binding| binding.turns);
-        if reply.replay_updates == 0 && (fresh || local_turns.unwrap_or(0) > 0) {
-            return Err(AdapterError::Protocol(
-                "hermes session/load returned no replay".into(),
-            ));
-        }
         let turns = if fresh {
-            if reply.replay_updates > 0 { 1 } else { 0 }
+            summary.segments.len() as u32
         } else {
-            local_turns.unwrap_or(0)
+            local_turns.max(summary.segments.len() as u32)
         };
+        let caps = self.capabilities(&configs);
+        // Every check passed: commit the verified fingerprint as a CAS against
+        // the baseline observed above. A changed fingerprint is only
+        // accepted when a turn happened since the last verified load (or for
+        // a fresh adapter generation, which has no local turn count); the
+        // ledger refuses anything else without writing, and that refusal is
+        // `NeedsVerification(history_incomplete)`. Only a load with a
+        // non-empty replay marks the session as having history.
+        let allow_change = local_binding
+            .as_ref()
+            .is_none_or(|binding| binding.turns_since_load > 0);
+        let committed = self.inner.ledger.lock().await.commit_load(
+            &session_hash,
+            &summary.fingerprint,
+            reply.replay_updates > 0,
+            baseline.as_deref(),
+            allow_change,
+        );
+        match committed {
+            Ok(LoadConsistency::Changed) if !allow_change => {
+                return Err(self
+                    .fail_load(RecoveryDiagnostic::HistoryInconsistentLoad)
+                    .await);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // Baseline moved under us or an unexpected change: the ledger
+                // is untouched, the binding is not written.
+                return Err(self
+                    .fail_load(RecoveryDiagnostic::HistoryInconsistentLoad)
+                    .await);
+            }
+        }
         {
             let mut state = self.inner.state.lock().await;
             state.bindings.insert(
-                native_session_id.clone(),
+                native_session_id.to_owned(),
                 SessionBinding {
-                    directory: canonical,
-                    model: request.model.clone(),
-                    config_options: configs.clone(),
+                    directory: canonical.to_path_buf(),
+                    model: model.clone(),
+                    config_options: configs,
                     turns,
+                    turns_since_load: 0,
+                    last_replay: Some(reply.replay_frames.clone()),
+                    last_replay_truncated: reply.replay_truncated,
                 },
             );
         }
-        Ok(Some(capabilities_from_config_options(&configs)))
+        Ok((caps, reply.replay_frames))
+    }
+
+    async fn adopt_session_impl(
+        &self,
+        request: SessionAdoptRequest,
+    ) -> Result<Option<AdapterCapabilities>, AdapterError> {
+        if request.mcp_injection.is_some() {
+            return Err(AdapterError::Unsupported(
+                "hermes mcp injection is not supported".into(),
+            ));
+        }
+        validate_model_shape(&request.model)?;
+        let canonical = self.canonical_directory(&request.directory).await?;
+        let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
+            return Err(AdapterError::InvalidDirectory(
+                "directory is not valid UTF-8".into(),
+            ));
+        };
+        let (caps, _) = self
+            .load_and_verify(
+                "session/load",
+                &request.native_session_id,
+                &canonical,
+                &directory_text,
+                &request.model,
+            )
+            .await?;
+        Ok(Some(caps))
+    }
+
+    /// `session/resume` is load-shaped on Hermes 1.0.0 (no `sessionId`, full
+    /// replay, repeatable). It shares the verified load path so a different
+    /// cwd is refused before anything is sent and the same replay checks apply.
+    pub async fn resume_session(
+        &self,
+        request: SessionAdoptRequest,
+    ) -> Result<Option<AdapterCapabilities>, AdapterError> {
+        if request.mcp_injection.is_some() {
+            return Err(AdapterError::Unsupported(
+                "hermes mcp injection is not supported".into(),
+            ));
+        }
+        validate_model_shape(&request.model)?;
+        let canonical = self.canonical_directory(&request.directory).await?;
+        let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
+            return Err(AdapterError::InvalidDirectory(
+                "directory is not valid UTF-8".into(),
+            ));
+        };
+        let (caps, _) = self
+            .load_and_verify(
+                "session/resume",
+                &request.native_session_id,
+                &canonical,
+                &directory_text,
+                &request.model,
+            )
+            .await?;
+        Ok(Some(caps))
+    }
+
+    /// `session/fork` (R4). The canonical cwd is validated before anything is
+    /// sent. A fork that errors upstream may still have created a child, so
+    /// `session/list` is compared before/after: any new id that is not the
+    /// verified child is quarantined and the fork fails with
+    /// `session_mapping_missing` because zero side effects can no longer be
+    /// proven. No remote close/delete RPC is ever attempted.
+    pub async fn fork_session(
+        &self,
+        request: HermesForkRequest,
+    ) -> Result<SessionCreateOutcome, AdapterError> {
+        validate_model_shape(&request.model)?;
+        let parent = request.parent_session_id.clone();
+        self.bound_session(&parent).await?;
+        let canonical = self.canonical_directory(&request.directory).await?;
+        let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
+            return Err(AdapterError::InvalidDirectory(
+                "directory is not valid UTF-8".into(),
+            ));
+        };
+        let before = self.list_sessions().await?;
+        let before_ids: Vec<String> = before.iter().map(|(id, _)| id.clone()).collect();
+        let reply = match self
+            .request(
+                "session/fork",
+                json!({
+                    "sessionId": parent,
+                    "cwd": directory_text,
+                    "mcpServers": [],
+                }),
+                HERMES_SESSION_TIMEOUT,
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                let after = self.list_sessions().await.ok();
+                let orphans = after
+                    .as_ref()
+                    .map(|after| {
+                        new_session_ids(
+                            &before_ids,
+                            &after.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut state = self.inner.state.lock().await;
+                for id in &orphans {
+                    state.quarantine.quarantine(id);
+                }
+                if orphans.is_empty() && after.is_some() {
+                    // Nothing new upstream: the error itself is the verdict.
+                    return Err(error);
+                }
+                state.last_diagnostic = Some(RecoveryDiagnostic::SessionMappingMissing.code());
+                return Err(RecoveryDiagnostic::SessionMappingMissing.into_load_error());
+            }
+        };
+        let finished = self
+            .finish_created_session(&reply.result, &request.model, &directory_text, &[])
+            .await;
+        let (child, configs) = match finished {
+            Ok(finished) => finished,
+            Err(error) => {
+                self.quarantine_created_session(&reply.result).await;
+                return Err(error);
+            }
+        };
+        if child == parent {
+            return Err(AdapterError::Protocol(
+                "hermes session/fork returned the parent session id".into(),
+            ));
+        }
+        let after = self.list_sessions().await?;
+        let orphans: Vec<String> = new_session_ids(
+            &before_ids,
+            &after.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .filter(|id| id != &child)
+        .collect();
+        {
+            let mut state = self.inner.state.lock().await;
+            for id in &orphans {
+                state.quarantine.quarantine(id);
+            }
+            if !orphans.is_empty() {
+                // Extra ids mean the fork's side effects are not provable:
+                // the child itself is quarantined too, never adopted.
+                state.quarantine.quarantine(&child);
+                state.last_diagnostic = Some(RecoveryDiagnostic::SessionMappingMissing.code());
+                return Err(RecoveryDiagnostic::SessionMappingMissing.into_load_error());
+            }
+            state.bindings.insert(
+                child.clone(),
+                Self::new_binding(canonical, request.model.clone(), configs.clone()),
+            );
+        }
+        let info = SessionInfo {
+            id: child,
+            model: Some(ModelRef {
+                provider_id: HERMES_PROVIDER_ID.to_owned(),
+                id: request.model.id.clone(),
+                variant: Some(request.model.variant.clone()),
+            }),
+            location_directory: Some(directory_text),
+            title: None,
+            outcome: None,
+        };
+        Ok(SessionCreateOutcome {
+            info,
+            capabilities: Some(self.capabilities(&configs)),
+        })
+    }
+
+    /// `session/close` answers `{}` and closes nothing on Hermes 1.0.0, so the
+    /// capability is fixed `UNSUPPORTED`: the method is never sent.
+    pub async fn close_session(&self, _native_session_id: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported(
+            "hermes session/close is not supported".into(),
+        ))
     }
 
     async fn open_turn_impl(
@@ -1262,15 +2000,7 @@ impl HermesAdapter {
         request: TurnRequest,
     ) -> Result<Box<dyn AdapterTurn>, AdapterError> {
         validate_model_shape(&request.model)?;
-        let binding = {
-            let state = self.inner.state.lock().await;
-            state.bindings.get(native_session_id).cloned()
-        };
-        let Some(binding) = binding else {
-            return Err(AdapterError::SessionNotOwned(
-                "hermes session is not owned by this adapter".into(),
-            ));
-        };
+        let binding = self.bound_session(native_session_id).await?;
         if binding.model != request.model {
             return Err(AdapterError::InvalidModelSelection {
                 model: request.model.display(),
@@ -1297,12 +2027,20 @@ impl HermesAdapter {
                 &request.config_options,
             )
             .await?;
-        {
-            let mut state = self.inner.state.lock().await;
-            if let Some(binding) = state.bindings.get_mut(native_session_id) {
-                binding.config_options = configs;
-            }
-        }
+        // Baseline of processes attributed to this home before the prompt is
+        // sent: everything that exists now (agent, gateway, supervisor,
+        // leftovers of earlier turns) is protected from turn-scoped cleanup.
+        let hermes_home = self.inner.hermes_home.clone();
+        let baseline =
+            tokio::task::spawn_blocking(move || GatewayOwnership::scan(&hermes_home).processes)
+                .await
+                .map(|processes| {
+                    processes
+                        .into_iter()
+                        .map(|process| (process.pid, process.starttime))
+                        .collect()
+                })
+                .unwrap_or_default();
         let turn = self
             .inner
             .client
@@ -1318,22 +2056,439 @@ impl HermesAdapter {
             )
             .await
             .map_err(map_acp_error)?;
+        let turn_handle = NativeTurnHandle::new(format!("hermes-turn-{}", turn.response_id()));
+        let cancel = Arc::new(CancelTracker::new());
         {
             let mut state = self.inner.state.lock().await;
             if let Some(binding) = state.bindings.get_mut(native_session_id) {
-                binding.turns = binding.turns.saturating_add(1);
+                binding.config_options = configs;
+                binding.turns_since_load = binding.turns_since_load.saturating_add(1);
             }
+            state
+                .active_cancels
+                .insert(turn_handle.as_str().to_owned(), Arc::clone(&cancel));
         }
-        let handle = NativeTurnHandle::new(format!("hermes-turn-{}", turn.response_id()));
+        let assistant_message_id = format!("hermes-msg-{}", turn.response_id());
+        let ctx = TurnContext {
+            inner: Arc::clone(&self.inner),
+            turn_handle: turn_handle.as_str().to_owned(),
+            cancel,
+            baseline,
+            user_sha256: text_sha256(&request.text),
+            user_chars: request.text.chars().count(),
+            permission_wait: self.inner.permission_wait,
+            prompt_timeout: self.inner.prompt_timeout,
+            workspace: binding.directory.clone(),
+        };
         Ok(Box::new(HermesActiveTurn::new(
             turn,
             native_session_id.to_owned(),
-            handle,
+            turn_handle,
+            assistant_message_id,
+            ctx,
         )) as Box<dyn AdapterTurn>)
     }
 
-    async fn shutdown_impl(&self) -> ProcessShutdownReport {
-        let mut shutdown = self.inner.shutdown.lock().await;
+    /// `session/cancel` is a no-response notification (R1). The single winner
+    /// of `Running→Cancelling` sends it once; the terminal is observed from the
+    /// original `session/prompt` response (`stopReason=cancelled`), never from
+    /// the notification. Unknown/finished turns report `false` (not active).
+    async fn interrupt_impl(
+        &self,
+        native_session_id: &str,
+        turn_handle: &NativeTurnHandle,
+    ) -> Result<bool, AdapterError> {
+        self.bound_session(native_session_id).await?;
+        let tracker = {
+            let state = self.inner.state.lock().await;
+            state.active_cancels.get(turn_handle.as_str()).cloned()
+        };
+        let Some(tracker) = tracker else {
+            return Ok(false);
+        };
+        if tracker.phase() == CancelPhase::Terminal {
+            return Ok(false);
+        }
+        let first = tracker.request_cancel();
+        // ADR-0018: once the turn is stopping, no user decision may reach the
+        // agent. Drop every pending interaction of this turn before the
+        // cancel notification goes out (and again on repeated stops, in case
+        // a late server request slipped in); later replies fail with
+        // `InteractionNotPending` and never touch the wire.
+        {
+            let mut state = self.inner.state.lock().await;
+            state
+                .pending
+                .retain(|_, pending| pending.turn_handle != turn_handle.as_str());
+            state.turn_request_ids.remove(turn_handle.as_str());
+        }
+        if first {
+            self.inner
+                .client
+                .notify(
+                    "session/cancel",
+                    Some(json!({"sessionId": native_session_id})),
+                )
+                .await
+                .map_err(map_acp_error)?;
+        }
+        Ok(true)
+    }
+
+    async fn get_permission_impl(
+        &self,
+        native_session_id: &str,
+        request_id: &str,
+    ) -> Result<PermissionRequest, AdapterError> {
+        let state = self.inner.state.lock().await;
+        if !state.bindings.contains_key(native_session_id) {
+            return Err(AdapterError::SessionNotOwned(
+                "hermes session is not owned by this adapter".into(),
+            ));
+        }
+        match state.pending.get(request_id) {
+            Some(PendingInteraction {
+                session_id,
+                kind: PendingKind::Permission { request, .. },
+                ..
+            }) if session_id == native_session_id => Ok(request.clone()),
+            _ => Err(AdapterError::InteractionNotPending),
+        }
+    }
+
+    /// Apply a permission decision: exactly one reply per server request. The
+    /// decision is validated against the pending entry first (an unsupported
+    /// decision leaves it pending for a valid one), then the entry is claimed
+    /// before the wire write so a concurrent second reply fails with
+    /// `InteractionNotPending` instead of replying twice.
+    async fn reply_permission_impl(
+        &self,
+        native_session_id: &str,
+        request_id: &str,
+        decision: PermissionDecision,
+        _message: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        // Validation and removal happen in one state-lock critical section:
+        // an invalid decision leaves the entry pending, a valid one removes
+        // it before any wire write, and the reply only uses the registered
+        // `wire_id` of that entry.
+        let (pending, result) = {
+            let mut state = self.inner.state.lock().await;
+            let result = {
+                let pending = state.pending_reply_target(native_session_id, request_id)?;
+                let PendingKind::Permission { options, .. } = &pending.kind else {
+                    return Err(AdapterError::InteractionNotPending);
+                };
+                permission_decision_result(options, decision)?
+            };
+            let pending = state
+                .pending
+                .remove(request_id)
+                .expect("pending entry validated under the same lock");
+            (pending, result)
+        };
+        self.inner
+            .client
+            .reply_result(&pending.wire_id, result)
+            .map_err(map_acp_error)
+    }
+
+    /// Snapshot of the pending entry for `(session, id)` without claiming it.
+    async fn peek_pending(
+        &self,
+        native_session_id: &str,
+        public_id: &str,
+    ) -> Result<PendingKind, AdapterError> {
+        let state = self.inner.state.lock().await;
+        if !state.bindings.contains_key(native_session_id) {
+            return Err(AdapterError::SessionNotOwned(
+                "hermes session is not owned by this adapter".into(),
+            ));
+        }
+        match state.pending.get(public_id) {
+            Some(pending) if pending.session_id == native_session_id => Ok(pending.kind.clone()),
+            _ => Err(AdapterError::InteractionNotPending),
+        }
+    }
+
+    async fn get_form_impl(
+        &self,
+        native_session_id: &str,
+        form_id: &str,
+    ) -> Result<FormDetail, AdapterError> {
+        let info = match self.peek_pending(native_session_id, form_id).await? {
+            PendingKind::Card { info, .. } => info,
+            PendingKind::Elicitation { form } => form.info,
+            PendingKind::Permission { .. } => {
+                return Err(AdapterError::InteractionNotPending);
+            }
+        };
+        Ok(FormDetail {
+            info,
+            state: FormState::Pending,
+        })
+    }
+
+    /// Answer a clarify question: exactly one reply per server request. An
+    /// answer outside the offered choices is refused without claiming, so the
+    /// form stays pending and nothing is answered upstream.
+    async fn reply_form_impl(
+        &self,
+        native_session_id: &str,
+        form_id: &str,
+        answer: serde_json::Map<String, Value>,
+    ) -> Result<(), AdapterError> {
+        let (pending, result) = {
+            let mut state = self.inner.state.lock().await;
+            let result = {
+                let pending = state.pending_reply_target(native_session_id, form_id)?;
+                match &pending.kind {
+                    PendingKind::Card { options, .. } => {
+                        // Exactly one answer for the single question field,
+                        // aligned with the elicitation branch.
+                        if answer.len() != 1 {
+                            return Err(AdapterError::Unsupported(
+                                "hermes clarify answer must have exactly one field".into(),
+                            ));
+                        }
+                        let value = answer
+                            .get(crate::acp::interaction::QUESTION_FIELD_KEY)
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                AdapterError::Unsupported("hermes clarify answer is invalid".into())
+                            })?;
+                        permission_card_reply(options, value)?
+                    }
+                    PendingKind::Elicitation { form } => {
+                        elicitation_accept_result(&form.values, &answer)?
+                    }
+                    PendingKind::Permission { .. } => {
+                        return Err(AdapterError::InteractionNotPending);
+                    }
+                }
+            };
+            let pending = state
+                .pending
+                .remove(form_id)
+                .expect("pending entry validated under the same lock");
+            (pending, result)
+        };
+        self.inner
+            .client
+            .reply_result(&pending.wire_id, result)
+            .map_err(map_acp_error)
+    }
+
+    async fn cancel_form_impl(
+        &self,
+        native_session_id: &str,
+        form_id: &str,
+        _message: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        let (pending, result) = {
+            let mut state = self.inner.state.lock().await;
+            let result = {
+                let pending = state.pending_reply_target(native_session_id, form_id)?;
+                match &pending.kind {
+                    PendingKind::Card { skip_option_id, .. } => {
+                        permission_card_skip(skip_option_id.as_deref())
+                    }
+                    PendingKind::Elicitation { .. } => elicitation_decline_result(),
+                    PendingKind::Permission { .. } => {
+                        return Err(AdapterError::InteractionNotPending);
+                    }
+                }
+            };
+            let pending = state
+                .pending
+                .remove(form_id)
+                .expect("pending entry validated under the same lock");
+            (pending, result)
+        };
+        self.inner
+            .client
+            .reply_result(&pending.wire_id, result)
+            .map_err(map_acp_error)
+    }
+
+    /// `recover_turn` (R1/R3): only a turn whose cancellation is recorded in
+    /// the persisted ledger can be recovered. Its replayed `user`/`tool(failed)`
+    /// records are projected at most once; an already projected turn is
+    /// skipped without re-prompting or re-emitting tool events. Anything else
+    /// (no record, missing/duplicate/mismatched replay, assistant body,
+    /// completed tool) is `NeedsVerification(history_incomplete)`.
+    async fn recover_turn_impl(
+        &self,
+        native_session_id: &str,
+        turn_handle: &NativeTurnHandle,
+    ) -> Result<TurnResult, AdapterError> {
+        let binding = self.bound_session(native_session_id).await?;
+        if !self.inner.client.load_session_supported() {
+            return Err(AdapterError::Unsupported(
+                "hermes session/load is not advertised".into(),
+            ));
+        }
+        let session_hash = session_id_sha256(native_session_id);
+        let record = self
+            .inner
+            .ledger
+            .lock()
+            .await
+            .cancelled(&session_hash, turn_handle.as_str())
+            .cloned();
+        let Some(record) = record else {
+            return Err(self
+                .fail_recovery(RecoveryDiagnostic::HistoryIncomplete)
+                .await);
+        };
+        // A turn whose bounded cleanup left processes behind is never
+        // recovered: its recorded tools may still be running.
+        if record.residual {
+            return Err(self
+                .fail_recovery(RecoveryDiagnostic::ProcessResidual)
+                .await);
+        }
+        let (frames, truncated) = match (&binding.last_replay, binding.turns_since_load) {
+            (Some(frames), 0) => (frames.clone(), binding.last_replay_truncated),
+            _ => {
+                let canonical = binding.directory.clone();
+                let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
+                    return Err(AdapterError::InvalidDirectory(
+                        "directory is not valid UTF-8".into(),
+                    ));
+                };
+                let (_, frames) = self
+                    .load_and_verify(
+                        "session/load",
+                        native_session_id,
+                        &canonical,
+                        &directory_text,
+                        &binding.model,
+                    )
+                    .await?;
+                (frames, false)
+            }
+        };
+        let summary = match analyze_replay(&frames, truncated) {
+            Ok(summary) => summary,
+            Err(diagnostic) => return Err(self.fail_recovery(diagnostic).await),
+        };
+        match match_cancelled_turn(&summary, &record) {
+            Ok(CancelledTurnProjection::AlreadyProjected) => {
+                // Already projected once (live or by an earlier recovery):
+                // not recoverable again. The caller must not write another
+                // terminal for it, so this is an error, never a `TurnResult`.
+                return Err(self
+                    .fail_recovery(RecoveryDiagnostic::CancelledTurnAlreadyProjected)
+                    .await);
+            }
+            Ok(CancelledTurnProjection::Project { tools }) => {
+                // Atomic claim of the single projection right (persisted
+                // first). Concurrent recoveries see `AlreadyProjected`; a
+                // ledger write failure tears the session down instead of
+                // projecting without a persisted counterpart.
+                let claim = self
+                    .inner
+                    .ledger
+                    .lock()
+                    .await
+                    .claim_projection(&session_hash, turn_handle.as_str());
+                match claim {
+                    Ok(Some(ProjectionClaim::Claimed)) => {}
+                    Ok(Some(ProjectionClaim::AlreadyProjected)) | Ok(None) => {
+                        return Err(self
+                            .fail_recovery(RecoveryDiagnostic::CancelledTurnAlreadyProjected)
+                            .await);
+                    }
+                    Ok(Some(ProjectionClaim::Residual)) => {
+                        return Err(self
+                            .fail_recovery(RecoveryDiagnostic::ProcessResidual)
+                            .await);
+                    }
+                    Err(_) => {
+                        self.inner.teardown().await;
+                        self.note_diagnostic("ledger_unavailable").await;
+                        return Err(AdapterError::Unsupported(
+                            "hermes recovery requires verification: ledger_unavailable".into(),
+                        ));
+                    }
+                }
+                Ok(TurnResult {
+                    session_id: native_session_id.to_owned(),
+                    inbox_id: turn_handle.as_str().to_owned(),
+                    status: TurnStatus::Interrupted {
+                        reason: "user".into(),
+                    },
+                    final_texts: Vec::new(),
+                    deltas: Vec::new(),
+                    tools: tools
+                        .into_iter()
+                        .map(|(id_sha256, kind)| {
+                            failed_tool_call(
+                                format!("hermes-tool-{id_sha256}"),
+                                &record.assistant_message_id,
+                                kind,
+                            )
+                        })
+                        .collect(),
+                    permissions: Vec::new(),
+                    forms: Vec::new(),
+                    unknown_events: Vec::new(),
+                })
+            }
+            Err(diagnostic) => return Err(self.fail_recovery(diagnostic).await),
+        }
+    }
+
+    // ---- inspection seams (fixed codes/counts only; never native ids) ------
+
+    pub fn question_mode(&self) -> QuestionMode {
+        self.inner.question_mode
+    }
+
+    pub fn permission_wait(&self) -> Duration {
+        self.inner.permission_wait
+    }
+
+    /// Effective prompt bound (the daemon default, or a shorter injected one).
+    pub fn prompt_timeout(&self) -> Duration {
+        self.inner.prompt_timeout
+    }
+
+    pub async fn last_diagnostic(&self) -> Option<&'static str> {
+        self.inner.state.lock().await.last_diagnostic
+    }
+
+    pub async fn last_gateway_residual(&self) -> Option<GatewayResidual> {
+        self.inner.state.lock().await.last_residual.clone()
+    }
+
+    pub async fn replay_ledger_summary(&self) -> crate::acp::recovery::LedgerSummary {
+        self.inner.ledger.lock().await.summary()
+    }
+
+    pub async fn quarantined_session_count(&self) -> usize {
+        self.inner.state.lock().await.quarantine.len()
+    }
+
+    pub async fn is_session_quarantined(&self, native_session_id: &str) -> bool {
+        self.inner
+            .state
+            .lock()
+            .await
+            .quarantine
+            .is_quarantined(native_session_id)
+    }
+}
+
+impl HermesAdapterInner {
+    /// Single idempotent teardown entry used by every terminal path
+    /// (`shutdown`, the `-32601` timeout, prompt timeout, stream failure and
+    /// a dropped turn). The gate is held for the whole cleanup so a second
+    /// caller waits for the first one to finish instead of racing it; it then
+    /// returns without cleaning again.
+    async fn teardown(&self) -> ProcessShutdownReport {
+        let mut shutdown = self.shutdown.lock().await;
         if *shutdown {
             return ProcessShutdownReport {
                 pid: None,
@@ -1344,18 +2499,77 @@ impl HermesAdapter {
             };
         }
         *shutdown = true;
+        let report = self.teardown_unlocked().await;
         drop(shutdown);
-        let report = self.inner.client.shutdown().await;
-        if let Some(broker) = self.inner.broker.lock().await.take() {
-            broker.stop().await;
-        }
-        let hermes_home = self.inner.hermes_home.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_hermes_home_processes(&hermes_home, HERMES_CLEANUP_TERM_GRACE)
-        })
-        .await;
         report
     }
+
+    /// Bounded teardown of this session's whole process tree: agent EOF →
+    /// SIGTERM → SIGKILL, then gateway/descendant cleanup by isolated
+    /// `HERMES_HOME` and a final residual classification. Never touches other
+    /// sessions or the host gateway. Only reachable through [`Self::teardown`].
+    async fn teardown_unlocked(&self) -> ProcessShutdownReport {
+        self.torn_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // This generation's own agent (its direct child) always goes away.
+        let report = self.client.shutdown().await;
+        if let Some(broker) = self.broker.lock().await.take() {
+            broker.stop().await;
+        }
+        // The home-wide cleanup and the residual classification belong to the
+        // current owner of the home only: a stale generation that is torn
+        // down (or dropped) after a newer one took over must neither kill the
+        // newer generation's processes nor report on its residual.
+        if !self.ownership.is_owner() {
+            return report;
+        }
+        let hermes_home = self.hermes_home.clone();
+        let generation = self.ownership.generation();
+        let residual_home = hermes_home.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_hermes_home_processes_owned(&hermes_home, generation, HERMES_CLEANUP_TERM_GRACE)
+        })
+        .await;
+        if !self.ownership.is_owner() {
+            return report;
+        }
+        let residual = tokio::task::spawn_blocking(move || classify_residual(&residual_home))
+            .await
+            .unwrap_or(GatewayResidual::Clean {
+                stale_files: Vec::new(),
+            });
+        // Re-check under the state lock: a newer generation may have taken
+        // the home while the cleanup ran.
+        if self.ownership.is_owner() {
+            self.state.lock().await.last_residual = Some(residual);
+        }
+        report
+    }
+}
+
+/// Parameters for `HermesAdapter::fork_session` (`session/fork`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HermesForkRequest {
+    pub parent_session_id: String,
+    pub directory: PathBuf,
+    pub model: ModelSelection,
+}
+
+/// Shared per-turn context: the adapter inner, the opaque turn handle, the
+/// cancel state machine, the pre-turn process baseline and the redacted user
+/// fingerprint used by the persisted replay ledger.
+struct TurnContext {
+    inner: Arc<HermesAdapterInner>,
+    turn_handle: String,
+    cancel: Arc<CancelTracker>,
+    baseline: Vec<(u32, u64)>,
+    user_sha256: String,
+    user_chars: usize,
+    permission_wait: Duration,
+    prompt_timeout: Duration,
+    /// Canonical workspace the session is bound to; the only root upstream
+    /// resource paths are ever projected against.
+    workspace: PathBuf,
 }
 
 struct HermesActiveTurn {
@@ -1363,13 +2577,86 @@ struct HermesActiveTurn {
     session_id: String,
     turn_handle: NativeTurnHandle,
     assistant_message_id: String,
+    ctx: TurnContext,
     queue: VecDeque<AdapterEvent>,
     status: Option<TurnStatus>,
     text: String,
     deltas: Vec<TextDelta>,
     final_texts: Vec<TextEnded>,
+    /// Tool calls observed live, keyed by the opaque public tool id.
+    tools: Vec<ToolCall>,
     ordinal: u64,
     deadline: Instant,
+    /// Local bound after the adapter answered a server request with `-32601`
+    /// (R2); Hermes otherwise waits for `approvals.timeout` (default 300 s).
+    minus_32601_deadline: Option<Instant>,
+}
+
+/// Public tool name projected from the ACP `toolCall.kind` (a fixed enum, so
+/// no title/command text ever reaches public events).
+fn tool_name(kind: Option<&str>) -> String {
+    match kind {
+        Some(
+            "read" | "search" | "edit" | "execute" | "delete" | "fetch" | "other" | "write"
+            | "patch" | "think",
+        ) => kind.unwrap_or("other").to_owned(),
+        _ => "other".to_owned(),
+    }
+}
+
+impl Drop for HermesActiveTurn {
+    /// Safety net for a turn dropped before it reached a terminal (e.g. the
+    /// `ChatService` turn timeout): the agent must not keep running an
+    /// orphaned prompt and nothing of this turn may stay pending. Marked
+    /// terminal, stdin closed, the session torn down through the gated
+    /// entry (which also records the residual) — asynchronously, since
+    /// `Drop` cannot await; `torn_down` is set synchronously so the
+    /// adapter's own `Drop` does not start a competing cleanup.
+    fn drop(&mut self) {
+        if self.status.is_some() {
+            return;
+        }
+        self.ctx.cancel.mark_terminal();
+        self.ctx.inner.client.close_stdin();
+        self.ctx
+            .inner
+            .torn_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let inner = Arc::clone(&self.ctx.inner);
+        let turn_handle = self.ctx.turn_handle.clone();
+        let cleanup = async move {
+            {
+                let mut state = inner.state.lock().await;
+                state
+                    .pending
+                    .retain(|_, pending| pending.turn_handle != turn_handle);
+                state.active_cancels.remove(&turn_handle);
+                state.turn_request_ids.remove(&turn_handle);
+            }
+            let _ = inner.teardown().await;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(cleanup);
+            }
+            Err(_) => {
+                // Move the ownership-bearing inner into the cleanup thread so
+                // the generation token stays alive for the gated cleanup.
+                let home_inner = self.ctx.inner.clone();
+                let _ = std::thread::Builder::new()
+                    .name("hermes-turn-cleanup".into())
+                    .spawn(move || {
+                        let home = home_inner.hermes_home.clone();
+                        let generation = home_inner.ownership.generation();
+                        let _ = cleanup_hermes_home_processes_owned(
+                            &home,
+                            generation,
+                            HERMES_CLEANUP_TERM_GRACE,
+                        );
+                    });
+            }
+        }
+    }
 }
 
 impl HermesActiveTurn {
@@ -1377,20 +2664,25 @@ impl HermesActiveTurn {
         turn: crate::acp::transport::AcpTurnHandle,
         session_id: String,
         turn_handle: NativeTurnHandle,
+        assistant_message_id: String,
+        ctx: TurnContext,
     ) -> Self {
-        let assistant_message_id = format!("hermes-msg-{}", turn.response_id());
+        let deadline = Instant::now() + ctx.prompt_timeout;
         Self {
             turn: Some(turn),
             session_id,
             turn_handle,
             assistant_message_id,
+            ctx,
             queue: VecDeque::new(),
             status: None,
             text: String::new(),
             deltas: Vec::new(),
             final_texts: Vec::new(),
+            tools: Vec::new(),
             ordinal: 0,
-            deadline: Instant::now() + HERMES_PROMPT_TIMEOUT,
+            deadline,
+            minus_32601_deadline: None,
         }
     }
 
@@ -1435,6 +2727,595 @@ impl HermesActiveTurn {
         self.turn = None;
     }
 
+    /// Bookkeeping shared by every terminal path: pending interactions die
+    /// with their turn, the cancel tracker closes, and turns that reached a
+    /// `stopReason` count as persisted upstream (used for replay-gap checks).
+    async fn complete(&mut self, status: TurnStatus) {
+        self.clear_pending().await;
+        self.ctx.cancel.mark_terminal();
+        let persisted = matches!(
+            status,
+            TurnStatus::Succeeded | TurnStatus::Interrupted { .. }
+        );
+        let mut state = self.ctx.inner.state.lock().await;
+        state.active_cancels.remove(&self.ctx.turn_handle);
+        if persisted && let Some(binding) = state.bindings.get_mut(&self.session_id) {
+            binding.turns = binding.turns.saturating_add(1);
+        }
+        drop(state);
+        self.finish_terminal(status);
+    }
+
+    async fn clear_pending(&self) {
+        let turn_handle = self.ctx.turn_handle.clone();
+        let mut state = self.ctx.inner.state.lock().await;
+        state
+            .pending
+            .retain(|_, pending| pending.turn_handle != turn_handle);
+        state.turn_request_ids.remove(&turn_handle);
+    }
+
+    /// Register a surfaced server request as pending. The decision is taken
+    /// while the state lock is held so it is atomic with `interrupt`'s pending
+    /// sweep and with any other registration: the turn must still be
+    /// `Running`, and a normalised raw wire id already registered in this turn
+    /// (or a public id already pending) is refused instead of overwriting the
+    /// earlier request. The caller answers refused requests with `-32601`;
+    /// nothing is registered or recorded for them.
+    async fn register_pending(
+        &self,
+        wire_id: Value,
+        wire_id_key: String,
+        kind: PendingKind,
+    ) -> Result<(), InteractionDiagnostic> {
+        let public_id = kind.public_id().to_owned();
+        let pending = PendingInteraction {
+            turn_handle: self.ctx.turn_handle.clone(),
+            wire_id,
+            session_id: self.session_id.clone(),
+            kind,
+        };
+        let turn_handle = self.ctx.turn_handle.clone();
+        let mut state = self.ctx.inner.state.lock().await;
+        // The tracker is re-read under the lock: a concurrent `interrupt`
+        // has either already swept this turn's pending entries (and the
+        // phase is no longer Running) or sweeps after us and removes this
+        // entry too.
+        if self.ctx.cancel.phase() != CancelPhase::Running {
+            return Err(InteractionDiagnostic::RequestAfterCancel);
+        }
+        // Both the live pending map and every raw wire id that was already
+        // registered in this turn are checked and updated under the same
+        // lock: reusing a wire id after its first entry was replied to (or
+        // swept), or across interaction types, is refused like a duplicate,
+        // never overwriting or re-emitting an event.
+        let already_seen = state.turn_wire_id_seen(&turn_handle, &wire_id_key);
+        if state.pending.contains_key(&public_id) || already_seen {
+            state.last_diagnostic = Some(InteractionDiagnostic::DuplicateRequestId.code());
+            return Err(InteractionDiagnostic::DuplicateRequestId);
+        }
+        state
+            .turn_request_ids
+            .entry(turn_handle)
+            .or_default()
+            .insert(wire_id_key);
+        state.pending.insert(public_id, pending);
+        Ok(())
+    }
+
+    /// Refuse a surfaced server request fail-closed and start the local
+    /// bounded wait: Hermes keeps the turn open until `approvals.timeout`.
+    async fn refuse_server_request(
+        &mut self,
+        id: &Value,
+        diagnostic: InteractionDiagnostic,
+    ) -> Result<(), AdapterError> {
+        let (code, message) = refused_server_request_error();
+        if let Some(turn) = self.turn.as_ref() {
+            turn.reply_error(id, code, message).map_err(map_acp_error)?;
+        }
+        self.start_minus_32601_wait(diagnostic).await;
+        Ok(())
+    }
+
+    /// Start (or tighten) the local bound after a `-32601`: repeated refusals
+    /// never extend an earlier deadline, they only pull it closer.
+    async fn start_minus_32601_wait(&mut self, diagnostic: InteractionDiagnostic) {
+        let candidate = bounded_wait_after_minus_32601(self.ctx.permission_wait, self.deadline);
+        self.minus_32601_deadline = Some(match self.minus_32601_deadline {
+            Some(existing) => existing.min(candidate),
+            None => candidate,
+        });
+        self.ctx.inner.state.lock().await.last_diagnostic = Some(diagnostic.code());
+    }
+
+    /// The agent moved past the refused request (a valid permission/form was
+    /// registered, a tool started or assistant text arrived): the `-32601`
+    /// stall bound no longer applies, only the turn deadline does. Otherwise
+    /// the user's reading time for a later approval card would be cut short.
+    fn recover_from_minus_32601(&mut self) {
+        self.minus_32601_deadline = None;
+    }
+
+    /// R2 timeout: stop waiting, record `permission_timeout_after_minus_32601`,
+    /// end the turn as `Incomplete` (the server then expires pending
+    /// interactions) and tear down this session's process tree. Never replies
+    /// twice and never produces a tool side effect.
+    async fn finish_permission_timeout(&mut self) -> AdapterError {
+        self.clear_pending().await;
+        self.ctx.cancel.mark_terminal();
+        let turn_handle = self.ctx.turn_handle.clone();
+        let inner = Arc::clone(&self.ctx.inner);
+        inner.state.lock().await.active_cancels.remove(&turn_handle);
+        inner.state.lock().await.last_diagnostic =
+            Some(InteractionDiagnostic::PermissionTimeoutAfterMinus32601.code());
+        self.status = Some(TurnStatus::Incomplete {
+            reason: InteractionDiagnostic::PermissionTimeoutAfterMinus32601
+                .code()
+                .to_owned(),
+        });
+        self.turn = None;
+        inner.teardown().await;
+        AdapterError::Unknown("hermes permission wait timed out after -32601".into())
+    }
+
+    /// Prompt deadline reached (including after a `session/cancel` the agent
+    /// never answered): end the turn `Incomplete`, then the gated teardown
+    /// closes the client and runs the bounded cleanup of the whole session
+    /// tree so no tool child or gateway outlives the turn.
+    async fn fail_timeout(&mut self) -> AdapterError {
+        self.complete_without_events("timeout").await;
+        self.ctx.inner.teardown().await;
+        AdapterError::Unknown("hermes prompt timed out".into())
+    }
+
+    /// Stream failure (`Closed`, `Incomplete`, write error, malformed
+    /// terminal): the connection is unusable, so end `Incomplete` and tear
+    /// the session tree down through the same gated entry.
+    async fn fail_stream(&mut self, error: AdapterError) -> AdapterError {
+        self.complete_without_events("stream_error").await;
+        self.ctx.inner.teardown().await;
+        error
+    }
+
+    /// R1 terminal for `stopReason=cancelled`: persist the cancelled-turn
+    /// ledger entry first, run the bounded cleanup of processes this turn
+    /// spawned, then project each unfinished tool as `ToolFailed` followed by
+    /// the cancelled terminal exactly once.
+    async fn finish_cancelled(&mut self) {
+        let record = CancelledTurnRecord {
+            turn: self.ctx.turn_handle.clone(),
+            session_sha256: session_id_sha256(&self.session_id),
+            user_sha256: Some(self.ctx.user_sha256.clone()),
+            user_chars: self.ctx.user_chars,
+            assistant_message_id: self.assistant_message_id.clone(),
+            tools: self
+                .tools
+                .iter()
+                .map(|tool| CancelledToolRecord {
+                    id_sha256: tool
+                        .id
+                        .strip_prefix("hermes-tool-")
+                        .unwrap_or(&tool.id)
+                        .to_owned(),
+                    kind: tool.name.clone(),
+                })
+                .collect(),
+            projected: false,
+            residual: false,
+        };
+        let session_hash = record.session_sha256.clone();
+        let turn_handle = self.ctx.turn_handle.clone();
+        // Every ledger failure below is a fail-closed terminal *and* a
+        // teardown: a cancelled turn whose persisted counterpart cannot be
+        // written or claimed must not leave the agent running.
+        if self
+            .ctx
+            .inner
+            .ledger
+            .lock()
+            .await
+            .record_cancelled(record)
+            .is_err()
+        {
+            // Without the persisted counterpart the turn can never be
+            // verified later; fail closed instead of projecting a terminal.
+            self.fail_closed("ledger_unavailable").await;
+            return;
+        }
+        self.ctx.cancel.mark_terminal();
+        let hermes_home = self.ctx.inner.hermes_home.clone();
+        let baseline = std::mem::take(&mut self.ctx.baseline);
+        let cleanup = tokio::task::spawn_blocking(move || {
+            cleanup_turn_descendants(
+                &hermes_home,
+                &baseline,
+                HERMES_CANCEL_SETTLE_GRACE,
+                HERMES_CANCEL_TERM_GRACE,
+            )
+        })
+        .await
+        .ok();
+        let residual = cleanup
+            .as_ref()
+            .is_none_or(|report| !report.residual.is_empty());
+        if residual {
+            // Record the residual first; if that cannot be persisted the turn
+            // is `ledger_unavailable` (also not recoverable). Either way the
+            // session tree is torn down so nothing keeps running.
+            let recorded = self
+                .ctx
+                .inner
+                .ledger
+                .lock()
+                .await
+                .mark_residual(&session_hash, &turn_handle);
+            let reason = if recorded.is_err() {
+                "ledger_unavailable"
+            } else {
+                RecoveryDiagnostic::ProcessResidual.code()
+            };
+            self.fail_closed(reason).await;
+            return;
+        }
+        // Atomically claim the single projection right *before* any event is
+        // queued (state first, then public events). A concurrent recovery that
+        // already claimed it, or a failed persist, ends the turn without a
+        // projection and tears the session down.
+        let claim = self
+            .ctx
+            .inner
+            .ledger
+            .lock()
+            .await
+            .claim_projection(&session_hash, &turn_handle);
+        match claim {
+            Ok(Some(ProjectionClaim::Claimed)) => {}
+            Ok(Some(ProjectionClaim::AlreadyProjected)) | Ok(None) => {
+                self.fail_closed(RecoveryDiagnostic::CancelledTurnAlreadyProjected.code())
+                    .await;
+                return;
+            }
+            Ok(Some(ProjectionClaim::Residual)) => {
+                self.fail_closed(RecoveryDiagnostic::ProcessResidual.code())
+                    .await;
+                return;
+            }
+            Err(_) => {
+                self.fail_closed("ledger_unavailable").await;
+                return;
+            }
+        }
+        for tool in &mut self.tools {
+            if tool.state != ToolState::Failed {
+                // Keep the `TurnResult` consistent with the emitted events.
+                tool.state = ToolState::Failed;
+                self.queue.push_back(AdapterEvent::ToolFailed {
+                    session_id: self.session_id.clone(),
+                    assistant_message_id: self.assistant_message_id.clone(),
+                    tool_call_id: tool.id.clone(),
+                    error: SafeError::new(SafeErrorCategory::Aborted, None),
+                });
+            }
+        }
+        self.complete(TurnStatus::Interrupted {
+            reason: "user".into(),
+        })
+        .await;
+    }
+
+    /// `Incomplete` without any public event, plus a teardown of the session
+    /// tree: used when the persisted counterpart of a cancelled turn cannot be
+    /// written or claimed, so the agent never keeps running an unverifiable
+    /// turn.
+    async fn fail_closed(&mut self, reason: &'static str) {
+        self.complete_without_events(reason).await;
+        self.ctx.inner.teardown().await;
+        self.ctx.inner.state.lock().await.last_diagnostic = Some(reason);
+    }
+
+    /// Terminal without any public event (`Incomplete`): the caller's
+    /// `next_event` returns `None` and `ChatService` emits `incomplete`.
+    async fn complete_without_events(&mut self, reason: &'static str) {
+        self.clear_pending().await;
+        self.ctx.cancel.mark_terminal();
+        let turn_handle = self.ctx.turn_handle.clone();
+        self.ctx
+            .inner
+            .state
+            .lock()
+            .await
+            .active_cancels
+            .remove(&turn_handle);
+        self.status = Some(TurnStatus::Incomplete {
+            reason: reason.to_owned(),
+        });
+        self.turn = None;
+    }
+
+    fn handle_update(&mut self, params: Value) {
+        if params.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
+            return;
+        }
+        let Some(update) = params.get("update").and_then(Value::as_object) else {
+            return;
+        };
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return;
+        };
+        match kind {
+            "agent_message_chunk" => {
+                let Some(delta) = chunk_text(update.get("content")) else {
+                    return;
+                };
+                if delta.is_empty() {
+                    return;
+                }
+                self.recover_from_minus_32601();
+                self.text.push_str(&delta);
+                self.ordinal += 1;
+                self.deltas.push(TextDelta {
+                    session_id: self.session_id.clone(),
+                    assistant_message_id: self.assistant_message_id.clone(),
+                    ordinal: self.ordinal,
+                    delta: delta.clone(),
+                });
+                self.queue.push_back(AdapterEvent::TextDelta {
+                    session_id: self.session_id.clone(),
+                    assistant_message_id: self.assistant_message_id.clone(),
+                    ordinal: self.ordinal,
+                    delta,
+                });
+            }
+            "tool_call" => {
+                let Some(native_id) = update.get("toolCallId").and_then(Value::as_str) else {
+                    return;
+                };
+                if native_id.is_empty() || native_id.len() > 512 {
+                    return;
+                }
+                let public_id = public_tool_call_id(native_id);
+                if self.tools.iter().any(|tool| tool.id == public_id) {
+                    // Hermes may repeat the same tool_call update; project once.
+                    return;
+                }
+                let name = tool_name(update.get("kind").and_then(Value::as_str));
+                self.recover_from_minus_32601();
+                self.tools.push(ToolCall {
+                    id: public_id.clone(),
+                    assistant_message_id: self.assistant_message_id.clone(),
+                    name: Some(name.clone()),
+                    state: ToolState::Pending,
+                    input: None,
+                    input_text: None,
+                    executed: None,
+                    content: None,
+                    error: None,
+                });
+                self.queue.push_back(AdapterEvent::ToolInputStarted {
+                    session_id: self.session_id.clone(),
+                    assistant_message_id: self.assistant_message_id.clone(),
+                    tool_call_id: public_id,
+                    name,
+                });
+            }
+            "tool_call_update" => {
+                let Some(native_id) = update.get("toolCallId").and_then(Value::as_str) else {
+                    return;
+                };
+                if native_id.is_empty() || native_id.len() > 512 {
+                    return;
+                }
+                let public_id = public_tool_call_id(native_id);
+                if !self.tools.iter().any(|tool| tool.id == public_id) {
+                    // An update without a prior tool_call still needs a
+                    // `ToolInputStarted` so the public name mapping exists.
+                    let name = tool_name(update.get("kind").and_then(Value::as_str));
+                    self.tools.push(ToolCall {
+                        id: public_id.clone(),
+                        assistant_message_id: self.assistant_message_id.clone(),
+                        name: Some(name.clone()),
+                        state: ToolState::Pending,
+                        input: None,
+                        input_text: None,
+                        executed: None,
+                        content: None,
+                        error: None,
+                    });
+                    self.queue.push_back(AdapterEvent::ToolInputStarted {
+                        session_id: self.session_id.clone(),
+                        assistant_message_id: self.assistant_message_id.clone(),
+                        tool_call_id: public_id.clone(),
+                        name,
+                    });
+                }
+                let status = update.get("status").and_then(Value::as_str);
+                let (state, event) = match status {
+                    Some("completed") => (
+                        ToolState::Succeeded,
+                        Some(AdapterEvent::ToolSuccess {
+                            session_id: self.session_id.clone(),
+                            assistant_message_id: self.assistant_message_id.clone(),
+                            tool_call_id: public_id.clone(),
+                            content: Value::Null,
+                        }),
+                    ),
+                    Some("failed") => (
+                        ToolState::Failed,
+                        Some(AdapterEvent::ToolFailed {
+                            session_id: self.session_id.clone(),
+                            assistant_message_id: self.assistant_message_id.clone(),
+                            tool_call_id: public_id.clone(),
+                            error: SafeError::new(SafeErrorCategory::Tool, None),
+                        }),
+                    ),
+                    Some("in_progress") => (
+                        ToolState::Called,
+                        Some(AdapterEvent::ToolCalled {
+                            session_id: self.session_id.clone(),
+                            assistant_message_id: self.assistant_message_id.clone(),
+                            tool_call_id: public_id.clone(),
+                            input: Value::Null,
+                            executed: None,
+                        }),
+                    ),
+                    _ => (ToolState::Called, None),
+                };
+                if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == public_id) {
+                    tool.state = state;
+                }
+                if let Some(event) = event {
+                    self.queue.push_back(event);
+                }
+            }
+            // Thought text, usage and metadata are intentionally not
+            // projected on public events.
+            _ => {}
+        }
+    }
+
+    async fn handle_server_request(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<(), AdapterError> {
+        if self.ctx.cancel.phase() != CancelPhase::Running {
+            // A server request arriving after the user stopped the turn is
+            // never answered with a decision: refuse fail-closed and let the
+            // bounded wait end the turn if the agent stalls.
+            return self
+                .refuse_server_request(&id, InteractionDiagnostic::RequestAfterCancel)
+                .await;
+        }
+        // Check raw wire-id reuse before parsing or registering anything: a
+        // raw id already registered in this turn is refused fail-closed with
+        // `-32601` regardless of its JSON type or interaction method, with no
+        // parse, no registration, no new event, no pending overwrite and no
+        // reset of an existing `-32601` deadline (the refusal keeps `min`).
+        let Some(wire_id_key) = normalize_wire_id(&id) else {
+            // Invalid JSON-RPC ids never reach here through the transport;
+            // refuse fail-closed without recording them.
+            return self
+                .refuse_server_request(&id, InteractionDiagnostic::UnknownServerRequest)
+                .await;
+        };
+        let already_seen = {
+            let state = self.ctx.inner.state.lock().await;
+            state.turn_wire_id_seen(&self.ctx.turn_handle, &wire_id_key)
+        };
+        if already_seen {
+            return self
+                .refuse_server_request(&id, InteractionDiagnostic::DuplicateRequestId)
+                .await;
+        }
+        let question_mode = self.ctx.inner.question_mode;
+        match method {
+            "session/request_permission" => {
+                match parse_permission_request(
+                    &id,
+                    params.as_ref(),
+                    &self.session_id,
+                    &self.assistant_message_id,
+                    &self.ctx.workspace,
+                    question_mode,
+                ) {
+                    Ok(ParsedPermissionRequest::Permission {
+                        request,
+                        options,
+                        tool_call_id: _,
+                    }) => {
+                        let wire_id = id.clone();
+                        if let Err(diagnostic) = self
+                            .register_pending(
+                                id,
+                                wire_id_key,
+                                PendingKind::Permission {
+                                    request: request.clone(),
+                                    options,
+                                },
+                            )
+                            .await
+                        {
+                            return self.refuse_server_request(&wire_id, diagnostic).await;
+                        }
+                        // Only a successfully registered request means the
+                        // agent moved past an earlier `-32601` refusal; a
+                        // duplicate/cancel refusal keeps the existing bound.
+                        self.recover_from_minus_32601();
+                        self.queue.push_back(AdapterEvent::PermissionAsked(request));
+                    }
+                    Ok(ParsedPermissionRequest::Question {
+                        info,
+                        options,
+                        skip_option_id,
+                    }) => {
+                        let wire_id = id.clone();
+                        if let Err(diagnostic) = self
+                            .register_pending(
+                                id,
+                                wire_id_key,
+                                PendingKind::Card {
+                                    info: info.clone(),
+                                    options,
+                                    skip_option_id,
+                                },
+                            )
+                            .await
+                        {
+                            return self.refuse_server_request(&wire_id, diagnostic).await;
+                        }
+                        self.recover_from_minus_32601();
+                        self.queue.push_back(AdapterEvent::FormCreated(info));
+                    }
+                    Ok(ParsedPermissionRequest::Unsupported) => {
+                        self.refuse_server_request(&id, InteractionDiagnostic::ApprovalUnsupported)
+                            .await?;
+                    }
+                    Err(diagnostic) => {
+                        self.refuse_server_request(&id, diagnostic).await?;
+                    }
+                }
+            }
+            "elicitation/create" => {
+                match parse_elicitation_create(
+                    &id,
+                    params.as_ref(),
+                    &self.session_id,
+                    &self.assistant_message_id,
+                    question_mode,
+                ) {
+                    Ok(form) => {
+                        let wire_id = id.clone();
+                        if let Err(diagnostic) = self
+                            .register_pending(
+                                id,
+                                wire_id_key,
+                                PendingKind::Elicitation { form: form.clone() },
+                            )
+                            .await
+                        {
+                            return self.refuse_server_request(&wire_id, diagnostic).await;
+                        }
+                        self.recover_from_minus_32601();
+                        self.queue.push_back(AdapterEvent::FormCreated(form.info));
+                    }
+                    Err(diagnostic) => {
+                        self.refuse_server_request(&id, diagnostic).await?;
+                    }
+                }
+            }
+            other => {
+                // The transport only surfaces the two methods above; anything
+                // else is still refused fail-closed rather than answered.
+                let _ = other;
+                self.refuse_server_request(&id, InteractionDiagnostic::UnknownServerRequest)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn next_event_impl(&mut self) -> Result<Option<AdapterEvent>, AdapterError> {
         loop {
             if let Some(event) = self.queue.pop_front() {
@@ -1446,88 +3327,80 @@ impl HermesActiveTurn {
             let Some(turn) = self.turn.as_mut() else {
                 return Ok(None);
             };
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let mut remaining = self.deadline.saturating_duration_since(now);
+            if let Some(bounded) = self.minus_32601_deadline {
+                remaining = remaining.min(bounded.saturating_duration_since(now));
+            }
             if remaining.is_zero() {
-                self.status = Some(TurnStatus::Incomplete {
-                    reason: "timeout".into(),
-                });
-                return Err(AdapterError::Unknown("hermes prompt timed out".into()));
+                if self
+                    .minus_32601_deadline
+                    .is_some_and(|deadline| now >= deadline)
+                {
+                    return Err(self.finish_permission_timeout().await);
+                }
+                return Err(self.fail_timeout().await);
             }
             let frame = match turn.next_frame(remaining).await {
                 Ok(frame) => frame,
                 Err(AcpError::Rpc { .. }) => {
                     let error = SafeError::new(SafeErrorCategory::Unknown, None);
-                    self.finish_terminal(TurnStatus::Failed { error });
+                    self.complete(TurnStatus::Failed { error }).await;
                     continue;
+                }
+                Err(AcpError::Timeout) => {
+                    let now = Instant::now();
+                    if self
+                        .minus_32601_deadline
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        return Err(self.finish_permission_timeout().await);
+                    }
+                    return Err(self.fail_timeout().await);
                 }
                 Err(error) => {
                     let mapped = map_acp_error(error);
-                    self.status = Some(TurnStatus::Incomplete {
-                        reason: "stream_error".into(),
-                    });
-                    return Err(mapped);
+                    return Err(self.fail_stream(mapped).await);
                 }
             };
             match frame {
-                AcpTurnFrame::Update(params) => {
-                    if params.get("sessionId").and_then(Value::as_str)
-                        != Some(self.session_id.as_str())
-                    {
-                        continue;
-                    }
-                    let Some(update) = params.get("update").and_then(Value::as_object) else {
-                        continue;
-                    };
-                    let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    match kind {
-                        "agent_message_chunk" => {
-                            let Some(delta) = chunk_text(update.get("content")) else {
-                                continue;
-                            };
-                            if delta.is_empty() {
-                                continue;
+                AcpTurnFrame::Update(params) => self.handle_update(params),
+                AcpTurnFrame::Response(result) => {
+                    let cancelled =
+                        result.get("stopReason").and_then(Value::as_str) == Some("cancelled");
+                    match parse_prompt_terminal(&result) {
+                        Ok(mut status) => {
+                            if matches!(&status, TurnStatus::Interrupted { reason } if reason.is_empty())
+                            {
+                                status = TurnStatus::Interrupted {
+                                    reason: "user".into(),
+                                };
                             }
-                            self.text.push_str(&delta);
-                            self.ordinal += 1;
-                            let event = TextDelta {
-                                session_id: self.session_id.clone(),
-                                assistant_message_id: self.assistant_message_id.clone(),
-                                ordinal: self.ordinal,
-                                delta,
-                            };
-                            self.deltas.push(event.clone());
-                            return Ok(Some(AdapterEvent::TextDelta {
-                                session_id: event.session_id,
-                                assistant_message_id: event.assistant_message_id,
-                                ordinal: event.ordinal,
-                                delta: event.delta,
-                            }));
+                            if cancelled {
+                                self.finish_cancelled().await;
+                            } else {
+                                self.complete(status).await;
+                            }
+                            continue;
                         }
-                        // Thought text, usage and metadata are intentionally
-                        // not projected on public events in #97.
-                        _ => continue,
+                        Err(error) => {
+                            return Err(self.fail_stream(error).await);
+                        }
                     }
                 }
-                AcpTurnFrame::Response(result) => match parse_prompt_terminal(&result) {
-                    Ok(mut status) => {
-                        if matches!(&status, TurnStatus::Interrupted { reason } if reason.is_empty())
-                        {
-                            status = TurnStatus::Interrupted {
-                                reason: "user".into(),
-                            };
-                        }
-                        self.finish_terminal(status);
-                        continue;
+                AcpTurnFrame::ServerRequest { id, method, params } => {
+                    if let Err(error) = self.handle_server_request(id, &method, params).await {
+                        return Err(self.fail_stream(error).await);
                     }
-                    Err(error) => {
-                        self.status = Some(TurnStatus::Incomplete {
-                            reason: "protocol_error".into(),
-                        });
-                        return Err(error);
-                    }
-                },
+                    continue;
+                }
+                AcpTurnFrame::ServerRequestRejected { .. } => {
+                    // Hermes may wait for `approvals.timeout` after the
+                    // transport's `-32601`; bound that wait locally.
+                    self.start_minus_32601_wait(InteractionDiagnostic::UnknownServerRequest)
+                        .await;
+                    continue;
+                }
             }
         }
     }
@@ -1602,17 +3475,22 @@ impl AdapterTurn for HermesActiveTurn {
         self.status.as_ref()
     }
 
-    fn finish(self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
-        let status = self.status.unwrap_or_else(|| TurnStatus::Incomplete {
-            reason: incomplete_reason.unwrap_or_else(|| "stream_closed".into()),
-        });
+    fn finish(mut self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
+        // `Drop` runs after this, so fields are taken/cloned rather than
+        // moved out of `self`; the content is unchanged.
+        let status = self
+            .status
+            .clone()
+            .unwrap_or_else(|| TurnStatus::Incomplete {
+                reason: incomplete_reason.unwrap_or_else(|| "stream_closed".into()),
+            });
         TurnResult {
-            session_id: self.session_id,
-            inbox_id: self.turn_handle.into_inner(),
+            session_id: self.session_id.clone(),
+            inbox_id: self.turn_handle.as_str().to_owned(),
             status,
-            final_texts: self.final_texts,
-            deltas: self.deltas,
-            tools: Vec::new(),
+            final_texts: std::mem::take(&mut self.final_texts),
+            deltas: std::mem::take(&mut self.deltas),
+            tools: std::mem::take(&mut self.tools),
             permissions: Vec::new(),
             forms: Vec::new(),
             unknown_events: Vec::new(),
@@ -1656,103 +3534,90 @@ impl AgentAdapter for HermesAdapter {
 
     fn interrupt<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _turn_handle: &'a NativeTurnHandle,
+        native_session_id: &'a str,
+        turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes interrupt is not supported in #97".into(),
-            ))
-        })
+        Box::pin(self.interrupt_impl(native_session_id, turn_handle))
     }
 
     fn get_permission<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _request_id: &'a str,
+        native_session_id: &'a str,
+        request_id: &'a str,
     ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes permissions are not supported in #97".into(),
-            ))
-        })
+        Box::pin(self.get_permission_impl(native_session_id, request_id))
     }
 
     fn reply_permission<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _request_id: &'a str,
-        _decision: PermissionDecision,
-        _message: Option<&'a str>,
+        native_session_id: &'a str,
+        request_id: &'a str,
+        decision: PermissionDecision,
+        message: Option<&'a str>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes permissions are not supported in #97".into(),
-            ))
-        })
+        Box::pin(self.reply_permission_impl(native_session_id, request_id, decision, message))
     }
 
     fn get_form<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _form_id: &'a str,
+        native_session_id: &'a str,
+        form_id: &'a str,
     ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes questions are not supported in #97".into(),
-            ))
-        })
+        Box::pin(self.get_form_impl(native_session_id, form_id))
     }
 
     fn reply_form<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _form_id: &'a str,
-        _answer: serde_json::Map<String, Value>,
+        native_session_id: &'a str,
+        form_id: &'a str,
+        answer: serde_json::Map<String, Value>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes questions are not supported in #97".into(),
-            ))
-        })
+        Box::pin(self.reply_form_impl(native_session_id, form_id, answer))
     }
 
     fn cancel_form<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _form_id: &'a str,
-        _message: Option<&'a str>,
+        native_session_id: &'a str,
+        form_id: &'a str,
+        message: Option<&'a str>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes questions are not supported in #97".into(),
-            ))
-        })
+        Box::pin(self.cancel_form_impl(native_session_id, form_id, message))
     }
 
     fn recover_turn<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _turn_handle: &'a NativeTurnHandle,
+        native_session_id: &'a str,
+        turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
-        Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "hermes full recovery belongs to #102".into(),
-            ))
-        })
+        Box::pin(self.recover_turn_impl(native_session_id, turn_handle))
     }
 
     fn shutdown(&self) -> AdapterFuture<'_, ()> {
         Box::pin(async move {
-            let _ = self.shutdown_impl().await;
+            let _ = self.inner.teardown().await;
         })
     }
 }
 
-/// Launch and handshake one Hermes adapter according to the D3 layout.
+/// Launch and handshake one Hermes adapter according to the D3 layout, with
+/// daemon-side options read from the environment.
 pub async fn launch_hermes(
     request: AdapterLaunchRequest<'_>,
 ) -> Result<Arc<dyn AgentAdapter>, AdapterError> {
+    launch_hermes_with(request, HermesLaunchOptions::from_env())
+        .await
+        .map(|adapter| adapter as Arc<dyn AgentAdapter>)
+}
+
+/// Launch and handshake one Hermes adapter with explicit launch options. The
+/// programmatic seam exists for tests; production always goes through
+/// `launch_hermes`, so neither option can be influenced by a client request.
+pub async fn launch_hermes_with(
+    request: AdapterLaunchRequest<'_>,
+    options: HermesLaunchOptions,
+) -> Result<Arc<HermesAdapter>, AdapterError> {
+    let permission_wait = options.resolved_permission_wait();
+    let prompt_timeout = options.resolved_prompt_timeout();
     let def = request.def;
     validate_instance_def(def)
         .map_err(|_| AdapterError::StartFailed("hermes instance definition is invalid".into()))?;
@@ -1838,6 +3703,20 @@ pub async fn launch_hermes(
     };
 
     let layout = build_layout(def, &request, &installs_source)?;
+    // From here on this launch is the current generation of the isolated
+    // home: any older generation's pending cleanup must leave it alone. When
+    // a previous generation still held the home, whatever it left behind is
+    // cleared now — before this generation starts its own agent, so nothing
+    // of this generation is ever caught by that sweep.
+    let ownership = HomeOwnership::acquire(&layout.hermes_home);
+    let generation = ownership.generation();
+    if ownership.taken_over() {
+        let stale_home = layout.hermes_home.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_hermes_home_processes_owned(&stale_home, generation, HERMES_CLEANUP_TERM_GRACE)
+        })
+        .await;
+    }
     let requested_model = request.model.cloned();
     if let Some(model) = &requested_model {
         validate_model_shape(model)?;
@@ -1853,6 +3732,14 @@ pub async fn launch_hermes(
             .as_deref()
             .and_then(resolve_config_default_model),
     };
+    // B3: `clarify` is only explicit when the declared read-only config
+    // enables it; the isolated config then projects exactly that allowlisted
+    // toolset so the permission-card / elicitation branches are reachable.
+    let clarify_explicit = config_source
+        .as_deref()
+        .is_some_and(config_declares_clarify_toolset);
+    let question_mode =
+        QuestionMode::resolve(clarify_explicit, options.resolved_elicitation_form());
 
     let placeholder = random_placeholder_token()?;
     let mut broker: Option<HermesBroker> = None;
@@ -1880,7 +3767,12 @@ pub async fn launch_hermes(
         }
     };
     let config_path = layout.hermes_home.join("config.yaml");
-    let config_text = hermes_config_text(&base_url, &placeholder, default_model.as_deref());
+    let config_text = hermes_config_text(
+        &base_url,
+        &placeholder,
+        default_model.as_deref(),
+        clarify_explicit,
+    );
     if let Err(error) = write_private_config(&config_path, &config_text) {
         stop_broker(broker).await;
         return Err(error);
@@ -1945,7 +3837,17 @@ pub async fn launch_hermes(
         term_grace: Duration::from_secs(2),
         poll_interval: Duration::from_millis(50),
     };
-    let process = match BoundedStdioProcess::spawn(cmd, policy) {
+    // The spawn happens inside the per-home operation lock: any stale
+    // generation's home-wide scan/signal also runs under that lock and
+    // re-checks ownership, so it can neither signal nor race this new agent.
+    let home_lock = home_operation_lock(&layout.hermes_home);
+    let spawn_result = {
+        let _guard = home_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        BoundedStdioProcess::spawn(cmd, policy)
+    };
+    let process = match spawn_result {
         Ok(process) => process,
         Err(error) => {
             stop_broker(broker).await;
@@ -1959,303 +3861,64 @@ pub async fn launch_hermes(
         ));
     };
     let client = AcpClient::new(process, stdout);
-    if let Err(error) = client.initialize().await {
+    if let Err(error) = client
+        .initialize_with_elicitation_form(question_mode.declares_elicitation_form())
+        .await
+    {
         let _ = client.shutdown().await;
         stop_broker(broker).await;
+        let cleanup_home = layout.hermes_home.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            cleanup_hermes_home_processes(&layout.hermes_home, Duration::from_millis(500))
+            cleanup_hermes_home_processes_owned(
+                &cleanup_home,
+                generation,
+                Duration::from_millis(500),
+            )
         })
         .await;
         return Err(map_acp_error(error));
     }
+    // The persisted replay ledger lives in the per-session isolated root so
+    // cancelled-turn projections survive daemon restarts. A malformed ledger
+    // fails the launch closed instead of being overwritten.
+    let ledger = match ReplayLedger::open(&layout.session_root) {
+        Ok(ledger) => ledger,
+        Err(error) => {
+            let hermes_home = layout.hermes_home.clone();
+            let _ = client.shutdown().await;
+            stop_broker(broker).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_hermes_home_processes_owned(
+                    &hermes_home,
+                    generation,
+                    Duration::from_millis(500),
+                )
+            })
+            .await;
+            return Err(error);
+        }
+    };
     let inner = Arc::new(HermesAdapterInner {
         client,
         allowed_directories: def.allowed_directories.clone(),
         hermes_home: layout.hermes_home,
         broker: TokioMutex::new(broker),
         state: TokioMutex::new(HermesState::default()),
+        ledger: TokioMutex::new(ledger),
+        load_gate: TokioMutex::new(()),
         shutdown: TokioMutex::new(false),
+        ownership,
+        torn_down: std::sync::atomic::AtomicBool::new(false),
+        permission_wait,
+        prompt_timeout,
+        question_mode,
     });
-    Ok(Arc::new(HermesAdapter { inner }) as Arc<dyn AgentAdapter>)
+    Ok(Arc::new(HermesAdapter { inner }))
 }
 
 async fn stop_broker(broker: Option<HermesBroker>) {
     if let Some(broker) = broker {
         broker.stop().await;
-    }
-}
-
-/// Report from bounded Hermes process-tree cleanup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HermesCleanupReport {
-    pub matched: Vec<u32>,
-    pub sigterm_sent: usize,
-    pub sigkill_sent: usize,
-    pub residual: Vec<u32>,
-    pub platform_supported: bool,
-    pub elapsed: Duration,
-}
-
-#[cfg(target_os = "linux")]
-fn proc_environ_contains(pid: u32, marker: &[u8]) -> bool {
-    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return false;
-    };
-    bytes.split(|byte| *byte == 0).any(|entry| entry == marker)
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy)]
-struct ProcStat {
-    ppid: u32,
-    pgrp: i32,
-    state: u8,
-    starttime: u64,
-}
-
-#[cfg(target_os = "linux")]
-fn proc_stat(pid: u32) -> Option<ProcStat> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.rsplit_once(')')?.1;
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.as_bytes().first().copied()?;
-    let ppid = fields.next()?.parse::<u32>().ok()?;
-    let pgrp = fields.next()?.parse::<i32>().ok()?;
-    // Fields 6..=21 follow; field 22 is starttime (PID reuse identity).
-    for _ in 0..16 {
-        fields.next()?;
-    }
-    let starttime = fields.next()?.parse::<u64>().ok()?;
-    Some(ProcStat {
-        ppid,
-        pgrp,
-        state,
-        starttime,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn proc_identity_alive(pid: u32, starttime: u64) -> bool {
-    proc_stat(pid).is_some_and(|stat| stat.starttime == starttime && stat.state != b'Z')
-}
-
-#[cfg(target_os = "linux")]
-fn list_proc_pids() -> Vec<u32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-        })
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn hermes_home_marker_bytes(hermes_home: &Path) -> Vec<u8> {
-    let mut marker = b"HERMES_HOME=".to_vec();
-    marker.extend_from_slice(hermes_home.as_os_str().as_bytes());
-    marker
-}
-
-/// Internal scan returning `(pid, starttime)` identities attributed to the
-/// isolated HERMES_HOME via exact environment bytes or the `/proc` ppid tree.
-#[cfg(target_os = "linux")]
-fn scan_hermes_home_processes(hermes_home: &Path) -> Vec<(u32, u64)> {
-    let marker = hermes_home_marker_bytes(hermes_home);
-    let own_pid = std::process::id();
-    let pids = list_proc_pids();
-    let mut tree: HashMap<u32, u64> = HashMap::new();
-    for pid in &pids {
-        if *pid == own_pid {
-            continue;
-        }
-        let Some(stat) = proc_stat(*pid) else {
-            continue;
-        };
-        if stat.state == b'Z' {
-            continue;
-        }
-        if proc_environ_contains(*pid, &marker) {
-            tree.insert(*pid, stat.starttime);
-        }
-    }
-    if tree.is_empty() {
-        return Vec::new();
-    }
-    loop {
-        let mut grew = false;
-        for pid in &pids {
-            if *pid == own_pid || tree.contains_key(pid) {
-                continue;
-            }
-            let Some(stat) = proc_stat(*pid) else {
-                continue;
-            };
-            if stat.state == b'Z' {
-                continue;
-            }
-            if tree.contains_key(&stat.ppid) {
-                tree.insert(*pid, stat.starttime);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    let mut result: Vec<(u32, u64)> = tree.into_iter().collect();
-    result.sort_unstable_by_key(|(pid, _)| *pid);
-    result
-}
-
-/// Pids whose environment carries exactly this isolated `HERMES_HOME`,
-/// expanded to every descendant still reachable via the `/proc` ppid chain.
-/// Never matches by process name or process group, so the host gateway and
-/// other sessions are untouched.
-pub fn find_hermes_home_processes(hermes_home: &Path) -> Vec<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        scan_hermes_home_processes(hermes_home)
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .collect()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = hermes_home;
-        Vec::new()
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn signal_pids(pids: &[(u32, u64)], signal: libc::c_int) -> usize {
-    let own_pid = std::process::id();
-    let own_pgid = unsafe { libc::getpgrp() };
-    let target_leaders: HashSet<u32> = pids.iter().map(|(pid, _)| *pid).collect();
-    let mut signalled = 0usize;
-    let mut groups = HashSet::new();
-    for (pid, starttime) in pids {
-        if *pid <= 1 || *pid == own_pid {
-            continue;
-        }
-        let Some(stat) = proc_stat(*pid) else {
-            continue;
-        };
-        if stat.starttime != *starttime || stat.state == b'Z' {
-            continue;
-        }
-        // Collect the process group before signalling: the pid may exit
-        // immediately after SIGTERM and /proc/<pid>/stat would disappear.
-        if stat.pgrp > 1 && stat.pgrp != own_pgid && target_leaders.contains(&(stat.pgrp as u32)) {
-            groups.insert(stat.pgrp);
-        }
-        unsafe {
-            if libc::kill(*pid as libc::pid_t, signal) == 0 {
-                signalled += 1;
-            }
-        }
-    }
-    for group in groups {
-        unsafe {
-            libc::kill(-group, signal);
-        }
-    }
-    signalled
-}
-
-/// Terminate every process attributed to this isolated `HERMES_HOME` with a
-/// bounded SIGTERM grace followed by starttime-verified SIGKILL and a final
-/// residual scan.
-pub fn cleanup_hermes_home_processes(
-    hermes_home: &Path,
-    term_grace: Duration,
-) -> HermesCleanupReport {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (hermes_home, term_grace);
-        return HermesCleanupReport {
-            matched: Vec::new(),
-            sigterm_sent: 0,
-            sigkill_sent: 0,
-            residual: Vec::new(),
-            platform_supported: false,
-            elapsed: Duration::ZERO,
-        };
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let start = Instant::now();
-        let matched_entries = scan_hermes_home_processes(hermes_home);
-        let matched: Vec<u32> = matched_entries.iter().map(|(pid, _)| *pid).collect();
-        if matched_entries.is_empty() {
-            return HermesCleanupReport {
-                matched,
-                sigterm_sent: 0,
-                sigkill_sent: 0,
-                residual: Vec::new(),
-                platform_supported: true,
-                elapsed: start.elapsed(),
-            };
-        }
-        let sigterm_sent = signal_pids(&matched_entries, libc::SIGTERM);
-        let deadline = Instant::now() + term_grace;
-        let mut remaining: Vec<(u32, u64)> = matched_entries
-            .iter()
-            .copied()
-            .filter(|(pid, starttime)| proc_identity_alive(*pid, *starttime))
-            .collect();
-        while !remaining.is_empty() && Instant::now() < deadline {
-            std::thread::sleep(
-                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
-            );
-            remaining.retain(|(pid, starttime)| proc_identity_alive(*pid, *starttime));
-        }
-        // Never SIGKILL stale pids from the first scan blindly: re-scan for
-        // newly attributed descendants and revalidate `(pid, starttime)` for
-        // every originally matched identity before signalling.
-        let mut kill_targets: HashMap<u32, u64> = scan_hermes_home_processes(hermes_home)
-            .into_iter()
-            .collect();
-        for (pid, starttime) in &matched_entries {
-            if proc_identity_alive(*pid, *starttime) {
-                kill_targets.insert(*pid, *starttime);
-            }
-        }
-        let mut kill_list: Vec<(u32, u64)> = kill_targets.into_iter().collect();
-        kill_list.sort_unstable_by_key(|(pid, _)| *pid);
-        let sigkill_sent = if kill_list.is_empty() {
-            0
-        } else {
-            signal_pids(&kill_list, libc::SIGKILL)
-        };
-        if sigkill_sent > 0 {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let mut residual_set: HashSet<u32> = scan_hermes_home_processes(hermes_home)
-            .into_iter()
-            .filter(|(pid, starttime)| proc_identity_alive(*pid, *starttime))
-            .map(|(pid, _)| pid)
-            .collect();
-        for (pid, starttime) in &matched_entries {
-            if proc_identity_alive(*pid, *starttime) {
-                residual_set.insert(*pid);
-            }
-        }
-        let mut residual: Vec<u32> = residual_set.into_iter().collect();
-        residual.sort_unstable();
-        HermesCleanupReport {
-            matched,
-            sigterm_sent,
-            sigkill_sent,
-            residual,
-            platform_supported: true,
-            elapsed: start.elapsed(),
-        }
     }
 }
 
@@ -2987,30 +4650,129 @@ async fn handle_broker_connection(
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn stale_starttime_is_never_signalled() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut stat = None;
-        while Instant::now() < deadline {
-            if let Some(current) = proc_stat(pid) {
-                stat = Some(current);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    fn permission_request(id: &str) -> PermissionRequest {
+        PermissionRequest {
+            id: id.to_owned(),
+            session_id: "s1".to_owned(),
+            action: "edit".to_owned(),
+            resources: Vec::new(),
+            save: Vec::new(),
+            metadata: None,
+            source: None,
+            message: None,
         }
-        let stat = stat.expect("spawned child stat");
-        let signalled = signal_pids(&[(pid, stat.starttime.wrapping_add(1))], libc::SIGTERM);
-        assert_eq!(signalled, 0, "stale starttime must block signalling");
-        assert!(proc_identity_alive(pid, stat.starttime));
-        let _ = child.kill();
-        let _ = child.wait();
+    }
+
+    fn state_with_pending(phase: Option<CancelPhase>) -> HermesState {
+        let mut state = HermesState::default();
+        state.bindings.insert(
+            "s1".to_owned(),
+            SessionBinding {
+                directory: PathBuf::from("/tmp"),
+                model: ModelSelection::new("hermes", "custom:fake-model", "default"),
+                config_options: Vec::new(),
+                turns: 0,
+                turns_since_load: 0,
+                last_replay: None,
+                last_replay_truncated: false,
+            },
+        );
+        state.pending.insert(
+            "public-id".to_owned(),
+            PendingInteraction {
+                turn_handle: "turn-1".to_owned(),
+                wire_id: json!(1),
+                session_id: "s1".to_owned(),
+                kind: PendingKind::Permission {
+                    request: permission_request("public-id"),
+                    options: PermissionOptions::default(),
+                },
+            },
+        );
+        let tracker = Arc::new(CancelTracker::new());
+        match phase {
+            Some(CancelPhase::Cancelling) => {
+                tracker.request_cancel();
+                state
+                    .active_cancels
+                    .insert("turn-1".to_owned(), Arc::clone(&tracker));
+            }
+            Some(CancelPhase::Terminal) => {
+                tracker.mark_terminal();
+                state
+                    .active_cancels
+                    .insert("turn-1".to_owned(), Arc::clone(&tracker));
+            }
+            Some(CancelPhase::Running) => {
+                state
+                    .active_cancels
+                    .insert("turn-1".to_owned(), Arc::clone(&tracker));
+            }
+            None => {}
+        }
+        state
+    }
+
+    #[test]
+    fn pending_reply_target_fails_closed_for_missing_or_non_running_turn() {
+        // Running tracker: the pending entry is a valid reply target.
+        let running = state_with_pending(Some(CancelPhase::Running));
+        assert!(running.pending_reply_target("s1", "public-id").is_ok());
+        // A missing tracker, a cancelling turn and a terminal turn all fail
+        // closed: no reply may reach the wire.
+        for state in [
+            state_with_pending(None),
+            state_with_pending(Some(CancelPhase::Cancelling)),
+            state_with_pending(Some(CancelPhase::Terminal)),
+        ] {
+            assert!(matches!(
+                state.pending_reply_target("s1", "public-id"),
+                Err(AdapterError::InteractionNotPending)
+            ));
+            // Validation alone never removes the pending entry.
+            assert!(state.pending.contains_key("public-id"));
+        }
+        let mut state = state_with_pending(Some(CancelPhase::Running));
+        assert!(matches!(
+            state.pending_reply_target("other-session", "public-id"),
+            Err(AdapterError::SessionNotOwned(_))
+        ));
+        state.pending.get_mut("public-id").unwrap().session_id = "other".to_owned();
+        assert!(matches!(
+            state.pending_reply_target("s1", "public-id"),
+            Err(AdapterError::InteractionNotPending)
+        ));
+        assert!(matches!(
+            state.pending_reply_target("s1", "missing"),
+            Err(AdapterError::InteractionNotPending)
+        ));
+    }
+
+    #[test]
+    fn turn_request_ids_track_normalized_wire_ids_per_turn() {
+        let mut state = HermesState::default();
+        let number_key = normalize_wire_id(&json!(424242)).unwrap();
+        let string_key = normalize_wire_id(&json!("424242")).unwrap();
+        assert_ne!(number_key, string_key);
+        assert!(!state.turn_wire_id_seen("turn-1", &number_key));
+        state
+            .turn_request_ids
+            .entry("turn-1".to_owned())
+            .or_default()
+            .insert(number_key.clone());
+        // The same typed wire id is rejected for every interaction type; a
+        // differently typed id is not, and other turns keep fresh sets.
+        assert!(state.turn_wire_id_seen("turn-1", &number_key));
+        assert!(!state.turn_wire_id_seen("turn-1", &string_key));
+        assert!(!state.turn_wire_id_seen("turn-2", &number_key));
+        state
+            .turn_request_ids
+            .entry("turn-2".to_owned())
+            .or_default()
+            .insert(string_key.clone());
+        assert!(state.turn_wire_id_seen("turn-2", &string_key));
+        state.turn_request_ids.remove("turn-1");
+        assert!(!state.turn_wire_id_seen("turn-1", &number_key));
+        assert!(state.turn_wire_id_seen("turn-2", &string_key));
     }
 }

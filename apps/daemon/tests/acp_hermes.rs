@@ -1095,7 +1095,7 @@ async fn hermes_isolated_layout_and_env_whitelist_has_no_copied_credentials() {
 }
 
 #[tokio::test]
-async fn hermes_capabilities_fail_closed_and_interrupt_unsupported() {
+async fn hermes_capabilities_follow_real_probe_and_unowned_sessions_fail_closed() {
     let fixture = make_fixture(&json!({}));
     let adapter = launch(
         &fixture,
@@ -1111,24 +1111,31 @@ async fn hermes_capabilities_fail_closed_and_interrupt_unsupported() {
         .unwrap()
         .capabilities
         .expect("valid fake catalog confirms capabilities");
-    assert!(caps.interactions.is_empty());
-    assert!(!caps.supports_interrupt);
+    // #102 defaults verified against real Hermes 1.0.0: permission
+    // interactions and interrupt are supported, history replay follows the
+    // advertised `loadSession`, and the default toolset never offers `question`.
+    assert_eq!(caps.interactions, vec!["permission".to_owned()]);
+    assert!(!caps.interactions.iter().any(|kind| kind == "question"));
+    assert!(caps.supports_interrupt);
     assert!(!caps.supports_permission_reject_message);
-    assert!(!caps.supports_history_replay);
+    assert!(caps.supports_history_replay);
     assert!(!caps.supports_steer);
     assert!(!caps.supports_tool_injection);
     assert!(caps.supports_config_options);
-    let interrupt = adapter
-        .interrupt(
-            "fake-session-1",
-            &clowder_daemon::adapter::NativeTurnHandle::new("x"),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(interrupt, AdapterError::Unsupported(_)));
+    // Interactions, interrupt and recovery are wired but fail closed for a
+    // session this adapter does not own (never a guessed upstream call).
+    assert!(matches!(
+        adapter
+            .interrupt(
+                "fake-session-1",
+                &clowder_daemon::adapter::NativeTurnHandle::new("x"),
+            )
+            .await,
+        Err(AdapterError::SessionNotOwned(_))
+    ));
     assert!(matches!(
         adapter.get_permission("fake-session-1", "p").await,
-        Err(AdapterError::Unsupported(_))
+        Err(AdapterError::SessionNotOwned(_))
     ));
     assert!(matches!(
         adapter
@@ -1137,7 +1144,7 @@ async fn hermes_capabilities_fail_closed_and_interrupt_unsupported() {
                 &clowder_daemon::adapter::NativeTurnHandle::new("x")
             )
             .await,
-        Err(AdapterError::Unsupported(_))
+        Err(AdapterError::SessionNotOwned(_))
     ));
     adapter.shutdown().await;
 }
@@ -1249,9 +1256,13 @@ async fn hermes_config_options_and_lenient_setters_are_validated() {
         .capabilities
         .expect("valid configOptions confirm capability");
     assert!(caps.supports_config_options);
-    assert!(caps.interactions.is_empty());
-    assert!(!caps.supports_interrupt);
-    assert!(!caps.supports_history_replay);
+    assert_eq!(caps.interactions, vec!["permission".to_owned()]);
+    assert!(!caps.interactions.iter().any(|kind| kind == "question"));
+    assert!(caps.supports_interrupt);
+    assert!(caps.supports_history_replay);
+    assert!(!caps.supports_permission_reject_message);
+    assert!(!caps.supports_steer);
+    assert!(!caps.supports_tool_injection);
     let ids: Vec<&str> = caps
         .config_options
         .iter()
@@ -1787,8 +1798,9 @@ async fn hermes_probe_directory_reports_models_and_config_options() {
     assert!(model.variants.contains(&"high".to_owned()));
     let caps = probe.capabilities.unwrap();
     assert!(caps.supports_config_options);
-    assert!(caps.interactions.is_empty());
-    assert!(!caps.supports_interrupt);
+    assert_eq!(caps.interactions, vec!["permission".to_owned()]);
+    assert!(caps.supports_interrupt);
+    assert!(caps.supports_history_replay);
     adapter.shutdown().await;
 }
 
@@ -2583,9 +2595,11 @@ async fn hermes_real_two_turns_emit_end_turn_in_order() {
     let session_id = outcome.info.id.clone();
     assert!(!session_id.is_empty());
     let caps = outcome.capabilities.expect("real hermes capabilities");
-    assert!(caps.interactions.is_empty());
-    assert!(!caps.supports_interrupt);
-    assert!(!caps.supports_history_replay);
+    assert_eq!(caps.interactions, vec!["permission".to_owned()]);
+    assert!(!caps.interactions.iter().any(|kind| kind == "question"));
+    assert!(caps.supports_interrupt);
+    assert!(caps.supports_history_replay);
+    assert!(!caps.supports_permission_reject_message);
     assert!(caps.supports_config_options);
 
     // Missing sessionId on real session/load binds to the requested id.
