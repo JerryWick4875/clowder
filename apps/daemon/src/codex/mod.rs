@@ -9,6 +9,7 @@
 pub mod client;
 pub mod fake_transport;
 mod interaction;
+mod interrupt;
 pub mod recovery;
 pub mod types;
 
@@ -16,6 +17,10 @@ pub use client::{CodexClient, StdioTransport, configure_controlled_env};
 pub use types::*;
 
 use self::interaction::{InteractionRegistry, InteractionTransport, form_unavailable};
+use self::interrupt::{
+    AckFailureDecision, CleanupTrigger, InterruptCoordinator, InterruptDiagnostic, InterruptGate,
+    InterruptOutcome, TransportFailureDecision, TurnDirective,
+};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -454,6 +459,7 @@ struct FailClosedScope {
     state: Arc<Mutex<AdapterState>>,
     env: CodexSessionEnvironment,
     interactions: Arc<InteractionRegistry>,
+    interrupts: Arc<InterruptCoordinator>,
     lock: tokio::sync::Mutex<()>,
 }
 
@@ -465,6 +471,7 @@ impl FailClosedScope {
     }
 
     fn mark_retired(&self) {
+        self.interrupts.mark_retired();
         self.interactions.clear_all();
         let mut state = self.state_lock();
         state.retired = true;
@@ -474,7 +481,7 @@ impl FailClosedScope {
         state.active_turn = None;
     }
 
-    fn is_retired(&self) -> bool {
+    pub(super) fn is_retired(&self) -> bool {
         self.state_lock().retired
     }
 
@@ -485,14 +492,14 @@ impl FailClosedScope {
         }
     }
 
-    async fn shutdown_and_cleanup(&self) {
+    pub(super) async fn shutdown_and_cleanup(&self) {
         let _guard = self.lock.lock().await;
         self.mark_retired();
         self.client.shutdown().await;
         self.env.cleanup_after_shutdown();
     }
 
-    fn shutdown_blocking(&self) {
+    pub(super) fn shutdown_blocking(&self) {
         self.mark_retired();
         self.client.shutdown_blocking();
         self.env.cleanup_after_shutdown();
@@ -520,13 +527,10 @@ impl Drop for PendingTurnGuard {
 }
 
 fn fail_closed_caps() -> AdapterCapabilities {
-    let mut capabilities = codex_capabilities();
-    // #105: only the verified command approval server request is interactive.
-    // types.rs stays frozen (#101), so the real default is set at the adapter
-    // capability construction seam; all other bits keep their #96/#101 values.
-    // #104 delegation stays false here until `capabilities()` sees state.confirmed.
-    capabilities.interactions = vec!["permission".to_owned()];
-    capabilities
+    // #105/#109: the canonical helper in types.rs is the only capability
+    // source of truth; do not patch a second matrix here. #104 delegation
+    // stays false here until `capabilities()` sees state.confirmed.
+    codex_capabilities()
 }
 
 /// The live Codex 0.179.0 adapter. One instance owns one controlled process
@@ -539,6 +543,7 @@ pub struct CodexAdapter {
     capabilities: AdapterCapabilities,
     transport: Arc<dyn CodexTransport>,
     interactions: Arc<InteractionRegistry>,
+    interrupts: Arc<InterruptCoordinator>,
     cleanup: Arc<FailClosedScope>,
 }
 
@@ -660,11 +665,16 @@ impl CodexAdapter {
             return Err(error.into_adapter_error());
         }
         let state = Arc::new(Mutex::new(AdapterState::default()));
+        let interrupts = Arc::new(InterruptCoordinator::new(
+            Arc::clone(&transport),
+            env.session_root.clone(),
+        ));
         let cleanup = Arc::new(FailClosedScope {
             client: Arc::clone(&client),
             state: Arc::clone(&state),
             env: env.clone(),
             interactions: Arc::clone(&interactions),
+            interrupts: Arc::clone(&interrupts),
             lock: tokio::sync::Mutex::new(()),
         });
         guard.disarm();
@@ -676,6 +686,7 @@ impl CodexAdapter {
             capabilities: fail_closed_caps(),
             transport,
             interactions,
+            interrupts,
             cleanup,
         }))
     }
@@ -700,6 +711,27 @@ impl CodexAdapter {
 
     pub fn client(&self) -> Arc<CodexClient> {
         Arc::clone(&self.client)
+    }
+
+    /// Test-only seam: shorten private interrupt waits and optionally exempt a
+    /// controlled residual pid from signal delivery so residual handling can
+    /// be verified deterministically. Production never calls this method.
+    #[doc(hidden)]
+    pub fn configure_interrupt_test_seams(
+        &self,
+        post_ack_ms: u64,
+        term_wait_ms: u64,
+        kill_wait_ms: u64,
+        rescan_ms: u64,
+        skipped_pids: &[u32],
+    ) {
+        self.interrupts.configure_test_seams(
+            post_ack_ms,
+            term_wait_ms,
+            kill_wait_ms,
+            rescan_ms,
+            skipped_pids,
+        );
     }
 
     fn state_lock(&self) -> std::sync::MutexGuard<'_, AdapterState> {
@@ -988,6 +1020,61 @@ impl CodexAdapter {
     /// errors from the client.
     async fn fail_closed_turn_request(&self, error: CodexClientError) -> AdapterError {
         self.client_failure(error, true).await
+    }
+
+    async fn finish_interrupt_ack_failure(
+        &self,
+        generation: u64,
+        native_session_id: &str,
+        turn_handle: &str,
+        diagnostic: InterruptDiagnostic,
+    ) -> Result<bool, AdapterError> {
+        let trigger = match diagnostic {
+            InterruptDiagnostic::InterruptTimeout => CleanupTrigger::AckTimeout,
+            _ => CleanupTrigger::TransportFailed,
+        };
+        let outcome_result = |outcome: InterruptOutcome, context: &'static str| match outcome {
+            InterruptOutcome::TerminalInterrupted => Ok(true),
+            InterruptOutcome::NeedsVerification(diagnostic) => Err(AdapterError::Unknown(format!(
+                "codex interrupt failed closed: {context}: {}",
+                diagnostic.code()
+            ))),
+        };
+        match self.interrupts.begin_ack_failure_cleanup(
+            generation,
+            native_session_id,
+            turn_handle,
+            trigger,
+        ) {
+            AckFailureDecision::NaturalSettled => Ok(true),
+            AckFailureDecision::RunCleanup => {
+                let outcome = self
+                    .interrupts
+                    .run_claimed_cleanup(
+                        generation,
+                        native_session_id,
+                        turn_handle,
+                        self.cleanup.as_ref(),
+                    )
+                    .await;
+                outcome_result(outcome, "cleanup")
+            }
+            AckFailureDecision::WaitCleanup => {
+                let outcome = self
+                    .interrupts
+                    .wait_for_cleanup_outcome(generation, native_session_id, turn_handle)
+                    .await;
+                match outcome {
+                    Some(outcome) => outcome_result(outcome, "settled"),
+                    None => Err(AdapterError::Unknown(
+                        "codex interrupt acknowledgement state was unavailable".into(),
+                    )),
+                }
+            }
+            AckFailureDecision::Unavailable => Err(AdapterError::Unknown(
+                "codex interrupt acknowledgement state was unavailable".into(),
+            )),
+        }
     }
 }
 
@@ -1473,13 +1560,23 @@ impl AgentAdapter for CodexAdapter {
             if let Err(error) = self.interactions.bind_turn(native_session_id, &turn_id) {
                 return Err(self.client_failure(error, true).await);
             }
+            let interrupt_generation = match self.interrupts.bind_turn(native_session_id, &turn_id)
+            {
+                Ok(generation) => generation,
+                Err(error) => return Err(error),
+            };
             let public_session_id = format!("codex-session-{}", short_hash(native_session_id));
             let turn_deadline = Instant::now() + self.config.turn_timeout;
+            let coordinator_signals = self.interrupts.subscribe();
             pending_guard.disarm();
             Ok(Box::new(CodexTurn {
                 cleanup: Arc::clone(&self.cleanup),
                 interactions: Arc::clone(&self.interactions),
                 interaction_signals,
+                interrupt_coordinator: Arc::clone(&self.interrupts),
+                interrupt_generation,
+                coordinator_signals,
+                notifications_closed: false,
                 native_session_id: native_session_id.to_owned(),
                 native_turn_id: turn_id.clone(),
                 turn_handle: NativeTurnHandle::new(turn_id),
@@ -1507,13 +1604,78 @@ impl AgentAdapter for CodexAdapter {
 
     fn interrupt<'a>(
         &'a self,
-        _native_session_id: &'a str,
-        _turn_handle: &'a NativeTurnHandle,
+        native_session_id: &'a str,
+        turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
         Box::pin(async move {
-            Err(AdapterError::Unsupported(
-                "codex interrupt is unsupported in #96 (owned by #109)".into(),
-            ))
+            if self.cleanup.is_retired() {
+                return Ok(false);
+            }
+            if !self.state_lock().sessions.contains_key(native_session_id) {
+                return Err(AdapterError::SessionNotOwned(
+                    "codex session is not owned by this adapter".into(),
+                ));
+            }
+            match self
+                .interrupts
+                .gate_interrupt(native_session_id, turn_handle.as_str())
+            {
+                InterruptGate::NotActive => Ok(false),
+                InterruptGate::DuplicateAccepted => Ok(true),
+                InterruptGate::AcceptedNew { generation } => {
+                    // Winning `Running -> InterruptRequested` immediately drops
+                    // this turn's pending approvals, independently of ChatService.
+                    self.interactions
+                        .clear_turn(native_session_id, turn_handle.as_str());
+                    let params = json!({
+                        "threadId": native_session_id,
+                        "turnId": turn_handle.as_str(),
+                    });
+                    match self
+                        .client
+                        .request_result("turn/interrupt", Some(params))
+                        .await
+                    {
+                        Ok(result)
+                            if result.as_object().is_some_and(|object| object.is_empty()) =>
+                        {
+                            self.interrupts.ack_received(
+                                generation,
+                                native_session_id,
+                                turn_handle.as_str(),
+                            );
+                            Ok(true)
+                        }
+                        Ok(_) => {
+                            self.finish_interrupt_ack_failure(
+                                generation,
+                                native_session_id,
+                                turn_handle.as_str(),
+                                InterruptDiagnostic::TransportFailed,
+                            )
+                            .await
+                        }
+                        Err(CodexClientError::Timeout) => {
+                            self.finish_interrupt_ack_failure(
+                                generation,
+                                native_session_id,
+                                turn_handle.as_str(),
+                                InterruptDiagnostic::InterruptTimeout,
+                            )
+                            .await
+                        }
+                        Err(_) => {
+                            self.finish_interrupt_ack_failure(
+                                generation,
+                                native_session_id,
+                                turn_handle.as_str(),
+                                InterruptDiagnostic::TransportFailed,
+                            )
+                            .await
+                        }
+                    }
+                }
+            }
         })
     }
 
@@ -1680,6 +1842,10 @@ struct CodexTurn {
     cleanup: Arc<FailClosedScope>,
     interactions: Arc<InteractionRegistry>,
     interaction_signals: broadcast::Receiver<String>,
+    interrupt_coordinator: Arc<InterruptCoordinator>,
+    interrupt_generation: u64,
+    coordinator_signals: broadcast::Receiver<()>,
+    notifications_closed: bool,
     native_session_id: String,
     native_turn_id: String,
     turn_handle: NativeTurnHandle,
@@ -1726,19 +1892,24 @@ impl CodexTurn {
             return false;
         }
         if matches!(method, "turn/started" | "turn/completed") {
-            let id = params
-                .get("turn")
-                .and_then(|turn| turn.get("id"))
+            let turn = params.get("turn");
+            let top_thread_id = params.get("threadId").and_then(Value::as_str);
+            let turn_thread_id = turn
+                .and_then(|turn| turn.get("threadId"))
                 .and_then(Value::as_str);
-            if id != Some(self.native_turn_id.as_str()) {
+            // A turn completion/start must carry a thread binding either on
+            // params or inside params.turn and it must match this session; a
+            // missing threadId may not pass on turn.id alone.
+            if top_thread_id.is_none() && turn_thread_id.is_none() {
                 return false;
             }
-            if let Some(thread_id) = params
-                .get("turn")
-                .and_then(|turn| turn.get("threadId"))
-                .and_then(Value::as_str)
-                && thread_id != self.native_session_id
+            if top_thread_id.is_some_and(|thread_id| thread_id != self.native_session_id)
+                || turn_thread_id.is_some_and(|thread_id| thread_id != self.native_session_id)
             {
+                return false;
+            }
+            let id = turn.and_then(|turn| turn.get("id")).and_then(Value::as_str);
+            if id != Some(self.native_turn_id.as_str()) {
                 return false;
             }
         }
@@ -1962,6 +2133,29 @@ impl CodexTurn {
                     .and_then(|turn| turn.get("status"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
+                if status == "interrupted" {
+                    // Matching interrupted completion only starts the private
+                    // asynchronous InterruptedObserved -> Cleaning path. It
+                    // never pushes a public terminal event directly.
+                    if self.interrupt_coordinator.note_interrupted_observed(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    ) {
+                        self.interactions
+                            .clear_turn(&self.native_session_id, &self.native_turn_id);
+                    }
+                    return;
+                }
+                // Natural completed/failed wins monotonically while Running
+                // or InterruptRequested; late notifications are ignored.
+                if !self.interrupt_coordinator.note_natural_terminal(
+                    self.interrupt_generation,
+                    &self.native_session_id,
+                    &self.native_turn_id,
+                ) {
+                    return;
+                }
                 let (turn_status, event) = match status {
                     "completed" => (
                         TurnStatus::Succeeded,
@@ -1981,15 +2175,6 @@ impl CodexTurn {
                             },
                         )
                     }
-                    "interrupted" => (
-                        TurnStatus::Interrupted {
-                            reason: "user".to_owned(),
-                        },
-                        AdapterEvent::ExecutionInterrupted {
-                            session_id: self.public_session_id.clone(),
-                            reason: "user".to_owned(),
-                        },
-                    ),
                     _ => {
                         let error = SafeError::new(SafeErrorCategory::Unknown, None);
                         (
@@ -2055,6 +2240,46 @@ impl CodexTurn {
         emitted
     }
 
+    fn apply_interrupt_outcome(&mut self, outcome: InterruptOutcome) {
+        if self.terminal.is_some() {
+            return;
+        }
+        match outcome {
+            InterruptOutcome::TerminalInterrupted => {
+                // Only authoritative interrupted completion plus a verified
+                // clean descendant tree may emit this event, exactly once.
+                self.terminal = Some(TurnStatus::Interrupted {
+                    reason: "user".to_owned(),
+                });
+                self.interactions
+                    .clear_turn(&self.native_session_id, &self.native_turn_id);
+                self.cleanup.clear_active_turn(&self.native_turn_id);
+                self.pending_events
+                    .push_back(AdapterEvent::ExecutionInterrupted {
+                        session_id: self.public_session_id.clone(),
+                        reason: "user".to_owned(),
+                    });
+            }
+            InterruptOutcome::NeedsVerification(diagnostic) => {
+                // Residual/timeout/transport/malformed/snapshot-unavailable
+                // never emits ExecutionInterrupted. Frozen ChatService sees
+                // TurnStatus::Incomplete and projects Terminal(incomplete).
+                let reason = outcome
+                    .public_verification_reason()
+                    .unwrap_or("snapshot_unavailable")
+                    .to_owned();
+                let _ = diagnostic;
+                self.terminal = Some(TurnStatus::Incomplete { reason });
+                self.interactions
+                    .clear_turn(&self.native_session_id, &self.native_turn_id);
+                self.cleanup.clear_active_turn(&self.native_turn_id);
+                if self.cleanup.is_retired() {
+                    self.cleaned_up = true;
+                }
+            }
+        }
+    }
+
     async fn cleanup_fail_closed(&mut self, detail: &'static str) -> AdapterError {
         self.interactions
             .clear_turn(&self.native_session_id, &self.native_turn_id);
@@ -2068,6 +2293,11 @@ impl CodexTurn {
     fn finish_inner(mut self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult {
         self.interactions
             .clear_turn(&self.native_session_id, &self.native_turn_id);
+        self.interrupt_coordinator.release_turn(
+            self.interrupt_generation,
+            &self.native_session_id,
+            &self.native_turn_id,
+        );
         let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
         if missing_terminal {
             if !self.cleaned_up {
@@ -2108,6 +2338,11 @@ impl Drop for CodexTurn {
         if self.finished {
             return;
         }
+        self.interrupt_coordinator.release_turn(
+            self.interrupt_generation,
+            &self.native_session_id,
+            &self.native_turn_id,
+        );
         self.interactions
             .clear_turn(&self.native_session_id, &self.native_turn_id);
         if self.terminal.is_none() && !self.cleaned_up {
@@ -2141,33 +2376,171 @@ impl AdapterTurn for CodexTurn {
                 if self.terminal.is_some() || self.cleaned_up {
                     return Ok(None);
                 }
-                let remaining = self.turn_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                let directive = self.interrupt_coordinator.turn_directive(
+                    self.interrupt_generation,
+                    &self.native_session_id,
+                    &self.native_turn_id,
+                );
+                let wait_at = match directive {
+                    TurnDirective::RunCleanup => {
+                        let outcome = self
+                            .interrupt_coordinator
+                            .run_claimed_cleanup(
+                                self.interrupt_generation,
+                                &self.native_session_id,
+                                &self.native_turn_id,
+                                self.cleanup.as_ref(),
+                            )
+                            .await;
+                        self.apply_interrupt_outcome(outcome);
+                        continue;
+                    }
+                    TurnDirective::Settled(outcome) => {
+                        self.apply_interrupt_outcome(outcome);
+                        continue;
+                    }
+                    TurnDirective::WaitCleanup => {
+                        let remaining =
+                            self.turn_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(remaining) => {
+                                return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                            }
+                            signal = self.coordinator_signals.recv() => {
+                                let _ = signal;
+                            }
+                        }
+                        continue;
+                    }
+                    TurnDirective::Wait(deadline) => deadline,
+                    TurnDirective::Continue => None,
+                };
+                let now = Instant::now();
+                let remaining_turn = self.turn_deadline.saturating_duration_since(now);
+                if remaining_turn.is_zero() {
                     return Err(self.cleanup_fail_closed("codex turn timed out").await);
                 }
+                let remaining = match wait_at {
+                    Some(deadline) => {
+                        let until = deadline.saturating_duration_since(now);
+                        if until.is_zero() {
+                            // Post-ACK deadline reached; let the directive run cleaning.
+                            continue;
+                        }
+                        remaining_turn.min(until)
+                    }
+                    None => remaining_turn,
+                };
+                let notifications_open = !self.notifications_closed;
                 tokio::select! {
                     _ = tokio::time::sleep(remaining) => {
-                        return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                        // Re-evaluate post-ACK/turn deadlines on the next loop.
                     }
-                    frame = self.notifications.recv() => match frame {
+                    frame = self.notifications.recv(), if notifications_open => match frame {
                         Ok(frame) => self.process_notification(frame),
                         Err(broadcast::error::RecvError::Closed) => {
-                            return Err(self
-                                .cleanup_fail_closed("codex notification stream closed")
-                                .await);
+                            match self.interrupt_coordinator.begin_transport_failure_cleanup(
+                                self.interrupt_generation,
+                                &self.native_session_id,
+                                &self.native_turn_id,
+                            ) {
+                                TransportFailureDecision::RunCleanup => {
+                                    self.notifications_closed = true;
+                                    let outcome = self
+                                        .interrupt_coordinator
+                                        .run_claimed_cleanup(
+                                            self.interrupt_generation,
+                                            &self.native_session_id,
+                                            &self.native_turn_id,
+                                            self.cleanup.as_ref(),
+                                        )
+                                        .await;
+                                    self.apply_interrupt_outcome(outcome);
+                                    continue;
+                                }
+                                TransportFailureDecision::WaitCleanup => {
+                                    self.notifications_closed = true;
+                                    continue;
+                                }
+                                TransportFailureDecision::NotInterruptRequested => {
+                                    if self.interrupt_coordinator.is_cleaning_or_settled(
+                                        self.interrupt_generation,
+                                        &self.native_session_id,
+                                        &self.native_turn_id,
+                                    ) {
+                                        self.notifications_closed = true;
+                                    } else {
+                                        return Err(self
+                                            .cleanup_fail_closed(
+                                                "codex notification stream closed",
+                                            )
+                                            .await);
+                                    }
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            return Err(self
-                                .cleanup_fail_closed("codex notification stream lagged")
-                                .await);
+                            match self.interrupt_coordinator.begin_transport_failure_cleanup(
+                                self.interrupt_generation,
+                                &self.native_session_id,
+                                &self.native_turn_id,
+                            ) {
+                                TransportFailureDecision::RunCleanup => {
+                                    self.notifications_closed = true;
+                                    let outcome = self
+                                        .interrupt_coordinator
+                                        .run_claimed_cleanup(
+                                            self.interrupt_generation,
+                                            &self.native_session_id,
+                                            &self.native_turn_id,
+                                            self.cleanup.as_ref(),
+                                        )
+                                        .await;
+                                    self.apply_interrupt_outcome(outcome);
+                                    continue;
+                                }
+                                TransportFailureDecision::WaitCleanup => {
+                                    self.notifications_closed = true;
+                                    continue;
+                                }
+                                TransportFailureDecision::NotInterruptRequested => {
+                                    if self.interrupt_coordinator.is_cleaning_or_settled(
+                                        self.interrupt_generation,
+                                        &self.native_session_id,
+                                        &self.native_turn_id,
+                                    ) {
+                                        self.notifications_closed = true;
+                                    } else {
+                                        return Err(self
+                                            .cleanup_fail_closed(
+                                                "codex notification stream lagged",
+                                            )
+                                            .await);
+                                    }
+                                }
+                            }
                         }
+                    },
+                    signal = self.coordinator_signals.recv() => {
+                        let _ = signal;
                     },
                     signal = self.interaction_signals.recv() => match signal {
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => {
-                            return Err(self
-                                .cleanup_fail_closed("codex interaction stream closed")
-                                .await);
+                            if self.interrupt_coordinator.is_cleaning_or_settled(
+                                self.interrupt_generation,
+                                &self.native_session_id,
+                                &self.native_turn_id,
+                            ) {
+                                // Cleaning already retired the adapter; wait for outcome.
+                            } else {
+                                return Err(self
+                                    .cleanup_fail_closed("codex interaction stream closed")
+                                    .await);
+                            }
                         }
                     },
                 }

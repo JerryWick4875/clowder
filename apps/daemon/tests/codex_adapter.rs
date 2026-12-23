@@ -42,11 +42,10 @@ fn unique_suffix() -> String {
     format!("{}-{seq}", std::process::id())
 }
 
-/// #105 default Codex capability matrix: `types.rs` stays frozen (#101), so
-/// the adapter capability construction adds the verified permission kind.
+/// Canonical Codex capability matrix shared by #105/#109/#101. The helper in
+/// `types.rs` is the single source of truth; tests verify the full matrix.
 fn expected_codex_capabilities() -> AdapterCapabilities {
     let mut capabilities = codex_capabilities();
-    capabilities.interactions = vec!["permission".to_owned()];
     // Confirmed adapter capabilities publish delegation through the #104 gate.
     capabilities.supports_delegation = true;
     capabilities
@@ -958,7 +957,7 @@ async fn codex_model_effort_projection_declares_config_options_unsupported() {
     assert!(!caps.supports_config_options);
     assert!(caps.config_options.is_empty());
     assert!(!caps.supports_steer);
-    assert!(!caps.supports_interrupt);
+    assert!(caps.supports_interrupt);
     assert!(!caps.supports_permission_reject_message);
     assert!(caps.supports_history_replay);
     assert!(!caps.supports_tool_injection);
@@ -2560,7 +2559,7 @@ async fn codex_client_closed_request_and_bounded_queue_overflow_fail_closed() {
 #[tokio::test]
 async fn codex_adopt_and_recovery_wired_with_109_interrupt_fail_closed() {
     let work = TempDir::new().unwrap();
-    let (adapter, _handle, state, project) =
+    let (adapter, frame_handle, state, project) =
         prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
     adapter.probe_directory(&project).await.unwrap();
     let model = ModelSelection::new("codex", "gpt-6.3-astra", "default");
@@ -2676,13 +2675,21 @@ async fn codex_adopt_and_recovery_wired_with_109_interrupt_fail_closed() {
         .unwrap_err();
     assert!(matches!(recover_unknown, AdapterError::Unsupported(_)));
 
-    // #109 interrupt remains fail-closed in #101.
+    // #109: an already-terminal completed turn is inactive (Ok(false), zero
+    // upstream turn/interrupt requests); interrupt is now advertised.
     let interrupt = adapter
         .interrupt(&session.info.id, &handle)
         .await
-        .unwrap_err();
-    assert!(matches!(interrupt, AdapterError::Unsupported(_)));
-    assert!(!adapter.capabilities().supports_interrupt);
+        .expect("completed turn interrupt must return inactive");
+    assert!(!interrupt);
+    assert!(
+        !frame_handle
+            .sent_frames()
+            .iter()
+            .any(|frame| { frame.get("method").and_then(Value::as_str) == Some("turn/interrupt") }),
+        "terminal turn interrupt must not send an upstream request"
+    );
+    assert!(adapter.capabilities().supports_interrupt);
     assert!(adapter.capabilities().supports_history_replay);
     assert!(!adapter.capabilities().supports_steer);
     assert!(!adapter.capabilities().supports_config_options);
@@ -3201,7 +3208,7 @@ fn assert_capability_matrix_105(caps: &AdapterCapabilities) {
     assert!(!caps.supports_permission_reject_message);
     assert!(!caps.supports_steer);
     assert!(!caps.supports_config_options);
-    assert!(!caps.supports_interrupt);
+    assert!(caps.supports_interrupt);
     assert!(caps.supports_history_replay);
 }
 
