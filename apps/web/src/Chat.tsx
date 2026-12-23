@@ -34,6 +34,10 @@ import {
 import { SessionDiff } from './SessionDiff'
 import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
+import {
+  parseTargetCapabilities,
+  type ParsedTargetCapabilities,
+} from './TargetCapabilityMatrix'
 import styles from './App.module.css'
 
 const MAX_ACTIVE_PENDING_EVENTS = 100
@@ -203,6 +207,8 @@ interface ChatDetail {
   supports_interrupt: boolean
   /** Null means an older Server did not provide the tri-state capability field. */
   interrupt_capability: InterruptCapability | null
+  /** Parsed tri-state/projection when `target_capabilities` carried one. */
+  capability_matrix: ParsedTargetCapabilities | null
   active_request_id: string | null
   stop_pending: boolean
   /** Server-authoritative recovery flags from #39 (`needs_verification` etc.). */
@@ -787,34 +793,25 @@ function parseDetail(value: unknown): ChatDetail | null {
       if (parsed) interactions.push(parsed)
     }
   }
+  const parsedCapabilities = parseTargetCapabilities(value.target_capabilities, {
+    instanceId: session.instance_id,
+  })
   let targetCapabilities: string[] | null = null
-  if (
-    isRecord(value.target_capabilities) &&
-    Array.isArray(value.target_capabilities.interactions)
-  ) {
-    targetCapabilities = value.target_capabilities.interactions.filter(
-      (item): item is string => typeof item === 'string',
-    )
+  let interruptCapability: InterruptCapability | null = null
+  let supportsInterrupt = false
+  const capabilityMatrix: ParsedTargetCapabilities | null = parsedCapabilities
+  if (parsedCapabilities) {
+    if (parsedCapabilities.blocked || parsedCapabilities.fatal) {
+      // Unknown, failed or mis-bound projections never widen legacy fields.
+      targetCapabilities = null
+      supportsInterrupt = false
+      interruptCapability = 'unknown'
+    } else {
+      targetCapabilities = parsedCapabilities.interactions
+      supportsInterrupt = parsedCapabilities.supportsInterrupt
+      interruptCapability = parsedCapabilities.interruptCapability
+    }
   }
-  const legacySupportsInterrupt =
-    isRecord(value.target_capabilities) && value.target_capabilities.supports_interrupt === true
-  const rawInterruptCapability = isRecord(value.target_capabilities)
-    ? value.target_capabilities.interrupt_capability
-    : undefined
-  const interruptCapability: InterruptCapability | null =
-    rawInterruptCapability === 'supported' ||
-    rawInterruptCapability === 'unsupported' ||
-    rawInterruptCapability === 'unknown'
-      ? rawInterruptCapability
-      : rawInterruptCapability === undefined
-        ? null
-        : 'unknown'
-  // The tri-state field is authoritative when present; a contradictory legacy
-  // boolean must not turn an unknown/unsupported declaration into an enabled control.
-  const supportsInterrupt =
-    interruptCapability === null
-      ? legacySupportsInterrupt
-      : interruptCapability === 'supported'
   const continuationReason =
     typeof value.continuation_unavailable_reason === 'string' &&
     value.continuation_unavailable_reason.length > 0
@@ -842,6 +839,7 @@ function parseDetail(value: unknown): ChatDetail | null {
     target_capabilities: targetCapabilities,
     supports_interrupt: supportsInterrupt,
     interrupt_capability: interruptCapability,
+    capability_matrix: capabilityMatrix,
     active_request_id:
       typeof value.active_request_id === 'string' ? value.active_request_id : null,
     stop_pending: value.stop_pending === true,
@@ -929,6 +927,29 @@ function environmentCapabilitiesAvailable(
   )
 }
 
+function detailCapabilityMatrixTrusted(
+  detail: ChatDetail,
+  environment: TargetEnvironment | null | undefined,
+): boolean {
+  const matrix = detail.capability_matrix
+  if (!matrix || !matrix.projection) return true
+  return (
+    environmentCapabilitiesAvailable(environment) &&
+    matrix.projection.connectionGeneration === environment?.connection_generation &&
+    matrix.projection.instanceId === detail.session.instance_id
+  )
+}
+
+function detailInteractionCapabilities(
+  detail: ChatDetail,
+  environment: TargetEnvironment | null | undefined,
+): string[] | null {
+  const matrix = detail.capability_matrix
+  if (!matrix || !matrix.projection) return detail.target_capabilities
+  if (!detailCapabilityMatrixTrusted(detail, environment)) return null
+  return matrix.interactions
+}
+
 function mergeDetailSnapshot(
   current: ChatDetail,
   fresh: ChatDetail,
@@ -965,6 +986,7 @@ function mergeDetailSnapshot(
       ? fresh.supports_interrupt
       : fresh.supports_interrupt || current.supports_interrupt,
     interrupt_capability: fresh.interrupt_capability,
+    capability_matrix: fresh.capability_matrix,
     active_request_id: fresh.active_request_id,
     stop_pending: fresh.stop_pending,
     needs_verification: fresh.needs_verification,
@@ -3170,6 +3192,9 @@ export function Chat({
         (environment) => environment.id === activeSession.environment_id,
       ) ?? null)
     : null
+  const activeInteractionCapabilities = visibleDetail
+    ? detailInteractionCapabilities(visibleDetail, activeEnvironment)
+    : null
   const draftReferenceStates = draftReferences.map((reference) => ({
     reference,
     staleness: referenceStaleness(reference, {
@@ -3595,16 +3620,27 @@ export function Chat({
         }
         const data: unknown = await response.json()
         if (epoch !== detailEpoch.current) return
-        const parsed = parseDetail(data)
-        if (!parsed || parsed.session.id !== sessionId) {
+        const parsedRaw = parseDetail(data)
+        if (!parsedRaw || parsedRaw.session.id !== sessionId) {
           setDetailError('会话历史格式无效，已停止使用该响应。')
           return
         }
-        const environmentId = parsed.session.environment_id
+        const environmentId = parsedRaw.session.environment_id
         const sessionEnvironment = (environmentsRef.current ?? []).find(
           (environment) => environment.id === environmentId,
         )
         const environmentAvailable = environmentCapabilitiesAvailable(sessionEnvironment)
+        // A projection bound to another connection generation fails closed to
+        // unknown until the current generation is authoritatively confirmed.
+        const parsed =
+          parsedRaw.capability_matrix?.projection &&
+          !detailCapabilityMatrixTrusted(parsedRaw, sessionEnvironment)
+            ? {
+                ...parsedRaw,
+                supports_interrupt: false,
+                interrupt_capability: 'unknown' as const,
+              }
+            : parsedRaw
         const hasInterruptCapabilityState = parsed.interrupt_capability !== null
         // New Servers explicitly distinguish unknown from unsupported. Older
         // Servers retain the previous online + current-generation fallback.
@@ -4417,6 +4453,13 @@ export function Chat({
 
   const stopTargetRequest = activeStopTarget(visibleDetail)
   const supportsInterrupt = visibleDetail?.supports_interrupt === true
+  const capabilityProjectionStale = Boolean(
+    visibleDetail?.capability_matrix?.projection &&
+      !detailCapabilityMatrixTrusted(visibleDetail, activeEnvironment),
+  )
+  const effectiveInterruptCapability: InterruptCapability | null = capabilityProjectionStale
+    ? 'unknown'
+    : (visibleDetail?.interrupt_capability ?? null)
   const stopTargetKey =
     visibleDetail && stopTargetRequest
       ? stopUiKey(visibleDetail.session.id, stopTargetRequest.request_id)
@@ -4441,7 +4484,7 @@ export function Chat({
   const canStopRequest =
     Boolean(stopTargetRequest) &&
     supportsInterrupt &&
-    visibleDetail?.interrupt_capability !== 'unknown' &&
+    effectiveInterruptCapability !== 'unknown' &&
     !continuationUnavailable &&
     activeEnvironment?.status === 'online' &&
     Boolean(activeEnvironment?.connection_generation) &&
@@ -4467,7 +4510,7 @@ export function Chat({
       activeEnvironment.connection_generation <= 0
     )
       return '无法确认运行环境连接代次，暂时无法停止。'
-    if (visibleDetail?.interrupt_capability === 'unknown' && connection === 'connected')
+    if (effectiveInterruptCapability === 'unknown' && connection === 'connected')
       return '当前连接尚未确认实例是否支持主动停止，暂时无法停止。'
     return '实时连接未就绪，暂时无法停止。'
   }
@@ -5270,7 +5313,7 @@ export function Chat({
                                 key={interaction.interaction_id}
                                 interaction={interaction}
                                 session={visibleDetail.session}
-                                capabilities={visibleDetail.target_capabilities}
+                                capabilities={activeInteractionCapabilities}
                                 environmentStatus={activeEnvironment?.status ?? null}
                                 connection={connection}
                                 archived={continuationUnavailable}

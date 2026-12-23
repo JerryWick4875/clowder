@@ -1,6 +1,14 @@
 import { Badge, Button, ChoiceSelect, Empty, Input } from '@clowder/ui'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import styles from './App.module.css'
+import {
+  TargetCapabilityMatrix,
+  capabilityModelKey,
+  isTargetCapabilitiesFailClosed,
+  parseTargetCapabilities,
+  type CapabilityMatrixModel,
+  type ParsedTargetCapabilities,
+} from './TargetCapabilityMatrix'
 
 export interface ChatTarget {
   environmentId: string
@@ -65,6 +73,7 @@ type Validation =
       binding: ValidationBinding
       canonicalDirectory: string
       models: ModelView[]
+      capabilities: ParsedTargetCapabilities | null
     }
 
 const ENVIRONMENT_STATUS_LABEL: Record<TargetEnvironment['status'], string> = {
@@ -79,8 +88,39 @@ const INSTANCE_STATUS_LABEL: Record<string, string> = {
   tool_unavailable: '工具暂时不可用',
 }
 
+// Frozen `(tool, tool_label)` pairs shared with the protocol table, Server
+// validate_instance_list and Daemon AdapterFactory::tool_label().
+const TOOL_LABEL_PAIRS: Readonly<Record<string, string>> = Object.freeze({
+  opencode: 'OpenCode',
+  codex: 'Codex',
+  hermes: 'Hermes',
+})
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validInstanceId(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const count = Array.from(value).length
+  if (count < 1 || count > 64 || value === '.' || value === '..') return false
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    const isDigit = code >= 0x30 && code <= 0x39
+    const isUpper = code >= 0x41 && code <= 0x5a
+    const isLower = code >= 0x61 && code <= 0x7a
+    if (
+      !isDigit &&
+      !isUpper &&
+      !isLower &&
+      code !== 0x2d &&
+      code !== 0x5f &&
+      code !== 0x2e
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 function validGeneration(value: unknown): value is number {
@@ -134,20 +174,23 @@ function parseInstances(
   }
   if (!Array.isArray(value.instances)) return null
   const instances: InstanceView[] = []
+  const seenIds = new Set<string>()
   for (const entry of value.instances) {
     if (!isRecord(entry)) return null
     if (
-      typeof entry.id !== 'string' ||
+      !validInstanceId(entry.id) ||
+      seenIds.has(entry.id) ||
       typeof entry.tool !== 'string' ||
       typeof entry.tool_label !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(TOOL_LABEL_PAIRS, entry.tool) ||
+      TOOL_LABEL_PAIRS[entry.tool] !== entry.tool_label ||
       typeof entry.system_account !== 'string' ||
       typeof entry.status !== 'string' ||
-      entry.tool !== 'opencode' ||
-      entry.tool_label !== 'OpenCode' ||
       !['available', 'not_installed', 'tool_unavailable'].includes(entry.status)
     ) {
       return null
     }
+    seenIds.add(entry.id)
     instances.push({
       id: entry.id,
       tool: entry.tool,
@@ -162,7 +205,12 @@ function parseInstances(
 function parseCheckResult(
   value: unknown,
   binding: ValidationBinding,
-): { canonicalDirectory: string; models: ModelView[] } | null {
+  expectedTool: string,
+): {
+  canonicalDirectory: string
+  models: ModelView[]
+  capabilities: ParsedTargetCapabilities | null
+} | null {
   if (!isRecord(value) || !isRecord(value.target) || !Array.isArray(value.models)) return null
   if (
     value.target.environment_id !== binding.environmentId ||
@@ -219,7 +267,30 @@ function parseCheckResult(
       tools: entry.tools,
     })
   }
-  return { canonicalDirectory: value.target.canonical_directory, models }
+  let capabilities: ParsedTargetCapabilities | null = null
+  if (Object.prototype.hasOwnProperty.call(value, 'target_capabilities')) {
+    if (value.target_capabilities === null) {
+      // An explicit null projection is not the old Server compatibility window
+      // (old Servers omit the field); fail closed without guessing capabilities.
+      capabilities = {
+        interactions: null,
+        supportsInterrupt: false,
+        interruptCapability: 'unknown',
+        projection: null,
+        blocked: true,
+        fatal: false,
+        reason: '当前连接尚未确认实例能力，已按不可用处理。',
+      }
+    } else {
+      capabilities = parseTargetCapabilities(value.target_capabilities, {
+        tool: expectedTool,
+        instanceId: binding.instanceId,
+        connectionGeneration: binding.connectionGeneration,
+      })
+      if (capabilities?.fatal) return null
+    }
+  }
+  return { canonicalDirectory: value.target.canonical_directory, models, capabilities }
 }
 
 function modelSelectionValue(model: { provider_id: string; id: string }): string {
@@ -569,7 +640,7 @@ export function TargetSelection({
       }
       const data: unknown = await response.json()
       if (seq !== checkEpoch.current) return
-      const parsed = parseCheckResult(data, binding)
+      const parsed = parseCheckResult(data, binding, selectedInstance.tool)
       if (!parsed) {
         setValidation({ status: 'error', error: '查询失败：返回的目标与当前选择不一致。' })
         return
@@ -579,6 +650,7 @@ export function TargetSelection({
         binding,
         canonicalDirectory: parsed.canonicalDirectory,
         models: parsed.models,
+        capabilities: parsed.capabilities,
       })
     } catch {
       if (seq === checkEpoch.current) {
@@ -621,18 +693,20 @@ export function TargetSelection({
     validation.status === 'valid' && validationMatchesCurrent ? validation : null
   const activeValidating = validation.status === 'validating' && validationMatchesCurrent
 
-  const modelOptions = visibleValidation
-    ? visibleValidation.models.map((model) => ({
-        value: modelSelectionValue(model),
-        label: model.name || model.id,
-        detail: `提供方：${model.provider_id} · 模型 ID：${model.id}`,
-      }))
-    : []
+  const capabilitiesFailClosed = isTargetCapabilitiesFailClosed(
+    visibleValidation?.capabilities ?? null,
+  )
+  const availableModels =
+    visibleValidation && !capabilitiesFailClosed ? visibleValidation.models : []
+  const modelOptions = availableModels.map((model) => ({
+    value: modelSelectionValue(model),
+    label: model.name || model.id,
+    detail: `提供方：${model.provider_id} · 模型 ID：${model.id}`,
+  }))
 
-  const activeModel = visibleValidation
-    ? visibleValidation.models.find((model) => modelSelectionValue(model) === selectedModel)
-    : undefined
-
+  const activeModel = availableModels.find(
+    (model) => modelSelectionValue(model) === selectedModel,
+  )
   const resolvedVariant = activeModel
     ? activeModel.variants.length === 0
       ? 'default'
@@ -640,6 +714,36 @@ export function TargetSelection({
         ? selectedVariant
         : null
     : null
+  const selectedModelTupleKey =
+    visibleValidation &&
+    selectedInstance &&
+    activeModel &&
+    resolvedVariant !== null
+      ? capabilityModelKey({
+          tool: selectedInstance.tool,
+          providerId: activeModel.provider_id,
+          modelId: activeModel.id,
+          variant: resolvedVariant,
+        })
+      : null
+  const showCapabilityMatrix = Boolean(
+    visibleValidation?.capabilities &&
+      (visibleValidation.capabilities.projection !== null ||
+        visibleValidation.capabilities.blocked),
+  )
+  const matrixModels: CapabilityMatrixModel[] = visibleValidation
+    ? visibleValidation.models.flatMap((model) =>
+        (model.variants.length === 0 ? ['default'] : model.variants).map((variant) => ({
+          tool: selectedInstance?.tool ?? visibleValidation.capabilities?.projection?.tool ?? 'opencode',
+          providerId: model.provider_id,
+          modelId: model.id,
+          variant,
+          name: model.name,
+          tools: model.tools,
+          state: capabilitiesFailClosed ? ('blocked' as const) : ('supported' as const),
+        })),
+      )
+    : []
   const sendTarget: ChatTarget | null =
     visibleValidation &&
     selectedEnvironment &&
@@ -818,8 +922,46 @@ export function TargetSelection({
               {`实际目录：「${visibleValidation.canonicalDirectory}」`}
             </span>
           </div>
-          {visibleValidation.models.length === 0 ? (
-            <p className={styles.note}>该目录没有可用模型，未提供任何模拟选项。</p>
+          {showCapabilityMatrix && visibleValidation.capabilities && selectedInstance && (
+            <TargetCapabilityMatrix
+              groups={[
+                {
+                  tool:
+                    visibleValidation.capabilities.projection?.tool ?? selectedInstance.tool,
+                  toolLabel: selectedInstance.tool_label,
+                  instanceId: selectedInstance.id,
+                  connectionGeneration: visibleValidation.binding.connectionGeneration,
+                  capabilities: visibleValidation.capabilities,
+                  models: matrixModels,
+                  selectedModelKey: selectedModelTupleKey,
+                  onSelectModel: (model) => {
+                    if (model.state !== 'supported') return
+                    const targetModel = availableModels.find(
+                      (candidate) =>
+                        candidate.provider_id === model.providerId &&
+                        candidate.id === model.modelId,
+                    )
+                    if (!targetModel) return
+                    const variantAllowed =
+                      targetModel.variants.length === 0
+                        ? model.variant === 'default'
+                        : targetModel.variants.includes(model.variant)
+                    if (!variantAllowed) return
+                    setSelectedModel(modelSelectionValue(targetModel))
+                    setSelectedVariant(
+                      targetModel.variants.length === 0 ? null : model.variant,
+                    )
+                  },
+                },
+              ]}
+            />
+          )}
+          {availableModels.length === 0 ? (
+            <p className={styles.note}>
+              {capabilitiesFailClosed
+                ? '当前能力未知或尚未确认，不提供模型或配置选项。'
+                : '该目录没有可用模型，未提供任何模拟选项。'}
+            </p>
           ) : (
             <>
               <ChoiceSelect
