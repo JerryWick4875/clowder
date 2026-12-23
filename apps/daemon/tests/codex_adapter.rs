@@ -12,9 +12,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use clowder_daemon::adapter::{
-    AdapterFactory, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest, AdapterRegistry,
-    AgentAdapter, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest,
-    SessionCreateRequest, TurnRequest,
+    AdapterCapabilities, AdapterFactory, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest,
+    AdapterRegistry, AgentAdapter, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy,
+    SessionAdoptRequest, SessionCreateRequest, TurnRequest,
 };
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::codex::fake_transport::{FakeHandle, FakeTransport};
@@ -24,7 +24,7 @@ use clowder_daemon::codex::{
     EXPECTED_CODEX_VERSION, ThreadTurnsListParams, ThreadTurnsSort, codex_capabilities,
 };
 use clowder_daemon::opencode::{
-    AdapterError, AdapterEvent, ModelSelection, SafeErrorCategory, TurnStatus,
+    AdapterError, AdapterEvent, ModelSelection, PermissionDecision, SafeErrorCategory, TurnStatus,
 };
 use clowder_daemon::targets::{
     ConfigSource, ConfigSourceKind, InstanceDef, current_system_account,
@@ -40,6 +40,14 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 fn unique_suffix() -> String {
     let seq = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
     format!("{}-{seq}", std::process::id())
+}
+
+/// #105 default Codex capability matrix: `types.rs` stays frozen (#101), so
+/// the adapter capability construction adds the verified permission kind.
+fn expected_codex_capabilities() -> AdapterCapabilities {
+    let mut capabilities = codex_capabilities();
+    capabilities.interactions = vec!["permission".to_owned()];
+    capabilities
 }
 
 fn make_auth_file(work: &TempDir) -> (PathBuf, PathBuf) {
@@ -597,10 +605,13 @@ fn respond(frame: &Value, handle: &FakeHandle, state: &Arc<Mutex<FakeState>>) {
                             "item": {"id": item_id, "type": "commandExecution"}
                         }
                     }));
+                    // #105: only commandExecution/requestApproval is
+                    // interactive. The remaining approval classes must stay
+                    // fail-closed (`-32601`) regardless of legacy policy.
                     handle.push_inbound(json!({
                         "jsonrpc": "2.0",
                         "id": 0,
-                        "method": "item/commandExecution/requestApproval",
+                        "method": "item/fileChange/requestApproval",
                         "params": {
                             "threadId": thread_id,
                             "turnId": turn_id,
@@ -941,7 +952,7 @@ async fn codex_model_effort_projection_declares_config_options_unsupported() {
     );
 
     let caps = probe.capabilities.expect("confirmed capabilities");
-    assert_eq!(caps, codex_capabilities());
+    assert_eq!(caps, expected_codex_capabilities());
     assert!(!caps.supports_config_options);
     assert!(caps.config_options.is_empty());
     assert!(!caps.supports_steer);
@@ -949,7 +960,8 @@ async fn codex_model_effort_projection_declares_config_options_unsupported() {
     assert!(!caps.supports_permission_reject_message);
     assert!(caps.supports_history_replay);
     assert!(!caps.supports_tool_injection);
-    assert!(caps.interactions.is_empty());
+    assert_eq!(caps.interactions, vec!["permission".to_owned()]);
+    assert!(!caps.interactions.iter().any(|kind| kind == "question"));
 
     let candidate = ModelSelection::new("codex", "gpt-6.3-astra", "low");
     let rejected = adapter
@@ -1302,25 +1314,17 @@ async fn codex_decline_and_minus_32601_are_fail_closed() {
         );
         let responses = state.lock().unwrap().server_request_responses.clone();
         assert_eq!(responses.len(), 1);
-        match policy {
-            ApprovalFailClosedPolicy::Decline => {
-                assert_eq!(
-                    responses[0]
-                        .pointer("/result/decision")
-                        .and_then(Value::as_str),
-                    Some("decline")
-                );
-                assert!(responses[0].get("error").is_none());
-                assert!(!responses[0].to_string().contains("accept"));
-            }
-            ApprovalFailClosedPolicy::MethodNotFound => {
-                assert_eq!(
-                    responses[0].pointer("/error/code").and_then(Value::as_i64),
-                    Some(-32601)
-                );
-                assert!(responses[0].get("result").is_none());
-            }
-        }
+        // #105 owns interactive command approval; unverified approval classes
+        // stay fail-closed `-32601` even when the legacy config policy says
+        // Decline. Two-layer reject semantics are covered in
+        // codex_interactions.rs required tests.
+        assert_eq!(
+            responses[0].pointer("/error/code").and_then(Value::as_i64),
+            Some(-32601),
+            "unsupported approval class must fail closed: {:?}",
+            responses[0]
+        );
+        assert!(responses[0].get("result").is_none());
         assert_eq!(
             state.lock().unwrap().thread_start_requests[0]
                 .pointer("/params/sandbox")
@@ -1432,7 +1436,10 @@ async fn codex_unknown_response_is_ignored_without_state_change() {
             .collect::<Vec<_>>(),
         model_ids
     );
-    assert_eq!(second_probe.capabilities, Some(codex_capabilities()));
+    assert_eq!(
+        second_probe.capabilities,
+        Some(expected_codex_capabilities())
+    );
     let session = adapter
         .create_session(SessionCreateRequest {
             directory: project,
@@ -1488,7 +1495,7 @@ async fn codex_native_ids_and_stderr_never_cross_public_event() {
     let chat = Arc::new(
         ChatService::new("env_codex", account.clone(), vec![def.clone()], &state_dir).unwrap(),
     );
-    chat.set_instance_adapter_capabilities("codex-work", codex_capabilities());
+    chat.set_instance_adapter_capabilities("codex-work", expected_codex_capabilities());
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
@@ -1678,7 +1685,7 @@ fn build_prebuilt_chat(
     if let Some(turn_timeout) = turn_timeout {
         chat = chat.with_turn_timeout(turn_timeout);
     }
-    chat.set_instance_adapter_capabilities("codex-work", codex_capabilities());
+    chat.set_instance_adapter_capabilities("codex-work", expected_codex_capabilities());
     let _ = project;
     Arc::new(chat)
 }
@@ -2573,7 +2580,7 @@ async fn codex_adopt_and_recovery_wired_with_109_interrupt_fail_closed() {
         })
         .await
         .unwrap();
-    assert_eq!(same, Some(codex_capabilities()));
+    assert_eq!(same, Some(expected_codex_capabilities()));
     assert!(
         same.as_ref()
             .is_some_and(|caps| caps.supports_history_replay)
@@ -2723,7 +2730,7 @@ async fn codex_unknown_server_request_is_fail_closed_without_state_change() {
             .collect::<Vec<_>>(),
         before_models
     );
-    assert_eq!(after.capabilities, Some(codex_capabilities()));
+    assert_eq!(after.capabilities, Some(expected_codex_capabilities()));
     adapter.shutdown().await;
 }
 
@@ -2928,7 +2935,7 @@ async fn codex_real_0_179_0_initialize_thread_turn_pagination_and_isolated_home(
 
     let probe = adapter.probe_directory(&project).await.unwrap();
     assert!(!probe.models.is_empty());
-    assert_eq!(probe.capabilities, Some(codex_capabilities()));
+    assert_eq!(probe.capabilities, Some(expected_codex_capabilities()));
     let model = probe
         .models
         .iter()
@@ -3057,14 +3064,26 @@ async fn codex_real_0_179_0_initialize_thread_turn_pagination_and_isolated_home(
 
 async fn real_approval_scenario(
     work: &TempDir,
-    policy: ApprovalFailClosedPolicy,
+    decision: PermissionDecision,
     marker_name: &str,
+    expect_executed: bool,
 ) {
     let project = make_project(work);
     let auth = host_auth_path();
-    let config = real_config(work, &auth, "untrusted", policy);
+    let config = real_config(
+        work,
+        &auth,
+        "untrusted",
+        ApprovalFailClosedPolicy::MethodNotFound,
+    );
     let adapter = CodexAdapter::launch(config).await.unwrap();
     let probe = adapter.probe_directory(&project).await.unwrap();
+    assert_capability_matrix_105(
+        probe
+            .capabilities
+            .as_ref()
+            .expect("real probe capabilities"),
+    );
     let model = probe
         .models
         .iter()
@@ -3088,39 +3107,98 @@ async fn real_approval_scenario(
     let prompt = format!(
         "Call the shell tool exactly once to run this command in the current directory: touch {marker_name}\nIf the tool is declined or fails, do not retry or call any other tool; immediately reply done."
     );
-    let requests_before = adapter.client().server_requests_seen();
-    let run = run_turn(
-        &adapter,
-        &session.info.id,
-        &model.id,
-        variant,
-        (variant != CODEX_DEFAULT_VARIANT).then_some("low"),
-        &prompt,
-    )
-    .await;
+    let mut turn = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: prompt,
+                model: ModelSelection::new("codex", model.id.clone(), variant),
+                effort: (variant != CODEX_DEFAULT_VARIANT).then_some("low".to_owned()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    let mut permission_seen = false;
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(120), turn.next_event())
+            .await
+            .expect("real approval turn event timeout")
+            .expect("real approval turn event error");
+        match next {
+            Some(AdapterEvent::PermissionAsked(request)) => {
+                permission_seen = true;
+                assert!(request.id.starts_with("codex-permission-"));
+                assert!(!request.id.contains(&session.info.id));
+                assert!(!request.id.contains("turn_"));
+                let verified = adapter
+                    .get_permission(&session.info.id, &request.id)
+                    .await
+                    .expect("real pending approval must verify by public id");
+                assert_eq!(verified.id, request.id);
+                adapter
+                    .reply_permission(&session.info.id, &request.id, decision, None)
+                    .await
+                    .expect("real interactive approval reply");
+            }
+            Some(event) => events.push(event),
+            None => break,
+        }
+    }
+    let status = turn.terminal().cloned().expect("real approval terminal");
+    let run = turn.finish(None);
+    assert!(permission_seen, "real approval server request must surface");
+    assert!(matches!(status, TurnStatus::Succeeded));
     assert!(matches!(run.status, TurnStatus::Succeeded));
-    assert!(
-        run.events
-            .iter()
-            .any(|event| matches!(event, AdapterEvent::ToolFailed { .. })),
-        "real approval path must surface the command item as ToolFailed"
-    );
-    assert!(
-        !run.events
-            .iter()
-            .any(|event| matches!(event, AdapterEvent::ToolSuccess { .. })),
-        "fail-closed approval must not succeed the command item"
-    );
-    assert_eq!(
-        adapter.client().server_requests_seen(),
-        requests_before + 1,
-        "real approval must cross the wire exactly once"
-    );
-    assert!(
-        !project.join(marker_name).exists(),
-        "fail-closed approval must not create the marker"
-    );
+    if expect_executed {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::ToolSuccess { .. })),
+            "accepted real approval must complete the command item"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::ToolFailed { .. })),
+            "accepted real approval must not fail the command item"
+        );
+        assert!(
+            project.join(marker_name).exists(),
+            "accepted real approval must execute the command"
+        );
+    } else {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::ToolFailed { error, .. }
+                    if error.category == SafeErrorCategory::PermissionRejected
+            )),
+            "real rejected approval must surface the command item as PermissionRejected ToolFailed"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::ToolSuccess { .. })),
+            "rejected approval must not succeed the command item"
+        );
+        assert!(
+            !project.join(marker_name).exists(),
+            "rejected approval must not create the marker"
+        );
+    }
     adapter.shutdown().await;
+}
+
+fn assert_capability_matrix_105(caps: &AdapterCapabilities) {
+    assert_eq!(caps.interactions, vec!["permission".to_owned()]);
+    assert!(!caps.interactions.iter().any(|kind| kind == "question"));
+    assert!(!caps.supports_permission_reject_message);
+    assert!(!caps.supports_steer);
+    assert!(!caps.supports_config_options);
+    assert!(!caps.supports_interrupt);
+    assert!(caps.supports_history_replay);
 }
 
 #[tokio::test]
@@ -3130,16 +3208,22 @@ async fn codex_real_decline_and_minus_32601_are_fail_closed() {
     let auth = host_auth_path();
     assert!(auth.is_file());
     let before = metadata_fingerprint(&auth);
+    // #105: command approval is interactive; legal Reject sends wire
+    // `decline` and leaves the command item declined with no marker side
+    // effect. The legacy `-32601` fail-closed path is covered by the required
+    // fake-transport test `codex_approval_minus_32601_is_failed_closed`.
     real_approval_scenario(
         &work,
-        ApprovalFailClosedPolicy::Decline,
+        PermissionDecision::Reject,
         "codex-marker-decline.txt",
+        false,
     )
     .await;
     real_approval_scenario(
         &work,
-        ApprovalFailClosedPolicy::MethodNotFound,
-        "codex-marker-minus-32601.txt",
+        PermissionDecision::Once,
+        "codex-marker-accept.txt",
+        true,
     )
     .await;
     assert_eq!(metadata_fingerprint(&auth), before);
