@@ -992,6 +992,75 @@ body {
 .targetResult {
   gap: var(--space-2);
 }
+.capabilityMatrix {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+}
+.capabilityMatrixGroup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  overflow-wrap: anywhere;
+}
+.capabilityMatrixList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.capabilityMatrixItem {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+.capabilityMatrixItem[data-state='blocked'],
+.capabilityMatrixItem[data-state='unsupported'] {
+  border-left: var(--space-1) solid var(--warning);
+}
+.capabilityMatrixRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.capabilityMatrixSource,
+.capabilityMatrixReason {
+  font-size: var(--size-caption);
+  color: var(--muted);
+}
+.capabilityMatrixModelMeta {
+  font-size: var(--size-caption);
+  color: var(--muted);
+}
+.capabilityMatrixModels,
+.capabilityMatrixConfig {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.capabilityMatrixConfigField {
+  display: grid;
+  gap: var(--space-1);
+}
+.capabilityMatrixConfig select {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-2);
+}
 .workspace [role='combobox'],
 body:has(.workspace) [role='option'] {
   font: 500 var(--size-body) / 1.6 var(--font-ui);
