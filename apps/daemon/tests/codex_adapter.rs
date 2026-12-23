@@ -250,6 +250,30 @@ fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+fn process_references_path(path: &Path) -> bool {
+    let needle = path.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|name| name.chars().all(|ch| ch.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let cmdline = entry.path().join("cmdline");
+        if let Ok(bytes) = std::fs::read(cmdline)
+            && String::from_utf8_lossy(&bytes).contains(needle.as_ref())
+        {
+            let _ = pid;
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FakeTurnMode {
     Text,
@@ -260,6 +284,8 @@ enum FakeTurnMode {
 struct FakeState {
     codex_home: String,
     thread_id: String,
+    thread_cwd: String,
+    thread_model: String,
     turn_mode: FakeTurnMode,
     turn_seq: u64,
     turns: Vec<String>,
@@ -267,6 +293,7 @@ struct FakeState {
     thread_start_requests: Vec<Value>,
     turn_start_requests: Vec<Value>,
     turns_list_requests: Vec<Value>,
+    resume_requests: Vec<Value>,
     server_request_responses: Vec<Value>,
     client_notifications: Vec<Value>,
     pending_approval_turn: Option<(String, u64)>,
@@ -284,6 +311,8 @@ fn fake_pair(
     let state = Arc::new(Mutex::new(FakeState {
         codex_home,
         thread_id: "thr_native_secret_001".to_owned(),
+        thread_cwd: String::new(),
+        thread_model: String::new(),
         turn_mode: mode,
         turn_seq: 0,
         turns: Vec::new(),
@@ -291,6 +320,7 @@ fn fake_pair(
         thread_start_requests: Vec::new(),
         turn_start_requests: Vec::new(),
         turns_list_requests: Vec::new(),
+        resume_requests: Vec::new(),
         server_request_responses: Vec::new(),
         client_notifications: Vec::new(),
         pending_approval_turn: None,
@@ -413,12 +443,22 @@ fn respond(frame: &Value, handle: &FakeHandle, state: &Arc<Mutex<FakeState>>) {
             }
         }
         "thread/start" => {
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
             let thread_id = {
                 let mut st = state.lock().unwrap();
                 st.thread_start_requests.push(frame.clone());
+                st.thread_cwd = params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                st.thread_model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 st.thread_id.clone()
             };
-            let params = frame.get("params").cloned().unwrap_or(Value::Null);
             handle.push_inbound(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -430,6 +470,50 @@ fn respond(frame: &Value, handle: &FakeHandle, state: &Arc<Mutex<FakeState>>) {
                     "sandbox": {"type": "readOnly", "networkAccess": false}
                 }
             }));
+        }
+        "thread/resume" => {
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            let requested = params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let (thread_id, cwd, model) = {
+                let mut st = state.lock().unwrap();
+                st.resume_requests.push(frame.clone());
+                (
+                    st.thread_id.clone(),
+                    st.thread_cwd.clone(),
+                    st.thread_model.clone(),
+                )
+            };
+            if requested == thread_id {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "thread": {
+                            "id": thread_id,
+                            "cwd": cwd,
+                            "model": model,
+                            "historyMode": "paginated",
+                            "status": "idle"
+                        },
+                        "cwd": cwd,
+                        "model": model,
+                        "itemsRevision": null
+                    }
+                }));
+            } else {
+                handle.push_inbound(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("no rollout found for thread id {requested}")
+                    }
+                }));
+            }
         }
         "turn/start" => {
             let (thread_id, turn_id, seq, mode, outbound) = {
@@ -586,7 +670,17 @@ fn respond(frame: &Value, handle: &FakeHandle, state: &Arc<Mutex<FakeState>>) {
                 .iter()
                 .skip(start)
                 .take(limit)
-                .map(|id| json!({"id": id, "status": "completed"}))
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "status": "completed",
+                        "itemsView": "full",
+                        "items": [
+                            {"id": format!("{id}-user"), "type": "userMessage"},
+                            {"id": format!("{id}-agent"), "type": "agentMessage", "text": "alpha"}
+                        ]
+                    })
+                })
                 .collect();
             let end = start + page.len();
             let next_cursor = if end < ordered.len() {
@@ -601,7 +695,8 @@ fn respond(frame: &Value, handle: &FakeHandle, state: &Arc<Mutex<FakeState>>) {
                     "threadId": thread_id,
                     "data": page,
                     "nextCursor": next_cursor,
-                    "backwardsCursor": null
+                    "backwardsCursor": null,
+                    "itemsRevision": "0123456789abcdef0123456789abcdef"
                 }
             }));
         }
@@ -852,7 +947,7 @@ async fn codex_model_effort_projection_declares_config_options_unsupported() {
     assert!(!caps.supports_steer);
     assert!(!caps.supports_interrupt);
     assert!(!caps.supports_permission_reject_message);
-    assert!(!caps.supports_history_replay);
+    assert!(caps.supports_history_replay);
     assert!(!caps.supports_tool_injection);
     assert!(caps.interactions.is_empty());
 
@@ -1365,6 +1460,7 @@ async fn codex_unknown_response_is_ignored_without_state_change() {
 async fn codex_native_ids_and_stderr_never_cross_public_event() {
     let work = TempDir::new().unwrap();
     let (_auth_source, auth) = make_auth_file(&work);
+    let auth_source = auth.clone();
     let project = make_project(&work);
     let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
     let instance_root = work.path().join("instance-root");
@@ -1377,7 +1473,7 @@ async fn codex_native_ids_and_stderr_never_cross_public_event() {
         env_allowlist: Vec::new(),
         config_sources: vec![ConfigSource {
             kind: ConfigSourceKind::CodexAuthReadOnlyMount,
-            path: Some(auth),
+            path: Some(auth.clone()),
             endpoint: None,
         }],
         root: instance_root.clone(),
@@ -1465,16 +1561,58 @@ async fn codex_native_ids_and_stderr_never_cross_public_event() {
         .expect("terminal event");
     assert_eq!(terminal["event"]["status"], json!("succeeded"));
 
+    // Chat sessions keep only this session's controlled persistent directory
+    // after shutdown, with the process gone and no credential copy.
     let sessions_dir = std::fs::canonicalize(&instance_root)
         .unwrap()
         .join("sessions");
-    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
-        assert_eq!(
-            entries.count(),
-            0,
-            "shutdown must remove the controlled per-session directory"
-        );
+    let entries: Vec<PathBuf> = std::fs::read_dir(&sessions_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "only this Chat session directory remains");
+    let session_root = &entries[0];
+    let session_meta = std::fs::symlink_metadata(session_root).unwrap();
+    assert!(!session_meta.file_type().is_symlink());
+    assert!(session_meta.is_dir());
+    assert_eq!(session_meta.permissions().mode() & 0o777, 0o700);
+    for directory in [
+        session_root.join("home"),
+        session_root.join("codex-home"),
+        session_root.join("tmp"),
+    ] {
+        let meta = std::fs::symlink_metadata(&directory).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
     }
+    let metadata = std::fs::symlink_metadata(session_root.join(".clowder-session.json")).unwrap();
+    assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let auth_link = session_root.join("codex-home").join("auth.json");
+    let auth_meta = std::fs::symlink_metadata(&auth_link).unwrap();
+    assert!(auth_meta.file_type().is_symlink(), "auth must be a symlink");
+    assert_eq!(std::fs::read_link(&auth_link).unwrap(), auth_source);
+    let mut auth_copies = 0usize;
+    let mut stack = vec![session_root.join("codex-home")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("auth.json")
+                && !meta.file_type().is_symlink()
+            {
+                auth_copies += 1;
+            }
+        }
+    }
+    assert_eq!(auth_copies, 0, "no credential copy may exist");
+    assert!(
+        !process_references_path(session_root),
+        "shutdown must stop the Chat adapter process"
+    );
 }
 
 struct PrebuiltCodexFactory {
@@ -2409,32 +2547,37 @@ async fn codex_client_closed_request_and_bounded_queue_overflow_fail_closed() {
 }
 
 #[tokio::test]
-async fn codex_adopt_and_recovery_fail_closed_until_101() {
+async fn codex_adopt_and_recovery_wired_with_109_interrupt_fail_closed() {
     let work = TempDir::new().unwrap();
-    let (adapter, _handle, _state, project) =
+    let (adapter, _handle, state, project) =
         prepare_fake_adapter(&work, FakeTurnMode::Text, |_| {}).await;
     adapter.probe_directory(&project).await.unwrap();
     let model = ModelSelection::new("codex", "gpt-6.3-astra", "default");
     let session = adapter
         .create_session(SessionCreateRequest {
             directory: project.clone(),
-            model,
+            model: model.clone(),
             config_options: Vec::new(),
             mcp_injection: None,
         })
         .await
         .unwrap();
+    // Same-process adopt remains compatible without network.
     let same = adapter
         .adopt_session(SessionAdoptRequest {
             native_session_id: session.info.id.clone(),
             directory: project.clone(),
-            model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
+            model: model.clone(),
             config_options: Vec::new(),
             mcp_injection: None,
         })
         .await
         .unwrap();
     assert_eq!(same, Some(codex_capabilities()));
+    assert!(
+        same.as_ref()
+            .is_some_and(|caps| caps.supports_history_replay)
+    );
 
     let wrong_model = adapter
         .adopt_session(SessionAdoptRequest {
@@ -2458,7 +2601,7 @@ async fn codex_adopt_and_recovery_fail_closed_until_101() {
         .adopt_session(SessionAdoptRequest {
             native_session_id: session.info.id.clone(),
             directory: other_project,
-            model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
+            model: model.clone(),
             config_options: Vec::new(),
             mcp_injection: None,
         })
@@ -2472,28 +2615,67 @@ async fn codex_adopt_and_recovery_fail_closed_until_101() {
     let unknown = adapter
         .adopt_session(SessionAdoptRequest {
             native_session_id: "thr_unknown_native".into(),
-            directory: project,
-            model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
+            directory: project.clone(),
+            model: model.clone(),
             config_options: Vec::new(),
             mcp_injection: None,
         })
         .await
         .unwrap_err();
-    assert!(matches!(unknown, AdapterError::SessionNotOwned(_)));
+    assert!(
+        matches!(unknown, AdapterError::SessionNotOwned(_)),
+        "unknown cross-process thread must map to session_mapping_missing: {unknown:?}"
+    );
 
-    let handle = NativeTurnHandle::new("native-turn-handle-secret");
+    // Real public adapter recovery path over the core client: one completed
+    // turn, persisted expectation, resume + paged history, unique result.
+    let run = run_turn(
+        &adapter,
+        &session.info.id,
+        "gpt-6.3-astra",
+        "default",
+        None,
+        "recover me",
+    )
+    .await;
+    assert!(matches!(run.status, TurnStatus::Succeeded));
+    let handle = NativeTurnHandle::new(run.turn_id.clone());
+    let recovered = adapter
+        .recover_turn(&session.info.id, &handle)
+        .await
+        .expect("completed turn must recover through the adapter");
+    assert!(matches!(recovered.status, TurnStatus::Succeeded));
+    assert_eq!(recovered.session_id, session.info.id);
+    assert_eq!(recovered.inbox_id, run.turn_id);
+    assert_eq!(recovered.final_texts.last().unwrap().text, "alpha");
+    {
+        let st = state.lock().unwrap();
+        let resume = st.resume_requests.last().expect("resume request");
+        assert_eq!(resume.pointer("/params/excludeTurns"), Some(&json!(true)));
+        assert!(resume.pointer("/params/path").is_none());
+        assert!(resume.pointer("/params/cwd").is_none());
+        assert!(resume.pointer("/params/model").is_none());
+    }
+
+    // Metadata/turn labels alone cannot prove an unknown handle completes.
+    let unknown_handle = NativeTurnHandle::new("native-turn-handle-secret");
+    let recover_unknown = adapter
+        .recover_turn(&session.info.id, &unknown_handle)
+        .await
+        .unwrap_err();
+    assert!(matches!(recover_unknown, AdapterError::Unsupported(_)));
+
+    // #109 interrupt remains fail-closed in #101.
     let interrupt = adapter
         .interrupt(&session.info.id, &handle)
         .await
         .unwrap_err();
     assert!(matches!(interrupt, AdapterError::Unsupported(_)));
-    let recover = adapter
-        .recover_turn(&session.info.id, &handle)
-        .await
-        .unwrap_err();
-    assert!(matches!(recover, AdapterError::Unsupported(_)));
     assert!(!adapter.capabilities().supports_interrupt);
-    assert!(!adapter.capabilities().supports_history_replay);
+    assert!(adapter.capabilities().supports_history_replay);
+    assert!(!adapter.capabilities().supports_steer);
+    assert!(!adapter.capabilities().supports_config_options);
+    assert!(!adapter.capabilities().supports_permission_reject_message);
     adapter.shutdown().await;
 }
 
