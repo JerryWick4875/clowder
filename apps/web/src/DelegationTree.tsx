@@ -19,6 +19,7 @@ import {
 import styles from './DelegationTree.module.css'
 import { DelegationTakeover } from './DelegationTakeover'
 import { DelegationCancel, type ChildSnapshot } from './DelegationCancel'
+import { DelegationSupplement } from './DelegationSupplement'
 
 const DELEGATION_STATES = [
   'submitting',
@@ -166,16 +167,6 @@ const RESULT_DELIVERY_LABEL: Record<DelegationResultDeliveryState, string> = {
   failed: '投递失败',
 }
 
-const QUEUE_STATE_LABEL: Record<string, string> = {
-  queued: '排队中',
-  dispatching: '派发中',
-  materialized: '已物化',
-  cancelled: '已取消',
-  epoch_invalidated: '代次失效',
-  uncertain: '不确定',
-  failed: '失败',
-}
-
 const CANCEL_SCOPE_LABEL: Record<string, string> = {
   current_turn: '当前轮次',
   child: '单个子会话',
@@ -305,15 +296,32 @@ function parseTargetSnapshot(value: unknown): DelegationTargetSnapshot | null {
 
 function parseQueuedSupplements(value: unknown): DelegationQueuedSupplement[] | null {
   if (!Array.isArray(value)) return null
+  const expectedKeys = [
+    'controller_epoch',
+    'created_at',
+    'error_code',
+    'materialized_request_id',
+    'queue_id',
+    'seq',
+    'state',
+    'text',
+    'updated_at',
+  ] as const
   const items: DelegationQueuedSupplement[] = []
   for (const item of value) {
+    if (!isRecord(item)) return null
+    const keys = Object.keys(item)
     if (
-      !isRecord(item) ||
+      keys.length !== expectedKeys.length ||
+      expectedKeys.some((key) => !Object.prototype.hasOwnProperty.call(item, key)) ||
       !isNonEmptyString(item.queue_id) ||
       !isNonNegativeInteger(item.seq) ||
+      item.seq < 1 ||
       !isNonEmptyString(item.state) ||
+      !['queued', 'dispatching', 'uncertain', 'epoch_invalidated', 'cancelled', 'failed', 'materialized'].includes(item.state) ||
       typeof item.text !== 'string' ||
       !isNonNegativeInteger(item.controller_epoch) ||
+      item.controller_epoch < 1 ||
       !isNullableString(item.error_code) ||
       !isNullableString(item.materialized_request_id) ||
       !isNonNegativeInteger(item.created_at) ||
@@ -759,7 +767,7 @@ export function DelegationTree({
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const [loadNonce, setLoadNonce] = useState(0)
   const refreshQueuedRef = useRef(false)
-  const refreshWaitersRef = useRef<Array<() => void>>([])
+  const refreshWaitersRef = useRef<Array<(ok: boolean) => void>>([])
   const [activeKey, setActiveKey] = useState<string | null>(null)
   const staleControllerRefs = useRef(new Map<string, { childSessionId: string | null; controllerKind: string; controllerId: string; controllerEpoch: number }>())
   const [staleControllerVersion, setStaleControllerVersion] = useState(0)
@@ -831,16 +839,30 @@ export function DelegationTree({
     onSnapshotUpdateRef.current({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidated, reason: invalidReason ?? (staleInvalid.length > 0 ? 'stale_controller_epoch' : invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
   }, [sessionId])
 
-  const refreshTree = useCallback((): Promise<void> => {
-    const promise = new Promise<void>((resolve) => refreshWaitersRef.current.push(resolve))
-    if (refreshQueuedRef.current) return promise
+  const enqueueSharedRefresh = useCallback((waiter: (ok: boolean) => void) => {
+    refreshWaitersRef.current.push(waiter)
+    if (refreshQueuedRef.current) return
     refreshQueuedRef.current = true
     queueMicrotask(() => {
       refreshQueuedRef.current = false
       setLoadNonce((value) => value + 1)
     })
-    return promise
   }, [])
+
+  const refreshTree = useCallback((): Promise<void> => {
+    return new Promise<void>((resolve) => {
+      enqueueSharedRefresh(() => resolve())
+    })
+  }, [enqueueSharedRefresh])
+
+  const refreshTreeForSupplement = useCallback((): Promise<void> => {
+    return new Promise<void>((resolve, reject) => {
+      enqueueSharedRefresh((ok) => {
+        if (ok) resolve()
+        else reject(new Error('delegation_refresh_failed'))
+      })
+    })
+  }, [enqueueSharedRefresh])
   useEffect(() => {
     const previous = previousConnectionRef.current
     previousConnectionRef.current = connection
@@ -848,9 +870,9 @@ export function DelegationTree({
       void refreshTree()
     }
   }, [connection, refreshTree])
-  const finishRefresh = useCallback(() => {
+  const finishRefresh = useCallback((ok: boolean) => {
     const waiters = refreshWaitersRef.current.splice(0)
-    waiters.forEach((resolve) => resolve())
+    waiters.forEach((notify) => notify(ok))
   }, [])
 
   useEffect(() => {
@@ -936,7 +958,7 @@ export function DelegationTree({
         }
         if (outcome.error.kind === 'expired') onSessionExpiredRef.current()
         onSnapshotUpdateRef.current?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: knownChildIdsRef.current, invalidateChildSessionIds: knownChildIdsRef.current, reason: outcome.error.kind })
-        finishRefresh()
+        finishRefresh(false)
         return
       }
       setRoots(outcome.page.roots)
@@ -944,7 +966,7 @@ export function DelegationTree({
       setNextCursor(outcome.page.next_cursor)
       setLoading(false)
       reportProjection(outcome.page)
-      finishRefresh()
+      finishRefresh(true)
     }
 
     void load()
@@ -1461,40 +1483,43 @@ export function DelegationTree({
                   broadcastSource={broadcastSourceRef.current}
                 />
               )}
-              <section className={styles.detailGroup} aria-label="queued_supplements">
-                <h4>queued_supplements</h4>
-                {selectedNode.queued_supplements.length === 0 ? (
-                  <p className={styles.hint}>无排队补充。</p>
-                ) : (
-                  <ol className={styles.recordList} aria-label="queued_supplements 列表">
-                    {selectedNode.queued_supplements.map((item) => (
-                      <li key={item.queue_id} className={styles.recordItem}>
-                        <div className={styles.inlineMeta}>
-                          <span>seq {item.seq}</span>
-                          <Badge tone="neutral">
-                            {labelOrRaw(QUEUE_STATE_LABEL, item.state)}
-                          </Badge>
-                          <span>epoch {item.controller_epoch}</span>
-                        </div>
-                        <p className={styles.safeText}>{item.text}</p>
-                        <div className={styles.inlineMeta}>
-                          <code>{item.queue_id}</code>
-                          {item.error_code !== null && (
-                            <span>error_code：{item.error_code}</span>
-                          )}
-                          {item.materialized_request_id !== null && (
-                            <span>
-                              materialized_request_id：{item.materialized_request_id}
-                            </span>
-                          )}
-                          <span>created_at：{formatTimestamp(item.created_at)}</span>
-                          <span>updated_at：{formatTimestamp(item.updated_at)}</span>
-                        </div>
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </section>
+              <div className={styles.supplementGroup}>
+                <DelegationSupplement
+                  key={`supplement-${selectedNode.delegation_id}`}
+                  node={selectedNode}
+                  targetEnvironmentId={selectedNode.target_snapshot.environment_id || null}
+                  environmentStatuses={environmentStatuses}
+                  connection={connection}
+                  csrfToken={csrfToken}
+                  childSnapshot={selectedNode.child_session_id ? controllerSnapshots[selectedNode.child_session_id] ?? null : null}
+                  tombstonedChildSessionIds={tombstonedChildSessionIds}
+                  onRefresh={refreshTreeForSupplement}
+                  onSessionExpired={onSessionExpired}
+                  onControllerConflict={(event) => {
+                    if (event.reason === 'stale_controller_epoch') {
+                      staleControllerRefs.current.set(selectedNode.delegation_id, {
+                        childSessionId: selectedNode.child_session_id,
+                        controllerKind: selectedNode.controller_kind,
+                        controllerId: selectedNode.controller_id,
+                        controllerEpoch: selectedNode.controller_epoch,
+                      })
+                      setStaleControllerVersion((value) => value + 1)
+                      return refreshTree()
+                    }
+                    const invalidate = event.invalidateChildSessionIds?.length
+                      ? event.invalidateChildSessionIds
+                      : (event.child_session_id ? [event.child_session_id] : selectedChildSessionIds)
+                    onSnapshotUpdate?.({
+                      sourceSessionId: sessionId,
+                      snapshots: [],
+                      knownChildSessionIds: invalidate,
+                      invalidateChildSessionIds: invalidate,
+                      reason: event.reason,
+                    })
+                  }}
+                  broadcastSource={broadcastSourceRef.current}
+                />
+              </div>
               <section className={styles.detailGroup} aria-label="cancel_operations">
                 <h4>cancel_operations</h4>
                 {selectedNode.cancel_operations.length === 0 ? (

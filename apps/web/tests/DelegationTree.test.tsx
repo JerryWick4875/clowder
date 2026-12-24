@@ -282,7 +282,8 @@ test('选择 root/child 节点显示详情，安全渲染总结与队列文本�
   expect(within(detail).getByText('已截断')).toBeTruthy()
   expect(container.querySelector('script')).toBeNull()
   expect(within(detail).getAllByRole('button', { name: /接管控制权/ })).toHaveLength(1)
-  expect(within(detail).getByText('请先接管控制权')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: '取消控制' })).getByText('请先接管控制权')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByText('请先接管控制权')).toBeTruthy()
   expect(within(detail).getAllByRole('button')).toHaveLength(1)
 
   const buttons = screen.getAllByRole('button').map((button) => button.textContent ?? '')
@@ -1813,4 +1814,716 @@ test('树级 focus、visibility、reconnect、初始挂载、重开树与 Broadc
   )
   await screen.findByRole('tree', { name: '调用树' })
   expect(treeGets).toBe(3)
+})
+
+test('树级队列补充集成：root/child 隔离 FIFO、seq ASC、七态与白名单 error_code 安全展示，以及 Tree GET 9 字段严格拒收', async () => {
+  const user = userEvent.setup()
+
+  // 1) Tree GET rejects queued_supplements rows with extra POST-only fields or missing fields.
+  const badVariants = [
+    [
+      {
+        queue_id: 'qsup_extra',
+        seq: 1,
+        state: 'queued',
+        text: 'bad-extra',
+        controller_epoch: 4,
+        error_code: null,
+        materialized_request_id: null,
+        created_at: 10,
+        updated_at: 10,
+        delegation_id: ROOT_ID,
+      },
+    ],
+    [
+      {
+        queue_id: 'qsup_missing',
+        seq: 1,
+        state: 'queued',
+        text: 'missing-updated-at',
+        controller_epoch: 4,
+        error_code: null,
+        materialized_request_id: null,
+        created_at: 10,
+      },
+    ],
+  ]
+  for (const badQueue of badVariants) {
+    vi.stubGlobal('fetch', vi.fn(async () => json(200, page([node(ROOT_ID, 1, { queued_supplements: badQueue })]))))
+    const view = render(<DelegationTree {...baseProps} onSessionExpired={vi.fn()} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('调用树响应格式无效')
+    expect(screen.queryByRole('tree')).toBeNull()
+    view.unmount()
+  }
+
+  // 2) Valid 9-field rows on root and child render isolated FIFO sorted by seq ASC with safe error_code copy.
+  const rootWithQueue = node(ROOT_ID, 1, {
+    controller_id: 'account:1',
+    controller_epoch: 4,
+    queued_supplements: [
+      {
+        queue_id: 'qsup_r2',
+        seq: 2,
+        state: 'failed',
+        text: 'root second',
+        controller_epoch: 4,
+        error_code: 'RAW_SQL_INTERNAL_DETAIL',
+        materialized_request_id: null,
+        created_at: 121,
+        updated_at: 122,
+      },
+      {
+        queue_id: 'qsup_r1',
+        seq: 1,
+        state: 'uncertain',
+        text: 'root first',
+        controller_epoch: 4,
+        error_code: 'delegation_uncertain',
+        materialized_request_id: null,
+        created_at: 120,
+        updated_at: 120,
+      },
+    ],
+    children: [
+      node(CHILD_ID, 2, {
+        parent_delegation_id: ROOT_ID,
+        controller_id: 'account:1',
+        controller_epoch: 4,
+        child_session_id: 'ses_child_2',
+        queued_supplements: [
+          {
+            queue_id: 'qsup_c1',
+            seq: 1,
+            state: 'materialized',
+            text: 'child only item',
+            controller_epoch: 4,
+            error_code: null,
+            materialized_request_id: 'req_child_mat_1',
+            created_at: 130,
+            updated_at: 131,
+          },
+        ],
+      }),
+    ],
+  })
+  vi.stubGlobal('fetch', vi.fn(async () => json(200, page([rootWithQueue]))))
+  render(<DelegationTree {...baseProps} csrfToken="csrf" environmentStatuses={{ env_laptop_alice: 'online' }} onSessionExpired={vi.fn()} />)
+  const tree = await screen.findByRole('tree', { name: '调用树' })
+
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const supplementRegion = screen.getByRole('region', { name: '下一轮补充' })
+  const rootItems = within(within(supplementRegion).getByRole('list', { name: 'queued_supplements 列表' })).getAllByRole('listitem')
+  expect(rootItems.map((el) => el.textContent?.match(/seq (\d+)/)?.[1])).toEqual(['1', '2'])
+  expect(rootItems[0]?.textContent).toContain('结果未确认（uncertain）')
+  expect(rootItems[0]?.textContent).toContain('结果未确认，委派状态不确定')
+  expect(rootItems[1]?.textContent).toContain('失败（failed）')
+  expect(rootItems[1]?.textContent).toContain('队列项失败，错误详情不可用')
+  expect(rootItems[1]?.textContent).not.toContain('RAW_SQL_INTERNAL_DETAIL')
+
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(CHILD_ID) }))
+  const childSupplement = screen.getByRole('region', { name: '下一轮补充' })
+  expect(within(childSupplement).getByText('child only item')).toBeTruthy()
+  expect(within(childSupplement).queryByText('root first')).toBeNull()
+  expect(within(childSupplement).getByText('materialized_request_id：req_child_mat_1')).toBeTruthy()
+})
+
+test('树级队列补充：真实 POST 到共享 GET 权威刷新、满 16 阻断、历史项不占额度与 POST 后 GET 失败固定文案', async () => {
+  const user = userEvent.setup()
+  let treeGets = 0
+  let failNextGet = false
+  let queue: Array<Record<string, unknown>> = [
+    {
+      queue_id: 'qsup_hist_mat',
+      seq: 1,
+      state: 'materialized',
+      text: '已物化历史项',
+      controller_epoch: 5,
+      error_code: null,
+      materialized_request_id: 'req_hist_1',
+      created_at: 100,
+      updated_at: 101,
+    },
+  ]
+  const postCalls: Array<{ url: string; body: Record<string, unknown>; epochHeader: string | null }> = []
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/supplements') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { text: string; expected_controller_epoch: number }
+        postCalls.push({
+          url,
+          body,
+          epochHeader: new Headers(init.headers).get('X-Controller-Epoch'),
+        })
+        const nextSeq = queue.length + 1
+        const newRow = {
+          queue_id: `qsup_new_${nextSeq}`,
+          seq: nextSeq,
+          state: 'queued',
+          text: body.text,
+          controller_epoch: 5,
+          error_code: null,
+          materialized_request_id: null,
+          created_at: 200 + nextSeq,
+          updated_at: 200 + nextSeq,
+        }
+        queue = [...queue, newRow]
+        return json(202, {
+          delegation_id: ROOT_ID,
+          child_session_id: 'ses_child_0123456789abcdef',
+          ...newRow,
+          idempotent_replay: false,
+        })
+      }
+      treeGets += 1
+      if (failNextGet) {
+        return json(500, { error: 'internal_error' })
+      }
+      return json(200, page([
+        node(ROOT_ID, 1, {
+          state: 'waiting',
+          controller_id: 'account:1',
+          controller_epoch: 5,
+          queued_supplements: queue,
+        }),
+      ]))
+    }),
+  )
+
+  const snapshots = {
+    ses_child_0123456789abcdef: {
+      childSessionId: 'ses_child_0123456789abcdef',
+      controllerKind: 'http_browser',
+      controllerId: 'account:1',
+      controllerEpoch: 5,
+    },
+  }
+
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const region = screen.getByRole('region', { name: '下一轮补充' })
+  expect(within(region).getByText('活跃队列 0 / 16')).toBeTruthy()
+
+  await user.type(within(region).getByLabelText('补充到下一轮'), '树级真实下一轮补充')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+
+  await waitFor(() => expect(postCalls).toHaveLength(1))
+  expect(postCalls[0]).toEqual({
+    url: `/api/delegations/${ROOT_ID}/supplements`,
+    body: { text: '树级真实下一轮补充', expected_controller_epoch: 5 },
+    epochHeader: '5',
+  })
+  await waitFor(() => expect(treeGets).toBe(2))
+  expect(await within(region).findByText('树级真实下一轮补充')).toBeTruthy()
+  expect(within(region).getByText('活跃队列 1 / 16')).toBeTruthy()
+
+  // Post-202 shared GET fails -> fixed message and returns to ready without auto-GET loop.
+  failNextGet = true
+  await user.type(within(region).getByLabelText('补充到下一轮'), '刷新失败场景')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() =>
+    expect(within(region).getByText(/已接受，但权威队列刷新失败，请手动刷新核对/)).toBeTruthy(),
+  )
+  expect(region.getAttribute('data-phase')).toBe('ready')
+  expect(treeGets).toBe(3)
+
+  // Authoritative projection reaches 16 active items -> composer hidden, '队列已满' shown, FIFO preserved.
+  failNextGet = false
+  queue = Array.from({ length: 16 }, (_, i) => ({
+    queue_id: `qsup_full_${i + 1}`,
+    seq: i + 1,
+    state: 'queued',
+    text: `active #${i + 1}`,
+    controller_epoch: 5,
+    error_code: null,
+    materialized_request_id: null,
+    created_at: 300 + i,
+    updated_at: 300 + i,
+  }))
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      refreshNonce={1}
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await waitFor(() => expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByText('队列已满')).toBeTruthy())
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).queryByLabelText('补充到下一轮')).toBeNull()
+})
+
+test('树级队列补充环境与连接门控：父在线/目标离线禁用，父离线/目标在线可提交，目标缺失/撤销与 connecting/reconnecting 禁发 POST', async () => {
+  const user = userEvent.setup()
+  let supplementPosts = 0
+  const root = node(ROOT_ID, 1, {
+    state: 'running',
+    controller_id: 'account:1',
+    controller_epoch: 6,
+    target_snapshot: targetSnapshot({ environment_id: 'env_target' }),
+  })
+  const snapshots = {
+    ses_child_0123456789abcdef: {
+      childSessionId: 'ses_child_0123456789abcdef',
+      controllerKind: 'http_browser',
+      controllerId: 'account:1',
+      controllerEpoch: 6,
+    },
+  }
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/supplements') && init?.method === 'POST') {
+        supplementPosts += 1
+        const body = JSON.parse(String(init.body)) as { text: string }
+        return json(202, {
+          delegation_id: ROOT_ID,
+          child_session_id: 'ses_child_0123456789abcdef',
+          queue_id: 'qsup_env_ok',
+          seq: 1,
+          state: 'queued',
+          text: body.text,
+          controller_epoch: 6,
+          error_code: null,
+          materialized_request_id: null,
+          idempotent_replay: false,
+          created_at: 100,
+          updated_at: 100,
+        })
+      }
+      return json(200, page([root]))
+    }),
+  )
+
+  // 1) Parent online, target offline -> disabled, POST=0
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      connection="connected"
+      environmentStatus="online"
+      environmentStatuses={{ env_parent: 'online', env_target: 'offline' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  let region = screen.getByRole('region', { name: '下一轮补充' })
+  expect(within(region).getByText('目标运行环境未在线或未在当前环境目录中确认')).toBeTruthy()
+  expect(within(region).queryByLabelText('补充到下一轮')).toBeNull()
+
+  // 2) Target missing from directory -> disabled, POST=0
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      connection="connected"
+      environmentStatus="online"
+      environmentStatuses={{ env_parent: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(within(region).getByText('目标运行环境未在线或未在当前环境目录中确认')).toBeTruthy()
+  expect(within(region).queryByLabelText('补充到下一轮')).toBeNull()
+
+  // 3) Target revoked -> disabled, POST=0
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      connection="connected"
+      environmentStatus="online"
+      environmentStatuses={{ env_target: 'revoked' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(within(region).getByText('目标运行环境未在线或未在当前环境目录中确认')).toBeTruthy()
+  expect(within(region).queryByLabelText('补充到下一轮')).toBeNull()
+
+  // 4) connection connecting / reconnecting -> fixed notice, POST=0
+  for (const conn of ['connecting', 'reconnecting'] as const) {
+    view.rerender(
+      <DelegationTree
+        {...baseProps}
+        csrfToken="csrf"
+        connection={conn}
+        environmentStatus="online"
+        environmentStatuses={{ env_target: 'online' }}
+        controllerSnapshots={snapshots}
+        onSessionExpired={vi.fn()}
+      />,
+    )
+    expect(within(region).getByText('连接尚未就绪，请连接后重试')).toBeTruthy()
+    expect(within(region).queryByLabelText('补充到下一轮')).toBeNull()
+  }
+  expect(supplementPosts).toBe(0)
+
+  // 5) Parent offline, target online & connected -> enabled and POST succeeds!
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      connection="connected"
+      environmentStatus="offline"
+      environmentStatuses={{ env_parent: 'offline', env_target: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  region = screen.getByRole('region', { name: '下一轮补充' })
+  await user.type(within(region).getByLabelText('补充到下一轮'), '父离线但目标在线')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(supplementPosts).toBe(1))
+})
+
+test('树级队列补充身份与快照门控：takeover 变为 http_browser/account:1 解锁，缺快照/tombstone/mismatch 禁用且 POST=0', async () => {
+  const user = userEvent.setup()
+  let takenOver = false
+  let supplementPosts = 0
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/takeover') && init?.method === 'POST') {
+        takenOver = true
+        return json(200, {
+          delegation_id: ROOT_ID,
+          controller_kind: 'http_browser',
+          controller_id: 'account:1',
+          controller_epoch: 4,
+          previous_controller_kind: 'parent_session',
+          previous_controller_id: 'clw_ses_a',
+          previous_epoch: 1,
+          changed: true,
+          event_seq: 9,
+          updated_at: 120,
+        })
+      }
+      if (url.endsWith('/supplements') && init?.method === 'POST') {
+        supplementPosts += 1
+        return json(202, {
+          delegation_id: ROOT_ID,
+          child_session_id: 'ses_root_snap',
+          queue_id: 'qsup_after_takeover',
+          seq: 1,
+          state: 'queued',
+          text: '接管后补充',
+          controller_epoch: 4,
+          error_code: null,
+          materialized_request_id: null,
+          idempotent_replay: false,
+          created_at: 130,
+          updated_at: 130,
+        })
+      }
+      return json(200, page([
+        node(ROOT_ID, 1, {
+          controller_kind: takenOver ? 'http_browser' : 'parent_session',
+          controller_id: takenOver ? 'account:1' : 'clw_ses_a',
+          controller_epoch: takenOver ? 4 : 1,
+          child_session_id: 'ses_root_snap',
+        }),
+      ]))
+    }),
+  )
+
+  const snapshots: Record<string, { childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = {}
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSnapshotUpdate={(u) => {
+        for (const s of u.snapshots) snapshots[s.childSessionId] = s
+      }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByText('请先接管控制权')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).queryByLabelText('补充到下一轮')).toBeNull()
+
+  // Perform takeover -> refreshes tree to http_browser/account:1 epoch 4.
+  await user.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(snapshots.ses_root_snap?.controllerEpoch).toBe(4))
+
+  // Missing snapshot -> disabled with fixed reason, POST=0
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{}}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByText('子会话控制权快照缺失或已变化，请刷新调用树')).toBeTruthy()
+
+  // Mismatch snapshot -> disabled, POST=0
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_root_snap: { ...snapshots.ses_root_snap!, controllerEpoch: 3 } }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByText('子会话控制权快照缺失或已变化，请刷新调用树')).toBeTruthy()
+
+  // Tombstoned snapshot -> disabled, POST=0
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ...snapshots }}
+      tombstonedChildSessionIds={['ses_root_snap']}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByText('子会话控制权快照缺失或已变化，请刷新调用树')).toBeTruthy()
+  expect(supplementPosts).toBe(0)
+
+  // Valid non-tombstoned snapshot -> unlocked & POST succeeds!
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ...snapshots }}
+      tombstonedChildSessionIds={[]}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  const region = screen.getByRole('region', { name: '下一轮补充' })
+  await user.type(within(region).getByLabelText('补充到下一轮'), '接管后补充')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(supplementPosts).toBe(1))
+})
+
+test('树级双 Tab 与 stale_controller_epoch：同 epoch E 两次提交各自 202+新 key+递增 seq；旧 epoch 409 仅 1 次共享 GET、同 epoch 保持阻断、新 epoch 解除不循环', async () => {
+  const user = userEvent.setup()
+  let serverEpoch = 4
+  let returnStale = false
+  let treeGets = 0
+  const postKeys: string[] = []
+  let queue: Array<Record<string, unknown>> = []
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/supplements') && init?.method === 'POST') {
+        const key = new Headers(init.headers).get('Idempotency-Key')!
+        postKeys.push(key)
+        const body = JSON.parse(String(init.body)) as { text: string; expected_controller_epoch: number }
+        if (returnStale || body.expected_controller_epoch !== serverEpoch) {
+          return json(409, { error: 'stale_controller_epoch' })
+        }
+        const seq = queue.length + 1
+        const row = {
+          queue_id: `qsup_dual_${seq}`,
+          seq,
+          state: 'queued',
+          text: body.text,
+          controller_epoch: serverEpoch,
+          error_code: null,
+          materialized_request_id: null,
+          created_at: 400 + seq,
+          updated_at: 400 + seq,
+        }
+        queue = [...queue, row]
+        return json(202, {
+          delegation_id: ROOT_ID,
+          child_session_id: 'ses_dual',
+          ...row,
+          idempotent_replay: false,
+        })
+      }
+      treeGets += 1
+      return json(200, page([
+        node(ROOT_ID, 1, {
+          controller_id: 'account:1',
+          controller_epoch: serverEpoch,
+          child_session_id: 'ses_dual',
+          queued_supplements: queue,
+        }),
+      ]))
+    }),
+  )
+
+  const snapshots: Record<string, { childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = {
+    ses_dual: { childSessionId: 'ses_dual', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 4 },
+  }
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSnapshotUpdate={(u) => {
+        for (const s of u.snapshots) snapshots[s.childSessionId] = s
+      }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const region = screen.getByRole('region', { name: '下一轮补充' })
+
+  // Two submissions at same epoch E=4 -> both 202 with distinct keys and seq 1, 2 FIFO.
+  await user.type(within(region).getByLabelText('补充到下一轮'), 'Tab A 首条')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(within(region).getByText('Tab A 首条')).toBeTruthy())
+
+  await user.type(within(region).getByLabelText('补充到下一轮'), 'Tab B 第二条')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(within(region).getByText('Tab B 第二条')).toBeTruthy())
+  expect(postKeys).toHaveLength(2)
+  expect(postKeys[0]).not.toBe(postKeys[1])
+  expect(treeGets).toBe(3)
+
+  // Stale 409 while server still returns same epoch 4 -> EXACTLY 1 shared GET, stays blocked, NO loop.
+  returnStale = true
+  await user.type(within(region).getByLabelText('补充到下一轮'), '旧页草稿')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(treeGets).toBe(4))
+  await act(async () => { await Promise.resolve() })
+  expect(treeGets).toBe(4)
+  expect(postKeys).toHaveLength(3)
+  expect(within(region).queryByLabelText('补充到下一轮')).toBeNull()
+
+  // Server advances to epoch 5 -> manual refresh fetches fresh epoch 5 + snapshot -> unlocks!
+  serverEpoch = 5
+  returnStale = false
+  await user.click(within(region).getByRole('button', { name: '手动刷新核对' }))
+  await waitFor(() => expect(treeGets).toBe(5))
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ...snapshots }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(within(screen.getByRole('region', { name: '下一轮补充' })).getByLabelText('补充到下一轮')).toBeTruthy()
+  expect(postKeys).toHaveLength(3)
+})
+
+test('树级队列补充：分页第 2 页提交后重置回第 1 页安全回退，BroadcastChannel 仅发非秘密刷新且重开树重新 GET', async () => {
+  const user = userEvent.setup()
+  const postedMessages: unknown[] = []
+  class SpyBc {
+    postMessage(data: unknown) {
+      postedMessages.push(data)
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    close() {}
+  }
+  vi.stubGlobal('BroadcastChannel', SpyBc)
+
+  const ROOT_PAGE2 = 'dlg_sup_p2_0123456789abcd'
+  let page1Gets = 0
+  let posts = 0
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === `/api/delegations/${ROOT_PAGE2}/supplements` && init?.method === 'POST') {
+        posts += 1
+        return json(202, {
+          delegation_id: ROOT_PAGE2,
+          child_session_id: 'ses_p2_sup',
+          queue_id: 'qsup_p2_1',
+          seq: 1,
+          state: 'queued',
+          text: '第二页补充',
+          controller_epoch: 6,
+          error_code: null,
+          materialized_request_id: null,
+          idempotent_replay: false,
+          created_at: 100,
+          updated_at: 100,
+        })
+      }
+      if (url.includes('cursor=c2')) {
+        return json(200, page([
+          node(ROOT_PAGE2, 1, {
+            root_delegation_id: ROOT_PAGE2,
+            controller_id: 'account:1',
+            controller_epoch: 6,
+            child_session_id: 'ses_p2_sup',
+          }),
+        ]))
+      }
+      page1Gets += 1
+      return json(200, page([
+        node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: 6, child_session_id: 'ses_p1_sup' }),
+      ], { has_more: true, next_cursor: 'c2' }))
+    }),
+  )
+
+  const snapshots = {
+    ses_p1_sup: { childSessionId: 'ses_p1_sup', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 6 },
+    ses_p2_sup: { childSessionId: 'ses_p2_sup', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 6 },
+  }
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  await screen.findByRole('tree', { name: '调用树' })
+  await user.click(screen.getByRole('button', { name: '加载更多' }))
+  await user.click(await screen.findByRole('treeitem', { name: new RegExp(ROOT_PAGE2) }))
+  const region = screen.getByRole('region', { name: '下一轮补充' })
+  await user.type(within(region).getByLabelText('补充到下一轮'), '第二页补充')
+  await user.click(within(region).getByRole('button', { name: '补充到下一轮' }))
+
+  await waitFor(() => expect(posts).toBe(1))
+  await waitFor(() => expect(page1Gets).toBe(2))
+  expect(screen.getByText('从调用树选择一个节点查看只读详情。')).toBeTruthy()
+  expect(postedMessages.some((m) => (m as Record<string, unknown>).scope === 'supplement' && (m as Record<string, unknown>).delegation_id === ROOT_PAGE2)).toBe(true)
+  expect(JSON.stringify(postedMessages)).not.toContain('第二页补充')
+
+  // Reopen tree triggers a clean GET.
+  view.unmount()
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await screen.findByRole('tree', { name: '调用树' })
+  expect(page1Gets).toBe(3)
 })

@@ -4522,3 +4522,223 @@ test('Bot recent_session 命中 child 快照时携带 X-Controller-Epoch，正�
     text: '继续乙会话',
   })
 })
+
+test('Chat 集成：调用树默认关闭不挂载补充入口，切换会话卸载补充并丢弃迟到 202/GET 不污染新会话', async () => {
+  const user = userEvent.setup()
+  const pendingSupplement = deferred<Response>()
+  let supplementPosts = 0
+  let treeAGets = 0
+  let treeBGets = 0
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+      treeAGets += 1
+      return json(200, {
+        session_id: 'clw_ses_a',
+        roots: [{ ...chatDelegationNode('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2), controller_id: 'account:1' }],
+        has_more: false,
+        next_cursor: null,
+      })
+    }
+    if (url === '/api/sessions/clw_ses_b/delegations?limit=20') {
+      treeBGets += 1
+      return json(200, { session_id: 'clw_ses_b', roots: [], has_more: false, next_cursor: null })
+    }
+    if (url === `/api/delegations/${CHAT_ROOT}/supplements` && method === 'POST') {
+      supplementPosts += 1
+      return pendingSupplement.promise
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<Chat {...props} />)
+  // Default closed: no tree or supplement region rendered.
+  expect(screen.queryByRole('complementary', { name: '调用树面板' })).toBeNull()
+  expect(screen.queryByRole('region', { name: '下一轮补充' })).toBeNull()
+
+  const panel = await openParentTreeSnapshot(user)
+  await user.click(within(panel).getByRole('treeitem', { name: new RegExp(CHAT_ROOT) }))
+  const supplement = within(panel).getByRole('region', { name: '下一轮补充' })
+  await user.type(within(supplement).getByLabelText('补充到下一轮'), '切会话前的在途补充')
+  await user.click(within(supplement).getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(supplementPosts).toBe(1))
+  const supplementSignal = fetchMock.mock.calls.find(([u]) => String(u).endsWith('/supplements'))?.[1]?.signal
+  expect(supplementSignal?.aborted).toBe(false)
+
+  // Switch to session B while POST is in flight -> unmounts tree & supplement, aborts POST!
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: '调用树面板' })).toBeNull()
+  expect(screen.queryByRole('region', { name: '下一轮补充' })).toBeNull()
+  expect(supplementSignal?.aborted).toBe(true)
+
+  // Late 202 arrives for session A -> completely discarded, no extra GET for A or B, no alert in B.
+  await act(async () => {
+    pendingSupplement.resolve(
+      json(202, {
+        delegation_id: CHAT_ROOT,
+        child_session_id: 'clw_ses_b',
+        queue_id: 'qsup_late_a',
+        seq: 1,
+        state: 'queued',
+        text: '切会话前的在途补充',
+        controller_epoch: 2,
+        error_code: null,
+        materialized_request_id: null,
+        idempotent_replay: false,
+        created_at: 100,
+        updated_at: 100,
+      }),
+    )
+    await pendingSupplement.promise
+  })
+  expect(treeAGets).toBe(1)
+  expect(treeBGets).toBe(0)
+  expect(screen.queryByText(/切会话前的在途补充/)).toBeNull()
+})
+
+test('Chat 集成：补充 401 回调既有 session-expired 并清空快照（不写 tombstone），后续子会话发送 fail-closed 且无额外树 GET', async () => {
+  const user = userEvent.setup()
+  const expired = vi.fn()
+  let treeGets = 0
+  let sendPosts = 0
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url === '/api/sessions' && method === 'POST') {
+        sendPosts += 1
+        return json(202, {})
+      }
+      if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+      if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+      if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+      if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+        treeGets += 1
+        return json(200, {
+          session_id: 'clw_ses_a',
+          roots: [{ ...chatDelegationNode('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2), controller_id: 'account:1' }],
+          has_more: false,
+          next_cursor: null,
+        })
+      }
+      if (url === `/api/delegations/${CHAT_ROOT}/supplements` && method === 'POST') {
+        return json(401, { error: 'unauthenticated' })
+      }
+      throw new Error(`unexpected request ${url}`)
+    }),
+  )
+
+  render(<Chat {...props} onSessionExpired={expired} />)
+  const panel = await openParentTreeSnapshot(user)
+  await user.click(within(panel).getByRole('treeitem', { name: new RegExp(CHAT_ROOT) }))
+  const supplement = within(panel).getByRole('region', { name: '下一轮补充' })
+  await user.type(within(supplement).getByLabelText('补充到下一轮'), '触发 401')
+  await user.click(within(supplement).getByRole('button', { name: '补充到下一轮' }))
+
+  await waitFor(() => expect(expired).toHaveBeenCalledTimes(1))
+  expect(treeGets).toBe(1)
+
+  // Cleared snapshot forces subsequent child send to fail-closed (0 POST to /api/sessions).
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '401 后发送')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+    ).toBe(true),
+  )
+  expect(sendPosts).toBe(0)
+})
+
+test('Chat 集成：普通发送绝不触发 supplements POST，chatResync 递增 refreshNonce 刷新已打开调用树队列', async () => {
+  const user = userEvent.setup()
+  let supplementPosts = 0
+  let sessionPosts = 0
+  let treeGets = 0
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/supplements')) {
+        supplementPosts += 1
+        return json(500, {})
+      }
+      if (url === '/api/sessions' && method === 'POST') {
+        sessionPosts += 1
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        return json(202, {
+          session: sessionA,
+          request: {
+            request_id: String(body.request_id),
+            session_id: 'clw_ses_a',
+            text: String(body.text),
+            state: 'accepted',
+          },
+        })
+      }
+      if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+      if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+      if (url.startsWith('/api/sessions/clw_ses_a/events')) return json(200, { events: [], has_more: false, next_cursor: null })
+      if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+        treeGets += 1
+        return json(200, {
+          session_id: 'clw_ses_a',
+          roots: [
+            {
+              ...chatDelegationNode('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2),
+              controller_id: 'account:1',
+              queued_supplements:
+                treeGets >= 2
+                  ? [
+                      {
+                        queue_id: 'qsup_resync_1',
+                        seq: 1,
+                        state: 'queued',
+                        text: 'resync 后可见队列项',
+                        controller_epoch: 2,
+                        error_code: null,
+                        materialized_request_id: null,
+                        created_at: 100,
+                        updated_at: 100,
+                      },
+                    ]
+                  : [],
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        })
+      }
+      throw new Error(`unexpected request ${url}`)
+    }),
+  )
+
+  const view = render(<Chat {...props} chatResync={0} />)
+  const panel = await openParentTreeSnapshot(user)
+  await user.click(within(panel).getByRole('treeitem', { name: new RegExp(CHAT_ROOT) }))
+  expect(treeGets).toBe(1)
+
+  // Normal chat composer send goes ONLY to /api/sessions, ZERO /supplements POST.
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '普通续聊消息')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(sessionPosts).toBe(1))
+  expect(supplementPosts).toBe(0)
+
+  // chatResync triggers shared Tree GET via refreshNonce and updates authoritative queue projection.
+  view.rerender(<Chat {...props} chatResync={1} />)
+  await waitFor(() => expect(treeGets).toBe(2))
+  expect(await within(panel).findByText('resync 后可见队列项')).toBeTruthy()
+  expect(supplementPosts).toBe(0)
+})

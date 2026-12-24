@@ -4103,6 +4103,9 @@ export function Chat({
       nextDetailIncremental.current = true
       setDetailReload((value) => value + 1)
       setNotice('实时事件存在缺口，已重新加载当前会话历史。')
+      if (showDelegationsRef.current) {
+        setDelegationRefreshNonce((value) => value + 1)
+      }
     }
   }, [chatResync])
 
