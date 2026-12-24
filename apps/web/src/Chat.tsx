@@ -3236,7 +3236,7 @@ export function Chat({
     store.childrenByParent.set(update.sourceSessionId, children)
     for (const child of update.invalidateChildSessionIds ?? []) {
       store.snapshots.delete(child)
-      store.tombstones.set(child, update.reason ?? 'refresh_failed')
+      if (update.reason !== 'expired') store.tombstones.set(child, update.reason ?? 'refresh_failed')
     }
     for (const snapshot of update.snapshots) {
       if (!Number.isSafeInteger(snapshot.controllerEpoch) || snapshot.controllerEpoch < 1) continue
@@ -5751,6 +5751,8 @@ export function Chat({
           csrfToken={csrfToken}
           refreshNonce={delegationRefreshNonce}
           onSnapshotUpdate={handleDelegationSnapshot}
+          controllerSnapshots={Object.fromEntries(epochStore.current.snapshots)}
+          tombstonedChildSessionIds={Array.from(epochStore.current.tombstones.keys())}
           onTakeoverRefresh={() => setDetailReload((value) => value + 1)}
           onSessionExpired={expireSession}
         />

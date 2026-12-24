@@ -368,3 +368,26 @@
     border-top: none;
   }
 }
+
+@media (min-width: 64.01rem) {
+  .body {
+    grid-template-columns: minmax(18rem, 42%) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .treeSection {
+    border-bottom: 0;
+    border-right: 1px solid var(--divider);
+  }
+}
+
+@media (max-width: 40rem) {
+  .detailList {
+    grid-template-columns: 1fr;
+    gap: var(--space-1);
+  }
+
+  .detailList dd {
+    margin-bottom: var(--space-1);
+  }
+}

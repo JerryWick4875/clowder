@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import { Chat, type ChatEventMessage } from '../src/Chat'
+import { DelegationCancel, type DelegationCancelNode } from '../src/DelegationCancel'
 import type { ChatTarget, TargetEnvironment } from '../src/TargetSelection'
 
 afterEach(() => {
@@ -194,6 +195,24 @@ test('会话列表可重新打开历史、显示工具终态但不在界面展�
   unmount()
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('cancel'))).toBe(true)
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('interrupt'))).toBe(true)
+})
+
+test('独立取消请求只发送 body epoch，并在完整 snapshot 时附加可选 controller epoch header', async () => {
+  const node: DelegationCancelNode = {
+    delegation_id: 'dlg_chat_cancel', root_delegation_id: 'dlg_chat_cancel', child_session_id: 'child_chat',
+    child_request_id: 'request_chat', state: 'running', controller_kind: 'http_browser', controller_id: 'account:1',
+    controller_epoch: 9, parent_delegation_id: null,
+  }
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json(202, { cancel_id: 'cancel_chat', status: 'accepted', targets: [] }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<DelegationCancel node={node} isRoot targetStatus="online" connection="connected" csrfToken="csrf-chat" unsettledScopes={{ current_turn: false, child: false, tree: false }} childSnapshot={{ childSessionId: 'child_chat', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 9 }} onRefresh={vi.fn()} onSessionExpired={vi.fn()} broadcastSource="chat-test" />)
+  fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+  const [url, init] = fetchMock.mock.calls[0] ?? []
+  expect(url).toBe('/api/delegations/dlg_chat_cancel/cancel')
+  expect(new URL(String(url), 'https://clowder.test').search).toBe('')
+  expect(JSON.parse(String(init?.body))).toEqual({ scope: 'tree', expected_controller_epoch: 9 })
+  expect(new Headers(init?.headers).get('X-Controller-Epoch')).toBe('9')
 })
 
 test('中文输入法组词与 Shift+Enter 不发送，Enter 发送保留换行中文与目标绑定并清空草稿', async () => {

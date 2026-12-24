@@ -282,6 +282,7 @@ test('选择 root/child 节点显示详情，安全渲染总结与队列文本�
   expect(within(detail).getByText('已截断')).toBeTruthy()
   expect(container.querySelector('script')).toBeNull()
   expect(within(detail).getAllByRole('button', { name: /接管控制权/ })).toHaveLength(1)
+  expect(within(detail).getByText('请先接管控制权')).toBeTruthy()
   expect(within(detail).getAllByRole('button')).toHaveLength(1)
 
   const buttons = screen.getAllByRole('button').map((button) => button.textContent ?? '')

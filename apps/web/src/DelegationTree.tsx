@@ -18,6 +18,7 @@ import {
 } from 'react'
 import styles from './DelegationTree.module.css'
 import { DelegationTakeover } from './DelegationTakeover'
+import { DelegationCancel, type ChildSnapshot } from './DelegationCancel'
 
 const DELEGATION_STATES = [
   'submitting',
@@ -75,6 +76,7 @@ export interface DelegationQueuedSupplement {
 export interface DelegationCancelTarget {
   delegation_id: string
   outcome: string
+  error_code?: string | null
 }
 
 export interface DelegationCancelOperation {
@@ -140,6 +142,8 @@ export interface DelegationTreeProps {
   }) => void
   onTakeoverRefresh?: () => void
   onSessionExpired: () => void
+  controllerSnapshots?: Record<string, ChildSnapshot>
+  tombstonedChildSessionIds?: string[]
 }
 
 const LIFECYCLE_LABEL: Record<DelegationLifecycleState, string> = {
@@ -361,6 +365,7 @@ function parseCancelOperations(value: unknown): DelegationCancelOperation[] | nu
       targets.push({
         delegation_id: target.delegation_id,
         outcome: target.outcome,
+        error_code: isNullableString(target.error_code) ? target.error_code : undefined,
       })
     }
     operations.push({
@@ -739,6 +744,8 @@ export function DelegationTree({
   onSnapshotUpdate,
   onTakeoverRefresh,
   refreshNonce = 0,
+  controllerSnapshots = {},
+  tombstonedChildSessionIds = [],
 }: DelegationTreeProps) {
   const [roots, setRoots] = useState<DelegationNode[]>([])
   const [takeoverUnavailable, setTakeoverUnavailable] = useState(false)
@@ -751,7 +758,10 @@ export function DelegationTree({
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const [loadNonce, setLoadNonce] = useState(0)
+  const refreshQueuedRef = useRef(false)
   const [activeKey, setActiveKey] = useState<string | null>(null)
+  const staleControllerRefs = useRef(new Map<string, { childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>())
+  const [staleControllerVersion, setStaleControllerVersion] = useState(0)
 
   const epochRef = useRef(0)
   const sessionRef = useRef(sessionId)
@@ -786,8 +796,20 @@ export function DelegationTree({
     const snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = []
     const known: string[] = []
     const invalid: string[] = []
+    const seenDelegations = new Set<string>()
+    const staleInvalid: string[] = []
     const walk = (nodes: DelegationNode[]) => {
       for (const node of nodes) {
+        seenDelegations.add(node.delegation_id)
+        const stale = staleControllerRefs.current.get(node.delegation_id)
+        if (stale) {
+          if (node.controller_kind !== stale.controllerKind || node.controller_id !== stale.controllerId || node.controller_epoch !== stale.controllerEpoch) {
+            staleInvalid.push(stale.childSessionId)
+            staleControllerRefs.current.delete(node.delegation_id)
+          } else {
+            setStaleControllerVersion((value) => value + 1)
+          }
+        }
         if (node.child_session_id) {
           known.push(node.child_session_id)
           if (!TERMINAL_STATES.has(node.state) && node.controller_epoch >= 1 && Number.isSafeInteger(node.controller_epoch)) {
@@ -798,12 +820,26 @@ export function DelegationTree({
       }
     }
     walk(page.roots)
+    for (const [delegationId, stale] of staleControllerRefs.current) {
+      if (!seenDelegations.has(delegationId)) {
+        staleInvalid.push(stale.childSessionId)
+        staleControllerRefs.current.delete(delegationId)
+      }
+    }
     const accumulated = Array.from(new Set([...knownChildIdsRef.current, ...known]))
     knownChildIdsRef.current = accumulated
-    onSnapshotUpdate({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidReason ? accumulated : invalid, reason: invalidReason ?? (invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
-  }, [onSnapshotUpdate])
+    const invalidated = Array.from(new Set([...(invalidReason ? accumulated : invalid), ...staleInvalid]))
+    onSnapshotUpdate({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidated, reason: invalidReason ?? (staleInvalid.length > 0 ? 'stale_controller_epoch' : invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
+  }, [onSnapshotUpdate, sessionId])
 
-  const refreshTree = useCallback(() => setLoadNonce((value) => value + 1), [])
+  const refreshTree = useCallback(() => {
+    if (refreshQueuedRef.current) return
+    refreshQueuedRef.current = true
+    queueMicrotask(() => {
+      refreshQueuedRef.current = false
+      setLoadNonce((value) => value + 1)
+    })
+  }, [])
 
   useEffect(() => {
     const refresh = () => {
@@ -848,6 +884,8 @@ export function DelegationTree({
   useEffect(() => {
     if (sessionRef.current !== sessionId) {
       sessionRef.current = sessionId
+      staleControllerRefs.current.clear()
+      setStaleControllerVersion((value) => value + 1)
       clearLoaded()
       setLoadingMore(false)
     }
@@ -962,6 +1000,29 @@ export function DelegationTree({
   const rows = useMemo(() => buildTreeRows(roots, collapsed), [roots, collapsed])
   const nodeIndex = useMemo(() => buildNodeIndex(roots), [roots])
   const selectedNode = selectedId ? (nodeIndex.get(selectedId) ?? null) : null
+  const selectedChildSessionIds = useMemo(() => {
+    if (!selectedNode) return []
+    const ids: string[] = []
+    const collect = (node: DelegationNode) => {
+      if (node.child_session_id) ids.push(node.child_session_id)
+      node.children.forEach(collect)
+    }
+    collect(selectedNode)
+    return Array.from(new Set(ids))
+  }, [selectedNode])
+  const tombstones = useMemo(() => new Set(tombstonedChildSessionIds), [tombstonedChildSessionIds])
+  const staleBlocked = useMemo(() => {
+    void staleControllerVersion
+    return new Set(Array.from(staleControllerRefs.current.values()).map((item) => item.childSessionId))
+  }, [staleControllerVersion, tombstonedChildSessionIds])
+  const unsettledScopes = useMemo(() => {
+    const hasUnsettled = (node: DelegationNode): boolean => node.cancel_operations.some((operation) => operation.targets.some((target) => target.outcome === 'pending' || target.outcome === 'cancelling'))
+    const selectedUnsettled = selectedNode ? hasUnsettled(selectedNode) : false
+    const walk = (node: DelegationNode): boolean => hasUnsettled(node) || node.children.some(walk)
+    const allUnsettled = roots.some(walk)
+    const selectedTreeUnsettled = selectedNode ? walk(selectedNode) : false
+    return { current_turn: allUnsettled, child: selectedUnsettled, tree: selectedTreeUnsettled }
+  }, [roots, selectedNode])
   const notice = offlineNotice(connection, environmentStatus)
   const effectiveActiveKey =
     activeKey && rows.some((row) => row.node.delegation_id === activeKey)
@@ -1346,6 +1407,44 @@ export function DelegationTree({
                       onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: [selectedNode.child_session_id], invalidateChildSessionIds: [selectedNode.child_session_id], reason })
                     }
                   }}
+                />
+              )}
+              {csrfToken && (
+                <DelegationCancel
+                  key={`cancel-${selectedNode.delegation_id}`}
+                  node={selectedNode}
+                  isRoot={selectedNode.parent_delegation_id === null}
+                  targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id] ?? null}
+                  connection={connection}
+                  csrfToken={csrfToken}
+                  childSnapshot={selectedNode.child_session_id ? controllerSnapshots[selectedNode.child_session_id] ?? null : null}
+                  snapshotBlockedReason={selectedNode.child_session_id && tombstones.has(selectedNode.child_session_id)
+                    ? '子会话控制权快照已失效，请刷新调用树。'
+                    : selectedNode.child_session_id && staleBlocked.has(selectedNode.child_session_id)
+                      ? '控制权状态待核实，请先接管控制权。'
+                      : undefined}
+                  unsettledScopes={unsettledScopes}
+                  onRefresh={() => { refreshTree(); onTakeoverRefresh?.() }}
+                  onSessionExpired={onSessionExpired}
+                  onControllerConflict={(event) => {
+                    if (event.reason === 'stale_controller_epoch' && selectedNode.child_session_id) {
+                      staleControllerRefs.current.set(selectedNode.delegation_id, {
+                        childSessionId: selectedNode.child_session_id,
+                        controllerKind: selectedNode.controller_kind,
+                        controllerId: selectedNode.controller_id,
+                        controllerEpoch: selectedNode.controller_epoch,
+                      })
+                      setStaleControllerVersion((value) => value + 1)
+                      return
+                    }
+                    const invalidate = event.invalidateChildSessionIds?.length
+                      ? event.invalidateChildSessionIds
+                      : event.reason === 'stale_controller_epoch'
+                        ? selectedChildSessionIds
+                        : (event.child_session_id ? [event.child_session_id] : selectedChildSessionIds)
+                    onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: invalidate, invalidateChildSessionIds: invalidate, reason: event.reason })
+                  }}
+                  broadcastSource={broadcastSourceRef.current}
                 />
               )}
               <section className={styles.detailGroup} aria-label="queued_supplements">

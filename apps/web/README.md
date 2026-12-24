@@ -70,3 +70,17 @@ Web 入口提供浏览器能力和页面数据。控件放在共享包，样式�
 页面内存会保留已加载的 `child_session_id` 控制器 epoch。已知 child 只有在快照有效且未被 tombstone 标记时，send、stop、reply 才附加 `X-Controller-Epoch`。缺快照、终态、刷新失败、连接断开或确定性冲突会 fail-closed，保留草稿和历史，不自动重试或重放 request_id。普通会话和新会话不添加该 header。目标环境离线或撤销时仅禁用 Web 接管入口，Server 的接管能力仍按服务端状态处理。
 
 调用树没有 delegation WebSocket 推送或跨设备即时同步承诺。BroadcastChannel 只在当前已挂载树内传递非秘密的 delegation 标识和刷新通知，卸载后关闭。单测覆盖接管状态码、CSRF、并发锁、epoch 快照、重连恢复、分页失效和 fail-closed 路径，真实浏览器 run-and-prove 需在具备 Chromium 与脚本入口的环境中单独执行。
+
+### Web 取消控制
+
+取消控制仅由 `DelegationCancel.tsx` 与对应 CSS 提供，接线限制在 `DelegationTree.tsx`、`Chat.tsx` 和本任务测试文件。只有 owner-scoped 投影中的 `controller_kind=http_browser` 且 `controller_id` 匹配 `account:<正整数>` 才显示交互入口，其他身份只提示「请先接管控制权」，不会自动接管或发起取消请求。请求固定为同源 `POST /api/delegations/{id}/cancel`，JSON body 只有 `scope` 与 `expected_controller_epoch`，并携带 CSRF、Cookie 和每次操作新生成的 `Idempotency-Key`。完整 child snapshot 一致时才附加防御性的 `X-Controller-Epoch`。
+
+取消范围覆盖当前轮次、单个子会话和根节点整棵树。未决 target 只按 `pending` 或 `cancelling` 锁定对应范围，取消响应和 `idempotent_replay` 都只展示 operation 与逐 target 结果，委派终态始终以最新权威树投影为准。200、202、404 和冲突响应至多触发一次共享树刷新，401 只清理快照并回到登录态。未知错误码使用固定安全文案，不渲染原始响应、token、任务文本或 PII。
+
+冻结实现严格限制为九个 allowlist 文件。新增 `src/DelegationCancel.tsx`、`src/DelegationCancel.module.css`、`tests/DelegationCancel.test.tsx`，修改 `src/DelegationTree.tsx`、`src/DelegationTree.module.css`、`src/Chat.tsx`、`tests/DelegationTree.test.tsx`、`tests/Chat.test.tsx` 和本 README。取消模块不修改 Server、Daemon、protocol、数据库、CI 或 `App.tsx`。
+
+只有 `controller_kind=http_browser` 且 `controller_id` 严格匹配 `account:<正整数>` 才允许取消。`parent_session`、`http_token`、`browser:*`、空值和非正整数只显示「请先接管控制权」。请求不带 query，body 严格为 `{ scope, expected_controller_epoch }`，使用同源 Cookie、`X-CSRF-Token` 和每次显式操作生成的 `Idempotency-Key`。完整一致的 child snapshot 才附加防御性 `X-Controller-Epoch`，取消 Server 不读取该 header。
+
+取消响应与调用树共用一次有界 GET。200、202、404 和确定性 409 按规则刷新，400、401、403、413、422、429、500 与网络异常不刷新。401 只清 snapshots，不写 tombstone。operation response 与 `idempotent_replay` 不能伪造委派终态，终态只接受最新权威 tree projection。target 错误只显示白名单安全文案，未知 code、`not_found`、`invalid_state_transition` 和未知 Daemon rejected code 使用通用 fallback。
+
+真实浏览器 Run-and-Prove 使用同一个 A Server 临时 SQLite 与受控 `s5-117-v03` preset，覆盖 owner-a/owner-b、真实 owner-scoped 404、临时缺少 Delegation capability 的 403、epoch、submitting、queued、sealed partial 和多 target projection。fake daemon 只能证明 Server 路由或 ACK 边界，不能替代真实 Daemon 收敛、generation fencing 或 owner 隔离。无法稳定触发的 429/500 浏览器场景必须记录为 BLOCKED，不能写成通过。
