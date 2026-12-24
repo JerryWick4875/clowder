@@ -541,6 +541,7 @@ export function DelegationSupplement({
   const browserController = isBrowserAccountController(node)
   const validEpoch = isValidEpoch(node.controller_epoch)
   const activeLifecycle = node.state === 'running' || node.state === 'waiting'
+  const phaseBlocked = phase === 'blocked'
   const isStaleBlocked = staleBlocked !== null && staleBlocked.delegationId === node.delegation_id
   const isQuotaBlocked = quotaFullBlocked !== null && quotaFullBlocked.delegationId === node.delegation_id
 
@@ -550,6 +551,8 @@ export function DelegationSupplement({
     entryBlockedReason = '请先接管控制权'
   } else if (unavailableBy404) {
     entryBlockedReason = '委派不存在或不可见，请以最新调用树为准。'
+  } else if (phaseBlocked && !isStaleBlocked && !isQuotaBlocked) {
+    entryBlockedReason = '结果未确认，委派状态不确定，请以最新调用树为准。'
   } else if (!activeLifecycle) {
     if (TERMINAL_DELEGATION_STATES.has(node.state)) {
       entryBlockedReason = '委派已结束，不能继续补充。'
@@ -601,6 +604,7 @@ export function DelegationSupplement({
     !textIsBlank &&
     inputValidationError === '' &&
     !phaseBusy &&
+    !phaseBlocked &&
     !busyRef.current
 
   async function handleManualRefresh(): Promise<void> {
@@ -914,7 +918,7 @@ export function DelegationSupplement({
       {!renderComposer && (
         <p
           className={styles.reason}
-          role={isStaleBlocked || isQuotaBlocked || unavailableBy404 ? 'alert' : 'status'}
+          role={phaseBlocked || isStaleBlocked || isQuotaBlocked || unavailableBy404 ? 'alert' : 'status'}
         >
           {entryBlockedReason}
         </p>

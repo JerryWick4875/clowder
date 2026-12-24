@@ -250,16 +250,14 @@ test('API-3a: active 状态 (queued/dispatching/uncertain) 同 key 幂等重放�
   for (const state of activeStates) {
     const onRefresh = vi.fn().mockResolvedValue(undefined)
     const fullText = `保留全文内容-${state}-下一轮检查`
+    const responsePayload = makePostSuccess(fullText, {
+      queue_id: `qsup_replay_${state}`,
+      seq: 2,
+      state,
+      idempotent_replay: true,
+    })
     const fetchMock = vi.fn().mockResolvedValue(
-      jsonResponse(
-        202,
-        makePostSuccess(fullText, {
-          queue_id: `qsup_replay_${state}`,
-          seq: 2,
-          state,
-          idempotent_replay: true,
-        }),
-      ),
+      jsonResponse(202, responsePayload),
     )
     vi.stubGlobal('fetch', fetchMock)
 
@@ -270,6 +268,7 @@ test('API-3a: active 状态 (queued/dispatching/uncertain) 同 key 幂等重放�
 
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1))
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(responsePayload).toMatchObject({ queue_id: `qsup_replay_${state}`, seq: 2, text: fullText })
     expect(screen.getByRole('status').textContent).toContain('复用已记录队列项')
     expect((screen.getByLabelText('补充到下一轮') as HTMLTextAreaElement).value).toBe('')
     view.unmount()
@@ -282,18 +281,16 @@ test('API-3b: converged 状态 (materialized/cancelled/epoch_invalidated/failed)
   for (const state of convergedStates) {
     const onRefresh = vi.fn().mockResolvedValue(undefined)
     const fullText = `已收敛重放-${state}`
+    const responsePayload = makePostSuccess(fullText, {
+      queue_id: `qsup_conv_${state}`,
+      seq: 3,
+      state,
+      idempotent_replay: true,
+      materialized_request_id: state === 'materialized' ? 'req_mat_1' : null,
+      error_code: state === 'failed' ? 'environment_offline' : null,
+    })
     const fetchMock = vi.fn().mockResolvedValue(
-      jsonResponse(
-        200,
-        makePostSuccess(fullText, {
-          queue_id: `qsup_conv_${state}`,
-          seq: 3,
-          state,
-          idempotent_replay: true,
-          materialized_request_id: state === 'materialized' ? 'req_mat_1' : null,
-          error_code: state === 'failed' ? 'environment_offline' : null,
-        }),
-      ),
+      jsonResponse(200, responsePayload),
     )
     vi.stubGlobal('fetch', fetchMock)
 
@@ -304,6 +301,7 @@ test('API-3b: converged 状态 (materialized/cancelled/epoch_invalidated/failed)
 
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1))
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(responsePayload).toMatchObject({ queue_id: `qsup_conv_${state}`, seq: 3, text: fullText })
     expect(screen.getByRole('status').textContent).toContain('复用已记录队列项')
     view.unmount()
   }
@@ -628,14 +626,19 @@ test('API-8: delegation_uncertain、429 limit_exceeded、防御性 environment_o
 
   // 409 delegation_uncertain -> 1 refresh, blocked, does not fabricate failed/cancelled
   {
-    const onRefresh = vi.fn().mockResolvedValue(undefined)
+    const onRefresh = vi.fn().mockRejectedValue(new Error('refresh failed'))
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(409, { error: 'delegation_uncertain' })))
     const view = render(<DelegationSupplement {...makeProps({ onRefresh })} />)
     await user.type(screen.getByLabelText('补充到下一轮'), 'uncertain-text')
     await user.click(screen.getByRole('button', { name: '补充到下一轮' }))
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1))
     expect(screen.getByRole('alert').textContent).toContain('结果未确认，委派状态不确定')
-    expect((screen.getByLabelText('补充到下一轮') as HTMLTextAreaElement).value).toBe('uncertain-text')
+    expect(screen.queryByLabelText('补充到下一轮')).toBeNull()
+    expect(screen.queryByRole('button', { name: '补充到下一轮' })).toBeNull()
+    fireEvent.click(screen.getByRole('region', { name: '下一轮补充' }))
+    expect(screen.queryByLabelText('补充到下一轮')).toBeNull()
+    expect(screen.queryByRole('button', { name: '补充到下一轮' })).toBeNull()
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1)
     view.unmount()
   }
 
@@ -924,6 +927,45 @@ test('API-9b: 400 四类错误码、未知错误码与非 JSON 响应全部 fail
   }
 })
 
+test('API-9c: 401/429/409 的未知错误码与非 JSON body 均使用固定安全文案，不泄露 body 原文', async () => {
+  const user = userEvent.setup()
+  const cases = [
+    { status: 401, response: () => jsonResponse(401, { error: 'unexpected_auth_code', detail: 'AUTH_SECRET' }), expected: '登录已失效' },
+    { status: 401, response: () => new Response('RAW_AUTH_SECRET', { status: 401 }), expected: '登录已失效' },
+    { status: 429, response: () => jsonResponse(429, { error: 'unexpected_limit_code', detail: 'QUEUE_SECRET' }), expected: '队列已满' },
+    { status: 429, response: () => new Response('RAW_QUEUE_SECRET', { status: 429 }), expected: '队列已满' },
+    { status: 409, response: () => jsonResponse(409, { error: 'unexpected_conflict_code', detail: 'CONFLICT_SECRET' }), expected: '当前状态存在冲突' },
+    { status: 409, response: () => new Response('RAW_CONFLICT_SECRET', { status: 409 }), expected: '当前状态存在冲突' },
+  ]
+
+  for (const item of cases) {
+    const onRefresh = vi.fn().mockResolvedValue(undefined)
+    const onSessionExpired = vi.fn()
+    const fetchMock = vi.fn().mockResolvedValue(item.response())
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<DelegationSupplement {...makeProps({ onRefresh, onSessionExpired })} />)
+    await user.type(screen.getByLabelText('补充到下一轮'), 'keep-safe')
+    await user.click(screen.getByRole('button', { name: '补充到下一轮' }))
+
+    await waitFor(() => expect(screen.getByText(new RegExp(item.expected))).toBeTruthy())
+    expect(document.body.textContent).not.toContain('AUTH_SECRET')
+    expect(document.body.textContent).not.toContain('QUEUE_SECRET')
+    expect(document.body.textContent).not.toContain('CONFLICT_SECRET')
+    expect(document.body.textContent).not.toContain('RAW_')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    if (item.status === 401) {
+      expect(onSessionExpired).toHaveBeenCalledTimes(1)
+      expect(onRefresh).not.toHaveBeenCalled()
+    } else if (item.status === 409) {
+      expect(onRefresh).toHaveBeenCalledTimes(1)
+    } else {
+      expect(onRefresh).not.toHaveBeenCalled()
+      expect(screen.queryByLabelText('补充到下一轮')).toBeNull()
+    }
+    view.unmount()
+  }
+})
+
 // 17. AUTH-1
 test('AUTH-1: parent_session、http_token、browser:*、非法 account:<id>、未知 controller 与无效 epoch 均不渲染 POST 控件且 POST=0', () => {
   const fetchMock = vi.fn()
@@ -1199,6 +1241,36 @@ test('AUTH-3b: stale_controller_epoch 进入 staleBlocked 并仅 1 次刷新；�
     text: 'stale-draft',
     expected_controller_epoch: 5,
   })
+})
+
+test('AUTH-3b identity: 仅 controller identity 变化且新快照有效即可解除 stale 阻断', async () => {
+  const onRefresh = vi.fn().mockResolvedValue(undefined)
+  const onConflict = vi.fn().mockResolvedValue(undefined)
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(jsonResponse(409, { error: 'stale_controller_epoch' }))
+    .mockResolvedValueOnce(jsonResponse(202, makePostSuccess('identity-unblocked')))
+  vi.stubGlobal('fetch', fetchMock)
+
+  const user = userEvent.setup()
+  const props = makeProps({ onRefresh, onControllerConflict: onConflict })
+  const view = render(<DelegationSupplement {...props} />)
+  await user.type(screen.getByLabelText('补充到下一轮'), 'identity-unblocked')
+  await user.click(screen.getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(screen.queryByLabelText('补充到下一轮')).toBeNull())
+
+  view.rerender(
+    <DelegationSupplement
+      {...props}
+      node={makeNode({ controller_id: 'account:2' })}
+      childSnapshot={makeSnapshot({ controllerId: 'account:2' })}
+    />,
+  )
+  const input = screen.getByLabelText('补充到下一轮') as HTMLTextAreaElement
+  expect(input.value).toBe('identity-unblocked')
+  await user.click(screen.getByRole('button', { name: '补充到下一轮' }))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+  expect(onConflict).toHaveBeenCalledTimes(1)
+  view.unmount()
 })
 
 // 22. STATE-1
