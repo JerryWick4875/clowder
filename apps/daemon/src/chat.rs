@@ -1674,6 +1674,17 @@ pub struct DelegationChildTurn {
 /// these onto the frozen delegation error whitelist; raw adapter details never
 /// cross this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelegationSyncMapping {
+    Proven {
+        child_confirmed: bool,
+        supports_delegation: bool,
+    },
+    Missing,
+    BindingChanged,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatError {
     InvalidRequest,
     EnvironmentMismatch,
@@ -2015,6 +2026,54 @@ impl ChatService {
             .find_request(request_id)
             .map(|row| row.is_some())
             .map_err(|_| ChatError::QueryFailed)
+    }
+
+    /// Read-only, proof-bounded delegation mapping fact for conservative sync
+    /// `done(needs_verification)` reports. Never trusts the Server cursor's
+    /// `child_confirmed` flag and never creates/updates any local state.
+    pub(crate) fn delegation_sync_mapping(
+        &self,
+        child_request_id: &str,
+        child_session_id: &str,
+    ) -> DelegationSyncMapping {
+        if self.delegation_account_status().is_err() {
+            return DelegationSyncMapping::Unavailable;
+        }
+        let request = match self.store.find_request(child_request_id) {
+            Ok(Some(request)) => request,
+            Ok(None) => return DelegationSyncMapping::Missing,
+            Err(_) => return DelegationSyncMapping::Unavailable,
+        };
+        if request.clowder_session_id != child_session_id
+            || request.environment_id != self.environment_id
+        {
+            return DelegationSyncMapping::BindingChanged;
+        }
+        let session = match self.store.find_session(child_session_id) {
+            Ok(Some(session)) => session,
+            Ok(None) => return DelegationSyncMapping::Missing,
+            Err(_) => return DelegationSyncMapping::Unavailable,
+        };
+        if session.clowder_session_id != child_session_id
+            || session.environment_id != request.environment_id
+            || session.instance_id != request.instance_id
+            || session.directory != request.directory
+            || session.provider_id != request.provider_id
+            || session.model_id != request.model_id
+            || session.variant != request.variant
+        {
+            return DelegationSyncMapping::BindingChanged;
+        }
+        let child_confirmed = request.status == "accepted";
+        let supports_delegation = child_confirmed
+            && self
+                .instance_capabilities
+                .effective_for_session_current(&request.instance_id, child_session_id)
+                .supports_delegation;
+        DelegationSyncMapping::Proven {
+            child_confirmed,
+            supports_delegation,
+        }
     }
 
     /// No-side-effect validation of a child submit before any pending request

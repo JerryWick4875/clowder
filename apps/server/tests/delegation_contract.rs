@@ -2944,6 +2944,12 @@ async fn delegation_events_512_fifo_retention_and_k0_k1_k2_410_cursor_expired() 
         "opencode-work",
         "/workspace",
     );
+    // Start the Server before seeding the non-terminal delegation so startup
+    // recovery does not append a verification_required event into this FIFO
+    // window; this test measures the pure 512-row retention window.
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, _csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
     let store = Store::open_initialized(&fixture.db).unwrap();
     let fp = "c".repeat(64);
     let dlg_id = "dlg_fifo_0123456789abcdef01";
@@ -2994,10 +3000,6 @@ async fn delegation_events_512_fifo_retention_and_k0_k1_k2_410_cursor_expired() 
             .append_server_delegation_event(dlg_id, "progress", &payload, 100 + i)
             .unwrap();
     }
-
-    let server = fixture.start();
-    let client = fixture.client();
-    let (cookie, _csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
 
     for (k, expected_first) in [(0, 1), (1, 2), (2, 3)] {
         let r = client
@@ -3990,12 +3992,27 @@ fn delegation_restart_converges_lifecycle_and_delivery_uncertain_distinctly_with
             .begin_delegation_result_delivery(dlg_del, 104)
             .unwrap()
     );
+    // Force the independent projection helper to fail so this test keeps
+    // proving lifecycle vs delivery-uncertain convergence distinctly.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_restart_chat_event_insert
+             BEFORE INSERT ON chat_events
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_projection_failure');
+             END;",
+        )
+        .unwrap();
+    }
 
     // Simulate Server restart recovery.
     let report = store.recover_delegations_on_startup(200).unwrap();
     assert_eq!(report.converged_submitting, 1);
+    assert_eq!(report.converged_running_waiting, 0);
     assert_eq!(report.converged_delivering_to_uncertain, 1);
     assert_eq!(report.converged_delivering_to_delivered, 0);
+    assert_eq!(report.retried_uncertain_deliveries, 0);
 
     // Check A: lifecycle uncertain (`state = 'uncertain'`, `terminal_at IS NULL`, `result_delivery_state = 'none'`).
     let rec_a = store
@@ -4027,6 +4044,39 @@ fn delegation_restart_converges_lifecycle_and_delivery_uncertain_distinctly_with
         Some("result_delivery_unconfirmed")
     );
     assert!(rec_b.needs_verification);
+
+    // A second startup retries the originally uncertain delivery exactly once;
+    // failure keeps uncertain without appending a duplicate verification event.
+    let second = store.recover_delegations_on_startup(201).unwrap();
+    assert_eq!(second.converged_submitting, 0);
+    assert_eq!(second.converged_delivering_to_uncertain, 0);
+    assert_eq!(second.retried_uncertain_deliveries, 1);
+    let rec_b = store
+        .find_delegation_for_account(dlg_del, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_b.result_delivery_state,
+        DelegationResultDeliveryState::Uncertain
+    );
+    let conn = Connection::open(&fixture.db).unwrap();
+    let verification_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_events
+             WHERE delegation_id = ?1 AND kind = 'verification_required'",
+            [dlg_del],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(verification_events, 1);
+    let parent_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            [format!("{dlg_del}:result")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parent_events, 0);
 }
 
 // =========================================================================
@@ -4260,8 +4310,9 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
     assert_eq!(rec.state, DelegationState::Succeeded);
     assert!(rec.error_code.is_none());
 
-    // Sync done cannot regress terminal either.
-    let done = DelegationSyncDone {
+    // Conservative profile rejects done(synced) at the DB seam and never lets
+    // it steal a generation advance or regress the terminal state.
+    let synced_done = DelegationSyncDone {
         message_type: DELEGATION_SYNC_DONE_TYPE.into(),
         environment_id: "env_late_012345678".into(),
         connection_generation: 4,
@@ -4275,6 +4326,27 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
             supports_delegation: true,
         }],
     };
+    assert_eq!(
+        store
+            .apply_delegation_sync_done("env_late_012345678", 4, &synced_done, 130)
+            .unwrap_err(),
+        DelegationDbError::InvalidRequest
+    );
+    // A valid needs_verification done cannot regress a terminal lifecycle either.
+    let done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: "env_late_012345678".into(),
+        connection_generation: 4,
+        expected_system_account: "dev_os".into(),
+        delegations: vec![DelegationSyncStatus {
+            delegation_id: dlg_id.into(),
+            sync_state: DelegationSyncState::NeedsVerification,
+            reason: Some(DelegationVerificationReason::DaemonRestarted),
+            authoritative_state: None,
+            child_confirmed: true,
+            supports_delegation: true,
+        }],
+    };
     store
         .apply_delegation_sync_done("env_late_012345678", 4, &done, 130)
         .unwrap();
@@ -4283,6 +4355,7 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
         .unwrap()
         .unwrap();
     assert_eq!(rec.state, DelegationState::Succeeded);
+    assert!(rec.error_code.is_none());
 }
 
 // =========================================================================
@@ -6125,4 +6198,2167 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
     assert_uniform_denied(&mismatch_raw, &mismatch_reply, "not_found", &dlg_b_wss);
 
     target_handle.abort();
+}
+
+// Test fixture helper; explicit per-row identifiers keep each recovery case readable.
+#[allow(clippy::too_many_arguments)]
+fn create_recovery_delegation(
+    store: &Store,
+    id: &str,
+    child_request_id: &str,
+    reserved_child_session_id: &str,
+    parent_session_id: &str,
+    environment_id: &str,
+    request_key: &str,
+    generation: u64,
+    now: i64,
+) {
+    let fingerprint = "e".repeat(64);
+    store
+        .create_delegation(
+            NewDelegation {
+                id,
+                account_id: 1,
+                parent_session_id,
+                caller_kind: DelegationPrincipalKind::HttpBrowser,
+                caller_id: "account:1",
+                parent_environment_id: None,
+                request_key,
+                fingerprint: &fingerprint,
+                target_environment_id: environment_id,
+                target_instance_id: "opencode-work",
+                target_system_account: "dev_os",
+                target_directory: "/workspace",
+                target_canonical_directory: "/workspace",
+                target_provider_id: "anthropic",
+                target_model_id: "claude-sonnet",
+                target_variant: "",
+                task_text: "recovery task body must never leave opaque ids",
+                references_json: "[]",
+                child_request_id,
+                reserved_child_session_id,
+                target_connection_generation: generation,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+}
+
+fn confirm_and_terminal_succeeded(
+    store: &Store,
+    id: &str,
+    child_request_id: &str,
+    child_session_id: &str,
+    environment_id: &str,
+    generation: u64,
+    now: i64,
+) {
+    store
+        .confirm_delegation_child_session(id, child_request_id, child_session_id, generation, now)
+        .unwrap();
+    store
+        .append_daemon_delegation_event(
+            &DelegationEventFrame {
+                message_type: DELEGATION_EVENT_TYPE.into(),
+                delegation_id: id.into(),
+                child_request_id: child_request_id.into(),
+                child_session_id: child_session_id.into(),
+                environment_id: environment_id.into(),
+                connection_generation: generation,
+                event_id: format!("{child_request_id}:1"),
+                daemon_seq: 1,
+                event: DelegationEventData::Terminal {
+                    state: DelegationTerminalState::Succeeded,
+                    error_code: None,
+                    summary: None,
+                },
+            },
+            now,
+        )
+        .unwrap();
+}
+
+#[test]
+fn restart_preserves_uncertain_without_replay() {
+    let fixture = Fixture::new();
+    let env = "env_recvp_0123456789";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "dev_os");
+    let parent = "ses_recvp_parent_0123456789ab";
+    let parent_life = "ses_recvp_lifep_0123456789ab";
+    seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+    seed_parent_session(
+        &fixture.db,
+        parent_life,
+        1,
+        env,
+        "opencode-work",
+        "/workspace",
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+
+    let dlg_sub = "dlg_recvp_sub_0123456789ab";
+    let dlg_run = "dlg_recvp_run_0123456789ab";
+    let dlg_wait = "dlg_recvp_wait_0123456789a";
+    let dlg_pending = "dlg_recvp_pend_0123456789a";
+    let dlg_delivering = "dlg_recvp_delv_0123456789a";
+    let dlg_uncertain = "dlg_recvp_unc_0123456789ab";
+    let dlg_parent_present = "dlg_recvp_par_0123456789ab";
+    let dlg_failed = "dlg_recvp_fail_0123456789a";
+    let dlg_lifecycle_unc = "dlg_recvp_lif_0123456789ab";
+    for (index, (id, child_req, child_sess, key)) in [
+        (
+            dlg_sub,
+            "creq_recvp_sub_0123456789ab",
+            "ses_recvp_sub_0123456789ab",
+            "key-sub",
+        ),
+        (
+            dlg_run,
+            "creq_recvp_run_0123456789ab",
+            "ses_recvp_run_0123456789ab",
+            "key-run",
+        ),
+        (
+            dlg_wait,
+            "creq_recvp_wait_0123456789a",
+            "ses_recvp_wait_0123456789a",
+            "key-wait",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        create_recovery_delegation(
+            &store,
+            id,
+            child_req,
+            child_sess,
+            parent,
+            env,
+            key,
+            1,
+            100 + index as i64,
+        );
+    }
+    // Confirmed running / waiting (offline at restart) rows.
+    store
+        .confirm_delegation_child_session(
+            dlg_run,
+            "creq_recvp_run_0123456789ab",
+            "ses_recvp_run_0123456789ab",
+            1,
+            110,
+        )
+        .unwrap();
+    store
+        .confirm_delegation_child_session(
+            dlg_wait,
+            "creq_recvp_wait_0123456789a",
+            "ses_recvp_wait_0123456789a",
+            1,
+            111,
+        )
+        .unwrap();
+    store
+        .append_daemon_delegation_event(
+            &DelegationEventFrame {
+                message_type: DELEGATION_EVENT_TYPE.into(),
+                delegation_id: dlg_wait.into(),
+                child_request_id: "creq_recvp_wait_0123456789a".into(),
+                child_session_id: "ses_recvp_wait_0123456789a".into(),
+                environment_id: env.into(),
+                connection_generation: 1,
+                event_id: "creq_recvp_wait_0123456789a:1".into(),
+                daemon_seq: 1,
+                event: DelegationEventData::Status {
+                    state: DelegationDaemonStatus::Waiting,
+                },
+            },
+            112,
+        )
+        .unwrap();
+    // Terminal delivery states: pending, delivering, uncertain and failed.
+    create_recovery_delegation(
+        &store,
+        dlg_pending,
+        "creq_recvp_pend_0123456789a",
+        "ses_recvp_pend_0123456789a",
+        parent,
+        env,
+        "key-pend",
+        1,
+        113,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_pending,
+        "creq_recvp_pend_0123456789a",
+        "ses_recvp_pend_0123456789a",
+        env,
+        1,
+        113,
+    );
+    create_recovery_delegation(
+        &store,
+        dlg_delivering,
+        "creq_recvp_delv_0123456789a",
+        "ses_recvp_delv_0123456789a",
+        parent,
+        env,
+        "key-delv",
+        1,
+        114,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_delivering,
+        "creq_recvp_delv_0123456789a",
+        "ses_recvp_delv_0123456789a",
+        env,
+        1,
+        114,
+    );
+    assert!(
+        store
+            .begin_delegation_result_delivery(dlg_delivering, 115)
+            .unwrap()
+    );
+    create_recovery_delegation(
+        &store,
+        dlg_uncertain,
+        "creq_recvp_unc_0123456789ab",
+        "ses_recvp_unc_0123456789ab",
+        parent,
+        env,
+        "key-unc",
+        1,
+        116,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_uncertain,
+        "creq_recvp_unc_0123456789ab",
+        "ses_recvp_unc_0123456789ab",
+        env,
+        1,
+        116,
+    );
+    assert!(
+        store
+            .begin_delegation_result_delivery(dlg_uncertain, 117)
+            .unwrap()
+    );
+    store
+        .mark_delegation_delivery_uncertain(dlg_uncertain, 118)
+        .unwrap();
+    create_recovery_delegation(
+        &store,
+        dlg_parent_present,
+        "creq_recvp_par_0123456789ab",
+        "ses_recvp_par_0123456789ab",
+        parent,
+        env,
+        "key-par",
+        1,
+        119,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_parent_present,
+        "creq_recvp_par_0123456789ab",
+        "ses_recvp_par_0123456789ab",
+        env,
+        1,
+        119,
+    );
+    assert!(
+        store
+            .begin_delegation_result_delivery(dlg_parent_present, 120)
+            .unwrap()
+    );
+    create_recovery_delegation(
+        &store,
+        dlg_failed,
+        "creq_recvp_fail_0123456789a",
+        "ses_recvp_fail_0123456789a",
+        parent,
+        env,
+        "key-fail",
+        1,
+        121,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_failed,
+        "creq_recvp_fail_0123456789a",
+        "ses_recvp_fail_0123456789a",
+        env,
+        1,
+        121,
+    );
+    assert!(
+        store
+            .begin_delegation_result_delivery(dlg_failed, 122)
+            .unwrap()
+    );
+    // Pre-existing lifecycle uncertain keeps its more specific reason across
+    // startup and never appends a second verification event.
+    create_recovery_delegation(
+        &store,
+        dlg_lifecycle_unc,
+        "creq_recvp_lif_0123456789ab",
+        "ses_recvp_lif_0123456789ab",
+        parent_life,
+        env,
+        "key-life",
+        1,
+        123,
+    );
+    store
+        .mark_delegation_lifecycle_uncertain(dlg_lifecycle_unc, "target_disconnected", 124)
+        .unwrap();
+    store
+        .mark_delegation_lifecycle_uncertain(dlg_lifecycle_unc, "target_disconnected", 124)
+        .unwrap();
+
+    // Seed already-present unique parent result event for dlg_parent_present.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_events
+                (session_id, request_id, seq, daemon_seq, event_id, kind, payload, created_at)
+             VALUES (?1, ?2, 1, NULL, ?3, 'delegation_result', '{\"kind\":\"delegation_result\"}', 122)",
+            params![
+                parent,
+                dlg_parent_present,
+                format!("{dlg_parent_present}:result")
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE delegations SET result_delivery_state = 'failed', updated_at = 123 WHERE id = ?1",
+            [dlg_failed],
+        )
+        .unwrap();
+        // Retain a dispatching queued supplement for startup convergence.
+        conn.execute(
+            "INSERT INTO queued_supplements
+                (queue_id, account_id, delegation_id, child_session_id, seq,
+                 controller_kind, controller_id, controller_epoch, idempotency_key,
+                 text, state, materialized_request_id, error_code, created_at, updated_at)
+             VALUES ('queue_recvp_0123456789abcdef', 1, ?1, ?2, 1,
+                     'parent_session', ?3, 1, 'queue-key',
+                     'supplement', 'dispatching', NULL, NULL, 123, 123)",
+            params![dlg_run, "ses_recvp_run_0123456789ab", parent],
+        )
+        .unwrap();
+    }
+    let sessions_before: i64 = {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))
+            .unwrap()
+    };
+    let report = store.recover_delegations_on_startup(200).unwrap();
+    assert_eq!(report.converged_submitting, 1);
+    assert_eq!(report.converged_running_waiting, 2);
+    assert_eq!(report.converged_delivering_to_delivered, 4);
+    assert_eq!(report.converged_delivering_to_uncertain, 0);
+    assert_eq!(report.converged_dispatching_supplements, 1);
+    assert_eq!(report.retried_uncertain_deliveries, 1);
+    assert_eq!(report.retained_failed_deliveries, 1);
+
+    for (id, reason) in [
+        (dlg_sub, "server_restarted"),
+        (dlg_run, "server_restarted"),
+        (dlg_wait, "server_restarted"),
+    ] {
+        let rec = store.find_delegation_for_account(id, 1).unwrap().unwrap();
+        assert_eq!(rec.state, DelegationState::Uncertain, "id={id}");
+        assert_eq!(rec.uncertain_reason.as_deref(), Some(reason), "id={id}");
+        assert!(rec.needs_verification);
+        assert!(rec.terminal_at.is_none());
+        assert_eq!(
+            rec.result_delivery_state,
+            DelegationResultDeliveryState::None
+        );
+    }
+    for id in [
+        dlg_pending,
+        dlg_delivering,
+        dlg_uncertain,
+        dlg_parent_present,
+    ] {
+        let rec = store.find_delegation_for_account(id, 1).unwrap().unwrap();
+        assert_eq!(rec.state, DelegationState::Succeeded, "id={id}");
+        assert_eq!(
+            rec.result_delivery_state,
+            DelegationResultDeliveryState::Delivered,
+            "id={id}"
+        );
+        assert!(rec.result_delivered_at.is_some(), "id={id}");
+        assert!(!rec.needs_verification, "id={id}");
+        assert!(rec.uncertain_reason.is_none(), "id={id}");
+    }
+    let rec_failed = store
+        .find_delegation_for_account(dlg_failed, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_failed.state, DelegationState::Succeeded);
+    assert_eq!(
+        rec_failed.result_delivery_state,
+        DelegationResultDeliveryState::Failed
+    );
+    let rec_life = store
+        .find_delegation_for_account(dlg_lifecycle_unc, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_life.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_life.uncertain_reason.as_deref(),
+        Some("target_disconnected"),
+        "startup must not overwrite a more specific lifecycle uncertain reason"
+    );
+    assert!(rec_life.needs_verification);
+    assert_eq!(
+        rec_life.result_delivery_state,
+        DelegationResultDeliveryState::None
+    );
+    let rec_unc = store
+        .find_delegation_for_account(dlg_uncertain, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_unc.result_delivery_state,
+        DelegationResultDeliveryState::Delivered
+    );
+    let queued_state: String = {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.query_row(
+            "SELECT state FROM queued_supplements WHERE queue_id = 'queue_recvp_0123456789abcdef'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(queued_state, "uncertain");
+    let events_before_second_startup = {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT delegation_id, COUNT(*) FROM delegation_events GROUP BY delegation_id")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows
+    };
+
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        for id in [
+            dlg_pending,
+            dlg_delivering,
+            dlg_uncertain,
+            dlg_parent_present,
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+                    [format!("{id}:result")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "unique parent event for {id}");
+        }
+        let failed_parent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+                [format!("{dlg_failed}:result")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed_parent, 0);
+        let sessions_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sessions_after, sessions_before,
+            "no new child session replay"
+        );
+        for id in [dlg_sub, dlg_run, dlg_wait] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM delegation_events
+                     WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "one verification event for {id}");
+        }
+        let unc_verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_uncertain],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unc_verification, 1);
+        let life_verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_lifecycle_unc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(life_verification, 1);
+        let life_reason: String = conn
+            .query_row(
+                "SELECT json_extract(payload_json, '$.reason') FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_lifecycle_unc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(life_reason, "target_disconnected");
+        // Verification payloads are sanitized to opaque ids, dimensions and
+        // whitelisted reasons only (no task text, paths, tokens or native ids).
+        let mut stmt = conn
+            .prepare(
+                "SELECT delegation_id, payload_json FROM delegation_events
+                 WHERE kind = 'verification_required'",
+            )
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (id, payload) in rows {
+            let value: Value = serde_json::from_str(&payload).unwrap();
+            let object = value.as_object().unwrap();
+            assert_eq!(object.len(), 3, "id={id} payload={payload}");
+            assert!(object.contains_key("kind"));
+            assert!(object.contains_key("dimension"));
+            assert!(object.contains_key("reason"));
+            assert!(!payload.contains("recovery task body"));
+            assert!(!payload.contains("/workspace"));
+            assert!(!payload.contains("native"));
+        }
+    }
+
+    // Second startup is idempotent: no new events, no new parent rows, no replay.
+    let second = store.recover_delegations_on_startup(201).unwrap();
+    assert_eq!(second.converged_submitting, 0);
+    assert_eq!(second.converged_running_waiting, 0);
+    assert_eq!(second.converged_delivering_to_delivered, 0);
+    assert_eq!(second.converged_delivering_to_uncertain, 0);
+    assert_eq!(second.converged_dispatching_supplements, 0);
+    assert_eq!(second.retried_uncertain_deliveries, 0);
+    assert_eq!(second.retained_failed_deliveries, 1);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT delegation_id, COUNT(*) FROM delegation_events GROUP BY delegation_id")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows, events_before_second_startup,
+            "startup #2 must not append duplicate events"
+        );
+        for id in [
+            dlg_pending,
+            dlg_delivering,
+            dlg_uncertain,
+            dlg_parent_present,
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+                    [format!("{id}:result")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
+    // Helper projection failure: delivering -> uncertain(result_delivery_unconfirmed)
+    // commits in its own transaction; a prior uncertain retry fails once per
+    // startup without appending a duplicate verification event.
+    let dlg_h = "dlg_recvp_h_0123456789abc";
+    let dlg_i = "dlg_recvp_i_0123456789abc";
+    create_recovery_delegation(
+        &store,
+        dlg_h,
+        "creq_recvp_h_0123456789abc",
+        "ses_recvp_h_0123456789abc",
+        parent,
+        env,
+        "key-h",
+        1,
+        202,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_h,
+        "creq_recvp_h_0123456789abc",
+        "ses_recvp_h_0123456789abc",
+        env,
+        1,
+        203,
+    );
+    assert!(store.begin_delegation_result_delivery(dlg_h, 204).unwrap());
+    create_recovery_delegation(
+        &store,
+        dlg_i,
+        "creq_recvp_i_0123456789abc",
+        "ses_recvp_i_0123456789abc",
+        parent,
+        env,
+        "key-i",
+        1,
+        205,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_i,
+        "creq_recvp_i_0123456789abc",
+        "ses_recvp_i_0123456789abc",
+        env,
+        1,
+        206,
+    );
+    assert!(store.begin_delegation_result_delivery(dlg_i, 207).unwrap());
+    store
+        .mark_delegation_delivery_uncertain(dlg_i, 208)
+        .unwrap();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_startup_chat_event_insert
+             BEFORE INSERT ON chat_events
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_startup_failure');
+             END;",
+        )
+        .unwrap();
+    }
+    let third = store.recover_delegations_on_startup(300).unwrap();
+    assert_eq!(third.converged_delivering_to_uncertain, 1);
+    assert_eq!(third.converged_delivering_to_delivered, 0);
+    assert_eq!(third.retried_uncertain_deliveries, 1);
+    for id in [dlg_h, dlg_i] {
+        let rec = store.find_delegation_for_account(id, 1).unwrap().unwrap();
+        assert_eq!(rec.state, DelegationState::Succeeded);
+        assert_eq!(
+            rec.result_delivery_state,
+            DelegationResultDeliveryState::Uncertain
+        );
+        assert_eq!(
+            rec.uncertain_reason.as_deref(),
+            Some("result_delivery_unconfirmed")
+        );
+        assert!(rec.needs_verification);
+    }
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        for id in [dlg_h, dlg_i] {
+            let verification: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM delegation_events
+                     WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(verification, 1, "id={id}");
+            let parent_events: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+                    [format!("{id}:result")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(parent_events, 0);
+        }
+    }
+    let fourth = store.recover_delegations_on_startup(301).unwrap();
+    assert_eq!(fourth.converged_delivering_to_uncertain, 0);
+    assert_eq!(fourth.converged_delivering_to_delivered, 0);
+    assert_eq!(fourth.retried_uncertain_deliveries, 2);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        for id in [dlg_h, dlg_i, dlg_lifecycle_unc] {
+            let verification: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM delegation_events
+                     WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(verification, 1, "id={id} no duplicate verification");
+        }
+        let second_life = store
+            .find_delegation_for_account(dlg_lifecycle_unc, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second_life.uncertain_reason.as_deref(),
+            Some("target_disconnected")
+        );
+    }
+
+    // Step 1: a transaction A append failure aborts startup and rolls the
+    // submitting convergence back (no swallowed append error).
+    let dlg_k = "dlg_recvp_k_0123456789abc";
+    let dlg_sub2 = "dlg_recvp_s2_0123456789ab";
+    create_recovery_delegation(
+        &store,
+        dlg_k,
+        "creq_recvp_k_0123456789abc",
+        "ses_recvp_k_0123456789abc",
+        parent,
+        env,
+        "key-k",
+        1,
+        302,
+    );
+    confirm_and_terminal_succeeded(
+        &store,
+        dlg_k,
+        "creq_recvp_k_0123456789abc",
+        "ses_recvp_k_0123456789abc",
+        env,
+        1,
+        303,
+    );
+    let rec_k_pending = store
+        .find_delegation_for_account(dlg_k, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_k_pending.result_delivery_state,
+        DelegationResultDeliveryState::Pending
+    );
+    create_recovery_delegation(
+        &store,
+        dlg_sub2,
+        "creq_recvp_s2_0123456789ab",
+        "ses_recvp_s2_0123456789ab",
+        parent,
+        env,
+        "key-s2",
+        1,
+        305,
+    );
+    let trigger_sql = "CREATE TRIGGER fail_startup_verification_insert
+         BEFORE INSERT ON delegation_events
+         WHEN NEW.kind = 'verification_required'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected_verification_failure');
+         END;";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute_batch(trigger_sql).unwrap();
+    }
+    let phase_a_err = store.recover_delegations_on_startup(400).unwrap_err();
+    assert!(
+        format!("{phase_a_err:?}").contains("injected_verification_failure"),
+        "Phase A must surface the injected verification write failure: {phase_a_err:?}"
+    );
+    let rec_sub2 = store
+        .find_delegation_for_account(dlg_sub2, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_sub2.state,
+        DelegationState::Submitting,
+        "transaction A failure must roll back the submitting convergence"
+    );
+    let rec_k = store
+        .find_delegation_for_account(dlg_k, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_k.state, DelegationState::Succeeded);
+    assert_eq!(
+        rec_k.result_delivery_state,
+        DelegationResultDeliveryState::Pending,
+        "transaction A failure must roll back the pending->delivering transition"
+    );
+
+    // Step 2: converge dlg_sub2 so Phase A has no remaining lifecycle rows,
+    // then prove Phase A commits pending->delivering for dlg_k while Phase B's
+    // helper projection fails and mark_delegation_delivery_uncertain itself
+    // hits the injected verification trigger and propagates the startup error.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_startup_verification_insert;")
+            .unwrap();
+    }
+    let rec_sub2 = store
+        .mark_delegation_lifecycle_uncertain(dlg_sub2, "server_restarted", 401)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_sub2.state, DelegationState::Uncertain);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute_batch(trigger_sql).unwrap();
+    }
+    let phase_b_err = store.recover_delegations_on_startup(402).unwrap_err();
+    assert!(
+        format!("{phase_b_err:?}").contains("injected_verification_failure"),
+        "Phase B must execute mark_delegation_delivery_uncertain and propagate its failure: {phase_b_err:?}"
+    );
+    let rec_k = store
+        .find_delegation_for_account(dlg_k, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_k.state, DelegationState::Succeeded);
+    assert_eq!(
+        rec_k.result_delivery_state,
+        DelegationResultDeliveryState::Delivering,
+        "Phase A committed pending->delivering, and the failed uncertain write must roll back"
+    );
+    assert!(rec_k.uncertain_reason.is_none());
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let k_verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_k],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            k_verification, 0,
+            "failed uncertain transition must not leave a verification event"
+        );
+        let k_parent_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+                [format!("{dlg_k}:result")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(k_parent_events, 0);
+    }
+}
+
+fn late_event_frame(
+    delegation_id: &str,
+    child_request_id: &str,
+    child_session_id: &str,
+    environment_id: &str,
+    connection_generation: u64,
+    daemon_seq: u64,
+    event: DelegationEventData,
+) -> DelegationEventFrame {
+    DelegationEventFrame {
+        message_type: DELEGATION_EVENT_TYPE.into(),
+        delegation_id: delegation_id.into(),
+        child_request_id: child_request_id.into(),
+        child_session_id: child_session_id.into(),
+        environment_id: environment_id.into(),
+        connection_generation,
+        event_id: format!("{child_request_id}:{daemon_seq}"),
+        daemon_seq,
+        event,
+    }
+}
+
+#[test]
+fn late_event_no_regression() {
+    let fixture = Fixture::new();
+    let env = "env_late108_0123456789";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "dev_os");
+    let parent_late = "ses_late108_parent_0123456789";
+    let parent_win = "ses_late108_win_0123456789ab";
+    let parent_unc = "ses_late108_unc_0123456789ab";
+    let parent_batch = "ses_late108_batch_0123456789";
+    let parent_apply = "ses_late108_apply_0123456789";
+    let parent_apply_fail = "ses_late108_afail_0123456789";
+    for parent in [
+        parent_late,
+        parent_win,
+        parent_unc,
+        parent_batch,
+        parent_apply,
+        parent_apply_fail,
+    ] {
+        seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+    }
+    let store = Store::open_initialized(&fixture.db).unwrap();
+
+    // ---- Generation, binding, exact window duplicate, continuity, terminal ----
+    let dlg = "dlg_late108_main_0123456789";
+    let creq = "creq_late108_main_0123456789";
+    let csess = "ses_late108_child_0123456789a";
+    create_recovery_delegation(
+        &store,
+        dlg,
+        creq,
+        csess,
+        parent_late,
+        env,
+        "late-main",
+        3,
+        100,
+    );
+    store
+        .confirm_delegation_child_session(dlg, creq, csess, 3, 101)
+        .unwrap();
+    // Old generation and wrong binding have zero side effects.
+    let stale = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        2,
+        1,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    );
+    assert_eq!(
+        store
+            .append_daemon_delegation_event(&stale, 102)
+            .unwrap_err(),
+        DelegationDbError::GenerationMismatch
+    );
+    let wrong_binding = late_event_frame(
+        dlg,
+        creq,
+        "ses_late108_other_0123456789",
+        env,
+        3,
+        1,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    );
+    assert_eq!(
+        store
+            .append_daemon_delegation_event(&wrong_binding, 102)
+            .unwrap_err(),
+        DelegationDbError::RequestKeyConflict
+    );
+    // Current generation seq 1 inserts; exact duplicate returns Duplicate.
+    let seq1 = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        1,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    );
+    assert!(matches!(
+        store.append_daemon_delegation_event(&seq1, 103).unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Inserted { .. }
+    ));
+    assert!(matches!(
+        store.append_daemon_delegation_event(&seq1, 104).unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Duplicate { .. }
+    ));
+    // Same seq with conflicting payload is rejected without mutation.
+    let seq1_conflict = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        1,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Running,
+        },
+    );
+    assert_eq!(
+        store
+            .append_daemon_delegation_event(&seq1_conflict, 105)
+            .unwrap_err(),
+        DelegationDbError::EventConflict
+    );
+    // Cursor gap (seq 3 when last is 1) never writes or advances high-water.
+    let gap = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        3,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Running,
+        },
+    );
+    assert!(matches!(
+        store.append_daemon_delegation_event(&gap, 106).unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }
+    ));
+    let rec = store.find_delegation_for_account(dlg, 1).unwrap().unwrap();
+    assert_eq!(rec.state, DelegationState::Waiting);
+    assert_eq!(rec.last_daemon_seq, 1);
+    let event_count = |id: &str| -> i64 {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND daemon_seq IS NOT NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(event_count(dlg), 1);
+
+    // Strict +1 inserts running then terminal; terminal only accepts exact window duplicates.
+    let seq2 = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        2,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Running,
+        },
+    );
+    assert!(matches!(
+        store.append_daemon_delegation_event(&seq2, 107).unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Inserted { .. }
+    ));
+    let seq3_terminal = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        3,
+        DelegationEventData::Terminal {
+            state: DelegationTerminalState::Succeeded,
+            error_code: None,
+            summary: None,
+        },
+    );
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&seq3_terminal, 108)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Inserted {
+            became_terminal: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&seq3_terminal, 109)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Duplicate { .. }
+    ));
+    let late_running = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        4,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Running,
+        },
+    );
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&late_running, 110)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }
+    ));
+    let late_terminal_conflict = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        4,
+        DelegationEventData::Terminal {
+            state: DelegationTerminalState::Failed,
+            error_code: Some("internal_error".into()),
+            summary: None,
+        },
+    );
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&late_terminal_conflict, 111)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }
+    ));
+    let rec = store.find_delegation_for_account(dlg, 1).unwrap().unwrap();
+    assert_eq!(rec.state, DelegationState::Succeeded);
+    assert!(rec.error_code.is_none());
+    assert_eq!(rec.last_daemon_seq, 3);
+    assert_eq!(event_count(dlg), 3);
+    // In-window exact duplicate of an older non-terminal event is still accepted
+    // even on a terminal row; conflicting older payload remains rejected.
+    assert!(matches!(
+        store.append_daemon_delegation_event(&seq2, 112).unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Duplicate { .. }
+    ));
+    let seq2_conflict = late_event_frame(
+        dlg,
+        creq,
+        csess,
+        env,
+        3,
+        2,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    );
+    assert_eq!(
+        store
+            .append_daemon_delegation_event(&seq2_conflict, 113)
+            .unwrap_err(),
+        DelegationDbError::EventConflict
+    );
+
+    // ---- 512-row FIFO window: evicted duplicate is ignored with no write ----
+    let dlg_win = "dlg_late108_win_0123456789ab";
+    let creq_win = "creq_late108_win_0123456789ab";
+    let csess_win = "ses_late108_cwin_0123456789ab";
+    create_recovery_delegation(
+        &store, dlg_win, creq_win, csess_win, parent_win, env, "late-win", 3, 120,
+    );
+    store
+        .confirm_delegation_child_session(dlg_win, creq_win, csess_win, 3, 121)
+        .unwrap();
+    for seq in 1..=513u64 {
+        let event = if seq % 2 == 0 {
+            DelegationEventData::Status {
+                state: DelegationDaemonStatus::Running,
+            }
+        } else {
+            DelegationEventData::Status {
+                state: DelegationDaemonStatus::Waiting,
+            }
+        };
+        let frame = late_event_frame(dlg_win, creq_win, csess_win, env, 3, seq, event);
+        assert!(matches!(
+            store
+                .append_daemon_delegation_event(&frame, 130 + seq as i64)
+                .unwrap(),
+            clowder_server::delegation_db::AppendDelegationEventResult::Inserted { .. }
+        ));
+    }
+    assert_eq!(event_count(dlg_win), 512);
+    let rec_win = store
+        .find_delegation_for_account(dlg_win, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_win.last_daemon_seq, 513);
+    let evicted_seq1 = late_event_frame(
+        dlg_win,
+        creq_win,
+        csess_win,
+        env,
+        3,
+        1,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    );
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&evicted_seq1, 700)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }
+    ));
+    let rec_win = store
+        .find_delegation_for_account(dlg_win, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_win.last_daemon_seq, 513);
+    assert_eq!(event_count(dlg_win), 512);
+
+    // ---- lifecycle uncertain: exact duplicate still ACKs, new ordinary events zero write ----
+    let dlg_unc = "dlg_late108_unc_0123456789ab";
+    let creq_unc = "creq_late108_unc_0123456789ab";
+    let csess_unc = "ses_late108_cunc_0123456789ab";
+    create_recovery_delegation(
+        &store, dlg_unc, creq_unc, csess_unc, parent_unc, env, "late-unc", 3, 800,
+    );
+    store
+        .confirm_delegation_child_session(dlg_unc, creq_unc, csess_unc, 3, 801)
+        .unwrap();
+    let unc_seq1 = late_event_frame(
+        dlg_unc,
+        creq_unc,
+        csess_unc,
+        env,
+        3,
+        1,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Running,
+        },
+    );
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&unc_seq1, 802)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Inserted { .. }
+    ));
+    store
+        .mark_delegation_lifecycle_uncertain(dlg_unc, "target_disconnected", 803)
+        .unwrap();
+    let rec_unc = store
+        .find_delegation_for_account(dlg_unc, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_unc.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_unc.uncertain_reason.as_deref(),
+        Some("target_disconnected")
+    );
+    assert_eq!(rec_unc.last_daemon_seq, 1);
+    let unc_events = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+            [dlg_unc],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        assert_eq!(unc_events(&conn), 2);
+        let verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_unc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification, 1);
+    }
+    for event in [
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+        DelegationEventData::Progress {
+            summary: "late progress".into(),
+        },
+        DelegationEventData::ResultSummary {
+            summary: DelegationResultSummary {
+                text: "late summary".into(),
+                truncated: false,
+                error_code: None,
+            },
+        },
+        DelegationEventData::Terminal {
+            state: DelegationTerminalState::Succeeded,
+            error_code: None,
+            summary: None,
+        },
+    ] {
+        let frame = late_event_frame(dlg_unc, creq_unc, csess_unc, env, 3, 2, event);
+        assert!(matches!(
+            store.append_daemon_delegation_event(&frame, 804).unwrap(),
+            clowder_server::delegation_db::AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }
+        ));
+    }
+    // Corrupting a new ordinary event with a gap still never advances high-water.
+    let unc_gap = late_event_frame(
+        dlg_unc,
+        creq_unc,
+        csess_unc,
+        env,
+        3,
+        9,
+        DelegationEventData::Status {
+            state: DelegationDaemonStatus::Waiting,
+        },
+    );
+    assert!(matches!(
+        store.append_daemon_delegation_event(&unc_gap, 805).unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }
+    ));
+    let rec_unc = store
+        .find_delegation_for_account(dlg_unc, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_unc.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_unc.uncertain_reason.as_deref(),
+        Some("target_disconnected")
+    );
+    assert!(rec_unc.needs_verification);
+    assert_eq!(rec_unc.last_daemon_seq, 1);
+    assert!(rec_unc.result_summary_json.is_none());
+    assert_eq!(
+        rec_unc.result_delivery_state,
+        DelegationResultDeliveryState::None
+    );
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        assert_eq!(unc_events(&conn), 2);
+    }
+    // Window exact duplicate under uncertain returns Duplicate and changes nothing.
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&unc_seq1, 806)
+            .unwrap(),
+        clowder_server::delegation_db::AppendDelegationEventResult::Duplicate { .. }
+    ));
+    let rec_unc = store
+        .find_delegation_for_account(dlg_unc, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_unc.state, DelegationState::Uncertain);
+    assert_eq!(rec_unc.last_daemon_seq, 1);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        assert_eq!(unc_events(&conn), 2);
+    }
+
+    // ---- Internal single-transaction batch helper: rollback and no uncertain bypass ----
+    let dlg_batch = "dlg_late108_btch_0123456789a";
+    let creq_batch = "creq_late108_btch_0123456789a";
+    let csess_batch = "ses_late108_cbtc_0123456789a";
+    create_recovery_delegation(
+        &store,
+        dlg_batch,
+        creq_batch,
+        csess_batch,
+        parent_batch,
+        env,
+        "late-batch",
+        3,
+        900,
+    );
+    store
+        .confirm_delegation_child_session(dlg_batch, creq_batch, csess_batch, 3, 901)
+        .unwrap();
+    let batch_item = |seq: u64, state: DelegationDaemonStatus| DelegationSyncEvent {
+        delegation_id: dlg_batch.into(),
+        child_request_id: creq_batch.into(),
+        child_session_id: csess_batch.into(),
+        event_id: format!("{creq_batch}:{seq}"),
+        daemon_seq: seq,
+        event: DelegationEventData::Status { state },
+    };
+    let rollback_batch = DelegationSyncBatch {
+        message_type: DELEGATION_SYNC_BATCH_TYPE.into(),
+        environment_id: env.into(),
+        connection_generation: 3,
+        expected_system_account: "dev_os".into(),
+        verified_delegation_id: None,
+        events: vec![
+            batch_item(1, DelegationDaemonStatus::Waiting),
+            batch_item(3, DelegationDaemonStatus::Running),
+        ],
+    };
+    assert!(validate_delegation_sync_batch(&rollback_batch));
+    assert_eq!(
+        store
+            .apply_delegation_sync_batch_transaction(&rollback_batch, 902)
+            .unwrap_err(),
+        DelegationDbError::InvalidStateTransition
+    );
+    let rec_batch = store
+        .find_delegation_for_account(dlg_batch, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_batch.state, DelegationState::Running);
+    assert_eq!(rec_batch.last_daemon_seq, 0);
+    assert_eq!(event_count(dlg_batch), 0);
+    let valid_batch = DelegationSyncBatch {
+        message_type: DELEGATION_SYNC_BATCH_TYPE.into(),
+        environment_id: env.into(),
+        connection_generation: 3,
+        expected_system_account: "dev_os".into(),
+        verified_delegation_id: Some(dlg_batch.into()),
+        events: vec![batch_item(1, DelegationDaemonStatus::Waiting)],
+    };
+    assert!(validate_delegation_sync_batch(&valid_batch));
+    let acks = store
+        .apply_delegation_sync_batch_transaction(&valid_batch, 903)
+        .unwrap();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].through_daemon_seq, 1);
+    let rec_batch = store
+        .find_delegation_for_account(dlg_batch, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_batch.state, DelegationState::Waiting);
+    assert_eq!(rec_batch.last_daemon_seq, 1);
+    assert_eq!(event_count(dlg_batch), 1);
+    // verified_delegation_id must not bypass the uncertain guard or clear reason.
+    let bypass_batch = DelegationSyncBatch {
+        message_type: DELEGATION_SYNC_BATCH_TYPE.into(),
+        environment_id: env.into(),
+        connection_generation: 3,
+        expected_system_account: "dev_os".into(),
+        verified_delegation_id: Some(dlg_unc.into()),
+        events: vec![DelegationSyncEvent {
+            delegation_id: dlg_unc.into(),
+            child_request_id: creq_unc.into(),
+            child_session_id: csess_unc.into(),
+            event_id: format!("{creq_unc}:2"),
+            daemon_seq: 2,
+            event: DelegationEventData::Status {
+                state: DelegationDaemonStatus::Running,
+            },
+        }],
+    };
+    assert!(validate_delegation_sync_batch(&bypass_batch));
+    assert!(
+        store
+            .apply_delegation_sync_batch_transaction(&bypass_batch, 904)
+            .is_err()
+    );
+    let rec_unc = store
+        .find_delegation_for_account(dlg_unc, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_unc.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_unc.uncertain_reason.as_deref(),
+        Some("target_disconnected")
+    );
+    assert!(rec_unc.needs_verification);
+    assert_eq!(rec_unc.last_daemon_seq, 1);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        assert_eq!(unc_events(&conn), 2);
+    }
+
+    // ---- done(needs_verification) generation matrix, child_confirmed single UPDATE, DB CHECK rollback ----
+    let dlg_apply = "dlg_late108_apl_0123456789ab";
+    let creq_apply = "creq_late108_apl_0123456789ab";
+    let csess_apply = "ses_late108_capl_0123456789ab";
+    create_recovery_delegation(
+        &store,
+        dlg_apply,
+        creq_apply,
+        csess_apply,
+        parent_apply,
+        env,
+        "late-apply",
+        3,
+        1000,
+    );
+    let done_apply = |generation: u64,
+                      reason: DelegationVerificationReason,
+                      child_confirmed: bool,
+                      supports: bool|
+     -> DelegationSyncDone {
+        DelegationSyncDone {
+            message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+            environment_id: env.into(),
+            connection_generation: generation,
+            expected_system_account: "dev_os".into(),
+            delegations: vec![DelegationSyncStatus {
+                delegation_id: dlg_apply.into(),
+                sync_state: DelegationSyncState::NeedsVerification,
+                reason: Some(reason),
+                authoritative_state: None,
+                child_confirmed,
+                supports_delegation: supports,
+            }],
+        }
+    };
+    let updates = store
+        .apply_delegation_sync_done(
+            env,
+            4,
+            &done_apply(4, DelegationVerificationReason::DaemonRestarted, true, true),
+            1001,
+        )
+        .unwrap();
+    assert_eq!(updates, vec![("opencode-work".to_owned(), true)]);
+    let rec_apply = store
+        .find_delegation_for_account(dlg_apply, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_apply.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_apply.uncertain_reason.as_deref(),
+        Some("daemon_restarted")
+    );
+    assert!(rec_apply.needs_verification);
+    assert_eq!(rec_apply.target_connection_generation, 4);
+    assert_eq!(rec_apply.child_session_id.as_deref(), Some(csess_apply));
+    assert!(rec_apply.child_confirmed_at.is_some());
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let session_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                [csess_apply],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            session_count, 1,
+            "materialize_child_session_tx ran before UPDATE"
+        );
+        let verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_apply],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification, 1);
+        let parent_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+                [format!("{dlg_apply}:result")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            parent_events, 0,
+            "done needs_verification never writes parent result"
+        );
+    }
+    // Same-generation repeated done is idempotent: no duplicate verification event.
+    let updates = store
+        .apply_delegation_sync_done(
+            env,
+            4,
+            &done_apply(
+                4,
+                DelegationVerificationReason::HistoryIncomplete,
+                true,
+                false,
+            ),
+            1002,
+        )
+        .unwrap();
+    assert_eq!(updates, vec![("opencode-work".to_owned(), false)]);
+    let rec_apply = store
+        .find_delegation_for_account(dlg_apply, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_apply.uncertain_reason.as_deref(),
+        Some("daemon_restarted")
+    );
+    assert_eq!(rec_apply.target_connection_generation, 4);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_apply],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification, 1);
+    }
+    // Newer generation advances generation atomically but preserves more specific reason.
+    let updates = store
+        .apply_delegation_sync_done(
+            env,
+            5,
+            &done_apply(
+                5,
+                DelegationVerificationReason::SnapshotUnavailable,
+                false,
+                true,
+            ),
+            1003,
+        )
+        .unwrap();
+    assert_eq!(updates, vec![("opencode-work".to_owned(), true)]);
+    let rec_apply = store
+        .find_delegation_for_account(dlg_apply, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_apply.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_apply.uncertain_reason.as_deref(),
+        Some("daemon_restarted")
+    );
+    assert_eq!(rec_apply.target_connection_generation, 5);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_apply],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification, 1);
+    }
+    // Old generation frame is rejected with zero side effects.
+    let updates = store
+        .apply_delegation_sync_done(
+            env,
+            4,
+            &done_apply(
+                4,
+                DelegationVerificationReason::BufferTruncated,
+                true,
+                false,
+            ),
+            1004,
+        )
+        .unwrap();
+    assert!(updates.is_empty());
+    let rec_apply = store
+        .find_delegation_for_account(dlg_apply, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_apply.target_connection_generation, 5);
+    assert_eq!(
+        rec_apply.uncertain_reason.as_deref(),
+        Some("daemon_restarted")
+    );
+    // Synced is rejected at the conservative DB seam as well.
+    let synced = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: env.into(),
+        connection_generation: 6,
+        expected_system_account: "dev_os".into(),
+        delegations: vec![DelegationSyncStatus {
+            delegation_id: dlg_apply.into(),
+            sync_state: DelegationSyncState::Synced,
+            reason: None,
+            authoritative_state: Some(DelegationAuthoritativeState::Running),
+            child_confirmed: true,
+            supports_delegation: true,
+        }],
+    };
+    assert_eq!(
+        store
+            .apply_delegation_sync_done(env, 6, &synced, 1005)
+            .unwrap_err(),
+        DelegationDbError::InvalidRequest
+    );
+
+    // DB CHECK / materialize failure rolls the entire transaction back and does
+    // not advance generation or emit verification events.
+    let dlg_fail = "dlg_late108_af_0123456789abc";
+    let creq_fail = "creq_late108_af_0123456789abc";
+    let csess_fail = "ses_late108_caf_0123456789abc";
+    create_recovery_delegation(
+        &store,
+        dlg_fail,
+        creq_fail,
+        csess_fail,
+        parent_apply_fail,
+        env,
+        "late-afail",
+        3,
+        1100,
+    );
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = ?1",
+            [env],
+        )
+        .unwrap();
+    }
+    let fail_done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: env.into(),
+        connection_generation: 4,
+        expected_system_account: "dev_os".into(),
+        delegations: vec![DelegationSyncStatus {
+            delegation_id: dlg_fail.into(),
+            sync_state: DelegationSyncState::NeedsVerification,
+            reason: Some(DelegationVerificationReason::SessionMappingMissing),
+            authoritative_state: None,
+            child_confirmed: true,
+            supports_delegation: true,
+        }],
+    };
+    assert_eq!(
+        store
+            .apply_delegation_sync_done(env, 4, &fail_done, 1101)
+            .unwrap_err(),
+        DelegationDbError::EnvironmentRevoked
+    );
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET status = 'active' WHERE environment_id = ?1",
+            [env],
+        )
+        .unwrap();
+        let child_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                [csess_fail],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_rows, 0);
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+                [dlg_fail],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0);
+    }
+    let rec_fail = store
+        .find_delegation_for_account(dlg_fail, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_fail.state, DelegationState::Submitting);
+    assert!(rec_fail.child_session_id.is_none());
+    assert!(rec_fail.child_confirmed_at.is_none());
+    assert_eq!(rec_fail.target_connection_generation, 3);
+
+    // Teardown SQL is fenced on target_connection_generation: an old generation
+    // teardown cannot touch the current generation and is idempotent afterwards.
+    assert_eq!(
+        store
+            .converge_delegations_on_connection_teardown(env, 2, 1200)
+            .unwrap(),
+        0
+    );
+    let rec_fail = store
+        .find_delegation_for_account(dlg_fail, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_fail.state, DelegationState::Submitting);
+    assert_eq!(rec_fail.target_connection_generation, 3);
+    let expected_teardown_count: i64 = {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM delegations
+             WHERE target_environment_id = ?1
+               AND target_connection_generation = 3
+               AND state IN ('submitting', 'running', 'waiting')",
+            [env],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(expected_teardown_count >= 1);
+    assert_eq!(
+        store
+            .converge_delegations_on_connection_teardown(env, 3, 1201)
+            .unwrap(),
+        expected_teardown_count as usize
+    );
+    let rec_fail = store
+        .find_delegation_for_account(dlg_fail, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_fail.state, DelegationState::Uncertain);
+    assert_eq!(
+        rec_fail.uncertain_reason.as_deref(),
+        Some("target_disconnected")
+    );
+    assert!(rec_fail.needs_verification);
+    assert_eq!(
+        store
+            .converge_delegations_on_connection_teardown(env, 3, 1202)
+            .unwrap(),
+        0,
+        "already uncertain row must not append a second verification event"
+    );
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [dlg_fail],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[tokio::test]
+async fn delegation_sync_round_ws_conservative_generation_and_empty_expected() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target-sync", "dev_os").await;
+    let (parent_env, _parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent-sync", "owner_os").await;
+    let parent_session = "ses_sync_parent_0123456789ab";
+    seed_parent_session(
+        &fixture.db,
+        parent_session,
+        1,
+        &parent_env,
+        "opencode-work",
+        "/workspace",
+    );
+
+    async fn read_frame_until(ws: &mut DaemonWs, wanted: &str, wait: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(Ok(frame))) = tokio::time::timeout(remaining, ws.next()).await else {
+                continue;
+            };
+            if let Ok(text) = frame.into_text()
+                && let Ok(value) = serde_json::from_str::<Value>(&text)
+                && value.get("type").and_then(Value::as_str) == Some(wanted)
+            {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    // Empty expected cursors: handshake completes without sync_required,
+    // delegation_sync_request or empty done.
+    let (mut ws1, ready1) = connect_daemon(&server, &fixture, &target_cred).await;
+    let gen1 = ready1.connection_generation.unwrap();
+    assert!(!ready1.sync_required);
+    assert!(
+        read_frame_until(
+            &mut ws1,
+            DELEGATION_SYNC_REQUEST_TYPE,
+            Duration::from_millis(150)
+        )
+        .await
+        .is_none(),
+        "empty expected must not send delegation_sync_request"
+    );
+
+    let dlg_id = "dlg_syncws_0123456789abcd";
+    let child_req = "creq_syncws_0123456789abcd";
+    let child_sess = "ses_syncws_child_0123456789a";
+    {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        create_recovery_delegation(
+            &store,
+            dlg_id,
+            child_req,
+            child_sess,
+            parent_session,
+            &target_env,
+            "sync-ws-key",
+            gen1,
+            500,
+        );
+    }
+    drop(ws1);
+    // Wait for connection teardown convergence (fenced on old generation).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        let row = store
+            .find_delegation_for_account(dlg_id, 1)
+            .unwrap()
+            .unwrap();
+        if row.state == DelegationState::Uncertain
+            && row.uncertain_reason.as_deref() == Some("target_disconnected")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "teardown did not converge delegation: state={:?} reason={:?}",
+            row.state,
+            row.uncertain_reason
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Reconnect: delegation cursor exists, but daemon_ready.sync_required stays
+    // false because no chat cursor exists.
+    let (mut ws2, ready2) = connect_daemon(&server, &fixture, &target_cred).await;
+    let gen2 = ready2.connection_generation.unwrap();
+    assert!(gen2 > gen1);
+    assert!(!ready2.sync_required);
+    let request_frame = read_frame_until(
+        &mut ws2,
+        DELEGATION_SYNC_REQUEST_TYPE,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("delegation_sync_request after reconnect");
+    let request: DelegationSyncRequest = serde_json::from_value(request_frame.clone()).unwrap();
+    assert!(validate_delegation_sync_request(&request));
+    assert_eq!(request.environment_id, target_env);
+    assert_eq!(request.connection_generation, gen2);
+    assert_eq!(request.expected_system_account, "dev_os");
+    assert!(!request.sync_round_id.starts_with("sync-"));
+    assert!(clowder_protocol::is_valid_delegation_id(
+        &request.sync_round_id
+    ));
+    assert_eq!(request.chunk_index, 0);
+    assert_eq!(request.chunk_count, 1);
+    assert!(request.final_chunk);
+    assert_eq!(request.delegations.len(), 1);
+    let cursor = &request.delegations[0];
+    assert_eq!(cursor.delegation_id, dlg_id);
+    assert_eq!(cursor.state, DelegationState::Uncertain);
+    assert!(!cursor.child_confirmed);
+
+    // Old generation done frame has zero side effects on the current round.
+    let done_status = vec![DelegationSyncStatus {
+        delegation_id: dlg_id.into(),
+        sync_state: DelegationSyncState::NeedsVerification,
+        reason: Some(DelegationVerificationReason::DaemonRestarted),
+        authoritative_state: None,
+        child_confirmed: false,
+        supports_delegation: true,
+    }];
+    let old_done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: target_env.clone(),
+        connection_generation: gen1,
+        expected_system_account: "dev_os".into(),
+        delegations: done_status.clone(),
+    };
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&old_done).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let row = store
+        .find_delegation_for_account(dlg_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.target_connection_generation, gen1);
+    assert_eq!(row.uncertain_reason.as_deref(), Some("target_disconnected"));
+
+    // Valid exact current-round done advances generation but preserves the more
+    // specific existing uncertain reason and does not duplicate the event.
+    let done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: target_env.clone(),
+        connection_generation: gen2,
+        expected_system_account: "dev_os".into(),
+        delegations: done_status.clone(),
+    };
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&done).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        let row = store
+            .find_delegation_for_account(dlg_id, 1)
+            .unwrap()
+            .unwrap();
+        if row.target_connection_generation == gen2 {
+            assert_eq!(row.state, DelegationState::Uncertain);
+            assert_eq!(row.uncertain_reason.as_deref(), Some("target_disconnected"));
+            assert!(row.needs_verification);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "done did not converge"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let verification_events = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM delegation_events
+             WHERE delegation_id = ?1 AND kind = 'verification_required'",
+            [dlg_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let verification_before = verification_events(&Connection::open(&fixture.db).unwrap());
+    assert_eq!(verification_before, 1);
+    // Duplicate done on the same connection is rejected with zero effect.
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&done).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        verification_events(&Connection::open(&fixture.db).unwrap()),
+        1
+    );
+
+    // Production batch with verified_delegation_id: zero ACK and zero write.
+    let batch_dlg = "dlg_syncws_batch_0123456789";
+    let batch_req = "creq_syncws_batch_0123456789";
+    let batch_sess = "ses_syncws_batch_0123456789a";
+    {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        create_recovery_delegation(
+            &store,
+            batch_dlg,
+            batch_req,
+            batch_sess,
+            parent_session,
+            &target_env,
+            "sync-ws-batch-key",
+            gen2,
+            600,
+        );
+        store
+            .confirm_delegation_child_session(batch_dlg, batch_req, batch_sess, gen2, 601)
+            .unwrap();
+    }
+    let batch = DelegationSyncBatch {
+        message_type: DELEGATION_SYNC_BATCH_TYPE.into(),
+        environment_id: target_env.clone(),
+        connection_generation: gen2,
+        expected_system_account: "dev_os".into(),
+        verified_delegation_id: Some(batch_dlg.into()),
+        events: vec![DelegationSyncEvent {
+            delegation_id: batch_dlg.into(),
+            child_request_id: batch_req.into(),
+            child_session_id: batch_sess.into(),
+            event_id: format!("{batch_req}:1"),
+            daemon_seq: 1,
+            event: DelegationEventData::Status {
+                state: DelegationDaemonStatus::Waiting,
+            },
+        }],
+    };
+    assert!(validate_delegation_sync_batch(&batch));
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&batch).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        read_frame_until(
+            &mut ws2,
+            DELEGATION_EVENT_ACK_TYPE,
+            Duration::from_millis(150)
+        )
+        .await
+        .is_none(),
+        "production batch must emit zero ACK"
+    );
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let batch_row = store
+        .find_delegation_for_account(batch_dlg, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch_row.state, DelegationState::Running);
+    assert_eq!(batch_row.last_daemon_seq, 0);
+    let conn = Connection::open(&fixture.db).unwrap();
+    let batch_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+            [batch_dlg],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(batch_events, 0);
+    drop(ws2);
+}
+
+#[test]
+fn delegation_sync_expected_cursors_rotates_after_512_without_starvation() {
+    let fixture = Fixture::new();
+    let env = "env_rot_0123456789abcd";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "dev_os");
+    let parent_count = 129usize;
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+        for index in 0..parent_count {
+            let parent = format!("ses_rot_parent_{index:03}_0123456789");
+            conn.execute(
+                "INSERT INTO chat_sessions
+                    (id, account_id, environment_id, instance_id, directory,
+                     canonical_directory, provider_id, model_id, variant,
+                     created_at, updated_at, bot_id, bot_snapshot)
+                 VALUES (?1, 1, ?2, 'opencode-work', '/workspace', '/workspace',
+                         'anthropic', 'claude-sonnet', '', 1, 1, NULL, NULL)",
+                params![parent, env],
+            )
+            .unwrap();
+        }
+    }
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let mut ids = Vec::new();
+    for index in 0..513usize {
+        let parent = format!("ses_rot_parent_{:03}_0123456789", index / 4);
+        let id = format!("dlg_rot_{index:03}_0123456789abc");
+        let child_req = format!("creq_rot_{index:03}_0123456789abc");
+        let child_sess = format!("ses_rot_child_{index:03}_0123456789ab");
+        create_recovery_delegation(
+            &store,
+            &id,
+            &child_req,
+            &child_sess,
+            &parent,
+            env,
+            &format!("key-rot-{index}"),
+            1,
+            100,
+        );
+        ids.push(id);
+    }
+    let first = store.delegation_sync_expected_cursors(env).unwrap();
+    assert_eq!(first.len(), 512);
+    assert!(first.iter().all(|cursor| cursor.delegation_id != ids[512]));
+    let done = DelegationSyncDone {
+        message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+        environment_id: env.into(),
+        connection_generation: 2,
+        expected_system_account: "dev_os".into(),
+        delegations: first
+            .iter()
+            .map(|cursor| DelegationSyncStatus {
+                delegation_id: cursor.delegation_id.clone(),
+                sync_state: DelegationSyncState::NeedsVerification,
+                reason: Some(DelegationVerificationReason::DaemonRestarted),
+                authoritative_state: None,
+                child_confirmed: false,
+                supports_delegation: false,
+            })
+            .collect(),
+    };
+    store
+        .apply_delegation_sync_done(env, 2, &done, 101)
+        .unwrap();
+    let second = store.delegation_sync_expected_cursors(env).unwrap();
+    assert_eq!(second.len(), 512);
+    assert!(
+        second.iter().any(|cursor| cursor.delegation_id == ids[512]),
+        "513th row must be covered by the next connection instead of starving"
+    );
+    assert_eq!(second[0].delegation_id, ids[512]);
+    let leftover = store
+        .find_delegation_for_account(&ids[512], 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(leftover.target_connection_generation, 1);
+    assert_eq!(leftover.state, DelegationState::Submitting);
+    // Every selected row stayed non-terminal and moved to the newer generation.
+    let moved = store
+        .find_delegation_for_account(&ids[0], 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.target_connection_generation, 2);
+    assert_eq!(moved.state, DelegationState::Uncertain);
 }

@@ -2,7 +2,7 @@
 //! dual-branch validation (Branch A WSS / Branch B HTTP), R1–R4 reference
 //! verification & projection, and fail-closed capability gating (S5 #100).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -14,17 +14,18 @@ use axum::{Extension, Json};
 use clowder_protocol::{
     ChatReference, DEFAULT_SYNC_WAIT_TIMEOUT_SECS, DELEGATION_EVENT_ACK_TYPE,
     DELEGATION_EVENTS_DEFAULT_LIMIT, DELEGATION_EVENTS_MAX_LIMIT, DELEGATION_RESULT_TYPE,
-    DELEGATION_SUBMIT_TYPE, DelegationCall, DelegationCallAction, DelegationChatReferenceWire,
-    DelegationEventAck, DelegationEventFrame, DelegationFingerprintParams, DelegationPrincipalKind,
-    DelegationResult, DelegationResultDeliveryState, DelegationResultSummary, DelegationState,
-    DelegationSubmit, DelegationSyncBatch, DelegationSyncDone, DelegationTargetSpec,
-    DelegationTargetStatus, DelegationTargetSummary, FileSessionBinding,
-    MAX_DELEGATION_DIRECTORY_BYTES, MAX_DELEGATION_HTTP_BODY_BYTES, MAX_DELEGATION_LIST_TARGETS,
-    MAX_DELEGATION_RESULT_FRAME_BYTES, MAX_DELEGATION_TASK_TEXT_BYTES, MAX_SYNC_WAIT_TIMEOUT_SECS,
-    canonical_delegation_references, compact_delegation_result_error,
-    compute_delegation_fingerprint, is_valid_delegation_id, is_valid_delegation_task_text,
-    is_valid_request_key, parse_chat_references_json, validate_delegation_call,
-    validate_delegation_event_frame, validate_delegation_result, validate_delegation_sync_batch,
+    DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE, DelegationCall, DelegationCallAction,
+    DelegationChatReferenceWire, DelegationEventAck, DelegationEventFrame,
+    DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
+    DelegationResultDeliveryState, DelegationResultSummary, DelegationState, DelegationSubmit,
+    DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone, DelegationSyncRequest,
+    DelegationSyncState, DelegationTargetSpec, DelegationTargetStatus, DelegationTargetSummary,
+    FileSessionBinding, MAX_DELEGATION_DIRECTORY_BYTES, MAX_DELEGATION_HTTP_BODY_BYTES,
+    MAX_DELEGATION_LIST_TARGETS, MAX_DELEGATION_RESULT_FRAME_BYTES, MAX_DELEGATION_SYNC_CURSORS,
+    MAX_DELEGATION_TASK_TEXT_BYTES, MAX_SYNC_WAIT_TIMEOUT_SECS, canonical_delegation_references,
+    compact_delegation_result_error, compute_delegation_fingerprint, is_valid_delegation_id,
+    is_valid_delegation_task_text, is_valid_request_key, parse_chat_references_json,
+    validate_delegation_call, validate_delegation_event_frame, validate_delegation_result,
     validate_delegation_sync_done, validate_delegation_target_spec,
 };
 use serde::Deserialize;
@@ -1736,6 +1737,109 @@ pub(crate) fn send_delegation_event_ack(
     }
 }
 
+/// One connection-scoped delegation sync round. Conservative recovery only
+/// creates this when expected cursors are non-empty; the round is single-use,
+/// expects the exact expected delegation set in `done`, and is invalidated on
+/// timeout, invalid/missing chunks, duplicate done or any invalid frame.
+#[derive(Clone)]
+pub(crate) struct DelegationSyncRound {
+    pub(crate) environment_id: String,
+    pub(crate) generation: u64,
+    pub(crate) round_id: String,
+    pub(crate) expected: Vec<DelegationSyncCursor>,
+    expected_ids: HashSet<String>,
+    pub(crate) final_request_sent: bool,
+    active: bool,
+    deadline: tokio::time::Instant,
+}
+
+/// Production sync round wait timeout derived strictly from the frozen
+/// protocol constants (default 30s, capped at 60s).
+pub(crate) fn delegation_sync_wait_timeout() -> Duration {
+    Duration::from_secs(DEFAULT_SYNC_WAIT_TIMEOUT_SECS.min(MAX_SYNC_WAIT_TIMEOUT_SECS))
+}
+
+impl DelegationSyncRound {
+    pub(crate) fn new(
+        environment_id: String,
+        generation: u64,
+        expected: Vec<DelegationSyncCursor>,
+        timeout: Duration,
+    ) -> Option<Self> {
+        if expected.is_empty() || expected.len() > MAX_DELEGATION_SYNC_CURSORS {
+            return None;
+        }
+        debug_assert!(expected.len() <= MAX_DELEGATION_SYNC_CURSORS);
+        let round_id = format!("dsync_{}", &auth::generate_token()[..24]);
+        debug_assert!(is_valid_delegation_id(&round_id));
+        let expected_ids = expected
+            .iter()
+            .map(|cursor| cursor.delegation_id.clone())
+            .collect();
+        Some(Self {
+            environment_id,
+            generation,
+            round_id,
+            expected,
+            expected_ids,
+            final_request_sent: false,
+            active: true,
+            deadline: tokio::time::Instant::now() + timeout,
+        })
+    }
+
+    pub(crate) fn mark_final_request_sent(&mut self) {
+        self.final_request_sent = true;
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.active = false;
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.active.then_some(self.deadline)
+    }
+
+    pub(crate) fn is_timed_out_at(&self, now: tokio::time::Instant) -> bool {
+        self.active && now >= self.deadline
+    }
+
+    pub(crate) fn requests(&self, system_account: &str) -> Vec<DelegationSyncRequest> {
+        let chunk_count = self.expected.len().div_ceil(MAX_DELEGATION_SYNC_CURSORS) as u32;
+        let chunk_count = chunk_count.max(1);
+        self.expected
+            .chunks(MAX_DELEGATION_SYNC_CURSORS)
+            .enumerate()
+            .map(|(chunk_index, chunk)| DelegationSyncRequest {
+                message_type: DELEGATION_SYNC_REQUEST_TYPE.to_owned(),
+                environment_id: self.environment_id.clone(),
+                connection_generation: self.generation,
+                expected_system_account: system_account.to_owned(),
+                sync_round_id: self.round_id.clone(),
+                chunk_index: chunk_index as u32,
+                chunk_count,
+                final_chunk: chunk_index as u32 + 1 == chunk_count,
+                delegations: chunk.to_vec(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn exact_expected_match(&self, done: &DelegationSyncDone) -> bool {
+        if done.delegations.len() != self.expected.len() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        done.delegations.iter().all(|status| {
+            self.expected_ids.contains(&status.delegation_id)
+                && seen.insert(status.delegation_id.as_str())
+        })
+    }
+}
+
 /// Process a Daemon `delegation_event` frame under `generation_gate -> IMMEDIATE tx`.
 /// Returns `Some(DelegationEventAck)` only when inserted or an exact duplicate; returns
 /// `None` (no ACK, zero mutation) on validation failure, conflict, or stale generation.
@@ -1800,67 +1904,108 @@ pub(crate) fn handle_delegation_event(
 }
 
 /// Process a Daemon `delegation_sync_batch` frame.
+/// Production conservative profile unconditionally rejects batches with zero
+/// ACK and zero writes, even when `verified_delegation_id` is present.
 pub(crate) fn handle_delegation_sync_batch(
     state: &AppState,
     conn_environment_id: &str,
     conn_system_account: &str,
     conn_generation: u64,
-    batch: DelegationSyncBatch,
+    round: &mut Option<DelegationSyncRound>,
+    batch: &DelegationSyncBatch,
 ) -> Vec<DelegationEventAck> {
-    if !validate_delegation_sync_batch(&batch)
-        || batch.environment_id != conn_environment_id
-        || batch.connection_generation != conn_generation
-        || batch.expected_system_account != conn_system_account
+    let _ = (state, conn_system_account);
+    tracing::warn!(
+        environment_id = %conn_environment_id,
+        "delegation sync batch rejected by conservative recovery profile"
+    );
+    if batch.environment_id == conn_environment_id
+        && batch.connection_generation == conn_generation
+        && let Some(active) = round.as_mut()
+        && active.is_active()
+        && active.environment_id == conn_environment_id
+        && active.generation == conn_generation
     {
-        tracing::warn!("delegation sync batch rejected by binding guard");
-        return Vec::new();
+        active.invalidate();
     }
-    let mut acks = Vec::new();
-    let mut failed_delegations: HashSet<String> = HashSet::new();
-    for item in batch.events {
-        if failed_delegations.contains(&item.delegation_id) {
-            continue;
-        }
-        let frame = DelegationEventFrame {
-            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.to_owned(),
-            delegation_id: item.delegation_id.clone(),
-            child_request_id: item.child_request_id,
-            child_session_id: item.child_session_id,
-            environment_id: conn_environment_id.to_owned(),
-            connection_generation: conn_generation,
-            event_id: item.event_id,
-            daemon_seq: item.daemon_seq,
-            event: item.event,
-        };
-        if let Some(ack) =
-            handle_delegation_event(state, conn_environment_id, conn_generation, frame)
-        {
-            acks.push(ack);
-        } else {
-            failed_delegations.insert(item.delegation_id);
-        }
-    }
-    acks
+    Vec::new()
 }
 
 /// Process a Daemon `delegation_sync_done` frame.
+/// Only the exact current-round expected set with `needs_verification` is
+/// accepted once; `done(synced)` and any extra/missing delegation are rejected.
+/// A new generation advances atomically with lifecycle convergence inside the
+/// same IMMEDIATE transaction; old-generation frames have zero side effects.
 pub(crate) fn handle_delegation_sync_done(
     state: &AppState,
     conn_environment_id: &str,
     conn_system_account: &str,
     conn_generation: u64,
+    round: &mut Option<DelegationSyncRound>,
     done: DelegationSyncDone,
 ) {
-    if !validate_delegation_sync_done(&done)
-        || done.environment_id != conn_environment_id
+    // Binding guard runs before touching round state: a frame from another
+    // environment/generation/account is zero side effect, including old-generation
+    // frames arriving during a newer round.
+    if done.environment_id != conn_environment_id
         || done.connection_generation != conn_generation
         || done.expected_system_account != conn_system_account
+        || !validate_delegation_sync_done(&done)
     {
-        tracing::warn!("delegation sync done rejected by binding guard");
+        if done.environment_id == conn_environment_id
+            && done.connection_generation == conn_generation
+            && let Some(active) = round.as_mut()
+        {
+            active.invalidate();
+        }
+        tracing::warn!("delegation sync done rejected by binding/schema guard");
         return;
     }
+    let Some(active) = round.as_mut() else {
+        return;
+    };
+    if !active.is_active() {
+        return;
+    }
+    if active.environment_id != conn_environment_id
+        || active.generation != conn_generation
+        || !active.final_request_sent
+    {
+        active.invalidate();
+        tracing::warn!("delegation sync done rejected: round not ready");
+        return;
+    }
+    if !active.exact_expected_match(&done) {
+        active.invalidate();
+        tracing::warn!("delegation sync done rejected: expected set mismatch");
+        return;
+    }
+    for status in &done.delegations {
+        if status.sync_state != DelegationSyncState::NeedsVerification
+            || status.reason.is_none()
+            || status.authoritative_state.is_some()
+        {
+            active.invalidate();
+            tracing::warn!("delegation sync done rejected: unsupported sync state");
+            return;
+        }
+        let reason = status.reason.expect("checked above").as_str();
+        if !matches!(
+            reason,
+            "daemon_restarted"
+                | "buffer_truncated"
+                | "history_incomplete"
+                | "session_mapping_missing"
+                | "session_binding_changed"
+                | "snapshot_unavailable"
+        ) {
+            active.invalidate();
+            tracing::warn!("delegation sync done rejected: invalid verification reason");
+            return;
+        }
+    }
     let now = auth::now_unix_secs();
-    let Some(Ok(updates)) =
+    let outcome =
         state
             .targets
             .with_generation_current(conn_environment_id, conn_generation, || {
@@ -1870,19 +2015,108 @@ pub(crate) fn handle_delegation_sync_done(
                     &done,
                     now,
                 )
-            })
-    else {
+            });
+    match outcome {
+        Some(Ok(updates)) => {
+            active.invalidate();
+            // Merge duplicate updates for the same instance fail-closed (any
+            // `false` wins) so capability state never depends on status order.
+            let mut merged: BTreeMap<String, bool> = BTreeMap::new();
+            for (instance_id, supports_delegation) in updates {
+                merged
+                    .entry(instance_id)
+                    .and_modify(|supports| *supports = *supports && supports_delegation)
+                    .or_insert(supports_delegation);
+            }
+            for (instance_id, supports_delegation) in merged {
+                state.targets.set_delegation_capability(
+                    conn_environment_id,
+                    conn_generation,
+                    &instance_id,
+                    supports_delegation,
+                );
+            }
+            for status in &done.delegations {
+                let _ = state.delegation_updates.send(status.delegation_id.clone());
+            }
+            tracing::info!(
+                environment_id = %conn_environment_id,
+                connection_generation = conn_generation,
+                delegation_count = done.delegations.len(),
+                "delegation sync round converged conservatively"
+            );
+        }
+        Some(Err(_)) => {
+            active.invalidate();
+            tracing::warn!(
+                environment_id = %conn_environment_id,
+                connection_generation = conn_generation,
+                "delegation sync done transaction failed and rolled back"
+            );
+        }
+        None => {
+            active.invalidate();
+            tracing::warn!("delegation sync done rejected: stale connection generation");
+        }
+    }
+}
+
+/// Handle one expired delegation sync round: converge still-current non-terminal
+/// expected delegations to `uncertain(sync_wait_timeout)`, invalidate the round
+/// so any later done is rejected, and never touch a replaced generation.
+pub(crate) fn handle_delegation_sync_timeout(
+    state: &AppState,
+    conn_environment_id: &str,
+    conn_generation: u64,
+    round: &mut Option<DelegationSyncRound>,
+) {
+    let Some(active) = round.as_mut() else {
         return;
     };
-    for (instance_id, supports_delegation) in updates {
-        state.targets.set_delegation_capability(
-            conn_environment_id,
-            conn_generation,
-            &instance_id,
-            supports_delegation,
-        );
+    if !active.is_active() {
+        return;
     }
-    for status in &done.delegations {
-        let _ = state.delegation_updates.send(status.delegation_id.clone());
+    let expected_ids: Vec<String> = active
+        .expected
+        .iter()
+        .map(|cursor| cursor.delegation_id.clone())
+        .collect();
+    let now = auth::now_unix_secs();
+    let outcome =
+        state
+            .targets
+            .with_generation_current(conn_environment_id, conn_generation, || {
+                state.store.converge_delegations_on_sync_timeout(
+                    conn_environment_id,
+                    conn_generation,
+                    &expected_ids,
+                    now,
+                )
+            });
+    active.invalidate();
+    match outcome {
+        Some(Ok(count)) => {
+            tracing::info!(
+                environment_id = %conn_environment_id,
+                connection_generation = conn_generation,
+                converged_delegations = count,
+                reason = "sync_wait_timeout",
+                "delegation sync round timed out"
+            );
+        }
+        Some(Err(_)) => {
+            tracing::warn!(
+                environment_id = %conn_environment_id,
+                connection_generation = conn_generation,
+                "delegation sync round timeout convergence failed"
+            );
+        }
+        None => {
+            tracing::info!(
+                environment_id = %conn_environment_id,
+                connection_generation = conn_generation,
+                "delegation sync round timeout ignored for stale generation"
+            );
+        }
     }
 }
