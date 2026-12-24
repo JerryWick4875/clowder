@@ -60,3 +60,70 @@ test('offline、unsupported、终态和无效 epoch 入口均禁用', () => {
   rerender(<DelegationTakeover node={node} csrfToken="csrf" connection="connected" targetStatus="online" unsupported />)
   expect(screen.getByText(/接口不可用/)).toBeTruthy()
 })
+
+test('parent_session epoch 1 也可接管，成功后进入未核实态且只能重取权威树', async () => {
+  const fetchMock = vi.fn().mockResolvedValue(response(200, {
+    delegation_id: node.delegation_id,
+    controller_kind: 'http_browser', controller_id: 'browser:test', controller_epoch: 2,
+    previous_controller_kind: 'parent_session', previous_controller_id: 'parent:root', previous_epoch: 1,
+    changed: true, event_seq: 4, updated_at: 10,
+  }))
+  vi.stubGlobal('fetch', fetchMock)
+  const refresh = vi.fn()
+  render(<DelegationTakeover node={{ ...node, controller_kind: 'parent_session', controller_epoch: 1 }} csrfToken="csrf" connection="connected" targetStatus="online" onRefresh={refresh} />)
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(/接管已提交/)).toBeTruthy())
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByRole('button', { name: /仅重新核实控制权/ })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /仅重新核实控制权/ }))
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(refresh).toHaveBeenCalledTimes(2)
+})
+
+test.each([
+  [401, {}, /登录已失效/],
+  [403, { error: 'cross_origin' }, /浏览器安全校验失败/],
+  [403, { error: 'forbidden' }, /无权接管/],
+  [404, { error: 'not_found' }, /接口不可用/],
+  [413, { error: 'too_large' }, /请求过大/],
+  [500, { error: 'server_error' }, /服务器暂时无法/],
+  [418, { error: 'unknown' }, /未被接受/],
+] as const)('接管 HTTP %s 显示安全文案并不自动重试', async (status, body, message) => {
+  const fetchMock = vi.fn().mockResolvedValue(response(status, body))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<DelegationTakeover node={node} csrfToken="csrf" connection="connected" targetStatus="online" />)
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(message)).toBeTruthy())
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test.each(['already_terminal', 'binding_mismatch', 'execution_account_mismatch'] as const)('409/%s 进入 stale 保护态，不再次 POST 旧 epoch', async (code) => {
+  const fetchMock = vi.fn().mockResolvedValue(response(409, { error: code }))
+  vi.stubGlobal('fetch', fetchMock)
+  const refresh = vi.fn()
+  render(<DelegationTakeover node={node} csrfToken="csrf" connection="connected" targetStatus="online" onRefresh={refresh} />)
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(code === 'already_terminal' ? /会话已结束/ : /控制权或目标绑定/)).toBeTruthy())
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('畸形 JSON、网络失败和迟到 Abort 响应不会重新启用旧 epoch POST', async () => {
+  const malformed = vi.fn().mockResolvedValue(new Response('{', { status: 200 }))
+  vi.stubGlobal('fetch', malformed)
+  const refresh = vi.fn()
+  render(<DelegationTakeover node={node} csrfToken="csrf" connection="connected" targetStatus="online" onRefresh={refresh} />)
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(/控制权未核实/)).toBeTruthy())
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: /仅重新核实控制权/ }))
+  expect(malformed).toHaveBeenCalledTimes(1)
+
+  cleanup()
+  const network = vi.fn().mockRejectedValue(new Error('network'))
+  vi.stubGlobal('fetch', network)
+  render(<DelegationTakeover node={node} csrfToken="csrf" connection="connected" targetStatus="online" />)
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(/无法连接服务器/)).toBeTruthy())
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+})

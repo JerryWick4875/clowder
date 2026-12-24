@@ -234,12 +234,12 @@ test('选择 root/child 节点显示详情，安全渲染总结与队列文本�
   vi.stubGlobal('fetch', fetchMock)
   const onSessionExpired = vi.fn()
   const { container } = render(
-    <DelegationTree {...baseProps} onSessionExpired={onSessionExpired} />,
+    <DelegationTree {...baseProps} csrfToken="csrf" onSessionExpired={onSessionExpired} />,
   )
   const tree = await screen.findByRole('tree', { name: '调用树' })
   const rootItem = within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) })
   const childItem = within(tree).getByRole('treeitem', { name: new RegExp(CHILD_ID) })
-  const detail = screen.getByRole('region', { name: '子会话只读详情' })
+  const detail = screen.getByRole('region', { name: '子会话详情与控制权接管' })
   expect(within(detail).getByText('从调用树选择一个节点查看只读详情。')).toBeTruthy()
 
   await user.click(rootItem)
@@ -281,10 +281,11 @@ test('选择 root/child 节点显示详情，安全渲染总结与队列文本�
   expect(within(detail).getAllByText('未确认').length).toBeGreaterThanOrEqual(2)
   expect(within(detail).getByText('已截断')).toBeTruthy()
   expect(container.querySelector('script')).toBeNull()
-  expect(within(detail).queryByRole('button')).toBeNull()
+  expect(within(detail).getAllByRole('button', { name: /接管控制权/ })).toHaveLength(1)
+  expect(within(detail).getAllByRole('button')).toHaveLength(1)
 
   const buttons = screen.getAllByRole('button').map((button) => button.textContent ?? '')
-  expect(buttons.some((label) => /取消|停止|接管|入队|重试发送|发送|批准/.test(label))).toBe(false)
+  expect(buttons.filter((label) => /取消|停止|入队|重试发送|发送|批准/.test(label))).toHaveLength(0)
   expect(fetchMock).toHaveBeenCalledTimes(1)
 })
 
@@ -534,11 +535,11 @@ test('离线、重连与撤销显示只读快照提示，仍保留已加载树�
       onSessionExpired={onSessionExpired}
     />,
   )
-  expect(screen.getByText(/当前离线/)).toBeTruthy()
+  expect(screen.getByText(/目标环境离线/)).toBeTruthy()
   expect(screen.getByText(/实时连接已断开/)).toBeTruthy()
   expect(screen.getByText('离线只读')).toBeTruthy()
   expect(screen.getByRole('tree', { name: '调用树' })).toBeTruthy()
-  expect(screen.getByRole('region', { name: '子会话只读详情' })).toBeTruthy()
+  expect(screen.getByRole('region', { name: '子会话详情与控制权接管' })).toBeTruthy()
 
   view.rerender(
     <DelegationTree
@@ -582,7 +583,7 @@ test('不显示其他控制写区：只有查看/展开/选择/分页按钮且�
   expect(document.querySelectorAll('input, textarea, select')).toHaveLength(0)
   const child = screen.getByRole('treeitem', { name: new RegExp(CHILD_ID) })
   await user.click(child)
-  expect(screen.getByRole('region', { name: '子会话只读详情' }).textContent).toContain(CHILD_ID)
+  expect(screen.getByRole('region', { name: '子会话详情与控制权接管' }).textContent).toContain(CHILD_ID)
   expect(fetchMock).toHaveBeenCalledTimes(1)
   for (const [input, init] of fetchMock.mock.calls) {
     expect(String(input)).toBe('/api/sessions/clw_ses_a/delegations?limit=20')
@@ -654,6 +655,49 @@ test('重复 id、孤儿节点、超深嵌套安全截断，并支持展开折�
 
   fireEvent.click(items[2]!)
   expect(
-    within(screen.getByRole('region', { name: '子会话只读详情' })).getByText(GRAND_ID),
+    within(screen.getByRole('region', { name: '子会话详情与控制权接管' })).getByText(GRAND_ID),
   ).toBeTruthy()
+})
+
+test('connection 从 reconnecting 恢复 connected 会重新 GET 当前树并回调恢复快照', async () => {
+  const updates: unknown[] = []
+  const fetchMock = vi.fn(async () => json(200, page([node(ROOT_ID, 1)])))
+  vi.stubGlobal('fetch', fetchMock)
+  const view = render(
+    <DelegationTree {...baseProps} connection="reconnecting" onSessionExpired={vi.fn()} onSnapshotUpdate={(update) => updates.push(update)} />,
+  )
+  await screen.findByRole('tree', { name: '调用树' })
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  view.rerender(
+    <DelegationTree {...baseProps} connection="connected" onSessionExpired={vi.fn()} onSnapshotUpdate={(update) => updates.push(update)} />,
+  )
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+  expect(updates.length).toBeGreaterThanOrEqual(2)
+  expect((updates.at(-1) as { sourceSessionId: string }).sourceSessionId).toBe('clw_ses_a')
+})
+
+test('分页成功后首页与后续页 child 都在刷新失败时失效，避免最后一页覆盖已知集合', async () => {
+  const childOne = node(ROOT_ID, 1, { child_session_id: 'child_session_one' })
+  const childTwo = node('dlg_root2_0123456789abcdef', 1, { child_session_id: 'child_session_two' })
+  const updates: Array<{ knownChildSessionIds: string[]; invalidateChildSessionIds?: string[]; reason?: string }> = []
+  let calls = 0
+  const fetchMock = vi.fn(async () => {
+    calls += 1
+    if (calls === 1) return json(200, page([childOne], { has_more: true, next_cursor: 'next' }))
+    if (calls === 2) return json(200, page([childTwo]))
+    throw new Error('refresh failed')
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<DelegationTree {...baseProps} onSessionExpired={vi.fn()} onSnapshotUpdate={(update) => updates.push(update)} />)
+  await screen.findByRole('tree', { name: '调用树' })
+  await user.click(screen.getByRole('button', { name: '加载更多' }))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+  fireEvent.focus(window)
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+  const knownChildren = updates.at(-1)?.knownChildSessionIds ?? []
+  const tombstones = updates.at(-1)?.invalidateChildSessionIds ?? []
+  expect(knownChildren).toEqual(expect.arrayContaining(['child_session_one', 'child_session_two']))
+  expect(tombstones).toEqual(expect.arrayContaining(['child_session_one', 'child_session_two']))
+  expect(updates.at(-1)?.reason).toBe('retryable')
 })

@@ -3161,6 +3161,7 @@ export function Chat({
   const [showFiles, setShowFiles] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
   const [showDelegations, setShowDelegations] = useState(false)
+  const [delegationRefreshNonce, setDelegationRefreshNonce] = useState(0)
   const epochStore = useRef<ControllerEpochStore>({
     snapshots: new Map(),
     knownChildren: new Set(),
@@ -3202,11 +3203,20 @@ export function Chat({
 
   const invalidateControllerSnapshot = useCallback((sessionId: string, reason: string) => {
     const store = epochStore.current
+    const knownChild = store.knownChildren.has(sessionId)
+    const staleUnknownChild = reason === 'stale_controller_epoch'
+    if (!knownChild && !staleUnknownChild) return
     store.snapshots.delete(sessionId)
     store.knownChildren.add(sessionId)
     store.tombstones.set(sessionId, reason)
+    for (const [sourceSessionId, children] of store.childrenByParent) {
+      if (children.has(sessionId) && activeSessionIdRef.current === sourceSessionId && showDelegations) {
+        setDelegationRefreshNonce((value) => value + 1)
+        break
+      }
+    }
     setEpochStoreVersion((value) => value + 1)
-  }, [])
+  }, [showDelegations])
 
   const handleDelegationSnapshot = useCallback((update: {
     sourceSessionId: string
@@ -4836,7 +4846,9 @@ export function Chat({
           info.code === 'environment_unavailable'
         const blocked = !nextState || currentState === 'pending' || permanentConflict
         const reason = deterministicControllerConflict
-          ? chatErrorReason(info.code)
+          ? info.code === 'environment_revoked' && !epochStore.current.knownChildren.has(sessionId)
+            ? '运行环境已撤销，无法提交待办。'
+            : chatErrorReason(info.code)
           : interactionErrorReason(info.code || 'conflict')
         const claimedByOther = currentState === 'claimed' && !blocked
         setInteractionUi((current) => {
@@ -5727,6 +5739,7 @@ export function Chat({
           environmentStatus={activeEnvironment?.status ?? null}
           environmentStatuses={Object.fromEntries((environments ?? []).map((environment) => [environment.id, environment.status]))}
           csrfToken={csrfToken}
+          refreshNonce={delegationRefreshNonce}
           onSnapshotUpdate={handleDelegationSnapshot}
           onTakeoverRefresh={() => setDetailReload((value) => value + 1)}
           onSessionExpired={() => {

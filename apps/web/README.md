@@ -65,8 +65,8 @@ Web 入口提供浏览器能力和页面数据。控件放在共享包，样式�
 
 ### 调用树与 Web 接管
 
-调用树默认提供服务端投影的只读查看、分页、折叠和无障碍键盘导航。选中仍在运行且由当前 Web 控制器持有的节点后，详情区最多提供一个「接管控制权」入口。接管使用同源 Cookie、CSRF 校验和严格的 `expected_controller_epoch`，成功后重新读取当前已挂载树的权威投影，不用乐观递增代次。
+调用树默认提供服务端投影的只读查看、分页、折叠和无障碍键盘导航。选中 owner-scoped 树中仍在运行、代次有效且目标环境允许的节点后，详情区最多提供一个「接管控制权」入口。入口不要求节点此前由浏览器控制。接管使用同源 Cookie、CSRF 校验和严格的 `expected_controller_epoch`，成功后重新读取当前已挂载树的权威投影，不用乐观递增代次。
 
 页面内存会保留已加载的 `child_session_id` 控制器 epoch。已知 child 只有在快照有效且未被 tombstone 标记时，send、stop、reply 才附加 `X-Controller-Epoch`。缺快照、终态、刷新失败、连接断开或确定性冲突会 fail-closed，保留草稿和历史，不自动重试或重放 request_id。普通会话和新会话不添加该 header。目标环境离线或撤销时仅禁用 Web 接管入口，Server 的接管能力仍按服务端状态处理。
 
-调用树没有 delegation WebSocket 推送或跨设备即时同步承诺。BroadcastChannel 只在当前已挂载树内用于触发权威重取，卸载后关闭。实现与单测覆盖状态码、CSRF、并发锁、epoch 快照和 fail-closed 路径，真实浏览器 run-and-prove 需在具备 Chromium 与脚本入口的环境中单独执行。
+调用树没有 delegation WebSocket 推送或跨设备即时同步承诺。BroadcastChannel 只在当前已挂载树内传递非秘密的 delegation 标识和刷新通知，卸载后关闭。单测覆盖接管状态码、CSRF、并发锁、epoch 快照、重连恢复、分页失效和 fail-closed 路径，真实浏览器 run-and-prove 需在具备 Chromium 与脚本入口的环境中单独执行。

@@ -365,6 +365,34 @@ test.each([
   },
 )
 
+test.each(['execution_account_mismatch', 'environment_revoked'] as const)('普通会话收到 %s 后仍可再次发送，且不伪造 X-Controller-Epoch', async (code) => {
+  const user = userEvent.setup()
+  let posts = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) return json(200, { sessions: [] })
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      posts += 1
+      if (posts === 1) return json(409, { error: code, state: 'failed' })
+      return json(202, { session: sessionA, request: { request_id: 'req_retry', session_id: sessionA.id, text: 'retry', state: 'accepted' } })
+    }
+    if (url === `/api/sessions/${sessionA.id}`) return json(200, { ...detailA, session: sessionA, requests: [], events: [] })
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '普通会话重试')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/账号核对未通过|运行环境已撤销/))
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toBe(2))
+  const second = fetchMock.mock.calls.filter(([, request]) => request?.method === 'POST')[1]?.[1]
+  const secondHeaders = second?.headers as Record<string, string> | undefined
+  expect(secondHeaders?.['X-Controller-Epoch']).toBeUndefined()
+})
+
 test('新会话提交结果不确定后更换目标不复用旧请求 ID；切换会话保留各自不确定请求', async () => {
   const posts: Record<string, unknown>[] = []
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -3636,7 +3664,7 @@ test('会话视图挂载调用树只读面板：默认不请求，打开后加�
         model_id: 'glm--glm-5.4',
         variant: 'default',
       },
-      child_session_id: 'ses_child_0123456789abcdef',
+      child_session_id: sessionId === 'clw_ses_a' ? 'clw_ses_b' : 'ses_child_0123456789abcdef',
       child_request_id: 'creq_child_0123456789abcdef',
       controller_kind: 'http_browser',
       controller_id: 'browser:alice',
@@ -3692,6 +3720,10 @@ test('会话视图挂载调用树只读面板：默认不请求，打开后加�
     if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
     if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
     if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      expect(init.headers && (init.headers as Record<string, string>)['X-Controller-Epoch']).toBe('2')
+      return json(202, { session: sessionB, request: { request_id: 'req_child_send', session_id: 'clw_ses_b', text: 'child send', state: 'accepted' } })
+    }
     if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
       expect(init?.method).toBe('GET')
       return json(200, delegationPage('clw_ses_a', rootA))
@@ -3707,7 +3739,7 @@ test('会话视图挂载调用树只读面板：默认不请求，打开后加�
   })
   vi.stubGlobal('fetch', fetchMock)
   const onSessionExpired = vi.fn()
-  render(<Chat {...props} onSessionExpired={onSessionExpired} />)
+  const view = render(<Chat {...props} onSessionExpired={onSessionExpired} />)
 
   await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
   expect(await screen.findByText('甲的完整问题')).toBeTruthy()
@@ -3763,6 +3795,20 @@ test('会话视图挂载调用树只读面板：默认不请求，打开后加�
       ([input]) => String(input) === '/api/sessions/clw_ses_b/delegations?limit=20',
     ),
   ).toBe(true)
+  const childTextbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(childTextbox, 'child send')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true))
+  // Reconnect clears the child snapshot while retaining knownChildren/tombstones.
+  // A missing snapshot must fail closed and never issue a second POST.
+  const postCountBeforeReconnect = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').length
+  view.rerender(<Chat {...props} connection="reconnecting" onSessionExpired={onSessionExpired} />)
+  view.rerender(<Chat {...props} connection="connected" onSessionExpired={onSessionExpired} />)
+  const reconnectTextbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(reconnectTextbox, 'known child tombstone')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树'))).toBe(true))
+  expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').length).toBe(postCountBeforeReconnect)
   for (const [input, init] of fetchMock.mock.calls) {
     if (String(input).includes('/delegations')) {
       expect(init?.method).toBe('GET')

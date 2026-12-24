@@ -19,11 +19,11 @@ export interface DelegationTakeoverProps {
   csrfToken: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   targetStatus: TargetStatus
-  isOwner?: boolean
   unsupported?: boolean
   onSessionExpired?: () => void
   onRefresh?: () => void
   onConflict?: (reason: string) => void
+  broadcastSource?: string
 }
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'incomplete'])
@@ -36,6 +36,8 @@ const DEFINITIVE = new Set([
   'environment_revoked',
   'invalid_state_transition',
 ])
+
+type TakeoverPhase = 'ready' | 'submitting' | 'submitted-unverified' | 'stale' | 'unverified'
 
 function validEpoch(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
@@ -60,24 +62,24 @@ export function DelegationTakeover({
   csrfToken,
   connection,
   targetStatus,
-  isOwner = node.controller_kind === 'http_browser',
   unsupported = false,
   onSessionExpired,
   onRefresh,
   onConflict,
+  broadcastSource,
 }: DelegationTakeoverProps) {
-  const [busy, setBusy] = React.useState(false)
+  const [phase, setPhase] = React.useState<TakeoverPhase>('ready')
   const [disabledBy404, setDisabledBy404] = React.useState(false)
   const [message, setMessage] = React.useState('')
   const mounted = React.useRef(true)
   const requestRef = React.useRef<AbortController | null>(null)
+  const busyRef = React.useRef(false)
 
   React.useEffect(() => () => { mounted.current = false; requestRef.current?.abort() }, [])
 
-  const eligible = isOwner && !TERMINAL.has(node.state) && validEpoch(node.controller_epoch)
+  const eligible = !TERMINAL.has(node.state) && validEpoch(node.controller_epoch)
   let reason = ''
-  if (!isOwner) reason = '当前控制器不属于本 Web 会话，无法接管。'
-  else if (unsupported || disabledBy404) reason = '当前接管接口不可用或委派不存在。'
+  if (unsupported || disabledBy404) reason = '当前接管接口不可用或委派不存在。'
   else if (!validEpoch(node.controller_epoch)) reason = '调用树中的控制权代次无效，请重新核对调用树。'
   else if (TERMINAL.has(node.state)) reason = '会话已结束，不能继续操作。'
   else if (targetStatus === null || targetStatus === undefined) reason = '目标运行环境未在当前环境目录中确认，无法接管。'
@@ -85,13 +87,12 @@ export function DelegationTakeover({
   else if (targetStatus === 'revoked') reason = '目标运行环境已撤销，无法从 Web 接管。'
   else if (connection !== 'connected') reason = '实时连接未就绪，暂时无法接管。'
 
-  const canTakeover = eligible && !unsupported && !disabledBy404 && targetStatus === 'online' && connection === 'connected' && !busy
-
-  if (!isOwner || TERMINAL.has(node.state)) return null
+  const canTakeover = eligible && !unsupported && !disabledBy404 && targetStatus === 'online' && connection === 'connected' && phase === 'ready' && !busyRef.current
 
   async function takeover() {
-    if (!canTakeover || busy) return
-    setBusy(true)
+    if (!canTakeover || busyRef.current) return
+    busyRef.current = true
+    setPhase('submitting')
     setMessage('')
     const controller = new AbortController()
     requestRef.current = controller
@@ -105,35 +106,38 @@ export function DelegationTakeover({
       })
       const body = await readBody(response)
       if (!mounted.current) return
-      if (response.status === 401) { onSessionExpired?.(); return }
+      if (response.status === 401) { setPhase('unverified'); setMessage('登录已失效，请重新登录。'); onSessionExpired?.(); return }
       if (response.status === 404) {
         setDisabledBy404(true)
+        setPhase('stale')
         setMessage('当前接管接口不可用或委派不存在。')
         return
       }
-      if (response.status === 403) { setMessage(errorCode(body) === 'invalid_csrf' ? '请求校验失败，请刷新页面后重试。' : '无权接管当前委派。'); return }
-      if (response.status === 400) { setMessage('接管请求无效，请重新核对调用树。'); return }
+      if (response.status === 403) { setPhase('unverified'); setMessage(errorCode(body) === 'invalid_csrf' ? '请求校验失败，请刷新页面后重试。' : errorCode(body) === 'cross_origin' ? '浏览器安全校验失败，请刷新页面后重试。' : '无权接管当前委派。'); return }
+      if (response.status === 400) { setPhase('unverified'); setMessage('接管请求无效，请重新核对调用树。'); return }
       if (response.status === 409) {
         const code = errorCode(body)
         onConflict?.(code || 'conflict')
         if (DEFINITIVE.has(code)) {
+          setPhase('stale')
           setMessage(code === 'already_terminal' ? '会话已结束，不能继续操作。' : code === 'stale_controller_epoch' ? '控制权已被其他客户端更新，请重新核对调用树。' : '控制权或目标绑定已变化，请重新核对调用树。')
-        } else setMessage('控制权状态发生冲突，请重新核对调用树。')
+        } else { setPhase('unverified'); setMessage('控制权状态发生冲突，请重新核对调用树。') }
         onRefresh?.()
         return
       }
-      if (response.status === 413) { setMessage('接管请求过大，未提交。'); return }
-      if (response.status === 410) { setMessage('接管核对窗口已过期，请刷新调用树确认。'); onRefresh?.(); return }
-      if (response.status >= 500) { setMessage('服务器暂时无法接管，请稍后重试。'); return }
-      if (!response.ok) { setMessage('接管请求未被接受，请重新核对调用树。'); return }
-      if (!body || typeof body !== 'object' || Array.isArray(body)) { setMessage('控制权未核实，请刷新调用树确认。'); onRefresh?.(); return }
+      if (response.status === 413) { setPhase('unverified'); setMessage('接管请求过大，未提交。'); return }
+      if (response.status === 410) { setPhase('stale'); setMessage('接管核对窗口已过期，请刷新调用树确认。'); onRefresh?.(); return }
+      if (response.status >= 500) { setPhase('unverified'); setMessage('服务器暂时无法接管，请稍后重试。'); return }
+      if (!response.ok) { setPhase('unverified'); setMessage('接管请求未被接受，请重新核对调用树。'); return }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) { setPhase('submitted-unverified'); setMessage('控制权未核实，请刷新调用树确认。'); onRefresh?.(); return }
       const data = body as Record<string, unknown>
       const valid = typeof data.delegation_id === 'string' && typeof data.controller_kind === 'string' && typeof data.controller_id === 'string' && validEpoch(data.controller_epoch) && typeof data.previous_controller_kind === 'string' && typeof data.previous_controller_id === 'string' && validNonNegativeInteger(data.previous_epoch) && typeof data.changed === 'boolean' && validNonNegativeInteger(data.event_seq) && validNonNegativeInteger(data.updated_at)
-      if (!valid) { setMessage('控制权未核实，请刷新调用树确认。'); onRefresh?.(); return }
+      if (!valid) { setPhase('submitted-unverified'); setMessage('控制权未核实，请刷新调用树确认。'); onRefresh?.(); return }
+      setPhase('submitted-unverified')
       setMessage('接管已提交，正在核对控制权。')
       if (typeof BroadcastChannel !== 'undefined') {
         const channel = new BroadcastChannel('clowder-delegations')
-        channel.postMessage({ delegation_id: node.delegation_id, controller_epoch: data.controller_epoch })
+        channel.postMessage({ delegation_id: node.delegation_id, controller_epoch: data.controller_epoch, source: broadcastSource })
         channel.close()
       }
       onRefresh?.()
@@ -142,16 +146,22 @@ export function DelegationTakeover({
       setMessage('无法连接服务器，控制权未核实。')
     } finally {
       if (requestRef.current === controller) requestRef.current = null
-      if (mounted.current) setBusy(false)
+      if (mounted.current) busyRef.current = false
     }
   }
 
+  if (TERMINAL.has(node.state) && !message) return null
+  const retryVerification = () => {
+    if (phase !== 'submitted-unverified' && phase !== 'unverified') return
+    setMessage('正在重新核实控制权。')
+    onRefresh?.()
+  }
   return (
-    <div className={styles.root} aria-label="接管控制权">
+    <div className={styles.root} role="group" aria-label="接管控制权">
       <Button
         type="button"
         variant="secondary"
-        busy={busy}
+        busy={phase === 'submitting'}
         disabled={!canTakeover}
         aria-describedby="delegation-takeover-status"
         onClick={() => void takeover()}
@@ -159,7 +169,12 @@ export function DelegationTakeover({
         <ShieldAlert aria-hidden />
         接管控制权
       </Button>
-      <p id="delegation-takeover-status" className={styles.status} role={message ? 'status' : undefined}>
+      {(phase === 'submitted-unverified' || phase === 'unverified') && (
+        <Button type="button" variant="quiet" onClick={retryVerification}>
+          仅重新核实控制权
+        </Button>
+      )}
+      <p id="delegation-takeover-status" className={styles.status} role={message && (phase === 'stale' || phase === 'unverified') ? 'alert' : message ? 'status' : undefined}>
         {message || reason}
       </p>
     </div>

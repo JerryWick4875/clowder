@@ -130,6 +130,7 @@ export interface DelegationTreeProps {
   environmentStatus?: 'online' | 'offline' | 'revoked' | null
   environmentStatuses?: Record<string, 'online' | 'offline' | 'revoked'>
   csrfToken?: string
+  refreshNonce?: number
   onSnapshotUpdate?: (update: {
     sourceSessionId: string
     snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>
@@ -716,9 +717,9 @@ function offlineNotice(
 ): string | null {
   const parts: string[] = []
   if (environmentStatus === 'offline') {
-    parts.push('运行环境当前离线，仍可只读查看服务端已保存的调用树快照。')
+    parts.push('目标环境离线，调用树仍可只读查看，Web 接管入口已禁用。')
   } else if (environmentStatus === 'revoked') {
-    parts.push('运行环境已撤销，仍可只读查看服务端已保存的调用树快照。')
+    parts.push('目标环境已撤销，调用树仍可只读查看，Web 接管入口已禁用。')
   }
   if (connection === 'connecting') {
     parts.push('实时连接正在建立，当前仅显示服务端只读快照，可能不是最新状态。')
@@ -737,6 +738,7 @@ export function DelegationTree({
   csrfToken = '',
   onSnapshotUpdate,
   onTakeoverRefresh,
+  refreshNonce = 0,
 }: DelegationTreeProps) {
   const [roots, setRoots] = useState<DelegationNode[]>([])
   const [loading, setLoading] = useState(true)
@@ -759,6 +761,22 @@ export function DelegationTree({
   onSessionExpiredRef.current = onSessionExpired
   const treeRef = useRef<HTMLUListElement>(null)
   const knownChildIdsRef = useRef<string[]>([])
+  const rootsRef = useRef(roots)
+  rootsRef.current = roots
+  const broadcastSourceRef = useRef(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `tree-${Math.random().toString(36).slice(2)}`,
+  )
+  const previousConnectionRef = useRef(connection)
+  const [connectionRefreshNonce, setConnectionRefreshNonce] = useState(0)
+  useEffect(() => {
+    const previous = previousConnectionRef.current
+    previousConnectionRef.current = connection
+    if (connection === 'connected' && previous !== 'connected') {
+      setConnectionRefreshNonce((value) => value + 1)
+    }
+  }, [connection])
   const reportProjection = useCallback((page: DelegationPage, invalidReason?: string) => {
     if (!onSnapshotUpdate) return
     const snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = []
@@ -776,14 +794,18 @@ export function DelegationTree({
       }
     }
     walk(page.roots)
-    knownChildIdsRef.current = known
-    onSnapshotUpdate({ sourceSessionId: page.session_id, snapshots, knownChildSessionIds: known, invalidateChildSessionIds: invalidReason ? known : invalid, reason: invalidReason ?? (invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
+    const accumulated = Array.from(new Set([...knownChildIdsRef.current, ...known]))
+    knownChildIdsRef.current = accumulated
+    onSnapshotUpdate({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidReason ? accumulated : invalid, reason: invalidReason ?? (invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
   }, [onSnapshotUpdate])
 
   const refreshTree = useCallback(() => setLoadNonce((value) => value + 1), [])
 
   useEffect(() => {
-    const refresh = () => refreshTree()
+    const refresh = () => {
+      if (document.visibilityState === 'hidden') return
+      refreshTree()
+    }
     window.addEventListener('focus', refresh)
     document.addEventListener('visibilitychange', refresh)
     let channel: BroadcastChannel | null = null
@@ -792,7 +814,8 @@ export function DelegationTree({
       channel.addEventListener('message', (event: MessageEvent<unknown>) => {
         const value = event.data
         if (!isRecord(value) || typeof value.delegation_id !== 'string') return
-        const index = buildNodeIndex(roots)
+        if (value.source === broadcastSourceRef.current) return
+        const index = buildNodeIndex(rootsRef.current)
         if (!index.has(value.delegation_id)) return
         const node = index.get(value.delegation_id)
         if (node?.child_session_id) {
@@ -806,7 +829,7 @@ export function DelegationTree({
       document.removeEventListener('visibilitychange', refresh)
       channel?.close()
     }
-  }, [onSnapshotUpdate, refreshTree, roots, sessionId])
+  }, [onSnapshotUpdate, refreshTree, sessionId])
 
   const clearLoaded = useCallback(() => {
     setRoots([])
@@ -877,7 +900,7 @@ export function DelegationTree({
       }
       if (epoch === epochRef.current) epochRef.current += 1
     }
-  }, [sessionId, loadNonce, clearLoaded])
+  }, [sessionId, loadNonce, clearLoaded, connectionRefreshNonce, refreshNonce])
 
   const requestMore = useCallback(
     async (cursor: string): Promise<void> => {
@@ -1017,7 +1040,7 @@ export function DelegationTree({
           <Network aria-hidden />
           <strong>调用树</strong>
         </div>
-        <Badge tone="neutral">只读查看 · 受控接管</Badge>
+        <Badge tone="neutral">调用树只读查看</Badge>
       </header>
       {notice && (
         <p role="status" className={styles.offlineNotice}>
@@ -1178,8 +1201,8 @@ export function DelegationTree({
             </div>
           )}
         </section>
-        <section className={styles.detailSection} role="region" aria-label="子会话只读详情">
-          <h3 className={styles.detailTitle}>子会话只读详情</h3>
+        <section className={styles.detailSection} role="region" aria-label="子会话详情与控制权接管">
+          <h3 className={styles.detailTitle}>子会话详情与控制权接管</h3>
           {!selectedNode ? (
             <p className={styles.hint}>从调用树选择一个节点查看只读详情。</p>
           ) : (
@@ -1309,6 +1332,7 @@ export function DelegationTree({
                   connection={connection}
                   targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id]}
                   onSessionExpired={onSessionExpired}
+                  broadcastSource={broadcastSourceRef.current}
                   onRefresh={() => { refreshTree(); onTakeoverRefresh?.() }}
                   onConflict={(reason) => {
                     if (selectedNode.child_session_id) {
