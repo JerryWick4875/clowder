@@ -1,0 +1,1318 @@
+import { Badge, Button, Empty } from '@clowder/ui'
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Network,
+  RefreshCw,
+} from 'lucide-react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
+import styles from './DelegationTree.module.css'
+
+const DELEGATION_STATES = [
+  'submitting',
+  'running',
+  'waiting',
+  'uncertain',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'incomplete',
+] as const
+
+export type DelegationLifecycleState = (typeof DELEGATION_STATES)[number]
+
+const RESULT_DELIVERY_STATES = [
+  'none',
+  'pending',
+  'delivering',
+  'delivered',
+  'uncertain',
+  'failed',
+] as const
+
+export type DelegationResultDeliveryState = (typeof RESULT_DELIVERY_STATES)[number]
+
+export interface DelegationResultSummary {
+  text: string
+  truncated: boolean
+  error_code: string | null
+}
+
+export interface DelegationTargetSnapshot {
+  environment_id: string
+  instance_id: string
+  system_account: string
+  directory: string
+  canonical_directory: string
+  provider_id: string
+  model_id: string
+  variant: string
+}
+
+export interface DelegationQueuedSupplement {
+  queue_id: string
+  seq: number
+  state: string
+  text: string
+  controller_epoch: number
+  error_code: string | null
+  materialized_request_id: string | null
+  created_at: number
+  updated_at: number
+}
+
+export interface DelegationCancelTarget {
+  delegation_id: string
+  outcome: string
+}
+
+export interface DelegationCancelOperation {
+  cancel_id: string
+  scope: string
+  status: string
+  expected_controller_epoch: number
+  error_code: string | null
+  created_at: number
+  updated_at: number
+  targets: DelegationCancelTarget[]
+}
+
+export interface DelegationNode {
+  delegation_id: string
+  parent_session_id: string
+  parent_delegation_id: string | null
+  root_delegation_id: string
+  depth: number
+  caller_kind: string
+  state: DelegationLifecycleState
+  uncertain_reason: string | null
+  needs_verification: boolean
+  error_code: string | null
+  result_delivery_state: DelegationResultDeliveryState
+  result_summary: DelegationResultSummary | null
+  target_snapshot: DelegationTargetSnapshot
+  child_session_id: string | null
+  child_request_id: string | null
+  controller_kind: string
+  controller_id: string
+  controller_epoch: number
+  next_action: string | null
+  created_at: number
+  updated_at: number
+  terminal_at: number | null
+  result_delivered_at: number | null
+  queued_supplements: DelegationQueuedSupplement[]
+  cancel_operations: DelegationCancelOperation[]
+  children: DelegationNode[]
+}
+
+export interface DelegationPage {
+  session_id: string
+  roots: DelegationNode[]
+  has_more: boolean
+  next_cursor: string | null
+}
+
+export interface DelegationTreeProps {
+  sessionId: string
+  connection: 'connecting' | 'connected' | 'reconnecting'
+  environmentStatus?: 'online' | 'offline' | 'revoked' | null
+  onSessionExpired: () => void
+}
+
+const LIFECYCLE_LABEL: Record<DelegationLifecycleState, string> = {
+  submitting: '提交中',
+  running: '运行中',
+  waiting: '等待中',
+  uncertain: '不确定',
+  succeeded: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+  incomplete: '未确认完成',
+}
+
+const RESULT_DELIVERY_LABEL: Record<DelegationResultDeliveryState, string> = {
+  none: '无',
+  pending: '待投递',
+  delivering: '投递中',
+  delivered: '已投递',
+  uncertain: '投递不确定',
+  failed: '投递失败',
+}
+
+const QUEUE_STATE_LABEL: Record<string, string> = {
+  queued: '排队中',
+  dispatching: '派发中',
+  materialized: '已物化',
+  cancelled: '已取消',
+  epoch_invalidated: '代次失效',
+  uncertain: '不确定',
+  failed: '失败',
+}
+
+const CANCEL_SCOPE_LABEL: Record<string, string> = {
+  current_turn: '当前轮次',
+  child: '单个子会话',
+  tree: '整棵树',
+}
+
+const CANCEL_STATUS_LABEL: Record<string, string> = {
+  accepted: '已接受',
+  partially_confirmed: '部分确认',
+  confirmed: '已确认',
+  unconfirmed: '未确认',
+  failed: '失败',
+}
+
+const CANCEL_OUTCOME_LABEL: Record<string, string> = {
+  pending: '等待中',
+  cancelled: '已取消',
+  cancelling: '正在取消',
+  epoch_fenced: '代次已过期',
+  unconfirmed: '未确认',
+  already_terminal: '已处于终态',
+  failed: '失败',
+}
+
+const MAX_TREE_DEPTH = 3
+const MAX_PARSE_NESTING = 16
+
+type LoadErrorKind = 'not_found' | 'forbidden' | 'expired' | 'retryable' | 'malformed'
+
+interface LoadError {
+  kind: LoadErrorKind
+  message: string
+  retryable: boolean
+}
+
+type FetchOutcome =
+  | { kind: 'ok'; page: DelegationPage }
+  | { kind: 'error'; error: LoadError }
+  | { kind: 'cancelled' }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isNullableNonEmptyString(value: unknown): value is string | null {
+  return value === null || (typeof value === 'string' && value.length > 0)
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isLifecycleState(value: unknown): value is DelegationLifecycleState {
+  return (
+    typeof value === 'string' &&
+    (DELEGATION_STATES as readonly string[]).includes(value)
+  )
+}
+
+function isResultDeliveryState(value: unknown): value is DelegationResultDeliveryState {
+  return (
+    typeof value === 'string' &&
+    (RESULT_DELIVERY_STATES as readonly string[]).includes(value)
+  )
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  )
+}
+
+function parseResultSummary(value: unknown): DelegationResultSummary | null | undefined {
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  if (
+    typeof value.text !== 'string' ||
+    typeof value.truncated !== 'boolean' ||
+    !isNullableString(value.error_code)
+  ) {
+    return undefined
+  }
+  return {
+    text: value.text,
+    truncated: value.truncated,
+    error_code: value.error_code,
+  }
+}
+
+function parseTargetSnapshot(value: unknown): DelegationTargetSnapshot | null {
+  if (!isRecord(value)) return null
+  if (
+    typeof value.environment_id !== 'string' ||
+    typeof value.instance_id !== 'string' ||
+    typeof value.system_account !== 'string' ||
+    typeof value.directory !== 'string' ||
+    typeof value.canonical_directory !== 'string' ||
+    typeof value.provider_id !== 'string' ||
+    typeof value.model_id !== 'string' ||
+    typeof value.variant !== 'string'
+  ) {
+    return null
+  }
+  return {
+    environment_id: value.environment_id,
+    instance_id: value.instance_id,
+    system_account: value.system_account,
+    directory: value.directory,
+    canonical_directory: value.canonical_directory,
+    provider_id: value.provider_id,
+    model_id: value.model_id,
+    variant: value.variant,
+  }
+}
+
+function parseQueuedSupplements(value: unknown): DelegationQueuedSupplement[] | null {
+  if (!Array.isArray(value)) return null
+  const items: DelegationQueuedSupplement[] = []
+  for (const item of value) {
+    if (
+      !isRecord(item) ||
+      !isNonEmptyString(item.queue_id) ||
+      !isNonNegativeInteger(item.seq) ||
+      !isNonEmptyString(item.state) ||
+      typeof item.text !== 'string' ||
+      !isNonNegativeInteger(item.controller_epoch) ||
+      !isNullableString(item.error_code) ||
+      !isNullableString(item.materialized_request_id) ||
+      !isNonNegativeInteger(item.created_at) ||
+      !isNonNegativeInteger(item.updated_at)
+    ) {
+      return null
+    }
+    items.push({
+      queue_id: item.queue_id,
+      seq: item.seq,
+      state: item.state,
+      text: item.text,
+      controller_epoch: item.controller_epoch,
+      error_code: item.error_code,
+      materialized_request_id: item.materialized_request_id,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+    })
+  }
+  return items
+}
+
+function parseCancelOperations(value: unknown): DelegationCancelOperation[] | null {
+  if (!Array.isArray(value)) return null
+  const operations: DelegationCancelOperation[] = []
+  for (const item of value) {
+    if (
+      !isRecord(item) ||
+      !isNonEmptyString(item.cancel_id) ||
+      !isNonEmptyString(item.scope) ||
+      !isNonEmptyString(item.status) ||
+      !isNonNegativeInteger(item.expected_controller_epoch) ||
+      !isNullableString(item.error_code) ||
+      !isNonNegativeInteger(item.created_at) ||
+      !isNonNegativeInteger(item.updated_at) ||
+      !Array.isArray(item.targets)
+    ) {
+      return null
+    }
+    const targets: DelegationCancelTarget[] = []
+    for (const target of item.targets) {
+      if (
+        !isRecord(target) ||
+        !isNonEmptyString(target.delegation_id) ||
+        !isNonEmptyString(target.outcome)
+      ) {
+        return null
+      }
+      targets.push({
+        delegation_id: target.delegation_id,
+        outcome: target.outcome,
+      })
+    }
+    operations.push({
+      cancel_id: item.cancel_id,
+      scope: item.scope,
+      status: item.status,
+      expected_controller_epoch: item.expected_controller_epoch,
+      error_code: item.error_code,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+      targets,
+    })
+  }
+  return operations
+}
+
+function parseDelegationNode(value: unknown, nesting: number): DelegationNode | null {
+  if (nesting > MAX_PARSE_NESTING || !isRecord(value)) return null
+  if (
+    !isNonEmptyString(value.delegation_id) ||
+    !isNonEmptyString(value.parent_session_id) ||
+    !isNullableNonEmptyString(value.parent_delegation_id) ||
+    !isNonEmptyString(value.root_delegation_id) ||
+    !isNonNegativeInteger(value.depth) ||
+    value.depth < 1 ||
+    !isNonEmptyString(value.caller_kind) ||
+    !isLifecycleState(value.state) ||
+    !isNullableString(value.uncertain_reason) ||
+    typeof value.needs_verification !== 'boolean' ||
+    !isNullableString(value.error_code) ||
+    !isResultDeliveryState(value.result_delivery_state) ||
+    !isNullableNonEmptyString(value.child_session_id) ||
+    !isNullableNonEmptyString(value.child_request_id) ||
+    !isNonEmptyString(value.controller_kind) ||
+    !isNonEmptyString(value.controller_id) ||
+    !isNonNegativeInteger(value.controller_epoch) ||
+    !isNullableString(value.next_action) ||
+    !isNonNegativeInteger(value.created_at) ||
+    !isNonNegativeInteger(value.updated_at) ||
+    !(value.terminal_at === null || isNonNegativeInteger(value.terminal_at)) ||
+    !(
+      value.result_delivered_at === null ||
+      isNonNegativeInteger(value.result_delivered_at)
+    ) ||
+    !Array.isArray(value.children)
+  ) {
+    return null
+  }
+  const resultSummary = parseResultSummary(value.result_summary)
+  if (resultSummary === undefined) return null
+  const targetSnapshot = parseTargetSnapshot(value.target_snapshot)
+  if (!targetSnapshot) return null
+  const queuedSupplements = parseQueuedSupplements(value.queued_supplements)
+  if (!queuedSupplements) return null
+  const cancelOperations = parseCancelOperations(value.cancel_operations)
+  if (!cancelOperations) return null
+  const children: DelegationNode[] = []
+  for (const child of value.children) {
+    const parsed = parseDelegationNode(child, nesting + 1)
+    if (!parsed) return null
+    children.push(parsed)
+  }
+  return {
+    delegation_id: value.delegation_id,
+    parent_session_id: value.parent_session_id,
+    parent_delegation_id: value.parent_delegation_id,
+    root_delegation_id: value.root_delegation_id,
+    depth: value.depth,
+    caller_kind: value.caller_kind,
+    state: value.state,
+    uncertain_reason: value.uncertain_reason,
+    needs_verification: value.needs_verification,
+    error_code: value.error_code,
+    result_delivery_state: value.result_delivery_state,
+    result_summary: resultSummary,
+    target_snapshot: targetSnapshot,
+    child_session_id: value.child_session_id,
+    child_request_id: value.child_request_id,
+    controller_kind: value.controller_kind,
+    controller_id: value.controller_id,
+    controller_epoch: value.controller_epoch,
+    next_action: value.next_action,
+    created_at: value.created_at,
+    updated_at: value.updated_at,
+    terminal_at: value.terminal_at,
+    result_delivered_at: value.result_delivered_at,
+    queued_supplements: queuedSupplements,
+    cancel_operations: cancelOperations,
+    children,
+  }
+}
+
+/**
+ * Parses and validates the whole read-only page response. A single malformed
+ * node rejects the entire package rather than rendering a partial guess.
+ */
+export function parseDelegationPage(
+  data: unknown,
+  expectedSessionId?: string,
+): DelegationPage | null {
+  if (!isRecord(data)) return null
+  if (!isNonEmptyString(data.session_id)) return null
+  if (expectedSessionId !== undefined && data.session_id !== expectedSessionId) {
+    return null
+  }
+  if (!Array.isArray(data.roots)) return null
+  if (typeof data.has_more !== 'boolean') return null
+  if (!isNullableString(data.next_cursor)) return null
+  if (
+    data.has_more &&
+    (typeof data.next_cursor !== 'string' || data.next_cursor.length === 0)
+  ) {
+    return null
+  }
+  const roots: DelegationNode[] = []
+  for (const root of data.roots) {
+    const parsed = parseDelegationNode(root, 1)
+    if (!parsed) return null
+    roots.push(parsed)
+  }
+  return {
+    session_id: data.session_id,
+    roots,
+    has_more: data.has_more,
+    next_cursor: data.next_cursor,
+  }
+}
+
+const notFoundError: LoadError = {
+  kind: 'not_found',
+  message: '调用树不可用或无权查看',
+  retryable: false,
+}
+
+const forbiddenError: LoadError = {
+  kind: 'forbidden',
+  message: '无权查看调用树。',
+  retryable: false,
+}
+
+const expiredError: LoadError = {
+  kind: 'expired',
+  message: '登录已失效，请重新登录。',
+  retryable: false,
+}
+
+const networkError: LoadError = {
+  kind: 'retryable',
+  message: '无法加载调用树，请稍后重试。',
+  retryable: true,
+}
+
+const malformedError: LoadError = {
+  kind: 'malformed',
+  message: '调用树响应格式无效，未显示数据，请稍后重试。',
+  retryable: true,
+}
+
+const invalidRequestError: LoadError = {
+  kind: 'malformed',
+  message: '调用树请求无效，无法显示。',
+  retryable: true,
+}
+
+async function fetchDelegationPage(
+  sessionId: string,
+  cursor: string | null,
+  signal: AbortSignal,
+): Promise<FetchOutcome> {
+  const query = cursor === null ? 'limit=20' : `limit=20&cursor=${encodeURIComponent(cursor)}`
+  const url = `/api/sessions/${encodeURIComponent(sessionId)}/delegations?${query}`
+  let response: Response
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal,
+    })
+  } catch (error) {
+    if (signal.aborted || isAbortError(error)) return { kind: 'cancelled' }
+    return { kind: 'error', error: networkError }
+  }
+  if (signal.aborted) return { kind: 'cancelled' }
+  if (response.status === 401) return { kind: 'error', error: expiredError }
+  if (response.status === 404) return { kind: 'error', error: notFoundError }
+  if (response.status === 403) return { kind: 'error', error: forbiddenError }
+  if (!response.ok) {
+    return {
+      kind: 'error',
+      error: response.status === 400 ? invalidRequestError : networkError,
+    }
+  }
+  let data: unknown
+  try {
+    data = await response.json()
+  } catch {
+    if (signal.aborted) return { kind: 'cancelled' }
+    return { kind: 'error', error: malformedError }
+  }
+  if (signal.aborted) return { kind: 'cancelled' }
+  const page = parseDelegationPage(data, sessionId)
+  if (!page) return { kind: 'error', error: malformedError }
+  return { kind: 'ok', page }
+}
+
+function formatTimestamp(seconds: number | null): string {
+  if (seconds === null) return '无'
+  if (!Number.isSafeInteger(seconds) || seconds < 0) return String(seconds)
+  const date = new Date(seconds * 1000)
+  if (Number.isNaN(date.getTime())) return String(seconds)
+  try {
+    return `${date.toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })}（${seconds}）`
+  } catch {
+    return `${date.toISOString()}（${seconds}）`
+  }
+}
+
+function lifecycleTone(
+  state: DelegationLifecycleState,
+): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (state) {
+    case 'running':
+    case 'submitting':
+      return 'accent'
+    case 'waiting':
+    case 'uncertain':
+      return 'warning'
+    case 'succeeded':
+      return 'success'
+    case 'failed':
+      return 'danger'
+    case 'cancelled':
+    case 'incomplete':
+      return 'neutral'
+  }
+}
+
+function labelOrRaw(map: Record<string, string>, value: string): string {
+  return map[value] ? `${map[value]}（${value}）` : value
+}
+
+function collectNodeIds(nodes: DelegationNode[], out: Set<string>): void {
+  for (const node of nodes) {
+    if (out.has(node.delegation_id)) continue
+    out.add(node.delegation_id)
+    collectNodeIds(node.children, out)
+  }
+}
+
+function mergeRoots(
+  existing: DelegationNode[],
+  incoming: DelegationNode[],
+): DelegationNode[] {
+  const ids = new Set<string>()
+  collectNodeIds(existing, ids)
+  const next = [...existing]
+  let changed = false
+  for (const root of incoming) {
+    if (ids.has(root.delegation_id)) continue
+    ids.add(root.delegation_id)
+    collectNodeIds(root.children, ids)
+    next.push(root)
+    changed = true
+  }
+  return changed ? next : existing
+}
+
+interface TreeRow {
+  node: DelegationNode
+  level: number
+  hasChildren: boolean
+  expanded: boolean
+  parentId: string | null
+}
+
+function childAllowed(parent: DelegationNode, child: DelegationNode): boolean {
+  if (child.delegation_id === parent.delegation_id) return false
+  if (
+    child.parent_delegation_id !== null &&
+    child.parent_delegation_id !== parent.delegation_id
+  ) {
+    return false
+  }
+  return true
+}
+
+function buildTreeRows(
+  roots: DelegationNode[],
+  collapsed: Set<string>,
+): TreeRow[] {
+  const rows: TreeRow[] = []
+  const visited = new Set<string>()
+
+  function visit(node: DelegationNode, level: number, parentId: string | null): void {
+    if (level > MAX_TREE_DEPTH) return
+    if (visited.has(node.delegation_id)) return
+    visited.add(node.delegation_id)
+    const eligibleChildren =
+      level < MAX_TREE_DEPTH
+        ? node.children.filter(
+            (child) => childAllowed(node, child) && !visited.has(child.delegation_id),
+          )
+        : []
+    const expanded = !collapsed.has(node.delegation_id)
+    rows.push({
+      node,
+      level,
+      hasChildren: eligibleChildren.length > 0,
+      expanded,
+      parentId,
+    })
+    if (eligibleChildren.length > 0 && expanded) {
+      for (const child of eligibleChildren) {
+        visit(child, level + 1, node.delegation_id)
+      }
+    }
+  }
+
+  for (const root of roots) visit(root, 1, null)
+  return rows
+}
+
+function buildNodeIndex(roots: DelegationNode[]): Map<string, DelegationNode> {
+  const index = new Map<string, DelegationNode>()
+  const visited = new Set<string>()
+
+  function visit(node: DelegationNode, level: number): void {
+    if (level > MAX_TREE_DEPTH) return
+    if (visited.has(node.delegation_id)) return
+    visited.add(node.delegation_id)
+    index.set(node.delegation_id, node)
+    if (level >= MAX_TREE_DEPTH) return
+    for (const child of node.children) {
+      if (childAllowed(node, child)) visit(child, level + 1)
+    }
+  }
+
+  for (const root of roots) visit(root, 1)
+  return index
+}
+
+function DetailField({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </>
+  )
+}
+
+function offlineNotice(
+  connection: DelegationTreeProps['connection'],
+  environmentStatus: DelegationTreeProps['environmentStatus'],
+): string | null {
+  const parts: string[] = []
+  if (environmentStatus === 'offline') {
+    parts.push('运行环境当前离线，仍可只读查看服务端已保存的调用树快照。')
+  } else if (environmentStatus === 'revoked') {
+    parts.push('运行环境已撤销，仍可只读查看服务端已保存的调用树快照。')
+  }
+  if (connection === 'connecting') {
+    parts.push('实时连接正在建立，当前仅显示服务端只读快照，可能不是最新状态。')
+  } else if (connection === 'reconnecting') {
+    parts.push('实时连接已断开，当前仅显示服务端只读快照，可能不是最新状态。')
+  }
+  return parts.length > 0 ? parts.join(' ') : null
+}
+
+export function DelegationTree({
+  sessionId,
+  connection,
+  environmentStatus = null,
+  onSessionExpired,
+}: DelegationTreeProps) {
+  const [roots, setRoots] = useState<DelegationNode[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<LoadError | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [loadMoreError, setLoadMoreError] = useState<LoadError | null>(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
+  const [loadNonce, setLoadNonce] = useState(0)
+  const [activeKey, setActiveKey] = useState<string | null>(null)
+
+  const epochRef = useRef(0)
+  const sessionRef = useRef(sessionId)
+  const initialControllerRef = useRef<AbortController | null>(null)
+  const loadMoreControllerRef = useRef<AbortController | null>(null)
+  const loadMoreInFlightRef = useRef(false)
+  const onSessionExpiredRef = useRef(onSessionExpired)
+  onSessionExpiredRef.current = onSessionExpired
+  const treeRef = useRef<HTMLUListElement>(null)
+
+  const clearLoaded = useCallback(() => {
+    setRoots([])
+    setSelectedId(null)
+    setCollapsed(new Set())
+    setActiveKey(null)
+    setHasMore(false)
+    setNextCursor(null)
+    setLoadMoreError(null)
+  }, [])
+
+  useEffect(() => {
+    if (sessionRef.current !== sessionId) {
+      sessionRef.current = sessionId
+      clearLoaded()
+      setLoadingMore(false)
+    }
+    const epoch = ++epochRef.current
+    initialControllerRef.current?.abort()
+    loadMoreControllerRef.current?.abort()
+    loadMoreControllerRef.current = null
+    loadMoreInFlightRef.current = false
+    setLoadingMore(false)
+    setLoadMoreError(null)
+    setError(null)
+    setLoading(true)
+    const controller = new AbortController()
+    initialControllerRef.current = controller
+
+    async function load(): Promise<void> {
+      const outcome = await fetchDelegationPage(sessionId, null, controller.signal)
+      if (
+        outcome.kind === 'cancelled' ||
+        controller.signal.aborted ||
+        epoch !== epochRef.current
+      ) {
+        return
+      }
+      if (outcome.kind === 'error') {
+        setLoading(false)
+        setError(outcome.error)
+        if (
+          outcome.error.kind === 'expired' ||
+          outcome.error.kind === 'not_found' ||
+          outcome.error.kind === 'forbidden'
+        ) {
+          clearLoaded()
+        } else if (outcome.error.kind === 'malformed') {
+          clearLoaded()
+        }
+        if (outcome.error.kind === 'expired') onSessionExpiredRef.current()
+        return
+      }
+      setRoots(outcome.page.roots)
+      setHasMore(outcome.page.has_more)
+      setNextCursor(outcome.page.next_cursor)
+      setLoading(false)
+    }
+
+    void load()
+    return () => {
+      controller.abort()
+      loadMoreControllerRef.current?.abort()
+      if (initialControllerRef.current === controller) {
+        initialControllerRef.current = null
+      }
+      if (epoch === epochRef.current) epochRef.current += 1
+    }
+  }, [sessionId, loadNonce, clearLoaded])
+
+  const requestMore = useCallback(
+    async (cursor: string): Promise<void> => {
+      if (loadMoreInFlightRef.current) return
+      const epoch = epochRef.current
+      const controller = new AbortController()
+      loadMoreControllerRef.current?.abort()
+      loadMoreControllerRef.current = controller
+      loadMoreInFlightRef.current = true
+      setLoadingMore(true)
+      setLoadMoreError(null)
+      try {
+        const outcome = await fetchDelegationPage(sessionId, cursor, controller.signal)
+        if (
+          outcome.kind === 'cancelled' ||
+          controller.signal.aborted ||
+          epoch !== epochRef.current
+        ) {
+          return
+        }
+        if (outcome.kind === 'error') {
+          if (outcome.error.kind === 'expired') {
+            clearLoaded()
+            setError(outcome.error)
+            onSessionExpiredRef.current()
+          } else if (
+            outcome.error.kind === 'not_found' ||
+            outcome.error.kind === 'forbidden'
+          ) {
+            clearLoaded()
+            setError(outcome.error)
+          } else {
+            setLoadMoreError(outcome.error)
+          }
+          return
+        }
+        setRoots((current) => mergeRoots(current, outcome.page.roots))
+        setHasMore(outcome.page.has_more)
+        setNextCursor(outcome.page.next_cursor)
+      } finally {
+        if (loadMoreControllerRef.current === controller) {
+          loadMoreControllerRef.current = null
+        }
+        if (epoch === epochRef.current) {
+          loadMoreInFlightRef.current = false
+          setLoadingMore(false)
+        }
+      }
+    },
+    [clearLoaded, sessionId],
+  )
+
+  const rows = useMemo(() => buildTreeRows(roots, collapsed), [roots, collapsed])
+  const nodeIndex = useMemo(() => buildNodeIndex(roots), [roots])
+  const selectedNode = selectedId ? (nodeIndex.get(selectedId) ?? null) : null
+  const notice = offlineNotice(connection, environmentStatus)
+  const effectiveActiveKey =
+    activeKey && rows.some((row) => row.node.delegation_id === activeKey)
+      ? activeKey
+      : selectedId && rows.some((row) => row.node.delegation_id === selectedId)
+        ? selectedId
+        : (rows[0]?.node.delegation_id ?? null)
+
+  function toggleNode(delegationId: string): void {
+    setCollapsed((current) => {
+      const next = new Set(current)
+      if (next.has(delegationId)) next.delete(delegationId)
+      else next.add(delegationId)
+      return next
+    })
+  }
+
+  function handleTreeKeyDown(event: KeyboardEvent<HTMLUListElement>): void {
+    const container = treeRef.current
+    if (!container) return
+    const target =
+      event.target instanceof HTMLElement
+        ? event.target.closest<HTMLButtonElement>('button[role="treeitem"]')
+        : null
+    if (!target) return
+    const items = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[role="treeitem"]'),
+    )
+    const position = items.indexOf(target)
+    if (position < 0) return
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      items[Math.min(position + 1, items.length - 1)]?.focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      items[Math.max(position - 1, 0)]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      items[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      items[items.length - 1]?.focus()
+    } else if (event.key === 'ArrowRight') {
+      const delegationId = target.dataset.delegationId
+      if (target.getAttribute('aria-expanded') === 'false' && delegationId) {
+        event.preventDefault()
+        toggleNode(delegationId)
+        return
+      }
+      const next = items[position + 1]
+      if (
+        next &&
+        Number(next.getAttribute('aria-level')) > Number(target.getAttribute('aria-level'))
+      ) {
+        event.preventDefault()
+        next.focus()
+      }
+    } else if (event.key === 'ArrowLeft') {
+      const delegationId = target.dataset.delegationId
+      if (target.getAttribute('aria-expanded') === 'true' && delegationId) {
+        event.preventDefault()
+        toggleNode(delegationId)
+        return
+      }
+      const parentId = target.dataset.parentId
+      if (parentId) {
+        const parent = items.find((item) => item.dataset.delegationId === parentId)
+        if (parent) {
+          event.preventDefault()
+          parent.focus()
+        }
+      }
+    }
+  }
+
+  return (
+    <aside id="session-delegations-panel" className={styles.panel} aria-label="调用树面板">
+      <header className={styles.header}>
+        <div className={styles.titleRow}>
+          <Network aria-hidden />
+          <strong>调用树</strong>
+        </div>
+        <Badge tone="neutral">只读</Badge>
+      </header>
+      {notice && (
+        <p role="status" className={styles.offlineNotice}>
+          <Badge tone="warning">
+            {environmentStatus === 'offline' || environmentStatus === 'revoked'
+              ? '离线只读'
+              : '只读快照'}
+          </Badge>
+          <span>{notice}</span>
+        </p>
+      )}
+      <div className={styles.body}>
+        <section className={styles.treeSection} aria-label="调用树列表">
+          {loading && roots.length === 0 && (
+            <div role="status" aria-busy="true" className={styles.stateBox}>
+              <p>正在加载调用树…</p>
+            </div>
+          )}
+          {loading && roots.length > 0 && (
+            <p role="status" className={styles.hint}>
+              正在刷新调用树…
+            </p>
+          )}
+          {error && (
+            <div className={styles.stateBox}>
+              <p role="alert" className={styles.errorText}>
+                <AlertTriangle aria-hidden />
+                {error.message}
+              </p>
+              {error.retryable && (
+                <Button
+                  busy={loading}
+                  onClick={() => setLoadNonce((value) => value + 1)}
+                >
+                  <RefreshCw aria-hidden />
+                  重试加载调用树
+                </Button>
+              )}
+            </div>
+          )}
+          {!loading && !error && roots.length === 0 && (
+            <Empty title="暂无调用">
+              <span>当前会话还没有调用树记录。</span>
+            </Empty>
+          )}
+          {rows.length > 0 && (
+            <ul
+              ref={treeRef}
+              className={styles.tree}
+              role="tree"
+              aria-label="调用树"
+              onKeyDown={handleTreeKeyDown}
+            >
+              {rows.map((row) => {
+                const { node } = row
+                const selected = node.delegation_id === selectedId
+                return (
+                  <li key={node.delegation_id} role="none">
+                    <div
+                      className={styles.nodeRow}
+                      style={{
+                        paddingInlineStart: `calc(${row.level - 1} * var(--space-3))`,
+                      }}
+                    >
+                      {row.hasChildren ? (
+                        <button
+                          type="button"
+                          className={styles.toggle}
+                          aria-label={`${row.expanded ? '折叠' : '展开'} ${node.delegation_id}`}
+                          aria-expanded={row.expanded}
+                          onClick={() => toggleNode(node.delegation_id)}
+                        >
+                          {row.expanded ? (
+                            <ChevronDown aria-hidden />
+                          ) : (
+                            <ChevronRight aria-hidden />
+                          )}
+                        </button>
+                      ) : (
+                        <span className={styles.toggleSpacer} aria-hidden="true" />
+                      )}
+                      <button
+                        type="button"
+                        role="treeitem"
+                        className={styles.treeItem}
+                        aria-level={row.level}
+                        aria-expanded={row.hasChildren ? row.expanded : undefined}
+                        aria-selected={selected}
+                        tabIndex={node.delegation_id === effectiveActiveKey ? 0 : -1}
+                        data-delegation-id={node.delegation_id}
+                        data-parent-id={row.parentId ?? undefined}
+                        onFocus={() => setActiveKey(node.delegation_id)}
+                        onClick={() => setSelectedId(node.delegation_id)}
+                      >
+                        <span className={styles.nodeMain}>
+                          <span className={styles.nodeId}>{node.delegation_id}</span>
+                          <Badge tone={lifecycleTone(node.state)}>
+                            {LIFECYCLE_LABEL[node.state]}
+                          </Badge>
+                          {selected && <Check aria-hidden className={styles.selectedMark} />}
+                        </span>
+                        <span className={styles.nodeMeta}>
+                          <span>深度 {node.depth}</span>
+                          <span>
+                            投递 {RESULT_DELIVERY_LABEL[node.result_delivery_state]}（
+                            {node.result_delivery_state}）
+                          </span>
+                          {node.needs_verification && (
+                            <Badge tone="warning">待核对</Badge>
+                          )}
+                          {node.next_action !== null && (
+                            <span>下一步 {node.next_action}</span>
+                          )}
+                          <span>
+                            控制器 {node.controller_kind} / {node.controller_id} / epoch{' '}
+                            {node.controller_epoch}
+                          </span>
+                          <span>queued_supplements：{node.queued_supplements.length}</span>
+                          <span>cancel_operations：{node.cancel_operations.length}</span>
+                          <span>创建于 {formatTimestamp(node.created_at)}</span>
+                        </span>
+                      </button>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          {loadMoreError && (
+            <div className={styles.stateBox}>
+              <p role="alert" className={styles.errorText}>
+                <AlertTriangle aria-hidden />
+                {loadMoreError.message}
+              </p>
+              {loadMoreError.retryable && nextCursor && (
+                <Button
+                  busy={loadingMore}
+                  onClick={() => {
+                    if (nextCursor) void requestMore(nextCursor)
+                  }}
+                >
+                  <RefreshCw aria-hidden />
+                  重试加载更多
+                </Button>
+              )}
+            </div>
+          )}
+          {!loadMoreError && hasMore && nextCursor && roots.length > 0 && (
+            <div className={styles.loadMoreRow}>
+              <Button
+                busy={loadingMore}
+                onClick={() => {
+                  if (nextCursor) void requestMore(nextCursor)
+                }}
+              >
+                加载更多
+              </Button>
+            </div>
+          )}
+        </section>
+        <section className={styles.detailSection} role="region" aria-label="子会话只读详情">
+          <h3 className={styles.detailTitle}>子会话只读详情</h3>
+          {!selectedNode ? (
+            <p className={styles.hint}>从调用树选择一个节点查看只读详情。</p>
+          ) : (
+            <div className={styles.detailContent}>
+              <dl className={styles.detailList}>
+                <DetailField label="delegation_id">
+                  <code>{selectedNode.delegation_id}</code>
+                </DetailField>
+                <DetailField label="parent_delegation_id">
+                  {selectedNode.parent_delegation_id ?? '无（根节点）'}
+                </DetailField>
+                <DetailField label="root_delegation_id">
+                  <code>{selectedNode.root_delegation_id}</code>
+                </DetailField>
+                <DetailField label="depth">{selectedNode.depth}</DetailField>
+                <DetailField label="lifecycle state">
+                  {LIFECYCLE_LABEL[selectedNode.state]}（{selectedNode.state}）
+                </DetailField>
+                <DetailField label="uncertain_reason">
+                  {selectedNode.uncertain_reason ?? '无'}
+                </DetailField>
+                <DetailField label="needs_verification">
+                  {selectedNode.needs_verification ? '是' : '否'}
+                </DetailField>
+                <DetailField label="error_code">
+                  {selectedNode.error_code ?? '无'}
+                </DetailField>
+                <DetailField label="result_delivery_state">
+                  {RESULT_DELIVERY_LABEL[selectedNode.result_delivery_state]}（
+                  {selectedNode.result_delivery_state}）
+                </DetailField>
+                <DetailField label="next_action">
+                  {selectedNode.next_action ?? '无'}
+                </DetailField>
+                <DetailField label="controller">
+                  <span>
+                    {selectedNode.controller_kind} / {selectedNode.controller_id} / epoch{' '}
+                    {selectedNode.controller_epoch}
+                  </span>
+                </DetailField>
+                <DetailField label="child_session_id">
+                  {selectedNode.child_session_id === null ? (
+                    '未确认'
+                  ) : (
+                    <code>{selectedNode.child_session_id}</code>
+                  )}
+                </DetailField>
+                <DetailField label="child_request_id">
+                  {selectedNode.child_request_id === null ? (
+                    '未确认'
+                  ) : (
+                    <code>{selectedNode.child_request_id}</code>
+                  )}
+                </DetailField>
+                {(
+                  [
+                    ['created_at', selectedNode.created_at],
+                    ['updated_at', selectedNode.updated_at],
+                    ['terminal_at', selectedNode.terminal_at],
+                    ['result_delivered_at', selectedNode.result_delivered_at],
+                  ] as const
+                ).map(([label, value]) => (
+                  <DetailField key={label} label={label}>
+                    {formatTimestamp(value)}
+                  </DetailField>
+                ))}
+              </dl>
+              <section className={styles.detailGroup} aria-label="result_summary">
+                <h4>result_summary</h4>
+                {selectedNode.result_summary === null ? (
+                  <p className={styles.hint}>暂无结果摘要。</p>
+                ) : (
+                  <>
+                    <p className={styles.summaryText}>
+                      {selectedNode.result_summary.text.length === 0 ? (
+                        <span className={styles.hint}>（空摘要）</span>
+                      ) : (
+                        selectedNode.result_summary.text
+                      )}
+                    </p>
+                    <div className={styles.inlineMeta}>
+                      <span>truncated：{selectedNode.result_summary.truncated ? '是' : '否'}</span>
+                      {selectedNode.result_summary.truncated && (
+                        <Badge tone="warning">已截断</Badge>
+                      )}
+                      <span>
+                        error_code：{selectedNode.result_summary.error_code ?? '无'}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </section>
+              <section className={styles.detailGroup} aria-label="target_snapshot">
+                <h4>target_snapshot</h4>
+                <dl className={styles.detailList}>
+                  <DetailField label="environment_id">
+                    {selectedNode.target_snapshot.environment_id || '（空）'}
+                  </DetailField>
+                  <DetailField label="instance_id">
+                    {selectedNode.target_snapshot.instance_id || '（空）'}
+                  </DetailField>
+                  <DetailField label="system_account">
+                    {selectedNode.target_snapshot.system_account || '（空）'}
+                  </DetailField>
+                  <DetailField label="directory">
+                    <code>{selectedNode.target_snapshot.directory || '（空）'}</code>
+                  </DetailField>
+                  <DetailField label="canonical_directory">
+                    <code>{selectedNode.target_snapshot.canonical_directory || '（空）'}</code>
+                  </DetailField>
+                  <DetailField label="provider_id">
+                    {selectedNode.target_snapshot.provider_id || '（空）'}
+                  </DetailField>
+                  <DetailField label="model_id">
+                    {selectedNode.target_snapshot.model_id || '（空）'}
+                  </DetailField>
+                  <DetailField label="variant">
+                    {selectedNode.target_snapshot.variant || '（空）'}
+                  </DetailField>
+                </dl>
+              </section>
+              <section className={styles.detailGroup} aria-label="queued_supplements">
+                <h4>queued_supplements</h4>
+                {selectedNode.queued_supplements.length === 0 ? (
+                  <p className={styles.hint}>无排队补充。</p>
+                ) : (
+                  <ol className={styles.recordList} aria-label="queued_supplements 列表">
+                    {selectedNode.queued_supplements.map((item) => (
+                      <li key={item.queue_id} className={styles.recordItem}>
+                        <div className={styles.inlineMeta}>
+                          <span>seq {item.seq}</span>
+                          <Badge tone="neutral">
+                            {labelOrRaw(QUEUE_STATE_LABEL, item.state)}
+                          </Badge>
+                          <span>epoch {item.controller_epoch}</span>
+                        </div>
+                        <p className={styles.safeText}>{item.text}</p>
+                        <div className={styles.inlineMeta}>
+                          <code>{item.queue_id}</code>
+                          {item.error_code !== null && (
+                            <span>error_code：{item.error_code}</span>
+                          )}
+                          {item.materialized_request_id !== null && (
+                            <span>
+                              materialized_request_id：{item.materialized_request_id}
+                            </span>
+                          )}
+                          <span>created_at：{formatTimestamp(item.created_at)}</span>
+                          <span>updated_at：{formatTimestamp(item.updated_at)}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </section>
+              <section className={styles.detailGroup} aria-label="cancel_operations">
+                <h4>cancel_operations</h4>
+                {selectedNode.cancel_operations.length === 0 ? (
+                  <p className={styles.hint}>无取消操作记录。</p>
+                ) : (
+                  <ul className={styles.recordList} aria-label="cancel_operations 列表">
+                    {selectedNode.cancel_operations.map((operation) => (
+                      <li key={operation.cancel_id} className={styles.recordItem}>
+                        <div className={styles.inlineMeta}>
+                          <code>{operation.cancel_id}</code>
+                          <span>
+                            scope {labelOrRaw(CANCEL_SCOPE_LABEL, operation.scope)}
+                          </span>
+                          <span>
+                            status {labelOrRaw(CANCEL_STATUS_LABEL, operation.status)}
+                          </span>
+                          <span>expected_controller_epoch {operation.expected_controller_epoch}</span>
+                          <span>error_code：{operation.error_code ?? '无'}</span>
+                        </div>
+                        {operation.targets.length === 0 ? (
+                          <p className={styles.hint}>无 targets。</p>
+                        ) : (
+                          <ul className={styles.targetList} aria-label="cancel targets">
+                            {operation.targets.map((target) => (
+                              <li key={target.delegation_id}>
+                                <code>{target.delegation_id}</code>
+                                <span>
+                                  {' '}
+                                  outcome {labelOrRaw(CANCEL_OUTCOME_LABEL, target.outcome)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        <div className={styles.inlineMeta}>
+                          <span>created_at：{formatTimestamp(operation.created_at)}</span>
+                          <span>updated_at：{formatTimestamp(operation.updated_at)}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+          )}
+        </section>
+      </div>
+    </aside>
+  )
+}

@@ -27,10 +27,12 @@ import {
   MessageSquare,
   MessagesSquare,
   Monitor,
+  Network,
   Plus,
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
+import { DelegationTree } from './DelegationTree'
 import { SessionDiff } from './SessionDiff'
 import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
@@ -3121,6 +3123,7 @@ export function Chat({
   const [stopUi, setStopUi] = useState<Record<string, StopUiState>>({})
   const [showFiles, setShowFiles] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
+  const [showDelegations, setShowDelegations] = useState(false)
   const stopInFlight = useRef(new Set<string>())
   const pendingSubmissions = useRef(new Map<string, PendingSubmission>())
   const [notice, setNotice] = useState('')
@@ -3746,6 +3749,7 @@ export function Chat({
     setNotice('')
     setShowFiles(false)
     setShowDiff(false)
+    setShowDelegations(false)
     setActiveSessionId(null)
     setDetail(null)
     setDetailError('')
@@ -4035,6 +4039,7 @@ export function Chat({
     selectionEpoch.current += 1
     setNotice('')
     setSyncError('')
+    setShowDelegations(false)
     focusHistoryAfterLoad.current = false
     setActiveSessionId(sessionId)
     setDetailReload((value) => value + 1)
@@ -4811,10 +4816,11 @@ export function Chat({
 
   const filesPanelOpen = showFiles && activeSessionId !== null
   const diffPanelOpen = showDiff && activeSessionId !== null
+  const delegationsPanelOpen = showDelegations && activeSessionId !== null
 
   return (
     <section
-      className={`${styles.chatGrid} ${filesPanelOpen || diffPanelOpen ? styles.chatGridWithFiles : ''}`}
+      className={`${styles.chatGrid} ${filesPanelOpen || diffPanelOpen || delegationsPanelOpen ? styles.chatGridWithFiles : ''}`}
       aria-label="对话"
     >
       <aside className={styles.sessionList} aria-label="会话导航">
@@ -4919,7 +4925,10 @@ export function Chat({
                 onClick={() => {
                   const next = !showFiles
                   setShowFiles(next)
-                  if (next) setShowDiff(false)
+                  if (next) {
+                    setShowDiff(false)
+                    setShowDelegations(false)
+                  }
                 }}
               >
                 <FolderOpen aria-hidden />
@@ -4931,11 +4940,29 @@ export function Chat({
                 onClick={() => {
                   const next = !showDiff
                   setShowDiff(next)
-                  if (next) setShowFiles(false)
+                  if (next) {
+                    setShowFiles(false)
+                    setShowDelegations(false)
+                  }
                 }}
               >
                 <GitCompare aria-hidden />
                 差异
+              </Button>
+              <Button
+                aria-expanded={delegationsPanelOpen}
+                aria-controls={delegationsPanelOpen ? 'session-delegations-panel' : undefined}
+                onClick={() => {
+                  const next = !showDelegations
+                  setShowDelegations(next)
+                  if (next) {
+                    setShowFiles(false)
+                    setShowDiff(false)
+                  }
+                }}
+              >
+                <Network aria-hidden />
+                调用树
               </Button>
             </>
           )}
@@ -5556,6 +5583,15 @@ export function Chat({
           onAddReference={addDraftReference}
           referenceStatus={draftReferenceStatus}
           onReferenceObserved={observeReference}
+        />
+      )}
+      {delegationsPanelOpen && activeSessionId && (
+        <DelegationTree
+          key={activeSessionId}
+          sessionId={activeSessionId}
+          connection={connection}
+          environmentStatus={activeEnvironment?.status ?? null}
+          onSessionExpired={onSessionExpired}
         />
       )}
     </section>
