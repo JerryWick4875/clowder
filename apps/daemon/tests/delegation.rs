@@ -4409,6 +4409,11 @@ async fn daemon_cancel_before_child_turn_registration(
     ));
     let pending_frames = collect_frames_for(&mut h.delegation_rx, Duration::from_millis(100)).await;
     assert_no_failed_terminals(&pending_frames, DLG_A, "pending lock window");
+    assert_eq!(
+        terminal_frames(&pending_frames, DLG_A).len(),
+        0,
+        "pending lock window must not emit any terminal event, frames={pending_frames:?}"
+    );
     assert!(
         pending_frames
             .iter()
@@ -4492,7 +4497,8 @@ async fn daemon_cancel_before_child_turn_registration(
     assert_no_failed_terminals(&late_frames, DLG_A, "late duplicate window");
     assert_eq!(terminal_frames(&late_frames, DLG_A).len(), 0);
     assert_eq!(
-        terminal_frames(&release_frames, DLG_A).len()
+        terminal_frames(&pending_frames, DLG_A).len()
+            + terminal_frames(&release_frames, DLG_A).len()
             + terminal_frames(&duplicate.frames, DLG_A).len()
             + terminal_frames(&late_frames, DLG_A).len(),
         1,
