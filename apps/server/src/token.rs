@@ -169,6 +169,13 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         }
         if method == "GET"
             && rest
+                .strip_suffix("/delegations")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Delegation);
+        }
+        if method == "GET"
+            && rest
                 .strip_suffix("/files/tree")
                 .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         {
@@ -233,6 +240,13 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         if method == "GET"
             && rest
                 .strip_suffix("/events")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Delegation);
+        }
+        if method == "GET"
+            && rest
+                .strip_suffix("/tree")
                 .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         {
             return Some(Capability::Delegation);
@@ -324,6 +338,11 @@ mod tests {
             ),
             (
                 "GET",
+                "/api/sessions/ses_example/delegations",
+                Some(Capability::Delegation),
+            ),
+            (
+                "GET",
                 "/api/sessions/ses_example/files/tree",
                 Some(Capability::Files),
             ),
@@ -361,6 +380,11 @@ mod tests {
             (
                 "GET",
                 "/api/delegations/dlg_example/events",
+                Some(Capability::Delegation),
+            ),
+            (
+                "GET",
+                "/api/delegations/dlg_example/tree",
                 Some(Capability::Delegation),
             ),
             ("POST", "/api/daemon/pairing/claim", None),
@@ -407,6 +431,14 @@ mod tests {
             ("GET", "/api/delegations/"),
             ("GET", "/api/delegations//events"),
             ("GET", "/api/delegations/dlg_example/unknown"),
+            ("POST", "/api/sessions/ses_example/delegations"),
+            ("GET", "/api/sessions//delegations"),
+            ("GET", "/api/sessions/ses_example/delegations/extra"),
+            ("GET", "/api/sessions/ses_example/delegations//extra"),
+            ("POST", "/api/delegations/dlg_example/tree"),
+            ("DELETE", "/api/delegations/dlg_example/tree"),
+            ("GET", "/api/delegations//tree"),
+            ("GET", "/api/delegations/dlg_example/tree/extra"),
         ] {
             assert_eq!(
                 required_capability(method, path),

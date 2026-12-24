@@ -8362,3 +8362,1714 @@ fn delegation_sync_expected_cursors_rotates_after_512_without_starvation() {
     assert_eq!(moved.target_connection_generation, 2);
     assert_eq!(moved.state, DelegationState::Uncertain);
 }
+// =========================================================================
+// S5-4a (#110): read-only delegation session tree / whole-tree API
+// =========================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn seed_delegation_fixture(
+    db: &Path,
+    id: &str,
+    account_id: i64,
+    parent_session_id: &str,
+    child_request_id: &str,
+    reserved_child_session_id: &str,
+    request_key: &str,
+    env_id: &str,
+    system_account: &str,
+    task_text: &str,
+    references_json: &str,
+    created_at: i64,
+) {
+    let fingerprint = "5".repeat(64);
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    let parent_delegation: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT id, root_delegation_id, depth
+             FROM delegations
+             WHERE child_session_id = ?1 AND account_id = ?2",
+            params![parent_session_id, account_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok();
+    let (parent_delegation_id, root_delegation_id, depth) = match parent_delegation {
+        Some((parent_id, root_id, parent_depth)) => {
+            assert!(parent_depth < 3, "test tree must stay within depth 3");
+            (Some(parent_id), root_id, parent_depth + 1)
+        }
+        None => (None, id.to_owned(), 1),
+    };
+    conn.execute(
+        "INSERT INTO chat_sessions
+            (id, account_id, environment_id, instance_id, directory, canonical_directory,
+             provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+         VALUES (?1, ?2, ?3, 'opencode-work', '/workspace', '/workspace',
+                 'anthropic', 'claude-sonnet', '', ?4, ?4, NULL, NULL)",
+        params![
+            reserved_child_session_id,
+            account_id,
+            env_id,
+            created_at + 1
+        ],
+    )
+    .unwrap();
+    let controller_id = format!("account:{account_id}");
+    conn.execute(
+        "INSERT INTO delegations (
+            id, account_id, parent_session_id, parent_delegation_id, root_delegation_id,
+            depth, caller_kind, caller_id, parent_environment_id, request_key, fingerprint,
+            target_environment_id, target_instance_id, target_system_account, target_directory,
+            target_canonical_directory, target_provider_id, target_model_id, target_variant,
+            task_text, references_json, child_request_id, reserved_child_session_id,
+            child_session_id, child_confirmed_at, target_connection_generation, state,
+            uncertain_reason, needs_verification, error_code, result_delivery_state,
+            result_event_id, result_summary_json, result_delivered_at, last_event_seq,
+            last_daemon_seq, controller_kind, controller_id, controller_epoch,
+            created_at, updated_at, terminal_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, 'http_browser', ?7, NULL, ?8, ?9,
+            ?10, 'opencode-work', ?11, '/workspace',
+            '/workspace', 'anthropic', 'claude-sonnet', '',
+            ?12, ?13, ?14, ?15,
+            ?15, ?16, 1, 'running',
+            NULL, 0, NULL, 'none',
+            NULL, NULL, NULL, 0,
+            0, 'http_browser', ?7, 1,
+            ?17, ?17, NULL
+         )",
+        params![
+            id,
+            account_id,
+            parent_session_id,
+            parent_delegation_id,
+            root_delegation_id,
+            depth,
+            controller_id,
+            request_key,
+            fingerprint,
+            env_id,
+            system_account,
+            task_text,
+            references_json,
+            child_request_id,
+            reserved_child_session_id,
+            created_at + 1,
+            created_at,
+        ],
+    )
+    .unwrap();
+}
+
+fn seed_browser_session_for_account(db: &Path, account_id: i64, token: &str) {
+    let conn = Connection::open(db).unwrap();
+    let token_hash = clowder_server::auth::hash_token(token);
+    let now = clowder_server::auth::now_unix_secs();
+    conn.execute(
+        "INSERT INTO login_sessions (token_hash, account_id, csrf_token, created_at, expires_at)
+         VALUES (?1, ?2, 'test-csrf', ?3, ?4)",
+        params![token_hash.as_slice(), account_id, now, now + 3600],
+    )
+    .unwrap();
+}
+
+fn apply_delegation_update(db: &Path, id: &str, assignments: &str) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    conn.execute(
+        &format!("UPDATE delegations SET {assignments} WHERE id = ?1"),
+        params![id],
+    )
+    .unwrap();
+}
+
+fn delegation_db_snapshot(db: &Path) -> String {
+    let conn = Connection::open(db).unwrap();
+    let mut out = String::new();
+    for table in [
+        "delegations",
+        "delegation_events",
+        "cancel_operations",
+        "cancel_operation_targets",
+        "queued_supplements",
+        "chat_sessions",
+        "chat_events",
+    ] {
+        out.push_str(table);
+        out.push('\n');
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let column_count = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for index in 0..column_count {
+                out.push_str(&format!("{:?}\t", row.get_ref(index).unwrap()));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn full_owner_capabilities() -> Vec<&'static str> {
+    vec![
+        "read_targets",
+        "write_sessions",
+        "control_interactions",
+        "control_stop",
+        "manage_tokens",
+        "files",
+        "bot",
+        "delegation",
+    ]
+}
+
+#[tokio::test]
+async fn delegation_read_session_tree_owner_isolation_and_stable_pagination() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+
+    let alice_env = "env_110_owner_0123456789";
+    let bob_env = "env_110_bob_0123456789abc";
+    let alice_parent = "ses_110_parent_0123456789ab";
+    let alice_empty = "ses_110_empty_0123456789abc";
+    let bob_parent = "ses_110_bob_0123456789abcd";
+
+    seed_account_and_env(&fixture.db, 1, "alice", alice_env, "alice_os");
+    seed_account_and_env(&fixture.db, 2, "bob", bob_env, "bob_os");
+    seed_parent_session(
+        &fixture.db,
+        alice_parent,
+        1,
+        alice_env,
+        "opencode-work",
+        "/workspace",
+    );
+    seed_parent_session(
+        &fixture.db,
+        alice_empty,
+        1,
+        alice_env,
+        "opencode-work",
+        "/workspace",
+    );
+    seed_parent_session(
+        &fixture.db,
+        bob_parent,
+        2,
+        bob_env,
+        "opencode-work",
+        "/workspace",
+    );
+
+    for index in 0..25u32 {
+        let id = format!("dlg_r{index:02}_0123456789abcdef");
+        let child_request = format!("creq_r{index:02}_0123456789abcde");
+        let child_session = format!("ses_r{index:02}_child_0123456789");
+        let key = format!("root-pagination-key-{index:02}");
+        seed_delegation_fixture(
+            &fixture.db,
+            &id,
+            1,
+            alice_parent,
+            &child_request,
+            &child_session,
+            &key,
+            alice_env,
+            "alice_os",
+            "pagination root task",
+            "[]",
+            100 + i64::from(index / 2),
+        );
+    }
+    let bob_root = "dlg_bobroot_0123456789abc";
+    seed_delegation_fixture(
+        &fixture.db,
+        bob_root,
+        2,
+        bob_parent,
+        "creq_bobroot_0123456789abc",
+        "ses_bobroot_child_0123456789",
+        "bob-root-key",
+        bob_env,
+        "bob_os",
+        "bob root task",
+        "[]",
+        50,
+    );
+    let bob_cookie_token = "bob-session-token-0123456789abcdefghijklmnop";
+    seed_browser_session_for_account(&fixture.db, 2, bob_cookie_token);
+    let bob_cookie = format!("clowder_session={bob_cookie_token}");
+
+    // Anonymous and invalid/unknown/foreign session isolation.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_parent}/delegations")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "unauthenticated"})
+    );
+
+    let r = client
+        .get(server.url("/api/sessions/bad/delegations"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_session"})
+    );
+
+    let r = client
+        .get(server.url("/api/sessions/ses_missing_0123456789abcdef/delegations"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let missing_text = r.text().await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&missing_text).unwrap(),
+        json!({"error": "not_found"})
+    );
+    for leaked in ["SELECT", "FROM", "sqlite", "/home/", "delegations"] {
+        assert!(
+            !missing_text.contains(leaked),
+            "404 error leaked internals: {missing_text}"
+        );
+    }
+
+    let r = client
+        .get(server.url(&format!("/api/sessions/{bob_parent}/delegations")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "not_found"})
+    );
+    let r = client
+        .get(server.url(&format!("/api/delegations/{bob_root}/tree")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "not_found"})
+    );
+
+    // B can read own session/tree and cannot see A's resources.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{bob_parent}/delegations")))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let bob_page: Value = r.json().await.unwrap();
+    let bob_roots = bob_page["roots"].as_array().unwrap();
+    assert_eq!(bob_roots.len(), 1);
+    assert_eq!(bob_roots[0]["delegation_id"], bob_root);
+    let r = client
+        .get(server.url(&format!("/api/delegations/{bob_root}/tree")))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let bob_tree: Value = r.json().await.unwrap();
+    assert_eq!(bob_tree["root_delegation_id"], bob_root);
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_parent}/delegations")))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = client
+        .get(server.url("/api/delegations/dlg_r00_0123456789abcdef/tree"))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Bearer scope policy: Delegation + ReadTargets (both endpoints), account capability.
+    let (_, bearer_delegation_only) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "session-delegation-only",
+        json!(["delegation"]),
+    )
+    .await;
+    let (_, bearer_read_only) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "session-read-only",
+        json!(["read_targets"]),
+    )
+    .await;
+    let (_, bearer_good) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "session-good",
+        json!(["delegation", "read_targets"]),
+    )
+    .await;
+    for (token, endpoint) in [
+        (
+            &bearer_delegation_only,
+            format!("/api/sessions/{alice_parent}/delegations"),
+        ),
+        (
+            &bearer_delegation_only,
+            format!("/api/delegations/{bob_root}/tree"),
+        ),
+    ] {
+        let r = client
+            .get(server.url(&endpoint))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{endpoint}");
+        assert_eq!(
+            r.json::<Value>().await.unwrap(),
+            json!({"error": "forbidden"})
+        );
+    }
+    for (token, endpoint) in [
+        (
+            &bearer_read_only,
+            format!("/api/sessions/{alice_parent}/delegations"),
+        ),
+        (
+            &bearer_read_only,
+            format!("/api/delegations/{bob_root}/tree"),
+        ),
+    ] {
+        let r = client
+            .get(server.url(&endpoint))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{endpoint}");
+    }
+    let r = client
+        .get(server.url(&format!(
+            "/api/sessions/{alice_parent}/delegations?limit=100"
+        )))
+        .bearer_auth(&bearer_good)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let page: Value = r.json().await.unwrap();
+    assert_eq!(page["roots"].as_array().unwrap().len(), 25);
+    let r = client
+        .get(server.url(&format!("/api/delegations/{bob_root}/tree")))
+        .bearer_auth(&bearer_good)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Account capability absent -> 403 for cookie and bearer alike.
+    let mut caps_without_delegation = full_owner_capabilities();
+    caps_without_delegation.retain(|cap| *cap != "delegation");
+    set_owner_capabilities(&fixture.db, 1, &caps_without_delegation);
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_parent}/delegations")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "forbidden"})
+    );
+    let r = client
+        .get(server.url(&format!("/api/delegations/{bob_root}/tree")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    set_owner_capabilities(&fixture.db, 1, &full_owner_capabilities());
+
+    // Invalid / unknown delegation id for tree endpoint.
+    let r = client
+        .get(server.url("/api/delegations/bad/tree"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_delegation"})
+    );
+    let r = client
+        .get(server.url("/api/delegations/dlg_missing_0123456789abc/tree"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Empty session -> empty roots / has_more=false / next_cursor=null.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_empty}/delegations")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({
+            "session_id": alice_empty,
+            "roots": [],
+            "has_more": false,
+            "next_cursor": null,
+        })
+    );
+
+    // Stable keyset pagination across insertion + mid-list update.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_parent}/delegations?limit=2")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let first: Value = r.json().await.unwrap();
+    let mut collected: Vec<String> = first["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|root| root["delegation_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(collected.len(), 2);
+    assert_eq!(collected[0], "dlg_r00_0123456789abcdef");
+    assert_eq!(collected[1], "dlg_r01_0123456789abcdef");
+    assert_eq!(first["has_more"], true);
+    let mut cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    assert!(!cursor.contains("dlg_r"));
+
+    // Update a middle root (non-key column) and insert a new later root.
+    apply_delegation_update(
+        &fixture.db,
+        "dlg_r12_0123456789abcdef",
+        "state = 'waiting', updated_at = 777",
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        "dlg_r99_0123456789abcdef",
+        1,
+        alice_parent,
+        "creq_r99_0123456789abcde",
+        "ses_r99_child_0123456789",
+        "root-pagination-key-99",
+        alice_env,
+        "alice_os",
+        "inserted later root",
+        "[]",
+        400,
+    );
+
+    let mut saw_waiting_updated = false;
+    for _ in 0..20 {
+        let r = client
+            .get(server.url(&format!(
+                "/api/sessions/{alice_parent}/delegations?limit=2&cursor={cursor}"
+            )))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let page: Value = r.json().await.unwrap();
+        for root in page["roots"].as_array().unwrap() {
+            let id = root["delegation_id"].as_str().unwrap().to_owned();
+            if id == "dlg_r12_0123456789abcdef" {
+                assert_eq!(root["state"], "waiting");
+                saw_waiting_updated = true;
+            }
+            collected.push(id);
+        }
+        if page["has_more"] == true {
+            let next = page["next_cursor"].as_str().unwrap();
+            assert_ne!(next, cursor);
+            cursor = next.to_owned();
+        } else {
+            assert!(page["next_cursor"].is_null());
+            break;
+        }
+    }
+    assert!(saw_waiting_updated, "updated middle root must appear once");
+    assert_eq!(collected.len(), 26);
+    let mut deduped = collected.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(deduped.len(), 26, "cursor pages must not duplicate roots");
+    let mut expected: Vec<String> = (0..25)
+        .map(|index| format!("dlg_r{index:02}_0123456789abcdef"))
+        .collect();
+    expected.push("dlg_r99_0123456789abcdef".to_owned());
+    assert_eq!(collected, expected, "cursor pages must not skip roots");
+
+    // Default limit 20 -> 20 + 6, then limit=100 returns all, limit=1 first page.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_parent}/delegations")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let default_page: Value = r.json().await.unwrap();
+    assert_eq!(default_page["roots"].as_array().unwrap().len(), 20);
+    assert_eq!(default_page["has_more"], true);
+    let default_cursor = default_page["next_cursor"].as_str().unwrap();
+    let r = client
+        .get(server.url(&format!(
+            "/api/sessions/{alice_parent}/delegations?cursor={default_cursor}"
+        )))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let rest_page: Value = r.json().await.unwrap();
+    assert_eq!(rest_page["roots"].as_array().unwrap().len(), 6);
+    assert_eq!(rest_page["has_more"], false);
+    assert!(rest_page["next_cursor"].is_null());
+
+    let r = client
+        .get(server.url(&format!(
+            "/api/sessions/{alice_parent}/delegations?limit=100"
+        )))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let max_page: Value = r.json().await.unwrap();
+    assert_eq!(max_page["roots"].as_array().unwrap().len(), 26);
+    assert_eq!(max_page["has_more"], false);
+    assert!(max_page["next_cursor"].is_null());
+
+    let r = client
+        .get(server.url(&format!("/api/sessions/{alice_parent}/delegations?limit=1")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let one_page: Value = r.json().await.unwrap();
+    assert_eq!(one_page["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(one_page["has_more"], true);
+    assert!(one_page["next_cursor"].is_string());
+}
+
+#[tokio::test]
+async fn delegation_read_session_delegations_query_validation_rejects_bad_limit_cursor_and_unknown_params()
+ {
+    use base64::Engine as _;
+
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, _, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let env = "env_110_query_0123456789ab";
+    let parent = "ses_110_query_parent_012345678";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "alice_os");
+    seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+
+    let bad_timestamp = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(b"not-a-number:dlg_ok_0123456789abcdef");
+    let bad_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"123:bad!");
+    let bad_shape = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"no-colon");
+    for (query, expected) in [
+        ("limit=0", "invalid_limit"),
+        ("limit=101", "invalid_limit"),
+        ("limit=abc", "invalid_limit"),
+        ("limit=-1", "invalid_limit"),
+        ("cursor=not-base64!!", "invalid_cursor"),
+        ("cursor=", "invalid_cursor"),
+        ("cursor=abc", "invalid_cursor"),
+        ("after_seq=0", "invalid_query"),
+        ("foo=bar", "invalid_query"),
+        ("limit=1&limit=2", "invalid_query"),
+        ("limit=1&after_seq=0", "invalid_query"),
+        ("limit", "invalid_query"),
+    ] {
+        let r = client
+            .get(server.url(&format!("/api/sessions/{parent}/delegations?{query}")))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "query {query}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body, json!({"error": expected}), "query {query}");
+    }
+    for encoded in [&bad_timestamp, &bad_id, &bad_shape] {
+        let r = client
+            .get(server.url(&format!(
+                "/api/sessions/{parent}/delegations?cursor={encoded}"
+            )))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(
+            r.json::<Value>().await.unwrap(),
+            json!({"error": "invalid_cursor"})
+        );
+    }
+    // Duplicate cursor is invalid_query.
+    let r = client
+        .get(server.url(&format!(
+            "/api/sessions/{parent}/delegations?cursor=abc&cursor=def"
+        )))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_query"})
+    );
+    // Valid boundaries accepted.
+    for limit in ["1", "100"] {
+        let r = client
+            .get(server.url(&format!("/api/sessions/{parent}/delegations?limit={limit}")))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "limit {limit}");
+    }
+    // Anonymous requests are rejected before query validation.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{parent}/delegations?limit=0")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn delegation_read_tree_projection_contains_controller_epoch_queue_and_cancel() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, _, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let env = "env_110_proj_0123456789abc";
+    let parent = "ses_110_proj_parent_0123456789";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "alice_os");
+    seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+
+    let root = "dlg_proj_root_0123456789abc";
+    let child = "dlg_proj_child_0123456789ab";
+    let root_child_session = "ses_proj_root_child_0123456789";
+    let child_child_session = "ses_proj_child_child_012345678";
+    seed_delegation_fixture(
+        &fixture.db,
+        root,
+        1,
+        parent,
+        "creq_proj_root_0123456789abc",
+        root_child_session,
+        "proj-root-key",
+        env,
+        "alice_os",
+        "projection task body that stays private",
+        "[]",
+        100,
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        child,
+        1,
+        root_child_session,
+        "creq_proj_child_0123456789ab",
+        child_child_session,
+        "proj-child-key",
+        env,
+        "alice_os",
+        "child projection task body",
+        "[]",
+        101,
+    );
+    let controller_id = format!("{}:{}{}", "token", "tok_proj", "0123456789abcdef");
+    apply_delegation_update(
+        &fixture.db,
+        root,
+        &format!(
+            "controller_kind = 'http_token', controller_id = '{controller_id}', controller_epoch = 3, updated_at = 103"
+        ),
+    );
+
+    let conn = Connection::open(&fixture.db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    conn.execute(
+        "INSERT INTO chat_requests
+            (request_id, session_id, account_id, environment_id, instance_id, directory,
+             canonical_directory, provider_id, model_id, variant, text, references_json,
+             state, attempt_id, created_at, updated_at)
+         VALUES ('req_proj_mat_0123456789abc', ?1, 1, ?2, 'opencode-work', '/workspace',
+                 '/workspace', 'anthropic', 'claude-sonnet', '', 'mat text', '[]',
+                 'accepted', 'att_proj_1', 120, 120)",
+        params![root_child_session, env],
+    )
+    .unwrap();
+    let queue_states = [
+        "queued",
+        "dispatching",
+        "materialized",
+        "cancelled",
+        "epoch_invalidated",
+        "uncertain",
+        "failed",
+    ];
+    for (index, state) in queue_states.iter().enumerate() {
+        let seq = index + 1;
+        let queue_id = format!("qsup_proj_{seq:02}_0123456789abcdef");
+        let materialized = if *state == "materialized" {
+            Some("req_proj_mat_0123456789abc")
+        } else {
+            None
+        };
+        let error_code = if matches!(*state, "uncertain" | "failed") {
+            Some("target_unavailable")
+        } else {
+            None
+        };
+        conn.execute(
+            "INSERT INTO queued_supplements
+                (queue_id, account_id, delegation_id, child_session_id, seq, controller_kind,
+                 controller_id, controller_epoch, idempotency_key, text, state,
+                 materialized_request_id, error_code, created_at, updated_at)
+             VALUES (?1, 1, ?2, ?3, ?4, 'http_token', ?5, 3, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                queue_id,
+                root,
+                root_child_session,
+                seq as i64,
+                controller_id,
+                format!("idem-secret-queue-{seq:02}"),
+                format!("queued supplement text {seq}"),
+                state,
+                materialized,
+                error_code,
+                120 + seq as i64,
+            ],
+        )
+        .unwrap();
+    }
+    // Child-specific cancel operation at created_at 450.
+    conn.execute(
+        "INSERT INTO cancel_operations
+            (cancel_id, account_id, root_delegation_id, target_delegation_id, scope,
+             requested_by_controller_kind, requested_by_controller_id,
+             expected_controller_epoch, idempotency_key, status, created_at, updated_at)
+         VALUES ('can_child_0123456789abcdef0', 1, ?1, ?2, 'child', 'http_token', ?3, 3,
+                 'idem-secret-cancel-child', 'confirmed', 450, 451)",
+        params![root, child, controller_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cancel_operation_targets
+            (cancel_id, delegation_id, outcome, error_code, updated_at)
+         VALUES ('can_child_0123456789abcdef0', ?1, 'cancelled', NULL, 451)",
+        params![child],
+    )
+    .unwrap();
+    // Tree-scoped cancel operation spanning root + child, newest at created_at 500.
+    conn.execute(
+        "INSERT INTO cancel_operations
+            (cancel_id, account_id, root_delegation_id, target_delegation_id, scope,
+             requested_by_controller_kind, requested_by_controller_id,
+             expected_controller_epoch, idempotency_key, status, created_at, updated_at)
+         VALUES ('can_tree_0123456789abcdef01', 1, ?1, ?1, 'tree', 'http_token', ?2, 3,
+                 'idem-secret-cancel-tree', 'accepted', 500, 501)",
+        params![root, controller_id],
+    )
+    .unwrap();
+    for (delegation_id, outcome) in [(root, "cancelling"), (child, "cancelled")] {
+        conn.execute(
+            "INSERT INTO cancel_operation_targets
+                (cancel_id, delegation_id, outcome, error_code, updated_at)
+             VALUES ('can_tree_0123456789abcdef01', ?1, ?2, 'stale_controller_epoch', 501)",
+            params![delegation_id, outcome],
+        )
+        .unwrap();
+    }
+    let cancel_statuses = [
+        "accepted",
+        "partially_confirmed",
+        "confirmed",
+        "unconfirmed",
+        "failed",
+    ];
+    let cancel_outcomes = [
+        "pending",
+        "cancelled",
+        "cancelling",
+        "epoch_fenced",
+        "unconfirmed",
+        "already_terminal",
+        "failed",
+    ];
+    for index in 0..21u64 {
+        let cancel_id = format!("can_proj_{index:02}_0123456789abcdef");
+        let created_at = 400 + index;
+        conn.execute(
+            "INSERT INTO cancel_operations
+                (cancel_id, account_id, root_delegation_id, target_delegation_id, scope,
+                 requested_by_controller_kind, requested_by_controller_id,
+                 expected_controller_epoch, idempotency_key, status, created_at, updated_at)
+             VALUES (?1, 1, ?2, ?2, 'current_turn', 'http_token', ?3, 3, ?4, ?5, ?6, ?6)",
+            params![
+                cancel_id,
+                root,
+                controller_id,
+                format!("idem-secret-cancel-{index:02}"),
+                cancel_statuses[(index as usize) % cancel_statuses.len()],
+                created_at as i64,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cancel_operation_targets
+                (cancel_id, delegation_id, outcome, error_code, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4)",
+            params![
+                cancel_id,
+                root,
+                cancel_outcomes[(index as usize) % cancel_outcomes.len()],
+                created_at as i64,
+            ],
+        )
+        .unwrap();
+    }
+    // Another root with no queue/cancel shows empty arrays.
+    seed_delegation_fixture(
+        &fixture.db,
+        "dlg_proj_empty_0123456789ab",
+        1,
+        parent,
+        "creq_proj_empty_0123456789a",
+        "ses_proj_empty_child_012345678",
+        "proj-empty-key",
+        env,
+        "alice_os",
+        "empty leaf root",
+        "[]",
+        600,
+    );
+
+    let before = delegation_db_snapshot(&fixture.db);
+    let r = client
+        .get(server.url(&format!("/api/delegations/{root}/tree")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let raw = r.text().await.unwrap();
+    for secret in [
+        "idem-secret-queue-",
+        "idem-secret-cancel-",
+        "\"idempotency_key\"",
+        "\"fingerprint\"",
+        "\"request_key\"",
+        "\"task_text\"",
+        "5555555555555555555555555555555555555555555555555555555555555555",
+    ] {
+        assert!(!raw.contains(secret), "response leaked {secret}: {raw}");
+    }
+    let tree_body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(tree_body["root_delegation_id"], root);
+    let tree = &tree_body["tree"];
+    assert_eq!(tree["delegation_id"], root);
+    assert_eq!(tree["controller_kind"], "http_token");
+    assert_eq!(tree["controller_id"], controller_id);
+    assert_eq!(tree["controller_epoch"], 3);
+    assert_eq!(tree["state"], "running");
+    assert_eq!(tree["next_action"], Value::Null);
+    assert_eq!(
+        tree["target_snapshot"],
+        json!({
+            "environment_id": env,
+            "instance_id": "opencode-work",
+            "system_account": "alice_os",
+            "directory": "/workspace",
+            "canonical_directory": "/workspace",
+            "provider_id": "anthropic",
+            "model_id": "claude-sonnet",
+            "variant": "",
+        })
+    );
+    let queued = tree["queued_supplements"].as_array().unwrap();
+    assert_eq!(queued.len(), 7);
+    let seqs: Vec<i64> = queued
+        .iter()
+        .map(|row| row["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7]);
+    for (row, state) in queued.iter().zip(queue_states) {
+        assert_eq!(row["state"], state);
+        assert_eq!(row["controller_epoch"], 3);
+        assert!(row["queue_id"].is_string());
+        assert!(row["text"].is_string());
+        assert!(row["created_at"].is_i64());
+        assert!(row["updated_at"].is_i64());
+    }
+    assert_eq!(
+        queued[2]["materialized_request_id"],
+        "req_proj_mat_0123456789abc"
+    );
+    assert!(queued[0]["materialized_request_id"].is_null());
+    assert_eq!(queued[5]["error_code"], "target_unavailable");
+    assert!(queued[0]["error_code"].is_null());
+
+    let cancels = tree["cancel_operations"].as_array().unwrap();
+    assert_eq!(cancels.len(), 20, "cancel operations cap at newest 20");
+    assert_eq!(cancels[0]["cancel_id"], "can_tree_0123456789abcdef01");
+    assert_eq!(cancels[0]["scope"], "tree");
+    assert_eq!(cancels[0]["status"], "accepted");
+    assert_eq!(cancels[0]["expected_controller_epoch"], 3);
+    assert!(cancels[0]["error_code"].is_null());
+    assert_eq!(cancels[0]["created_at"], 500);
+    let targets = cancels[0]["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["delegation_id"], child);
+    assert_eq!(targets[0]["outcome"], "cancelled");
+    assert_eq!(targets[1]["delegation_id"], root);
+    assert_eq!(targets[1]["outcome"], "cancelling");
+    for pair in cancels.windows(2) {
+        let left = (
+            pair[0]["created_at"].as_i64().unwrap(),
+            pair[0]["cancel_id"].as_str().unwrap(),
+        );
+        let right = (
+            pair[1]["created_at"].as_i64().unwrap(),
+            pair[1]["cancel_id"].as_str().unwrap(),
+        );
+        assert!(
+            left > right,
+            "cancel operations must sort created_at DESC, cancel_id DESC"
+        );
+    }
+    assert_eq!(cancels.last().unwrap()["created_at"], 402);
+    assert!(
+        !cancels
+            .iter()
+            .any(|row| row["cancel_id"] == "can_proj_00_0123456789abcdef")
+    );
+
+    let children = tree["children"].as_array().unwrap();
+    assert_eq!(children.len(), 1);
+    let child_node = &children[0];
+    assert_eq!(child_node["delegation_id"], child);
+    assert_eq!(child_node["queued_supplements"], json!([]));
+    let child_cancels = child_node["cancel_operations"].as_array().unwrap();
+    assert_eq!(child_cancels.len(), 2);
+    assert_eq!(child_cancels[0]["cancel_id"], "can_tree_0123456789abcdef01");
+    assert_eq!(child_cancels[1]["cancel_id"], "can_child_0123456789abcdef0");
+    assert_eq!(child_node["children"], json!([]));
+
+    // Session list endpoint returns the same projection shape and respects pagination.
+    let r = client
+        .get(server.url(&format!("/api/sessions/{parent}/delegations?limit=5")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let session_raw = r.text().await.unwrap();
+    for secret in [
+        "idem-secret-queue-",
+        "idem-secret-cancel-",
+        "\"idempotency_key\"",
+    ] {
+        assert!(
+            !session_raw.contains(secret),
+            "session projection leaked {secret}"
+        );
+    }
+    let session_body: Value = serde_json::from_str(&session_raw).unwrap();
+    let roots = session_body["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(roots[0]["delegation_id"], root);
+    assert_eq!(roots[0]["queued_supplements"].as_array().unwrap().len(), 7);
+    assert_eq!(roots[0]["cancel_operations"], tree["cancel_operations"],);
+    assert_eq!(roots[0]["children"], tree["children"]);
+    assert_eq!(roots[1]["delegation_id"], "dlg_proj_empty_0123456789ab");
+    assert_eq!(roots[1]["queued_supplements"], json!([]));
+    assert_eq!(roots[1]["cancel_operations"], json!([]));
+    assert_eq!(roots[1]["children"], json!([]));
+    assert_eq!(session_body["has_more"], false);
+    assert!(session_body["next_cursor"].is_null());
+
+    let after = delegation_db_snapshot(&fixture.db);
+    assert_eq!(
+        before, after,
+        "read-only endpoints must not mutate DB/events"
+    );
+    let event_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegation_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(event_count, 0);
+}
+
+#[tokio::test]
+async fn delegation_read_tree_projection_covers_lifecycle_and_result_delivery_states() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, _, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let env = "env_110_life_0123456789abc";
+    let parent = "ses_110_life_parent_0123456789";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "alice_os");
+    seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+
+    let cases: [(&str, i64); 8] = [
+        ("dlg_life_wait_0123456789abc", 100),
+        ("dlg_life_run_0123456789abcd", 101),
+        ("dlg_life_unc_0123456789abce", 102),
+        ("dlg_life_succp_0123456789a", 103),
+        ("dlg_life_succd_0123456789a", 104),
+        ("dlg_life_failu_0123456789a", 105),
+        ("dlg_life_incf_0123456789ab", 106),
+        ("dlg_life_canl_0123456789ab", 107),
+    ];
+    for (index, (id, created_at)) in cases.iter().enumerate() {
+        let suffix = &id[id.len() - 3..];
+        let child_request = format!("creq_life_{index}_0123456789{suffix}");
+        let child_session = format!("ses_life_{index}_child_0123456789");
+        seed_delegation_fixture(
+            &fixture.db,
+            id,
+            1,
+            parent,
+            &child_request,
+            &child_session,
+            &format!("life-key-{index}"),
+            env,
+            "alice_os",
+            "lifecycle projection task",
+            "[]",
+            *created_at,
+        );
+    }
+    let summary = |text: &str, truncated: bool, error_code: Option<&str>| {
+        serde_json::to_string(&json!({
+            "text": text,
+            "truncated": truncated,
+            "error_code": error_code,
+        }))
+        .unwrap()
+    };
+    apply_delegation_update(
+        &fixture.db,
+        cases[0].0,
+        "state = 'waiting', updated_at = 111",
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[1].0,
+        &format!(
+            "result_summary_json = '{}', updated_at = 112",
+            summary("progress summary", false, None)
+        ),
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[2].0,
+        "state = 'uncertain', needs_verification = 1, uncertain_reason = 'server_restarted', updated_at = 113",
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[3].0,
+        &format!(
+            "state = 'succeeded', terminal_at = 140, result_delivery_state = 'pending', result_event_id = id || ':result', result_summary_json = '{}', error_code = NULL, updated_at = 140",
+            summary("done ok", false, None)
+        ),
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[4].0,
+        &format!(
+            "state = 'succeeded', terminal_at = 141, result_delivery_state = 'delivering', result_event_id = id || ':result', result_summary_json = '{}', updated_at = 141",
+            summary("delivering summary", false, Some("rate_limited"))
+        ),
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[5].0,
+        &format!(
+            "state = 'failed', error_code = 'tool_unavailable', terminal_at = 142, result_delivery_state = 'uncertain', needs_verification = 1, uncertain_reason = 'result_delivery_unconfirmed', result_event_id = id || ':result', result_summary_json = '{}', updated_at = 142",
+            summary("partial", true, Some("tool_unavailable"))
+        ),
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[6].0,
+        "state = 'incomplete', error_code = 'execution_failed', terminal_at = 143, result_delivery_state = 'failed', result_event_id = id || ':result', needs_verification = 0, uncertain_reason = NULL, updated_at = 143",
+    );
+    apply_delegation_update(
+        &fixture.db,
+        cases[7].0,
+        &format!(
+            "state = 'cancelled', terminal_at = 144, result_delivery_state = 'delivered', result_event_id = id || ':result', result_delivered_at = 145, result_summary_json = '{}', updated_at = 145",
+            summary("cancelled summary", false, None)
+        ),
+    );
+
+    let before = delegation_db_snapshot(&fixture.db);
+    let r = client
+        .get(server.url(&format!("/api/sessions/{parent}/delegations?limit=100")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    let roots = body["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 8);
+
+    let waiting = &roots[0];
+    assert_eq!(waiting["state"], "waiting");
+    assert_eq!(waiting["result_delivery_state"], "none");
+    assert_eq!(waiting["next_action"], Value::Null);
+
+    let running = &roots[1];
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["result_delivery_state"], "none");
+    assert_eq!(
+        running["result_summary"],
+        json!({"text": "progress summary", "truncated": false, "error_code": null})
+    );
+    assert_eq!(running["next_action"], Value::Null);
+
+    let uncertain = &roots[2];
+    assert_eq!(uncertain["state"], "uncertain");
+    assert_eq!(uncertain["uncertain_reason"], "server_restarted");
+    assert_eq!(uncertain["needs_verification"], true);
+    assert_eq!(uncertain["next_action"], "get_delegation");
+    assert!(uncertain["terminal_at"].is_null());
+
+    let pending = &roots[3];
+    assert_eq!(pending["state"], "succeeded");
+    assert_eq!(pending["result_delivery_state"], "pending");
+    assert_eq!(pending["next_action"], Value::Null);
+    assert!(pending["result_delivered_at"].is_null());
+    assert_eq!(
+        pending["result_summary"],
+        json!({"text": "done ok", "truncated": false, "error_code": null})
+    );
+
+    let delivering = &roots[4];
+    assert_eq!(delivering["state"], "succeeded");
+    assert_eq!(delivering["state"], "succeeded");
+    assert_eq!(delivering["result_delivery_state"], "delivering");
+    assert_eq!(delivering["next_action"], Value::Null);
+
+    let delivery_uncertain = &roots[5];
+    assert_eq!(delivery_uncertain["state"], "failed");
+    assert_eq!(delivery_uncertain["error_code"], "tool_unavailable");
+    assert_eq!(delivery_uncertain["result_delivery_state"], "uncertain");
+    assert_eq!(
+        delivery_uncertain["uncertain_reason"],
+        "result_delivery_unconfirmed"
+    );
+    assert_eq!(delivery_uncertain["needs_verification"], true);
+    assert_eq!(delivery_uncertain["next_action"], "get_delegation");
+    assert_eq!(
+        delivery_uncertain["result_summary"],
+        json!({
+            "text": "partial",
+            "truncated": true,
+            "error_code": "tool_unavailable",
+        })
+    );
+
+    let delivery_failed = &roots[6];
+    assert_eq!(delivery_failed["state"], "incomplete");
+    assert_eq!(delivery_failed["error_code"], "execution_failed");
+    assert_eq!(delivery_failed["result_delivery_state"], "failed");
+    assert_eq!(delivery_failed["next_action"], Value::Null);
+    assert_eq!(delivery_failed["terminal_at"], 143);
+
+    let delivered = &roots[7];
+    assert_eq!(delivered["state"], "cancelled");
+    assert_eq!(delivered["result_delivery_state"], "delivered");
+    assert_eq!(delivered["result_delivered_at"], 145);
+    assert_eq!(delivered["next_action"], Value::Null);
+    assert_eq!(
+        delivered["result_summary"],
+        json!({"text": "cancelled summary", "truncated": false, "error_code": null})
+    );
+
+    // Tree endpoint returns the same projection for a single node.
+    let r = client
+        .get(server.url(&format!("/api/delegations/{}/tree", cases[5].0)))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let tree_body: Value = r.json().await.unwrap();
+    assert_eq!(tree_body["root_delegation_id"], cases[5].0);
+    assert_eq!(tree_body["tree"]["state"], "failed");
+    assert_eq!(tree_body["tree"]["result_delivery_state"], "uncertain");
+    assert_eq!(tree_body["tree"]["next_action"], "get_delegation");
+
+    let after = delegation_db_snapshot(&fixture.db);
+    assert_eq!(before, after, "read endpoints must not mutate DB/events");
+    let conn = Connection::open(&fixture.db).unwrap();
+    let event_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegation_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(event_count, 0);
+}
+
+#[tokio::test]
+async fn delegation_read_tree_returns_whole_root_subtree_depth_3_and_rejects_invalid_or_foreign() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, _, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let env = "env_110_tree_0123456789abc";
+    let bob_env = "env_110_treebob_0123456789ab";
+    let parent = "ses_110_tree_parent_0123456789";
+    let bob_parent = "ses_110_treebob_0123456789a";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "alice_os");
+    seed_account_and_env(&fixture.db, 2, "bob", bob_env, "bob_os");
+    seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+    seed_parent_session(
+        &fixture.db,
+        bob_parent,
+        2,
+        bob_env,
+        "opencode-work",
+        "/workspace",
+    );
+
+    let root = "dlg_tree_root_0123456789abc";
+    let child_first = "dlg_tree_ch102_0123456789ab";
+    let child_tie_a = "dlg_tree_ch1a_0123456789abc";
+    let child_tie_b = "dlg_tree_ch1b_0123456789abc";
+    let grand_first = "dlg_tree_g1_108_0123456789";
+    let grand_tie = "dlg_tree_g2_110_0123456789";
+    let root_leaf = "dlg_tree_leaf_0123456789abc";
+    let root_b = "dlg_tree_rootb_0123456789ab";
+    let bob_root = "dlg_tree_bob_0123456789abcd";
+
+    seed_delegation_fixture(
+        &fixture.db,
+        root,
+        1,
+        parent,
+        "creq_tree_root_0123456789abc",
+        "ses_tree_root_child_0123456789",
+        "tree-root-key",
+        env,
+        "alice_os",
+        "tree root",
+        "[]",
+        100,
+    );
+    // Depth 2 child created earlier (sort first).
+    seed_delegation_fixture(
+        &fixture.db,
+        child_first,
+        1,
+        "ses_tree_root_child_0123456789",
+        "creq_tree_ch102_0123456789ab",
+        "ses_tree_ch102_child_0123456789",
+        "tree-child-first-key",
+        env,
+        "alice_os",
+        "child first",
+        "[]",
+        102,
+    );
+    // Two depth 2 children sharing created_at 105 -> id ASC tie-break.
+    seed_delegation_fixture(
+        &fixture.db,
+        child_tie_a,
+        1,
+        "ses_tree_root_child_0123456789",
+        "creq_tree_ch1a_0123456789ab",
+        "ses_tree_ch1a_child_0123456789a",
+        "tree-child-tie-a-key",
+        env,
+        "alice_os",
+        "child tie a",
+        "[]",
+        105,
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        child_tie_b,
+        1,
+        "ses_tree_root_child_0123456789",
+        "creq_tree_ch1b_0123456789ab",
+        "ses_tree_ch1b_child_0123456789b",
+        "tree-child-tie-b-key",
+        env,
+        "alice_os",
+        "child tie b",
+        "[]",
+        105,
+    );
+    // Depth 3 grandchildren under two different depth 2 children.
+    seed_delegation_fixture(
+        &fixture.db,
+        grand_first,
+        1,
+        "ses_tree_ch102_child_0123456789",
+        "creq_tree_g1_0123456789abc",
+        "ses_tree_g1_child_0123456789abc",
+        "tree-grand-first-key",
+        env,
+        "alice_os",
+        "grand first",
+        "[]",
+        108,
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        grand_tie,
+        1,
+        "ses_tree_ch1a_child_0123456789a",
+        "creq_tree_g2_0123456789abc",
+        "ses_tree_g2_child_0123456789abc",
+        "tree-grand-tie-key",
+        env,
+        "alice_os",
+        "grand tie",
+        "[]",
+        110,
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        root_leaf,
+        1,
+        parent,
+        "creq_tree_leaf_0123456789ab",
+        "ses_tree_leaf_child_0123456789",
+        "tree-leaf-key",
+        env,
+        "alice_os",
+        "leaf root",
+        "[]",
+        120,
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        root_b,
+        1,
+        parent,
+        "creq_tree_rootb_0123456789a",
+        "ses_tree_rootb_child_012345678",
+        "tree-rootb-key",
+        env,
+        "alice_os",
+        "root b",
+        "[]",
+        130,
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        bob_root,
+        2,
+        bob_parent,
+        "creq_tree_bob_0123456789abc",
+        "ses_tree_bob_child_0123456789",
+        "tree-bob-key",
+        bob_env,
+        "bob_os",
+        "bob root",
+        "[]",
+        90,
+    );
+    let bob_child = "dlg_tree_bobch_0123456789ab";
+    seed_delegation_fixture(
+        &fixture.db,
+        bob_child,
+        2,
+        "ses_tree_bob_child_0123456789",
+        "creq_tree_bobch_0123456789a",
+        "ses_tree_bobch_child_012345678",
+        "tree-bob-child-key",
+        bob_env,
+        "bob_os",
+        "bob child",
+        "[]",
+        91,
+    );
+
+    let r = client
+        .get(server.url(&format!("/api/delegations/{root}/tree")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["root_delegation_id"], root);
+    let tree = &body["tree"];
+    assert_eq!(tree["delegation_id"], root);
+    assert_eq!(tree["depth"], 1);
+    let child_ids: Vec<&str> = tree["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|child| child["delegation_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        child_ids,
+        vec![child_first, child_tie_a, child_tie_b],
+        "children sort by created_at ASC, id ASC"
+    );
+    let children = tree["children"].as_array().unwrap();
+    assert_eq!(children[0]["depth"], 2);
+    assert_eq!(
+        children[0]["children"].as_array().unwrap().len(),
+        1,
+        "depth 3 grandchild present"
+    );
+    assert_eq!(children[0]["children"][0]["delegation_id"], grand_first);
+    assert_eq!(children[0]["children"][0]["depth"], 3);
+    assert_eq!(children[0]["children"][0]["children"], json!([]));
+    assert_eq!(children[1]["children"][0]["delegation_id"], grand_tie);
+    assert_eq!(children[1]["children"][0]["children"], json!([]));
+    assert_eq!(children[2]["children"], json!([]));
+
+    // Querying any node returns the complete tree of its root.
+    for node_id in [child_tie_a, grand_first] {
+        let r = client
+            .get(server.url(&format!("/api/delegations/{node_id}/tree")))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let node_body: Value = r.json().await.unwrap();
+        assert_eq!(node_body["root_delegation_id"], root);
+        assert_eq!(node_body["tree"], *tree);
+    }
+    // Another root / leaf root.
+    let r = client
+        .get(server.url(&format!("/api/delegations/{root_leaf}/tree")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let leaf_body: Value = r.json().await.unwrap();
+    assert_eq!(leaf_body["root_delegation_id"], root_leaf);
+    assert_eq!(leaf_body["tree"]["children"], json!([]));
+    let r = client
+        .get(server.url(&format!("/api/delegations/{root_b}/tree")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let root_b_body: Value = r.json().await.unwrap();
+    assert_eq!(root_b_body["root_delegation_id"], root_b);
+    assert_eq!(root_b_body["tree"]["children"], json!([]));
+
+    // Invalid / foreign / unknown tree queries.
+    let r = client
+        .get(server.url("/api/delegations/not-valid-id/tree"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_delegation"})
+    );
+    for foreign in [bob_root, bob_child, "dlg_tree_unknown_0123456789"] {
+        let r = client
+            .get(server.url(&format!("/api/delegations/{foreign}/tree")))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert_eq!(
+            r.json::<Value>().await.unwrap(),
+            json!({"error": "not_found"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn delegation_read_projection_hides_references_without_files_scope_and_is_read_only() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let env = "env_110_refs_0123456789abc";
+    let parent = "ses_110_refs_parent_0123456789";
+    seed_account_and_env(&fixture.db, 1, "alice", env, "alice_os");
+    seed_parent_session(&fixture.db, parent, 1, env, "opencode-work", "/workspace");
+    let reference = ChatReference {
+        kind: ReferenceKind::File,
+        path: "README.md".into(),
+        digest: "a".repeat(64),
+        binding: FileSessionBinding {
+            account: fixture.username.clone(),
+            session_id: parent.into(),
+            environment_id: env.into(),
+            instance_id: "opencode-work".into(),
+            system_account: "alice_os".into(),
+            connection_generation: 1,
+            root: "/workspace".into(),
+        },
+        diff_scope: None,
+        baseline: None,
+    };
+    let (_, references_json) = canonical_delegation_references(&[reference]).unwrap();
+    let root = "dlg_refs_root_0123456789abc";
+    seed_delegation_fixture(
+        &fixture.db,
+        root,
+        1,
+        parent,
+        "creq_refs_root_0123456789ab",
+        "ses_refs_root_child_0123456789",
+        "refs-root-key",
+        env,
+        "alice_os",
+        "references projection task",
+        &references_json,
+        100,
+    );
+
+    let (_, bearer_no_files) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "refs-no-files",
+        json!(["delegation", "read_targets"]),
+    )
+    .await;
+    let (_, bearer_with_files) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "refs-with-files",
+        json!(["delegation", "read_targets", "files"]),
+    )
+    .await;
+
+    let before = delegation_db_snapshot(&fixture.db);
+    let session_url = format!("/api/sessions/{parent}/delegations");
+    let tree_url = format!("/api/delegations/{root}/tree");
+    for (client_kind, headers) in [
+        ("browser", vec![("Cookie", cookie.clone())]),
+        (
+            "bearer-no-files",
+            vec![("Authorization", format!("Bearer {bearer_no_files}"))],
+        ),
+        (
+            "bearer-with-files",
+            vec![("Authorization", format!("Bearer {bearer_with_files}"))],
+        ),
+    ] {
+        let expect_refs = client_kind != "bearer-no-files";
+        for url in [&session_url, &tree_url] {
+            let mut req = client.get(server.url(url));
+            for (name, value) in &headers {
+                req = req.header(*name, value);
+            }
+            let response = req.send().await.unwrap();
+            assert_eq!(response.status(), 200, "{client_kind} {url}");
+            let raw = response.text().await.unwrap();
+            assert!(
+                !raw.contains(&bearer_no_files) && !raw.contains(&bearer_with_files),
+                "projection leaked bearer secret for {url}"
+            );
+            if !expect_refs {
+                assert!(
+                    !raw.contains("\"references\""),
+                    "{client_kind} must omit references for {url}: {raw}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            let node = if url == &session_url {
+                &body["roots"][0]
+            } else {
+                &body["tree"]
+            };
+            assert_eq!(node["delegation_id"], root);
+            if expect_refs {
+                assert_eq!(node["references"].as_array().unwrap().len(), 1);
+            } else {
+                assert!(node.get("references").is_none());
+            }
+        }
+    }
+    // Existing detail GET keeps the same conditional references behavior.
+    let r = client
+        .get(server.url(&format!("/api/delegations/{root}")))
+        .bearer_auth(&bearer_no_files)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert!(body.get("references").is_none());
+    let r = client
+        .get(server.url(&format!("/api/delegations/{root}")))
+        .bearer_auth(&bearer_with_files)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["references"].as_array().unwrap().len(), 1);
+
+    let after = delegation_db_snapshot(&fixture.db);
+    assert_eq!(before, after, "read endpoints must not mutate DB/events");
+}

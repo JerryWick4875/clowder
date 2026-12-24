@@ -15,7 +15,9 @@ use clowder_protocol::{
     validate_delegation_result_summary, validate_delegation_sync_batch,
     validate_delegation_sync_done,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
+};
 
 use crate::db::{BearerControlAuth, ChatEventRecord, DirectoryRecord, Store, StoreError};
 use crate::token::Capability;
@@ -1226,6 +1228,333 @@ pub enum DelegationEventsQueryResult {
         min_available_seq: i64,
         last_seq: i64,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationQueuedSupplementRecord {
+    pub queue_id: String,
+    pub seq: i64,
+    pub state: String,
+    pub text: String,
+    pub controller_epoch: i64,
+    pub error_code: Option<String>,
+    pub materialized_request_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationCancelTargetRecord {
+    pub delegation_id: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationCancelOperationRecord {
+    pub cancel_id: String,
+    pub scope: String,
+    pub status: String,
+    pub expected_controller_epoch: i64,
+    pub error_code: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub targets: Vec<DelegationCancelTargetRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationReadNode {
+    pub delegation: DelegationRecord,
+    pub queued_supplements: Vec<DelegationQueuedSupplementRecord>,
+    pub cancel_operations: Vec<DelegationCancelOperationRecord>,
+    pub children: Vec<DelegationReadNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationRootsPage {
+    pub roots: Vec<DelegationReadNode>,
+    pub has_more: bool,
+}
+
+const DELEGATION_READ_CANCEL_LIMIT: i64 = 20;
+
+fn delegation_root_in_placeholders(count: usize) -> String {
+    (0..count)
+        .map(|index| format!("?{}", index + 2))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn read_delegation_rows_by_roots_tx(
+    tx: &Connection,
+    account_id: i64,
+    root_ids: &[String],
+) -> Result<Vec<DelegationRecord>, rusqlite::Error> {
+    if root_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = delegation_root_in_placeholders(root_ids.len());
+    let sql = format!(
+        "{DELEGATION_SELECT}
+         WHERE account_id = ?1 AND root_delegation_id IN ({placeholders})
+         ORDER BY root_delegation_id ASC, created_at ASC, id ASC"
+    );
+    let mut values: Vec<Value> = Vec::with_capacity(root_ids.len() + 1);
+    values.push(Value::Integer(account_id));
+    values.extend(root_ids.iter().cloned().map(Value::Text));
+    let mut stmt = tx.prepare(&sql)?;
+    stmt.query_map(params_from_iter(values.iter()), read_delegation_row)?
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn read_queued_supplements_for_roots_tx(
+    tx: &Connection,
+    account_id: i64,
+    root_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<DelegationQueuedSupplementRecord>>, rusqlite::Error>
+{
+    let mut grouped: std::collections::HashMap<String, Vec<DelegationQueuedSupplementRecord>> =
+        std::collections::HashMap::new();
+    if root_ids.is_empty() {
+        return Ok(grouped);
+    }
+    let placeholders = delegation_root_in_placeholders(root_ids.len());
+    let sql = format!(
+        "SELECT q.delegation_id, q.queue_id, q.seq, q.state, q.text, q.controller_epoch,
+                q.error_code, q.materialized_request_id, q.created_at, q.updated_at
+         FROM queued_supplements q
+         JOIN delegations d ON d.id = q.delegation_id AND d.account_id = q.account_id
+         WHERE q.account_id = ?1 AND d.account_id = ?1
+           AND d.root_delegation_id IN ({placeholders})
+         ORDER BY q.delegation_id ASC, q.seq ASC"
+    );
+    let mut values: Vec<Value> = Vec::with_capacity(root_ids.len() + 1);
+    values.push(Value::Integer(account_id));
+    values.extend(root_ids.iter().cloned().map(Value::Text));
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                DelegationQueuedSupplementRecord {
+                    queue_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    state: row.get(3)?,
+                    text: row.get(4)?,
+                    controller_epoch: row.get(5)?,
+                    error_code: row.get(6)?,
+                    materialized_request_id: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                },
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (delegation_id, record) in rows {
+        grouped.entry(delegation_id).or_default().push(record);
+    }
+    Ok(grouped)
+}
+
+fn read_cancel_operations_for_roots_tx(
+    tx: &Connection,
+    account_id: i64,
+    root_ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<DelegationCancelOperationRecord>>, rusqlite::Error>
+{
+    let mut grouped: std::collections::HashMap<String, Vec<DelegationCancelOperationRecord>> =
+        std::collections::HashMap::new();
+    if root_ids.is_empty() {
+        return Ok(grouped);
+    }
+    let placeholders = delegation_root_in_placeholders(root_ids.len());
+    let sql = format!(
+        "SELECT node_id, cancel_id, scope, status, expected_controller_epoch, created_at, updated_at
+         FROM (
+             SELECT d.id AS node_id, c.cancel_id, c.scope, c.status,
+                    c.expected_controller_epoch, c.created_at, c.updated_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY d.id
+                        ORDER BY c.created_at DESC, c.cancel_id DESC
+                    ) AS row_number
+             FROM delegations d
+             JOIN cancel_operations c
+               ON c.account_id = d.account_id
+              AND c.root_delegation_id = d.root_delegation_id
+              AND (
+                  c.target_delegation_id = d.id
+                  OR EXISTS (
+                      SELECT 1 FROM cancel_operation_targets t
+                      WHERE t.cancel_id = c.cancel_id AND t.delegation_id = d.id
+                  )
+              )
+             WHERE d.account_id = ?1
+               AND d.root_delegation_id IN ({placeholders})
+         )
+         WHERE row_number <= ?{}
+         ORDER BY node_id ASC, created_at DESC, cancel_id DESC",
+        root_ids.len() + 2
+    );
+    let mut values: Vec<Value> = Vec::with_capacity(root_ids.len() + 2);
+    values.push(Value::Integer(account_id));
+    values.extend(root_ids.iter().cloned().map(Value::Text));
+    values.push(Value::Integer(DELEGATION_READ_CANCEL_LIMIT));
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut cancel_ids: Vec<String> = rows.iter().map(|row| row.1.clone()).collect();
+    cancel_ids.sort();
+    cancel_ids.dedup();
+    let mut targets_by_cancel: std::collections::HashMap<
+        String,
+        Vec<DelegationCancelTargetRecord>,
+    > = std::collections::HashMap::new();
+    if !cancel_ids.is_empty() {
+        let target_placeholders: String = (0..cancel_ids.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let target_sql = format!(
+            "SELECT t.cancel_id, t.delegation_id, t.outcome
+             FROM cancel_operation_targets t
+             JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+             JOIN delegations d ON d.id = t.delegation_id AND d.account_id = c.account_id
+             WHERE c.account_id = ?1
+               AND d.root_delegation_id = c.root_delegation_id
+               AND t.cancel_id IN ({target_placeholders})
+             ORDER BY t.cancel_id ASC, t.delegation_id ASC"
+        );
+        let mut target_values: Vec<Value> = Vec::with_capacity(cancel_ids.len() + 1);
+        target_values.push(Value::Integer(account_id));
+        target_values.extend(cancel_ids.iter().cloned().map(Value::Text));
+        let mut target_stmt = tx.prepare(&target_sql)?;
+        let targets = target_stmt
+            .query_map(params_from_iter(target_values.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    DelegationCancelTargetRecord {
+                        delegation_id: row.get(1)?,
+                        outcome: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (cancel_id, target) in targets {
+            targets_by_cancel.entry(cancel_id).or_default().push(target);
+        }
+    }
+
+    for (node_id, cancel_id, scope, status, expected_controller_epoch, created_at, updated_at) in
+        rows
+    {
+        let targets = targets_by_cancel
+            .get(&cancel_id)
+            .cloned()
+            .unwrap_or_default();
+        grouped
+            .entry(node_id)
+            .or_default()
+            .push(DelegationCancelOperationRecord {
+                cancel_id,
+                scope,
+                status,
+                expected_controller_epoch,
+                error_code: None,
+                created_at,
+                updated_at,
+                targets,
+            });
+    }
+    Ok(grouped)
+}
+
+fn build_delegation_read_node(
+    id: &str,
+    level: usize,
+    rows_by_id: &std::collections::HashMap<String, DelegationRecord>,
+    children_by_parent: &std::collections::HashMap<String, Vec<String>>,
+    queued_by_delegation: &std::collections::HashMap<String, Vec<DelegationQueuedSupplementRecord>>,
+    cancels_by_delegation: &std::collections::HashMap<String, Vec<DelegationCancelOperationRecord>>,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<DelegationReadNode> {
+    if level > MAX_DELEGATION_DEPTH as usize {
+        return None;
+    }
+    let delegation = rows_by_id.get(id)?;
+    if delegation.depth > MAX_DELEGATION_DEPTH || !visited.insert(id.to_owned()) {
+        return None;
+    }
+    let mut children = Vec::new();
+    if level < MAX_DELEGATION_DEPTH as usize
+        && let Some(child_ids) = children_by_parent.get(id)
+    {
+        for child_id in child_ids {
+            if let Some(child) = build_delegation_read_node(
+                child_id,
+                level + 1,
+                rows_by_id,
+                children_by_parent,
+                queued_by_delegation,
+                cancels_by_delegation,
+                visited,
+            ) {
+                children.push(child);
+            }
+        }
+    }
+    Some(DelegationReadNode {
+        delegation: delegation.clone(),
+        queued_supplements: queued_by_delegation.get(id).cloned().unwrap_or_default(),
+        cancel_operations: cancels_by_delegation.get(id).cloned().unwrap_or_default(),
+        children,
+    })
+}
+
+fn build_delegation_read_roots(
+    root_ids: &[String],
+    rows: &[DelegationRecord],
+    queued_by_delegation: &std::collections::HashMap<String, Vec<DelegationQueuedSupplementRecord>>,
+    cancels_by_delegation: &std::collections::HashMap<String, Vec<DelegationCancelOperationRecord>>,
+) -> Vec<DelegationReadNode> {
+    let mut rows_by_id = std::collections::HashMap::with_capacity(rows.len());
+    let mut children_by_parent: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        if let Some(parent_id) = &row.parent_delegation_id {
+            children_by_parent
+                .entry(parent_id.clone())
+                .or_default()
+                .push(row.id.clone());
+        }
+        rows_by_id.insert(row.id.clone(), row.clone());
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut roots = Vec::with_capacity(root_ids.len());
+    for root_id in root_ids {
+        if let Some(node) = build_delegation_read_node(
+            root_id,
+            1,
+            &rows_by_id,
+            &children_by_parent,
+            queued_by_delegation,
+            cancels_by_delegation,
+            &mut visited,
+        ) {
+            roots.push(node);
+        }
+    }
+    roots
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3615,5 +3944,129 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(next_seq)
+    }
+
+    /// Read-only projection page of root delegations anchored to a chat session,
+    /// keyset-paginated by immutable `(created_at, id)` and owner-scoped.
+    /// Returns `None` when the session does not exist for this owner.
+    pub(crate) fn delegation_roots_for_session_page(
+        &self,
+        session_id: &str,
+        account_id: i64,
+        after: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Option<DelegationRootsPage>, DelegationDbError> {
+        let limit_i64 = i64::try_from(limit)
+            .ok()
+            .filter(|value| (1..=100).contains(value))
+            .ok_or(DelegationDbError::InvalidRequest)?;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let session_exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id = ?1 AND account_id = ?2)",
+            params![session_id, account_id],
+            |row| row.get(0),
+        )?;
+        if session_exists == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let fetch_limit = limit_i64.saturating_add(1);
+        let roots = if let Some((created_at, id)) = after {
+            let sql = format!(
+                "{DELEGATION_SELECT}
+                 WHERE account_id = ?1
+                   AND parent_session_id = ?2
+                   AND parent_delegation_id IS NULL
+                   AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?5"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            stmt.query_map(
+                params![account_id, session_id, created_at, id, fetch_limit],
+                read_delegation_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let sql = format!(
+                "{DELEGATION_SELECT}
+                 WHERE account_id = ?1
+                   AND parent_session_id = ?2
+                   AND parent_delegation_id IS NULL
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?3"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            stmt.query_map(
+                params![account_id, session_id, fetch_limit],
+                read_delegation_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let has_more = roots.len() > limit;
+        let mut page_root_records = roots;
+        page_root_records.truncate(limit);
+        let root_ids: Vec<String> = page_root_records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        let tree_rows = read_delegation_rows_by_roots_tx(&tx, account_id, &root_ids)?;
+        let queued_by_delegation =
+            read_queued_supplements_for_roots_tx(&tx, account_id, &root_ids)?;
+        let cancels_by_delegation =
+            read_cancel_operations_for_roots_tx(&tx, account_id, &root_ids)?;
+        let page_roots = build_delegation_read_roots(
+            &root_ids,
+            &tree_rows,
+            &queued_by_delegation,
+            &cancels_by_delegation,
+        );
+        tx.commit()?;
+        Ok(Some(DelegationRootsPage {
+            roots: page_roots,
+            has_more,
+        }))
+    }
+
+    /// Read-only whole-tree projection for any delegation node, owner-scoped by
+    /// the queried delegation id (returns the complete tree of its root node).
+    pub(crate) fn delegation_tree_for_account_node(
+        &self,
+        delegation_id: &str,
+        account_id: i64,
+    ) -> Result<Option<DelegationReadNode>, DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let root_id: Option<String> = tx
+            .query_row(
+                "SELECT root_delegation_id FROM delegations WHERE id = ?1 AND account_id = ?2",
+                params![delegation_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(root_id) = root_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let root_ids = vec![root_id.clone()];
+        let tree_rows = read_delegation_rows_by_roots_tx(&tx, account_id, &root_ids)?;
+        let queued_by_delegation =
+            read_queued_supplements_for_roots_tx(&tx, account_id, &root_ids)?;
+        let cancels_by_delegation =
+            read_cancel_operations_for_roots_tx(&tx, account_id, &root_ids)?;
+        let roots = build_delegation_read_roots(
+            &root_ids,
+            &tree_rows,
+            &queued_by_delegation,
+            &cancels_by_delegation,
+        );
+        tx.commit()?;
+        match roots.into_iter().next() {
+            Some(node) if node.delegation.id == root_id => Ok(Some(node)),
+            _ => Err(DelegationDbError::Internal(
+                "delegation root missing during tree projection".into(),
+            )),
+        }
     }
 }

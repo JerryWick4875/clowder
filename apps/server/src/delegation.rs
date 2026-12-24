@@ -36,8 +36,9 @@ use crate::auth;
 use crate::chat_references::{ReferenceVerifyError, verify_new_references};
 use crate::db::{BearerControlAuth, DirectoryRecord};
 use crate::delegation_db::{
-    AppendDelegationEventResult, DelegationDbError, DelegationEventCursor,
-    DelegationEventsQueryResult, DelegationRecord, NewDelegation, StartDelegationResult,
+    AppendDelegationEventResult, DelegationCancelOperationRecord, DelegationDbError,
+    DelegationEventCursor, DelegationEventsQueryResult, DelegationQueuedSupplementRecord,
+    DelegationReadNode, DelegationRecord, NewDelegation, StartDelegationResult,
 };
 use crate::server::{
     AppState, AuthContext, AuthMethod, ChatReferenceHttp, DaemonSocketControl,
@@ -302,6 +303,139 @@ fn delegation_detail_json(delegation: &DelegationRecord, include_references: boo
         json!(delegation.result_delivered_at),
     );
     Value::Object(map)
+}
+
+const DELEGATION_ROOTS_DEFAULT_LIMIT: usize = 20;
+const DELEGATION_ROOTS_MAX_LIMIT: usize = 100;
+
+fn encode_roots_cursor(created_at: i64, id: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{created_at}:{id}").as_bytes())
+}
+
+fn decode_roots_cursor(raw: &str) -> Result<(i64, String), &'static str> {
+    use base64::Engine as _;
+    if raw.is_empty() || raw.len() > 256 {
+        return Err("invalid_cursor");
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw.as_bytes())
+        .map_err(|_| "invalid_cursor")?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid_cursor")?;
+    let (created_raw, id) = text.split_once(':').ok_or("invalid_cursor")?;
+    if !is_valid_delegation_id(id) {
+        return Err("invalid_cursor");
+    }
+    let created_at = created_raw.parse::<i64>().map_err(|_| "invalid_cursor")?;
+    Ok((created_at, id.to_owned()))
+}
+
+struct DelegationRootsQuery {
+    limit: usize,
+    cursor: Option<(i64, String)>,
+}
+
+fn parse_delegation_roots_query(query: Option<&str>) -> Result<DelegationRootsQuery, &'static str> {
+    let mut limit: Option<usize> = None;
+    let mut raw_cursor: Option<&str> = None;
+    let mut seen_keys: HashSet<&str> = HashSet::new();
+    if let Some(query) = query
+        && !query.is_empty()
+    {
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return Err("invalid_query");
+            };
+            if !seen_keys.insert(key) {
+                return Err("invalid_query");
+            }
+            match key {
+                "limit" => {
+                    let parsed = value.parse::<usize>().map_err(|_| "invalid_limit")?;
+                    if !(1..=DELEGATION_ROOTS_MAX_LIMIT).contains(&parsed) {
+                        return Err("invalid_limit");
+                    }
+                    limit = Some(parsed);
+                }
+                "cursor" => {
+                    raw_cursor = Some(value);
+                }
+                _ => return Err("invalid_query"),
+            }
+        }
+    }
+    let cursor = match raw_cursor {
+        Some(raw) => Some(decode_roots_cursor(raw)?),
+        None => None,
+    };
+    Ok(DelegationRootsQuery {
+        limit: limit.unwrap_or(DELEGATION_ROOTS_DEFAULT_LIMIT),
+        cursor,
+    })
+}
+
+fn queued_supplement_json(record: &DelegationQueuedSupplementRecord) -> Value {
+    json!({
+        "queue_id": record.queue_id,
+        "seq": record.seq,
+        "state": record.state,
+        "text": record.text,
+        "controller_epoch": record.controller_epoch,
+        "error_code": record.error_code,
+        "materialized_request_id": record.materialized_request_id,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+    })
+}
+
+fn cancel_operation_json(record: &DelegationCancelOperationRecord) -> Value {
+    json!({
+        "cancel_id": record.cancel_id,
+        "scope": record.scope,
+        "status": record.status,
+        "expected_controller_epoch": record.expected_controller_epoch,
+        "error_code": record.error_code,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "targets": record.targets.iter().map(|target| json!({
+            "delegation_id": target.delegation_id,
+            "outcome": target.outcome,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn delegation_read_node_json(node: &DelegationReadNode, include_references: bool) -> Value {
+    let mut value = delegation_detail_json(&node.delegation, include_references);
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "queued_supplements".into(),
+            Value::Array(
+                node.queued_supplements
+                    .iter()
+                    .map(queued_supplement_json)
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "cancel_operations".into(),
+            Value::Array(
+                node.cancel_operations
+                    .iter()
+                    .map(cancel_operation_json)
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "children".into(),
+            Value::Array(
+                node.children
+                    .iter()
+                    .map(|child| delegation_read_node_json(child, include_references))
+                    .collect(),
+            ),
+        );
+    }
+    value
 }
 
 fn delegation_http_status(delegation: &DelegationRecord) -> StatusCode {
@@ -1020,6 +1154,112 @@ fn parse_delegation_events_query(
         (None, None) => DelegationEventCursor::Latest,
     };
     Ok((cursor, limit.unwrap_or(DELEGATION_EVENTS_DEFAULT_LIMIT)))
+}
+
+/// Read-only whole-tree projection of delegation roots anchored to a chat
+/// session, keyset-paginated by `(created_at, id)` with an opaque cursor.
+pub(crate) async fn get_session_delegations_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    if !is_valid_delegation_id(&id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_session");
+    }
+    if let Some(bearer) = context.bearer()
+        && (!bearer.effective_scope.contains(&Capability::Delegation)
+            || !bearer.effective_scope.contains(&Capability::ReadTargets))
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match state
+        .store
+        .account_has_capability(context.account_id, Capability::Delegation)
+    {
+        Ok(true) => {}
+        Ok(false) => return error_response(StatusCode::FORBIDDEN, "forbidden"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+    let query = match parse_delegation_roots_query(uri.query()) {
+        Ok(query) => query,
+        Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
+    };
+    match state.store.delegation_roots_for_session_page(
+        &id,
+        context.account_id,
+        query.cursor,
+        query.limit,
+    ) {
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Ok(Some(page)) => {
+            let next_cursor =
+                page.roots.last().filter(|_| page.has_more).map(|node| {
+                    encode_roots_cursor(node.delegation.created_at, &node.delegation.id)
+                });
+            let include_references = has_files_scope(&context);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": id,
+                    "roots": page
+                        .roots
+                        .iter()
+                        .map(|root| delegation_read_node_json(root, include_references))
+                        .collect::<Vec<_>>(),
+                    "has_more": page.has_more,
+                    "next_cursor": next_cursor,
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+/// Read-only whole-tree projection for any delegation node, resolving to its
+/// root delegation tree (depth <= 3), owner-scoped by the queried node.
+pub(crate) async fn get_delegation_tree_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !is_valid_delegation_id(&id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_delegation");
+    }
+    if let Some(bearer) = context.bearer()
+        && (!bearer.effective_scope.contains(&Capability::Delegation)
+            || !bearer.effective_scope.contains(&Capability::ReadTargets))
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match state
+        .store
+        .account_has_capability(context.account_id, Capability::Delegation)
+    {
+        Ok(true) => {}
+        Ok(false) => return error_response(StatusCode::FORBIDDEN, "forbidden"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+    match state
+        .store
+        .delegation_tree_for_account_node(&id, context.account_id)
+    {
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Ok(Some(node)) => {
+            let root_delegation_id = node.delegation.id.clone();
+            let include_references = has_files_scope(&context);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "root_delegation_id": root_delegation_id,
+                    "tree": delegation_read_node_json(&node, include_references),
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
 }
 
 /// Endpoint 3: `GET /api/delegations/{id}/events` (read-only, 512 FIFO window + 410 cursor_expired).
