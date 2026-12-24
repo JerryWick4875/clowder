@@ -1,0 +1,11 @@
+.root { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; padding: var(--space-2) 0; border-top: 1px solid var(--divider); }
+.scopes { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-width: 0; border: 0; padding: 0; margin: 0; }
+.scopes legend { color: var(--muted); font-size: var(--size-caption); margin-bottom: var(--space-1); }
+.scope { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--control-height); font-size: var(--size-caption); }
+.status { display: flex; align-items: flex-start; gap: var(--space-1); color: var(--muted); font-size: var(--size-caption); overflow-wrap: anywhere; }
+.status svg { width: var(--icon-size); height: var(--icon-size); color: var(--danger); flex: none; }
+.meta { color: var(--muted); font-size: var(--size-caption); margin: 0; }
+.targets { list-style: none; display: grid; gap: var(--space-1); margin: 0; padding: var(--space-2); background: var(--canvas); border-radius: var(--radius-sm); font-size: var(--size-caption); }
+.targets li { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.targets code { font-family: var(--font-code); overflow-wrap: anywhere; }
+@media (max-width: 40rem) { .scopes { align-items: stretch; flex-direction: column; } .scope { width: 100%; } }

@@ -70,3 +70,17 @@ Web 入口提供浏览器能力和页面数据。控件放在共享包，样式�
 页面内存会保留已加载的 `child_session_id` 控制器 epoch。已知 child 只有在快照有效且未被 tombstone 标记时，send、stop、reply 才附加 `X-Controller-Epoch`。缺快照、终态、刷新失败、连接断开或确定性冲突会 fail-closed，保留草稿和历史，不自动重试或重放 request_id。普通会话和新会话不添加该 header。目标环境离线或撤销时仅禁用 Web 接管入口，Server 的接管能力仍按服务端状态处理。
 
 调用树没有 delegation WebSocket 推送或跨设备即时同步承诺。BroadcastChannel 只在当前已挂载树内传递非秘密的 delegation 标识和刷新通知，卸载后关闭。单测覆盖接管状态码、CSRF、并发锁、epoch 快照、重连恢复、分页失效和 fail-closed 路径，真实浏览器 run-and-prove 需在具备 Chromium 与脚本入口的环境中单独执行。
+
+### Web 取消控制
+
+冻结实现严格限制在九个 allowlist 文件内：新增 `src/DelegationCancel.tsx`、`src/DelegationCancel.module.css`、`tests/DelegationCancel.test.tsx`，修改 `src/DelegationTree.tsx`、`src/DelegationTree.module.css`、`src/Chat.tsx`、`tests/DelegationTree.test.tsx`、`tests/Chat.test.tsx` 和本 README，不修改 Server、Daemon、protocol、数据库、CI、`package.json` 或 `App.tsx`。
+
+只有 owner-scoped 投影中的 `controller_kind=http_browser` 且 `controller_id` 严格匹配 `account:<正整数>` 时才显示取消控制入口；`parent_session`、`http_token`、`browser:*`、空值和非正整数仅显示「请先接管控制权」，不渲染交互控件、不自动接管、不发 POST。取消范围支持 `current_turn`、`child` 和根节点 `tree`，按每个候选 scope 独立计算门控：`running`/`waiting` 且存在 `child_session_id` 的 `child`/`tree` 必须具备完整一致的 child snapshot 且无 tombstone；`current_turn` 与 `submitting` child/root tree 不要求 child snapshot，也不被 tombstone 阻断。未决操作仅按投影 target `outcome ∈ {pending, cancelling}` 计算并锁定对应 scope（任一未决同时锁定 `current_turn`），`accepted` 仅作提示，无未决 target 的 sealed `partially_confirmed` 允许显式新 key。
+
+请求固定为同源 `POST /api/delegations/{id}/cancel`，query 必须为空，JSON body 严格只包含 `{ scope, expected_controller_epoch }`，携带 Cookie、`X-CSRF-Token` 和每次显式操作新生成的 `Idempotency-Key`；仅在非 `submitting` 且具备完整一致、无 tombstone 的 child snapshot 时附加防御性 `X-Controller-Epoch`（取消 Server 不读取该 header）。
+
+取消响应与调用树共用一次有界共享 GET，不触发会话详情重载，共享 GET 完成前保持 busy（锁定按钮与 `fieldset`）。200、202、404 和确定性 409 按规则最多触发一次共享 GET；`409 stale_controller_epoch` 仅在刷新证实控制器 identity/epoch 实际变化后失效旧 child snapshot，未证明变化时保留快照、不写 tombstone 并提示「请先接管控制权」阻断重复 POST；`409 invalid_state_transition` 仅观察一次 GET，不自动重试或重放旧 key；400、401、403、413、422、429（含防御性 `limit_exceeded` 区分）、500 与网络异常不自动 GET；401 只清理 snapshots，不写 tombstone。`focus`、`visibilitychange`、`reconnect`、初始挂载、重开树与 `BroadcastChannel` 共用同一 refresh generation，避免双 GET。
+
+200 仅接受 `confirmed`/`failed`，202 仅接受 `accepted`/`partially_confirmed`/`unconfirmed`，且 target `outcome` 严格校验 7 种 schema 枚举，否则 fail-closed。operation response 与 `idempotent_replay` 仅展示操作与逐 target 结果，不能伪造委派终态；委派终态只以最新权威 tree projection（含初始 GET、取消 GET、重开树 GET）为准。target 错误按白名单展示固定安全文案（含 `cancel_unconfirmed` 与 `delegation_uncertain`），`binding_mismatch`、`query_failed`、`invalid_state_transition`、`not_found` 及未知合法 Daemon rejected code 统一使用通用 fallback，不渲染原文、token、密钥、任务文本或 PII。
+
+真实浏览器 Run-and-Prove 使用同一个 A Server 临时 SQLite 与受控 `s5-117-v03` preset，覆盖 owner-a/owner-b、真实 owner-scoped 404、临时移除并恢复 Delegation capability 的 403、epoch、submitting、queued、sealed partial 和多 target projection。fake daemon 只能证明 Server 路由或 ACK 边界，不能替代真实 Daemon 收敛、generation fencing 或 owner 隔离。不可达的 `429 limit_exceeded` 与无法稳定触发的 429/500 浏览器场景记录为 BLOCKED，不写成通过。
