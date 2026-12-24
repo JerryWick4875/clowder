@@ -7375,6 +7375,19 @@ struct DaemonReaderPending {
     git: crate::targets::GitPendingResponses,
     delegation_submit: crate::targets::DelegationSubmitPendingResponses,
     delegation_cancel: crate::targets::DelegationCancelPendingResponses,
+    delegation_sync_round: Option<crate::delegation::DelegationSyncRound>,
+}
+
+fn raw_delegation_sync_frame_matches(
+    raw: &serde_json::Value,
+    environment_id: &str,
+    generation: u64,
+) -> bool {
+    raw.get("environment_id").and_then(|value| value.as_str()) == Some(environment_id)
+        && raw
+            .get("connection_generation")
+            .and_then(|value| value.as_u64())
+            == Some(generation)
 }
 
 /// Reads and processes Daemon frames independently from the write loop. This
@@ -7400,14 +7413,36 @@ async fn run_daemon_reader<St>(
         git: git_pending,
         delegation_submit: delegation_submit_pending,
         delegation_cancel: delegation_cancel_pending,
+        mut delegation_sync_round,
     } = pending;
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
         tokio::pin!(idle);
+        let delegation_deadline = delegation_sync_round
+            .as_ref()
+            .and_then(|round| round.deadline());
         tokio::select! {
             // A delayed reader must drain frames that are already ready before
             // treating the idle deadline as a liveness failure.
             biased;
+            _ = async {
+                match delegation_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if delegation_deadline.is_some() => {
+                if delegation_sync_round
+                    .as_ref()
+                    .is_some_and(|round| round.is_timed_out_at(tokio::time::Instant::now()))
+                {
+                    crate::delegation::handle_delegation_sync_timeout(
+                        &state,
+                        &environment_id,
+                        generation,
+                        &mut delegation_sync_round,
+                    );
+                }
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -7540,18 +7575,29 @@ async fn run_daemon_reader<St>(
                                 }
                                 DELEGATION_SYNC_BATCH_TYPE => {
                                     if let Ok(batch) = serde_json::from_str::<DelegationSyncBatch>(text.as_str()) {
-                                        for ack in crate::delegation::handle_delegation_sync_batch(
+                                        let acks = crate::delegation::handle_delegation_sync_batch(
                                             &state,
                                             &environment_id,
                                             &system_account,
                                             generation,
-                                            batch,
-                                        ) {
+                                            &mut delegation_sync_round,
+                                            &batch,
+                                        );
+                                        for ack in acks {
                                             crate::delegation::send_delegation_event_ack(
                                                 &control, ack,
                                             );
                                         }
                                     } else {
+                                        if raw_delegation_sync_frame_matches(
+                                            &raw,
+                                            &environment_id,
+                                            generation,
+                                        )
+                                            && let Some(round) = delegation_sync_round.as_mut()
+                                        {
+                                            round.invalidate();
+                                        }
                                         tracing::warn!(
                                             environment_id = %environment_id,
                                             "delegation_sync_batch rejected: strict schema violation"
@@ -7565,9 +7611,19 @@ async fn run_daemon_reader<St>(
                                             &environment_id,
                                             &system_account,
                                             generation,
+                                            &mut delegation_sync_round,
                                             done,
                                         );
                                     } else {
+                                        if raw_delegation_sync_frame_matches(
+                                            &raw,
+                                            &environment_id,
+                                            generation,
+                                        )
+                                            && let Some(round) = delegation_sync_round.as_mut()
+                                        {
+                                            round.invalidate();
+                                        }
                                         tracing::warn!(
                                             environment_id = %environment_id,
                                             "delegation_sync_done rejected: strict schema violation"
@@ -7643,6 +7699,7 @@ struct DaemonConnectionWiring {
     delegation_cancel_pending: crate::targets::DelegationCancelPendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
+    delegation_sync_round: Option<crate::delegation::DelegationSyncRound>,
 }
 
 async fn run_daemon_connection<S, St>(mut sink: S, stream: St, wiring: DaemonConnectionWiring)
@@ -7673,6 +7730,7 @@ where
         delegation_cancel_pending,
         mut target_invalidated,
         write_timeout,
+        delegation_sync_round,
     } = wiring;
     let mut events = state.presence.subscribe();
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -7691,6 +7749,7 @@ where
             git: git_pending,
             delegation_submit: delegation_submit_pending,
             delegation_cancel: delegation_cancel_pending,
+            delegation_sync_round,
         },
         control_tx,
     ));
@@ -8066,6 +8125,32 @@ where
     }
     reader_handle.abort();
     let _ = reader_handle.await;
+    // Converge still-current non-terminal delegations of this connection
+    // generation without replay. The SQL includes target_connection_generation
+    // so a late 4409 teardown cannot touch rows already taken over by G+1.
+    match state.store.converge_delegations_on_connection_teardown(
+        &environment_id,
+        generation,
+        auth::now_unix_secs(),
+    ) {
+        Ok(count) if count > 0 => {
+            tracing::info!(
+                environment_id,
+                connection_generation = generation,
+                converged_delegations = count,
+                reason = "target_disconnected",
+                "delegation connection teardown converged non-terminal states"
+            );
+        }
+        Ok(_) => {}
+        Err(_) => {
+            tracing::warn!(
+                environment_id,
+                connection_generation = generation,
+                "delegation connection teardown convergence failed"
+            );
+        }
+    }
     state
         .targets
         .release_connection(&environment_id, generation);
@@ -8147,6 +8232,22 @@ async fn handle_daemon_socket(
             return;
         }
     };
+    // Delegation cursors never influence daemon_ready.sync_required; only chat
+    // sync_cursors decide that flag to avoid blocking ordinary chat outbound.
+    let delegation_cursors = match state
+        .store
+        .delegation_sync_expected_cursors(&environment_id)
+    {
+        Ok(cursors) => cursors,
+        Err(_) => {
+            state
+                .targets
+                .release_connection(&environment_id, generation);
+            tracing::error!("daemon delegation sync cursor lookup failed");
+            close_internal(&mut socket).await;
+            return;
+        }
+    };
     let ready_payload = if sync_cursors.is_empty() {
         json!({
             "type": "daemon_ready",
@@ -8205,6 +8306,32 @@ async fn handle_daemon_socket(
             return;
         }
     }
+    let mut delegation_sync_round = crate::delegation::DelegationSyncRound::new(
+        environment_id.clone(),
+        generation,
+        delegation_cursors,
+        crate::delegation::delegation_sync_wait_timeout(),
+    );
+    if let Some(round) = delegation_sync_round.as_ref() {
+        for request in round.requests(&system_account) {
+            let Ok(payload) = serde_json::to_value(&request) else {
+                state
+                    .targets
+                    .release_connection(&environment_id, generation);
+                close_internal(&mut socket).await;
+                return;
+            };
+            if send_json(&mut socket, payload).await.is_err() {
+                state
+                    .targets
+                    .release_connection(&environment_id, generation);
+                return;
+            }
+        }
+        if let Some(round) = delegation_sync_round.as_mut() {
+            round.mark_final_request_sent();
+        }
+    }
 
     let (sink, stream) = socket.split();
     run_daemon_connection(
@@ -8233,6 +8360,7 @@ async fn handle_daemon_socket(
             delegation_cancel_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
+            delegation_sync_round,
         },
     )
     .await;
@@ -8732,20 +8860,27 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     if recovery.converged_requests > 0
         || recovery.converged_interactions > 0
         || delegation_recovery.converged_submitting > 0
+        || delegation_recovery.converged_running_waiting > 0
         || delegation_recovery.converged_delivering_to_uncertain > 0
         || delegation_recovery.converged_delivering_to_delivered > 0
         || delegation_recovery.converged_dispatching_supplements > 0
+        || delegation_recovery.retried_uncertain_deliveries > 0
+        || delegation_recovery.retained_failed_deliveries > 0
     {
         tracing::info!(
             converged_requests = recovery.converged_requests,
             converged_interactions = recovery.converged_interactions,
             converged_delegation_submitting = delegation_recovery.converged_submitting,
+            converged_delegation_running_waiting = delegation_recovery.converged_running_waiting,
             converged_delegation_delivering_uncertain =
                 delegation_recovery.converged_delivering_to_uncertain,
             converged_delegation_delivering_delivered =
                 delegation_recovery.converged_delivering_to_delivered,
             converged_dispatching_supplements =
                 delegation_recovery.converged_dispatching_supplements,
+            retried_delegation_uncertain_deliveries =
+                delegation_recovery.retried_uncertain_deliveries,
+            retained_delegation_failed_deliveries = delegation_recovery.retained_failed_deliveries,
             "converged stale requests, interactions and delegations on server startup"
         );
     }
@@ -11277,6 +11412,7 @@ mod daemon_connection_tests {
                 delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
+                delegation_sync_round: None,
             },
         ));
 
@@ -11447,6 +11583,7 @@ mod daemon_connection_tests {
                 delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
+                delegation_sync_round: None,
             },
         ));
         let request_targets = Arc::clone(&fixture.targets);
@@ -11829,5 +11966,878 @@ mod daemon_connection_tests {
             .unwrap();
         assert_eq!(row.state, "uncertain");
         assert_eq!(row.error.as_deref(), Some("target_unavailable"));
+    }
+
+    fn seed_sync_delegation(
+        fixture: &ConnectionFixture,
+        id: &str,
+        child_request_id: &str,
+        child_session_id: &str,
+        generation: u64,
+    ) {
+        let parent_session_id = "ses_sync_parent_0123456789ab";
+        {
+            let conn =
+                rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_sessions
+                    (id, account_id, environment_id, instance_id, directory,
+                     canonical_directory, provider_id, model_id, variant,
+                     created_at, updated_at, bot_id, bot_snapshot)
+                 VALUES (?1, 1, ?2, 'opencode-work', '/tmp/work', '/tmp/work',
+                         'litellm', 'glm--glm-5.4', 'default', 1, 1, NULL, NULL)",
+                rusqlite::params![parent_session_id, &fixture.environment_id],
+            )
+            .unwrap();
+        }
+        fixture
+            .state
+            .store
+            .create_delegation(
+                crate::delegation_db::NewDelegation {
+                    id,
+                    account_id: 1,
+                    parent_session_id,
+                    caller_kind: clowder_protocol::DelegationPrincipalKind::ParentSession,
+                    caller_id: parent_session_id,
+                    parent_environment_id: Some(&fixture.environment_id),
+                    request_key: &format!("sync-key-{id}"),
+                    fingerprint: &"f".repeat(64),
+                    target_environment_id: &fixture.environment_id,
+                    target_instance_id: "opencode-work",
+                    target_system_account: "alice",
+                    target_directory: "/tmp/work",
+                    target_canonical_directory: "/tmp/work",
+                    target_provider_id: "litellm",
+                    target_model_id: "glm--glm-5.4",
+                    target_variant: "default",
+                    task_text: "sync recovery unit task",
+                    references_json: "[]",
+                    child_request_id,
+                    reserved_child_session_id: child_session_id,
+                    target_connection_generation: generation,
+                },
+                None,
+                1,
+            )
+            .unwrap();
+        fixture
+            .state
+            .store
+            .confirm_delegation_child_session(id, child_request_id, child_session_id, generation, 2)
+            .unwrap();
+    }
+
+    fn sync_done_for(
+        fixture: &ConnectionFixture,
+        generation: u64,
+        delegation_id: &str,
+        state: clowder_protocol::DelegationSyncState,
+        reason: Option<clowder_protocol::DelegationVerificationReason>,
+        supports_delegation: bool,
+    ) -> DelegationSyncDone {
+        DelegationSyncDone {
+            message_type: clowder_protocol::DELEGATION_SYNC_DONE_TYPE.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: generation,
+            expected_system_account: "alice".into(),
+            delegations: vec![clowder_protocol::DelegationSyncStatus {
+                delegation_id: delegation_id.into(),
+                sync_state: state,
+                reason,
+                authoritative_state: None,
+                child_confirmed: true,
+                supports_delegation,
+            }],
+        }
+    }
+
+    #[test]
+    fn delegation_sync_timeout_injection_and_late_done_no_regression() {
+        let fixture = connection_fixture();
+        let old_generation = fixture.generation;
+        let id = "dlg_sync_timeout_0123456789";
+        seed_sync_delegation(
+            &fixture,
+            id,
+            "creq_sync_timeout_0123456789",
+            "ses_sync_timeout_0123456789",
+            old_generation,
+        );
+        // Future generation G3 > G2 must stay untouched by a G2 round timeout.
+        let future_id = "dlg_sync_future_0123456789a";
+        let future_generation = old_generation + 2;
+        seed_sync_delegation(
+            &fixture,
+            future_id,
+            "creq_sync_future_0123456789a",
+            "ses_sync_future_0123456789ab",
+            future_generation,
+        );
+        // A row already uncertain(target_disconnected) keeps its more specific
+        // reason and does not append a second verification event.
+        let disconnected_id = "dlg_sync_disconn_0123456789";
+        seed_sync_delegation(
+            &fixture,
+            disconnected_id,
+            "creq_sync_disconn_0123456789",
+            "ses_sync_disconn_0123456789a",
+            old_generation,
+        );
+        fixture
+            .state
+            .store
+            .mark_delegation_lifecycle_uncertain(disconnected_id, "target_disconnected", 3)
+            .unwrap();
+        // Reconnect to a newer generation G2 = G1 + 1 while the expected rows
+        // still carry the old generation G1.
+        let next = fixture
+            .targets
+            .connect(&fixture.environment_id)
+            .expect("reconnected generation");
+        let generation = next.generation;
+        assert_eq!(generation, old_generation + 1);
+        let timeout = Duration::from_millis(20);
+        let cursors = fixture
+            .state
+            .store
+            .delegation_sync_expected_cursors(&fixture.environment_id)
+            .unwrap();
+        assert_eq!(cursors.len(), 3);
+        let oversized = vec![cursors[0].clone(); clowder_protocol::MAX_DELEGATION_SYNC_CURSORS + 1];
+        assert!(
+            crate::delegation::DelegationSyncRound::new(
+                fixture.environment_id.clone(),
+                generation,
+                oversized,
+                timeout,
+            )
+            .is_none()
+        );
+        let mut round = crate::delegation::DelegationSyncRound::new(
+            fixture.environment_id.clone(),
+            generation,
+            cursors,
+            timeout,
+        )
+        .unwrap();
+        assert!(clowder_protocol::is_valid_delegation_id(&round.round_id));
+        assert!(!round.round_id.starts_with("sync-"));
+        assert!(!round.final_request_sent);
+        assert!(
+            !round.is_timed_out_at(tokio::time::Instant::now()),
+            "short injected timeout must not fire immediately"
+        );
+        assert!(round.is_timed_out_at(tokio::time::Instant::now() + Duration::from_millis(30)));
+        let production_timeout = crate::delegation::delegation_sync_wait_timeout();
+        assert_eq!(
+            production_timeout,
+            Duration::from_secs(
+                clowder_protocol::DEFAULT_SYNC_WAIT_TIMEOUT_SECS
+                    .min(clowder_protocol::MAX_SYNC_WAIT_TIMEOUT_SECS)
+            )
+        );
+        assert_eq!(production_timeout, Duration::from_secs(30));
+        assert!(production_timeout <= Duration::from_secs(60));
+        round.mark_final_request_sent();
+        let mut round = Some(round);
+        crate::delegation::handle_delegation_sync_timeout(
+            &fixture.state,
+            &fixture.environment_id,
+            generation,
+            &mut round,
+        );
+        assert!(round.as_ref().is_some_and(|value| !value.is_active()));
+        let row = fixture
+            .state
+            .store
+            .find_delegation_for_account(id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, clowder_protocol::DelegationState::Uncertain);
+        assert_eq!(row.uncertain_reason.as_deref(), Some("sync_wait_timeout"));
+        assert!(row.needs_verification);
+        assert_eq!(
+            row.target_connection_generation, old_generation,
+            "timeout convergence must not advance the generation fence"
+        );
+        let future_row = fixture
+            .state
+            .store
+            .find_delegation_for_account(future_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(future_row.state, clowder_protocol::DelegationState::Running);
+        assert_eq!(future_row.target_connection_generation, future_generation);
+        let disconnected_row = fixture
+            .state
+            .store
+            .find_delegation_for_account(disconnected_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disconnected_row.uncertain_reason.as_deref(),
+            Some("target_disconnected")
+        );
+        assert_eq!(
+            disconnected_row.target_connection_generation,
+            old_generation
+        );
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+        let verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification, 1);
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let object = payload.as_object().unwrap();
+        assert_eq!(object.len(), 3, "payload={payload}");
+        assert_eq!(payload["kind"], json!("verification_required"));
+        assert_eq!(payload["dimension"], json!("lifecycle"));
+        assert_eq!(payload["reason"], json!("sync_wait_timeout"));
+        let future_verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [future_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(future_verification, 0);
+        let disconnected_verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [disconnected_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(disconnected_verification, 1);
+
+        // Late done after timeout is rejected by the invalidated round with zero effect.
+        let late = sync_done_for(
+            &fixture,
+            generation,
+            id,
+            clowder_protocol::DelegationSyncState::NeedsVerification,
+            Some(clowder_protocol::DelegationVerificationReason::DaemonRestarted),
+            true,
+        );
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            generation,
+            &mut round,
+            late,
+        );
+        let row = fixture
+            .state
+            .store
+            .find_delegation_for_account(id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.uncertain_reason.as_deref(), Some("sync_wait_timeout"));
+        assert_eq!(row.target_connection_generation, old_generation);
+        let verification_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification_after, 1);
+        let _keep = next;
+    }
+
+    #[test]
+    fn delegation_sync_done_capability_merges_duplicates_per_instance_fail_closed() {
+        let fixture = connection_fixture();
+        let generation = fixture.generation;
+        let id_a = "dlg_sync_capa_0123456789ab";
+        let id_b = "dlg_sync_capb_0123456789ab";
+        seed_sync_delegation(
+            &fixture,
+            id_a,
+            "creq_sync_capa_0123456789ab",
+            "ses_sync_capa_0123456789ab",
+            generation,
+        );
+        seed_sync_delegation(
+            &fixture,
+            id_b,
+            "creq_sync_capb_0123456789ab",
+            "ses_sync_capb_0123456789ab",
+            generation,
+        );
+        let make_done =
+            |generation: u64, first_id: &str, first_supports: bool| DelegationSyncDone {
+                message_type: clowder_protocol::DELEGATION_SYNC_DONE_TYPE.into(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: generation,
+                expected_system_account: "alice".into(),
+                delegations: vec![
+                    clowder_protocol::DelegationSyncStatus {
+                        delegation_id: first_id.into(),
+                        sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
+                        reason: Some(
+                            clowder_protocol::DelegationVerificationReason::HistoryIncomplete,
+                        ),
+                        authoritative_state: None,
+                        child_confirmed: true,
+                        supports_delegation: first_supports,
+                    },
+                    clowder_protocol::DelegationSyncStatus {
+                        delegation_id: if first_id == id_a { id_b } else { id_a }.into(),
+                        sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
+                        reason: Some(
+                            clowder_protocol::DelegationVerificationReason::HistoryIncomplete,
+                        ),
+                        authoritative_state: None,
+                        child_confirmed: true,
+                        supports_delegation: !first_supports,
+                    },
+                ],
+            };
+        let expected = fixture
+            .state
+            .store
+            .delegation_sync_expected_cursors(&fixture.environment_id)
+            .unwrap();
+        assert_eq!(expected.len(), 2);
+        let mut round = Some(
+            crate::delegation::DelegationSyncRound::new(
+                fixture.environment_id.clone(),
+                generation,
+                expected,
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        round.as_mut().unwrap().mark_final_request_sent();
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            generation,
+            &mut round,
+            // false before true: fail-closed merge must still yield false.
+            make_done(generation, id_a, false),
+        );
+        assert_eq!(
+            fixture.targets.delegation_capability(
+                &fixture.environment_id,
+                generation,
+                "opencode-work"
+            ),
+            Some(false)
+        );
+        for id in [id_a, id_b] {
+            let row = fixture
+                .state
+                .store
+                .find_delegation_for_account(id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, clowder_protocol::DelegationState::Uncertain);
+            assert_eq!(row.uncertain_reason.as_deref(), Some("history_incomplete"));
+        }
+
+        let next = fixture
+            .targets
+            .connect(&fixture.environment_id)
+            .expect("reconnected generation");
+        let generation = next.generation;
+        let expected = fixture
+            .state
+            .store
+            .delegation_sync_expected_cursors(&fixture.environment_id)
+            .unwrap();
+        assert_eq!(expected.len(), 2);
+        let mut round = Some(
+            crate::delegation::DelegationSyncRound::new(
+                fixture.environment_id.clone(),
+                generation,
+                expected,
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        round.as_mut().unwrap().mark_final_request_sent();
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            generation,
+            &mut round,
+            make_done(generation, id_b, true),
+        );
+        assert_eq!(
+            fixture.targets.delegation_capability(
+                &fixture.environment_id,
+                generation,
+                "opencode-work"
+            ),
+            Some(false)
+        );
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+        for id in [id_a, id_b] {
+            let row = fixture
+                .state
+                .store
+                .find_delegation_for_account(id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.uncertain_reason.as_deref(), Some("history_incomplete"));
+            assert_eq!(row.target_connection_generation, generation);
+            let verification: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM delegation_events
+                     WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(verification, 1, "id={id}");
+        }
+        let _keep = next;
+    }
+
+    #[test]
+    fn delegation_sync_done_exact_round_generation_and_batch_guard() {
+        let fixture = connection_fixture();
+        let id = "dlg_sync_round_0123456789ab";
+        let child_req = "creq_sync_round_0123456789ab";
+        let child_sess = "ses_sync_round_0123456789ab";
+        seed_sync_delegation(&fixture, id, child_req, child_sess, fixture.generation);
+        let expected = fixture
+            .state
+            .store
+            .delegation_sync_expected_cursors(&fixture.environment_id)
+            .unwrap();
+        let make_round = |request_final_sent: bool| {
+            let mut value = crate::delegation::DelegationSyncRound::new(
+                fixture.environment_id.clone(),
+                fixture.generation,
+                expected.clone(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            if request_final_sent {
+                value.mark_final_request_sent();
+            }
+            Some(value)
+        };
+
+        // Empty/short/extra done and final-before-done are rejected with zero DB effect.
+        for (round_mut, done_modifier) in [
+            (make_round(true), 0u8),
+            (make_round(true), 1u8),
+            (make_round(true), 2u8),
+            (make_round(false), 3u8),
+        ] {
+            let mut round = round_mut;
+            let mut done = sync_done_for(
+                &fixture,
+                fixture.generation,
+                id,
+                clowder_protocol::DelegationSyncState::NeedsVerification,
+                Some(clowder_protocol::DelegationVerificationReason::DaemonRestarted),
+                true,
+            );
+            match done_modifier {
+                0 => done.delegations.clear(),
+                1 => {
+                    done.delegations = vec![clowder_protocol::DelegationSyncStatus {
+                        delegation_id: "dlg_sync_extra_0123456789ab".into(),
+                        sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
+                        reason: Some(
+                            clowder_protocol::DelegationVerificationReason::DaemonRestarted,
+                        ),
+                        authoritative_state: None,
+                        child_confirmed: true,
+                        supports_delegation: true,
+                    }];
+                }
+                2 => {
+                    done.delegations
+                        .push(clowder_protocol::DelegationSyncStatus {
+                            delegation_id: "dlg_sync_extra2_0123456789a".into(),
+                            sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
+                            reason: Some(
+                                clowder_protocol::DelegationVerificationReason::DaemonRestarted,
+                            ),
+                            authoritative_state: None,
+                            child_confirmed: true,
+                            supports_delegation: true,
+                        });
+                }
+                _ => {}
+            }
+            crate::delegation::handle_delegation_sync_done(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &mut round,
+                done,
+            );
+            assert!(round.as_ref().is_some_and(|value| !value.is_active()));
+            let row = fixture
+                .state
+                .store
+                .find_delegation_for_account(id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, clowder_protocol::DelegationState::Running);
+            assert_eq!(row.target_connection_generation, fixture.generation);
+        }
+
+        // Old-generation done frame is zero side effect and does not invalidate
+        // the current round.
+        let mut round = make_round(true);
+        let mut old_done = sync_done_for(
+            &fixture,
+            fixture.generation.saturating_sub(1),
+            id,
+            clowder_protocol::DelegationSyncState::NeedsVerification,
+            Some(clowder_protocol::DelegationVerificationReason::DaemonRestarted),
+            true,
+        );
+        // Keep expected fields valid except connection_generation.
+        old_done.connection_generation = fixture.generation - 1;
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            fixture.generation,
+            &mut round,
+            old_done,
+        );
+        assert!(round.as_ref().is_some_and(|value| value.is_active()));
+
+        // done(synced) rejection invalidates the round with zero DB effect.
+        let mut round_synced = make_round(true);
+        let synced = sync_done_for(
+            &fixture,
+            fixture.generation,
+            id,
+            clowder_protocol::DelegationSyncState::Synced,
+            None,
+            true,
+        );
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            fixture.generation,
+            &mut round_synced,
+            synced,
+        );
+        assert!(
+            round_synced
+                .as_ref()
+                .is_some_and(|value| !value.is_active())
+        );
+        let row = fixture
+            .state
+            .store
+            .find_delegation_for_account(id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, clowder_protocol::DelegationState::Running);
+
+        // Production batch is unconditionally zero ACK and zero write, even with
+        // verified_delegation_id, and invalidates a matching active round.
+        let mut round_batch = round.clone();
+        let batch = DelegationSyncBatch {
+            message_type: clowder_protocol::DELEGATION_SYNC_BATCH_TYPE.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            expected_system_account: "alice".into(),
+            verified_delegation_id: Some(id.into()),
+            events: vec![clowder_protocol::DelegationSyncEvent {
+                delegation_id: id.into(),
+                child_request_id: child_req.into(),
+                child_session_id: child_sess.into(),
+                event_id: format!("{child_req}:1"),
+                daemon_seq: 1,
+                event: clowder_protocol::DelegationEventData::Status {
+                    state: clowder_protocol::DelegationDaemonStatus::Waiting,
+                },
+            }],
+        };
+        let acks = crate::delegation::handle_delegation_sync_batch(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            fixture.generation,
+            &mut round_batch,
+            &batch,
+        );
+        assert!(acks.is_empty());
+        assert!(round_batch.as_ref().is_some_and(|value| !value.is_active()));
+        let row = fixture
+            .state
+            .store
+            .find_delegation_for_account(id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, clowder_protocol::DelegationState::Running);
+        assert_eq!(row.last_daemon_seq, 0);
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0);
+
+        // Old-generation batch frame has zero side effect and keeps current round.
+        let mut round_old_batch = round;
+        let mut old_batch = batch;
+        old_batch.connection_generation = fixture.generation - 1;
+        let acks = crate::delegation::handle_delegation_sync_batch(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            fixture.generation,
+            &mut round_old_batch,
+            &old_batch,
+        );
+        assert!(acks.is_empty());
+        assert!(
+            round_old_batch
+                .as_ref()
+                .is_some_and(|value| value.is_active())
+        );
+
+        // Valid exact done advances generation and updates supports_delegation
+        // capability cache in the current generation.
+        let next = fixture
+            .targets
+            .connect(&fixture.environment_id)
+            .expect("replacement connection");
+        let new_generation = next.generation;
+        assert!(new_generation > fixture.generation);
+        let mut round_next = Some(
+            crate::delegation::DelegationSyncRound::new(
+                fixture.environment_id.clone(),
+                new_generation,
+                fixture
+                    .state
+                    .store
+                    .delegation_sync_expected_cursors(&fixture.environment_id)
+                    .unwrap(),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        round_next.as_mut().unwrap().mark_final_request_sent();
+        let done = sync_done_for(
+            &fixture,
+            new_generation,
+            id,
+            clowder_protocol::DelegationSyncState::NeedsVerification,
+            Some(clowder_protocol::DelegationVerificationReason::HistoryIncomplete),
+            true,
+        );
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            new_generation,
+            &mut round_next,
+            done,
+        );
+        assert!(round_next.as_ref().is_some_and(|value| !value.is_active()));
+        let row = fixture
+            .state
+            .store
+            .find_delegation_for_account(id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, clowder_protocol::DelegationState::Uncertain);
+        assert_eq!(row.uncertain_reason.as_deref(), Some("history_incomplete"));
+        assert_eq!(row.target_connection_generation, new_generation);
+        assert_eq!(
+            fixture.targets.delegation_capability(
+                &fixture.environment_id,
+                new_generation,
+                "opencode-work"
+            ),
+            Some(true)
+        );
+        let verification: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verification, 1);
+    }
+
+    #[tokio::test]
+    async fn delegation_sync_reader_timeout_branch_converges_with_injected_short_timeout() {
+        let fixture = connection_fixture();
+        let environment_id = fixture.environment_id.clone();
+        let old_generation = fixture.generation;
+        let id = "dlg_sync_rto_0123456789abcd";
+        seed_sync_delegation(
+            &fixture,
+            id,
+            "creq_sync_rto_0123456789abcd",
+            "ses_sync_rto_0123456789abcd",
+            old_generation,
+        );
+        let future_id = "dlg_sync_rtf_0123456789abcd";
+        let future_generation = old_generation + 2;
+        seed_sync_delegation(
+            &fixture,
+            future_id,
+            "creq_sync_rtf_0123456789abcd",
+            "ses_sync_rtf_0123456789abcd",
+            future_generation,
+        );
+        let disconnected_id = "dlg_sync_rtd_0123456789abcd";
+        seed_sync_delegation(
+            &fixture,
+            disconnected_id,
+            "creq_sync_rtd_0123456789abcd",
+            "ses_sync_rtd_0123456789abcd",
+            old_generation,
+        );
+        fixture
+            .state
+            .store
+            .mark_delegation_lifecycle_uncertain(disconnected_id, "target_disconnected", 3)
+            .unwrap();
+        let connection = fixture
+            .targets
+            .connect(&environment_id)
+            .expect("reconnected generation");
+        let generation = connection.generation;
+        assert_eq!(generation, old_generation + 1);
+        let expected = fixture
+            .state
+            .store
+            .delegation_sync_expected_cursors(&environment_id)
+            .unwrap();
+        assert_eq!(expected.len(), 3);
+        let mut round = crate::delegation::DelegationSyncRound::new(
+            environment_id.clone(),
+            generation,
+            expected,
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        round.mark_final_request_sent();
+        let (sink, _sink_state, _started) = controlled_sink(false);
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let stream = TestStream { rx: incoming_rx };
+        let connection_task = tokio::spawn(run_daemon_connection(
+            sink,
+            stream,
+            DaemonConnectionWiring {
+                state: fixture.state.clone(),
+                environment_id: environment_id.clone(),
+                system_account: "alice".into(),
+                generation,
+                target_outbound: connection.outbound,
+                target_pending: connection.pending,
+                chat_outbound: connection.chat_outbound,
+                chat_pending: connection.chat_pending,
+                interaction_outbound: connection.interaction_outbound,
+                interaction_pending: connection.interaction_pending,
+                stop_outbound: connection.stop_outbound,
+                stop_pending: connection.stop_pending,
+                file_outbound: connection.file_outbound,
+                file_pending: connection.file_pending,
+                git_outbound: connection.git_outbound,
+                git_pending: connection.git_pending,
+                delegation_submit_outbound: connection.delegation_submit_outbound,
+                delegation_submit_pending: connection.delegation_submit_pending,
+                delegation_cancel_outbound: connection.delegation_cancel_outbound,
+                delegation_cancel_pending: connection.delegation_cancel_pending,
+                target_invalidated: connection.invalidated,
+                write_timeout: Duration::from_secs(2),
+                delegation_sync_round: Some(round),
+            },
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let row = fixture
+                .state
+                .store
+                .find_delegation_for_account(id, 1)
+                .unwrap()
+                .unwrap();
+            if row.state == clowder_protocol::DelegationState::Uncertain {
+                assert_eq!(row.uncertain_reason.as_deref(), Some("sync_wait_timeout"));
+                assert!(row.needs_verification);
+                assert_eq!(row.target_connection_generation, old_generation);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "short round timeout did not fire"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let future_row = fixture
+            .state
+            .store
+            .find_delegation_for_account(future_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(future_row.state, clowder_protocol::DelegationState::Running);
+        assert_eq!(future_row.target_connection_generation, future_generation);
+        let disconnected_row = fixture
+            .state
+            .store
+            .find_delegation_for_account(disconnected_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disconnected_row.uncertain_reason.as_deref(),
+            Some("target_disconnected")
+        );
+        assert_eq!(
+            disconnected_row.target_connection_generation,
+            old_generation
+        );
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+        for (delegation_id, expected_verification) in
+            [(id, 1i64), (future_id, 0i64), (disconnected_id, 1i64)]
+        {
+            let verification: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM delegation_events
+                     WHERE delegation_id = ?1 AND kind = 'verification_required'",
+                    [delegation_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(verification, expected_verification, "id={delegation_id}");
+        }
+        drop(incoming_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
     }
 }

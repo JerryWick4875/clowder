@@ -492,6 +492,7 @@ struct Harness {
     project: PathBuf,
     chat: Arc<ChatService>,
     service: Arc<DelegationService>,
+    delegation_tx: mpsc::Sender<Message>,
     fake: Arc<Mutex<FakeState>>,
     delegation_rx: mpsc::Receiver<Message>,
     chat_rx: mpsc::UnboundedReceiver<Message>,
@@ -510,6 +511,16 @@ impl Harness {
         caps: AdapterCapabilities,
         server_gen: Option<u64>,
         replay_window: Option<usize>,
+    ) -> Self {
+        Self::new_inner(policy, caps, server_gen, replay_window, 4096).await
+    }
+
+    async fn new_inner(
+        policy: ProcessLifecyclePolicy,
+        caps: AdapterCapabilities,
+        server_gen: Option<u64>,
+        replay_window: Option<usize>,
+        delegation_capacity: usize,
     ) -> Self {
         let work = TempDir::new().unwrap();
         let state_dir = state_dir(&work, "state");
@@ -541,8 +552,9 @@ impl Harness {
         let (chat_tx, chat_rx) = mpsc::unbounded_channel();
         chat.attach_outbound_with_server_generation(chat_tx, server_gen);
         chat.set_instance_adapter_capabilities(INSTANCE, caps);
-        let (delegation_tx, delegation_rx) = mpsc::channel(4096);
-        let mut service = DelegationService::new(Arc::clone(&chat), server_gen, delegation_tx);
+        let (delegation_tx, delegation_rx) = mpsc::channel(delegation_capacity);
+        let mut service =
+            DelegationService::new(Arc::clone(&chat), server_gen, delegation_tx.clone());
         if let Some(limit) = replay_window {
             service = service.with_replay_window(limit);
         }
@@ -553,6 +565,7 @@ impl Harness {
             project,
             chat,
             service,
+            delegation_tx,
             fake,
             delegation_rx,
             chat_rx,
@@ -1577,7 +1590,7 @@ async fn delegation_terminal_and_post_cleanup_replay_are_deterministic() {
 async fn delegation_sync_request_is_ignored_without_response() {
     let policy = ProcessLifecyclePolicy::LongLivedShared;
     let mut h = Harness::new(policy, capability(policy)).await;
-    // A valid sync request structurally parses but is ignored with no batch/done.
+    // A valid sync request structurally parses into the #108 recovery branch.
     let valid_sync = json!({
         "type": DELEGATION_SYNC_REQUEST_TYPE,
         "environment_id": ENVIRONMENT,
@@ -1599,23 +1612,422 @@ async fn delegation_sync_request_is_ignored_without_response() {
     });
     assert!(matches!(
         parse_delegation_inbound_text(&valid_sync.to_string()),
-        DelegationInbound::SyncRequestIgnored
+        DelegationInbound::SyncRequest(_)
     ));
-    // Invalid sync requests (unknown field) collapse to Ignore, no response either.
-    let mut invalid_sync = valid_sync.clone();
-    invalid_sync["extra"] = json!(true);
+    // Unknown/malformed sync requests still collapse to Ignore with zero response.
+    let mut unknown_field_sync = valid_sync.clone();
+    unknown_field_sync["extra"] = json!(true);
     assert!(matches!(
-        parse_delegation_inbound_text(&invalid_sync.to_string()),
+        parse_delegation_inbound_text(&unknown_field_sync.to_string()),
         DelegationInbound::Ignore
     ));
-    h.service.handle_sync_request();
+    let mut unknown_reason_sync = valid_sync.clone();
+    unknown_reason_sync["delegations"][0]["reason"] = json!("server_restarted");
+    assert!(matches!(
+        parse_delegation_inbound_text(&unknown_reason_sync.to_string()),
+        DelegationInbound::Ignore
+    ));
+    // Structurally valid but protocol-invalid request passed directly is also a
+    // zero-output no-op (chunk_index >= chunk_count).
+    let mut invalid_typed: clowder_protocol::DelegationSyncRequest =
+        serde_json::from_value(valid_sync.clone()).unwrap();
+    invalid_typed.chunk_index = 1;
+    h.service.handle_sync_request(invalid_typed).await;
     assert!(h.delegation_rx.try_recv().is_err());
     assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
-    // Confirm no sync_batch / sync_done frame type was ever serialized.
-    let wire = valid_sync.to_string();
-    assert!(!wire.contains(DELEGATION_SYNC_BATCH_TYPE));
-    assert!(!wire.contains(DELEGATION_SYNC_DONE_TYPE));
     h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_sync_request_returns_conservative_done_within_bounded_round() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    // Prove one local mapping through the normal child seam (never fake history).
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "child sync proof", Vec::new());
+    let _sender = accept_child(&mut h, submit).await;
+    // Drain any pending child wire frames before the sync round.
+    while h.delegation_rx.try_recv().is_ok() {}
+    let sync_request: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": h.account.clone(),
+        "sync_round_id": "dsync_1123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "final_chunk": true,
+        "delegations": [
+            DelegationSyncCursor {
+                delegation_id: DLG_A.into(),
+                child_request_id: CREQ_A.into(),
+                child_session_id: CSES_A.into(),
+                child_confirmed: true,
+                last_daemon_seq: 1,
+                state: clowder_protocol::DelegationState::Running,
+                needs_verification: false,
+            },
+            DelegationSyncCursor {
+                delegation_id: DLG_B.into(),
+                child_request_id: CREQ_B.into(),
+                child_session_id: CSES_B.into(),
+                child_confirmed: true,
+                last_daemon_seq: 0,
+                state: clowder_protocol::DelegationState::Uncertain,
+                needs_verification: true,
+            }
+        ],
+    }))
+    .unwrap();
+    h.service.handle_sync_request(sync_request).await;
+    let done = recv_type(&mut h.delegation_rx, DELEGATION_SYNC_DONE_TYPE).await;
+    assert_eq!(done["environment_id"], json!(ENVIRONMENT));
+    assert_eq!(done["connection_generation"], json!(SERVER_GEN));
+    assert_eq!(done["expected_system_account"], json!(h.account.clone()));
+    let delegations = done["delegations"].as_array().unwrap();
+    assert_eq!(delegations.len(), 2);
+    let proven = delegations
+        .iter()
+        .find(|item| item["delegation_id"] == json!(DLG_A))
+        .unwrap();
+    assert_eq!(proven["sync_state"], json!("needs_verification"));
+    assert!(proven.get("authoritative_state").is_none());
+    assert_eq!(proven["child_confirmed"], json!(true));
+    assert_eq!(proven["supports_delegation"], json!(true));
+    let wire_reasons = [
+        "daemon_restarted",
+        "buffer_truncated",
+        "history_incomplete",
+        "session_mapping_missing",
+        "session_binding_changed",
+        "snapshot_unavailable",
+    ];
+    let proven_reason = proven["reason"].as_str().unwrap();
+    assert!(wire_reasons.contains(&proven_reason));
+    assert_eq!(proven_reason, "history_incomplete");
+    let missing = delegations
+        .iter()
+        .find(|item| item["delegation_id"] == json!(DLG_B))
+        .unwrap();
+    assert_eq!(missing["sync_state"], json!("needs_verification"));
+    assert_eq!(missing["reason"], json!("session_mapping_missing"));
+    assert_eq!(missing["child_confirmed"], json!(false));
+    assert!(!missing["supports_delegation"].as_bool().unwrap_or(false));
+    assert!(missing.get("authoritative_state").is_none());
+    // Conservative production profile never emits batch/authoritative/result or
+    // internal DB reasons, and never replays child submit or chat frames.
+    let wire = done.to_string();
+    for forbidden in [
+        DELEGATION_SYNC_BATCH_TYPE,
+        "authoritative_state\":\"running",
+        "target_disconnected",
+        "server_restarted",
+        "result_delivery_unconfirmed",
+        "submit_timeout",
+        "sync_wait_timeout",
+    ] {
+        assert!(
+            !wire.contains(forbidden),
+            "forbidden wire marker: {forbidden}"
+        );
+    }
+    assert!(h.chat_rx.try_recv().is_err());
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_sync_mapping_reports_binding_changed_and_unconfirmed_children() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "sync failed child", Vec::new());
+    let _sender_a = accept_child(&mut h, submit_a).await;
+    let submit_b = make_submit(&h, DLG_B, CREQ_B, CSES_B, "sync pending child", Vec::new());
+    let _sender_b = accept_child(&mut h, submit_b).await;
+    while h.delegation_rx.try_recv().is_ok() {}
+    {
+        let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+        db.execute(
+            "UPDATE chat_requests SET status = 'failed' WHERE request_id = ?1",
+            [CREQ_A],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_requests SET status = 'pending' WHERE request_id = ?1",
+            [CREQ_B],
+        )
+        .unwrap();
+    }
+    let binding_changed_id = "dlg_2123456789abcdef01234567";
+    let sync_request: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": h.account.clone(),
+        "sync_round_id": "dsync_6123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "final_chunk": true,
+        "delegations": [
+            DelegationSyncCursor {
+                delegation_id: DLG_A.into(),
+                child_request_id: CREQ_A.into(),
+                child_session_id: CSES_A.into(),
+                child_confirmed: true,
+                last_daemon_seq: 1,
+                state: clowder_protocol::DelegationState::Running,
+                needs_verification: false,
+            },
+            DelegationSyncCursor {
+                delegation_id: DLG_B.into(),
+                child_request_id: CREQ_B.into(),
+                child_session_id: CSES_B.into(),
+                child_confirmed: true,
+                last_daemon_seq: 1,
+                state: clowder_protocol::DelegationState::Running,
+                needs_verification: false,
+            },
+            DelegationSyncCursor {
+                delegation_id: binding_changed_id.into(),
+                child_request_id: CREQ_A.into(),
+                child_session_id: CSES_B.into(),
+                child_confirmed: true,
+                last_daemon_seq: 1,
+                state: clowder_protocol::DelegationState::Running,
+                needs_verification: false,
+            },
+        ],
+    }))
+    .unwrap();
+    h.service.handle_sync_request(sync_request).await;
+    let done = recv_type(&mut h.delegation_rx, DELEGATION_SYNC_DONE_TYPE).await;
+    let delegations = done["delegations"].as_array().unwrap();
+    let by_id = |id: &str| {
+        delegations
+            .iter()
+            .find(|item| item["delegation_id"] == json!(id))
+            .unwrap()
+    };
+    for id in [DLG_A, DLG_B] {
+        let item = by_id(id);
+        assert_eq!(item["sync_state"], json!("needs_verification"));
+        assert_eq!(item["reason"], json!("history_incomplete"));
+        assert_eq!(
+            item["child_confirmed"],
+            json!(false),
+            "failed/pending child request must not be reported confirmed even if cursor says true"
+        );
+        assert!(!item["supports_delegation"].as_bool().unwrap_or(false));
+    }
+    let binding_changed = by_id(binding_changed_id);
+    assert_eq!(binding_changed["sync_state"], json!("needs_verification"));
+    assert_eq!(binding_changed["reason"], json!("session_binding_changed"));
+    assert_eq!(binding_changed["child_confirmed"], json!(false));
+    assert!(
+        !binding_changed["supports_delegation"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_sync_done_queue_full_fails_closed_without_blocking_sync_handler() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new_inner(policy, capability(policy), Some(SERVER_GEN), None, 1).await;
+    h.delegation_tx
+        .try_send(Message::Text(
+            json!({"type": "queue_full_probe"}).to_string().into(),
+        ))
+        .unwrap();
+    let sync_request: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": h.account.clone(),
+        "sync_round_id": "dsync_7123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "final_chunk": true,
+        "delegations": [DelegationSyncCursor {
+            delegation_id: DLG_A.into(),
+            child_request_id: CREQ_A.into(),
+            child_session_id: CSES_A.into(),
+            child_confirmed: false,
+            last_daemon_seq: 0,
+            state: clowder_protocol::DelegationState::Running,
+            needs_verification: false,
+        }],
+    }))
+    .unwrap();
+    let retry_request = sync_request.clone();
+    let handled = tokio::time::timeout(
+        Duration::from_millis(200),
+        h.service.handle_sync_request(sync_request),
+    )
+    .await;
+    assert!(
+        handled.is_ok(),
+        "sync done send must not block the read loop when the bounded queue is full"
+    );
+    let probe = recv_value(&mut h.delegation_rx).await;
+    assert_eq!(probe["type"], json!("queue_full_probe"));
+    assert!(
+        no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+        "full queue drops the done fail-closed instead of blocking"
+    );
+    // The round is still single-use even though sending the done failed closed.
+    h.service.handle_sync_request(retry_request).await;
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegation_sync_request_bounded_round_rejects_partial_duplicate_and_second_round() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    // Empty expected round must not emit an empty done or create a round.
+    let mut empty = Harness::new(policy, capability(policy)).await;
+    let empty_request: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": empty.account.clone(),
+        "sync_round_id": "dsync_2123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "final_chunk": true,
+        "delegations": [],
+    }))
+    .unwrap();
+    empty.service.handle_sync_request(empty_request).await;
+    assert!(no_more_frames_within(&mut empty.delegation_rx, Duration::from_millis(80)).await);
+    empty.service.disconnect().await;
+
+    // Complete 0..final multi-chunk round emits one exact done only after final.
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let request = |index: u32, final_chunk: bool| -> clowder_protocol::DelegationSyncRequest {
+        serde_json::from_value(json!({
+            "type": DELEGATION_SYNC_REQUEST_TYPE,
+            "environment_id": ENVIRONMENT,
+            "connection_generation": SERVER_GEN,
+            "expected_system_account": h.account.clone(),
+            "sync_round_id": "dsync_3123456789abcdef012345",
+            "chunk_index": index,
+            "chunk_count": 2,
+            "final_chunk": final_chunk,
+            "delegations": [DelegationSyncCursor {
+                delegation_id: if index == 0 { DLG_A.to_owned() } else { DLG_B.to_owned() },
+                child_request_id: if index == 0 { CREQ_A.to_owned() } else { CREQ_B.to_owned() },
+                child_session_id: if index == 0 { CSES_A.to_owned() } else { CSES_B.to_owned() },
+                child_confirmed: false,
+                last_daemon_seq: 0,
+                state: clowder_protocol::DelegationState::Running,
+                needs_verification: false,
+            }],
+        }))
+        .unwrap()
+    };
+    h.service.handle_sync_request(request(0, false)).await;
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(60)).await);
+    // Duplicate/out-of-order chunk invalidates the single-use round context.
+    h.service.handle_sync_request(request(0, false)).await;
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(60)).await);
+    // Same connection cannot start a second round or finish after invalidation.
+    h.service.handle_sync_request(request(1, true)).await;
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(60)).await);
+    h.service.disconnect().await;
+
+    let mut valid = Harness::new(policy, capability(policy)).await;
+    let chunk0: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": valid.account.clone(),
+        "sync_round_id": "dsync_4123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 2,
+        "final_chunk": false,
+        "delegations": [DelegationSyncCursor {
+            delegation_id: DLG_A.into(),
+            child_request_id: CREQ_A.into(),
+            child_session_id: CSES_A.into(),
+            child_confirmed: false,
+            last_daemon_seq: 0,
+            state: clowder_protocol::DelegationState::Running,
+            needs_verification: false,
+        }],
+    }))
+    .unwrap();
+    let chunk1: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": valid.account.clone(),
+        "sync_round_id": "dsync_4123456789abcdef012345",
+        "chunk_index": 1,
+        "chunk_count": 2,
+        "final_chunk": true,
+        "delegations": [DelegationSyncCursor {
+            delegation_id: DLG_B.into(),
+            child_request_id: CREQ_B.into(),
+            child_session_id: CSES_B.into(),
+            child_confirmed: false,
+            last_daemon_seq: 0,
+            state: clowder_protocol::DelegationState::Waiting,
+            needs_verification: false,
+        }],
+    }))
+    .unwrap();
+    valid.service.handle_sync_request(chunk0).await;
+    assert!(no_more_frames_within(&mut valid.delegation_rx, Duration::from_millis(60)).await);
+    valid.service.handle_sync_request(chunk1).await;
+    let done = recv_type(&mut valid.delegation_rx, DELEGATION_SYNC_DONE_TYPE).await;
+    assert_eq!(done["delegations"].as_array().unwrap().len(), 2);
+    // Duplicate final done and same-connection second round are rejected.
+    let duplicate_final: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": valid.account.clone(),
+        "sync_round_id": "dsync_4123456789abcdef012345",
+        "chunk_index": 1,
+        "chunk_count": 2,
+        "final_chunk": true,
+        "delegations": [DelegationSyncCursor {
+            delegation_id: DLG_B.into(),
+            child_request_id: CREQ_B.into(),
+            child_session_id: CSES_B.into(),
+            child_confirmed: false,
+            last_daemon_seq: 0,
+            state: clowder_protocol::DelegationState::Waiting,
+            needs_verification: false,
+        }],
+    }))
+    .unwrap();
+    valid.service.handle_sync_request(duplicate_final).await;
+    let second_round: clowder_protocol::DelegationSyncRequest = serde_json::from_value(json!({
+        "type": DELEGATION_SYNC_REQUEST_TYPE,
+        "environment_id": ENVIRONMENT,
+        "connection_generation": SERVER_GEN,
+        "expected_system_account": valid.account.clone(),
+        "sync_round_id": "dsync_5123456789abcdef012345",
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "final_chunk": true,
+        "delegations": [DelegationSyncCursor {
+            delegation_id: DLG_A.into(),
+            child_request_id: CREQ_A.into(),
+            child_session_id: CSES_A.into(),
+            child_confirmed: false,
+            last_daemon_seq: 0,
+            state: clowder_protocol::DelegationState::Running,
+            needs_verification: false,
+        }],
+    }))
+    .unwrap();
+    valid.service.handle_sync_request(second_round).await;
+    assert!(no_more_frames_within(&mut valid.delegation_rx, Duration::from_millis(80)).await);
+    valid.service.disconnect().await;
 }
 
 #[tokio::test]

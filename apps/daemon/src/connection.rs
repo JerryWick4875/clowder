@@ -356,8 +356,8 @@ where
                                 delegation.handle_event_ack(ack);
                                 true
                             }
-                            DelegationInbound::SyncRequestIgnored => {
-                                delegation.handle_sync_request();
+                            DelegationInbound::SyncRequest(request) => {
+                                delegation.handle_sync_request(request).await;
                                 true
                             }
                             DelegationInbound::Ignore => false,

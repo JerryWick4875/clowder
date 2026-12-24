@@ -4,9 +4,9 @@
 //! second-stage binding/capability checks, drives the child-only `ChatService`
 //! seam, maps adapter events onto the four Daemon delegation event variants,
 //! owns a bounded per-connection outbox with exact single-row acknowledgement
-//! cleanup, and drops all unconfirmed state on disconnect. Recovery, sync and
-//! cancellation belong to later S5 lanes and are intentionally not implemented
-//! here.
+//! cleanup, implements conservative bounded sync recovery, and drops all
+//! unconfirmed state on disconnect. Cancellation belongs to a later S5 lane
+//! and is intentionally not implemented here.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -14,21 +14,25 @@ use std::time::Duration;
 
 use clowder_protocol::{
     ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE,
-    DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
-    DelegationDaemonStatus, DelegationEventAck, DelegationEventData, DelegationEventFrame,
-    DelegationResultSummary, DelegationSubmit, DelegationSubmitAck, DelegationSyncRequest,
-    DelegationTerminalState, MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_EVENT_PAYLOAD_BYTES,
+    DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_DONE_TYPE,
+    DELEGATION_SYNC_REQUEST_TYPE, DelegationDaemonStatus, DelegationEventAck, DelegationEventData,
+    DelegationEventFrame, DelegationResultSummary, DelegationSubmit, DelegationSubmitAck,
+    DelegationSyncCursor, DelegationSyncDone, DelegationSyncRequest, DelegationSyncState,
+    DelegationSyncStatus, DelegationTerminalState, DelegationVerificationReason,
+    MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_EVENT_PAYLOAD_BYTES,
     MAX_DELEGATION_EVENTS_PER_DELEGATION, MAX_DELEGATION_PROGRESS_SUMMARY_BYTES,
-    MAX_DELEGATION_RESULT_SUMMARY_BYTES, canonical_delegation_references,
-    is_valid_delegation_error_code, validate_delegation_event_ack, validate_delegation_event_data,
-    validate_delegation_event_frame, validate_delegation_result_summary,
-    validate_delegation_submit, validate_delegation_submit_ack, validate_delegation_sync_request,
+    MAX_DELEGATION_RESULT_SUMMARY_BYTES, MAX_DELEGATION_SYNC_CURSORS,
+    canonical_delegation_references, is_valid_delegation_error_code, validate_delegation_event_ack,
+    validate_delegation_event_data, validate_delegation_event_frame,
+    validate_delegation_result_summary, validate_delegation_submit, validate_delegation_submit_ack,
+    validate_delegation_sync_done, validate_delegation_sync_request,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::chat::{
     ChatError, ChatService, ChildChatSubmit, DelegationChildTurn, DelegationEventCallback,
+    DelegationSyncMapping,
 };
 use crate::opencode::{AdapterEvent, TurnResult, TurnStatus};
 
@@ -52,7 +56,7 @@ const DEFAULT_REPLAY_WINDOW: usize = 64;
 pub enum DelegationInbound {
     Submit(DelegationSubmit),
     EventAck(DelegationEventAck),
-    SyncRequestIgnored,
+    SyncRequest(DelegationSyncRequest),
     Ignore,
 }
 
@@ -80,7 +84,7 @@ pub fn parse_delegation_inbound_text(text: &str) -> DelegationInbound {
         DELEGATION_SYNC_REQUEST_TYPE => {
             match serde_json::from_value::<DelegationSyncRequest>(value) {
                 Ok(request) if validate_delegation_sync_request(&request) => {
-                    DelegationInbound::SyncRequestIgnored
+                    DelegationInbound::SyncRequest(request)
                 }
                 _ => DelegationInbound::Ignore,
             }
@@ -173,6 +177,14 @@ pub struct DelegationOutboxRowSnapshot {
     pub payload_bytes: usize,
 }
 
+struct SyncRoundContext {
+    round_id: String,
+    chunk_count: u32,
+    next_chunk: u32,
+    cursors: Vec<DelegationSyncCursor>,
+    seen_ids: HashSet<String>,
+}
+
 struct ServiceState {
     connected: bool,
     server_generation: Option<u64>,
@@ -183,6 +195,8 @@ struct ServiceState {
     outbox_bytes_total: usize,
     replay_window: usize,
     last_local_diagnostic: Option<&'static str>,
+    sync_round: Option<SyncRoundContext>,
+    sync_used: bool,
 }
 
 pub struct DelegationService {
@@ -219,6 +233,8 @@ impl DelegationService {
                 outbox_bytes_total: 0,
                 replay_window: DEFAULT_REPLAY_WINDOW,
                 last_local_diagnostic: None,
+                sync_round: None,
+                sync_used: false,
             }),
             out_tx: tokio::sync::Mutex::new(Some(out_tx)),
             submit_lock: tokio::sync::Mutex::new(()),
@@ -868,8 +884,163 @@ impl DelegationService {
         }
     }
 
-    /// #104 ignores `delegation_sync_request` without emitting sync batch/done.
-    pub fn handle_sync_request(&self) {}
+    /// Conservative #108 sync handler. Production never emits
+    /// `delegation_sync_batch`, ResultSummary, authoritative_state or fabricated
+    /// contiguous daemon sequences; after the complete bounded request round it
+    /// emits at most one `delegation_sync_done` with per-cursor
+    /// `needs_verification` and a wire-six reason derived only from locally
+    /// provable mapping facts. Unknown/malformed/stale/second-round requests
+    /// produce zero output and zero side effects.
+    pub async fn handle_sync_request(&self, request: DelegationSyncRequest) {
+        let finalized = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.connected
+                || !validate_delegation_sync_request(&request)
+                || request.environment_id != self.environment_id
+                || request.expected_system_account != self.paired_system_account
+                || state.server_generation != Some(request.connection_generation)
+                || self.chat.delegation_account_status().is_err()
+            {
+                return;
+            }
+            if state.sync_used {
+                return;
+            }
+            if state.sync_round.is_none() {
+                if request.chunk_index != 0 {
+                    state.sync_used = true;
+                    return;
+                }
+                let mut seen_ids = HashSet::new();
+                if request.delegations.len() > MAX_DELEGATION_SYNC_CURSORS {
+                    state.sync_used = true;
+                    return;
+                }
+                for cursor in &request.delegations {
+                    if !seen_ids.insert(cursor.delegation_id.clone()) {
+                        state.sync_used = true;
+                        return;
+                    }
+                }
+                state.sync_round = Some(SyncRoundContext {
+                    round_id: request.sync_round_id.clone(),
+                    chunk_count: request.chunk_count,
+                    next_chunk: 1,
+                    cursors: request.delegations.clone(),
+                    seen_ids,
+                });
+            } else {
+                let valid_chunk = {
+                    let ctx = state
+                        .sync_round
+                        .as_mut()
+                        .expect("checked sync round present");
+                    ctx.round_id == request.sync_round_id
+                        && ctx.chunk_count == request.chunk_count
+                        && ctx.next_chunk == request.chunk_index
+                        && ctx.cursors.len() + request.delegations.len()
+                            <= MAX_DELEGATION_SYNC_CURSORS
+                        && request
+                            .delegations
+                            .iter()
+                            .all(|cursor| !ctx.seen_ids.contains(&cursor.delegation_id))
+                };
+                if !valid_chunk {
+                    state.sync_round = None;
+                    state.sync_used = true;
+                    return;
+                }
+                let ctx = state
+                    .sync_round
+                    .as_mut()
+                    .expect("checked sync round present");
+                for cursor in &request.delegations {
+                    ctx.seen_ids.insert(cursor.delegation_id.clone());
+                }
+                ctx.cursors.extend(request.delegations.clone());
+                ctx.next_chunk = ctx.next_chunk.saturating_add(1);
+            }
+            let ctx = state
+                .sync_round
+                .as_ref()
+                .expect("sync round context exists");
+            if !request.final_chunk {
+                return;
+            }
+            if ctx.next_chunk != ctx.chunk_count {
+                state.sync_round = None;
+                state.sync_used = true;
+                return;
+            }
+            let final_ctx = state.sync_round.take().expect("sync round context exists");
+            state.sync_used = true;
+            if final_ctx.cursors.is_empty() {
+                return;
+            }
+            (final_ctx.cursors, request.connection_generation)
+        };
+        let (cursors, connection_generation) = finalized;
+        let mut statuses = Vec::with_capacity(cursors.len());
+        for cursor in cursors {
+            let (reason, child_confirmed, supports_delegation) = match self
+                .chat
+                .delegation_sync_mapping(&cursor.child_request_id, &cursor.child_session_id)
+            {
+                DelegationSyncMapping::Proven {
+                    child_confirmed,
+                    supports_delegation,
+                } => (
+                    DelegationVerificationReason::HistoryIncomplete,
+                    child_confirmed,
+                    supports_delegation,
+                ),
+                DelegationSyncMapping::Missing => (
+                    DelegationVerificationReason::SessionMappingMissing,
+                    false,
+                    false,
+                ),
+                DelegationSyncMapping::BindingChanged => (
+                    DelegationVerificationReason::SessionBindingChanged,
+                    false,
+                    false,
+                ),
+                DelegationSyncMapping::Unavailable => (
+                    DelegationVerificationReason::SnapshotUnavailable,
+                    false,
+                    false,
+                ),
+            };
+            statuses.push(DelegationSyncStatus {
+                delegation_id: cursor.delegation_id,
+                sync_state: DelegationSyncState::NeedsVerification,
+                reason: Some(reason),
+                authoritative_state: None,
+                child_confirmed,
+                supports_delegation,
+            });
+        }
+        let done = DelegationSyncDone {
+            message_type: DELEGATION_SYNC_DONE_TYPE.to_owned(),
+            environment_id: self.environment_id.clone(),
+            connection_generation,
+            expected_system_account: self.paired_system_account.clone(),
+            delegations: statuses,
+        };
+        if !validate_delegation_sync_done(&done) {
+            return;
+        }
+        let Ok(serialized) = serde_json::to_string(&done) else {
+            return;
+        };
+        // Non-blocking fail-closed send: this runs on the connection read loop
+        // whose select! also drains `delegation_out_tx`, so awaiting a full
+        // bounded queue here could self-deadlock. Dropping the done lets the
+        // Server round time out and converge conservatively instead.
+        let _ = self.try_send_sync_done(Message::Text(serialized.into()));
+    }
 
     /// Drop the sender, outbox and all unconfirmed rows immediately; running
     /// child turns observe cancellation and clean per-session resources without
@@ -892,6 +1063,8 @@ impl DelegationService {
             state.outbox.clear();
             state.outbox_bytes_total = 0;
             state.server_generation = None;
+            state.sync_round = None;
+            state.sync_used = false;
         }
         let handles = {
             let mut tasks = self
@@ -996,6 +1169,18 @@ impl DelegationService {
             supports_delegation: false,
         };
         let _ = self.send_ack(ack).await;
+    }
+
+    fn try_send_sync_done(&self, message: Message) -> bool {
+        // Fail-closed non-blocking path for frames built inside the read loop:
+        // never await the async outbox lock or bounded queue capacity.
+        let Ok(out_tx) = self.out_tx.try_lock() else {
+            return false;
+        };
+        let Some(sender) = out_tx.as_ref() else {
+            return false;
+        };
+        sender.try_send(message).is_ok()
     }
 
     async fn send_out(&self, message: Message) -> bool {

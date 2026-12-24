@@ -2,16 +2,18 @@
 //! transactional invariants (S5 #100).
 
 use clowder_protocol::{
-    DelegationAuthoritativeState, DelegationCancelScope, DelegationEventData, DelegationEventFrame,
-    DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState, DelegationSyncDone,
-    DelegationSyncState, MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_DEPTH,
-    MAX_DELEGATION_EVENTS_PER_DELEGATION, MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION,
+    DELEGATION_EVENT_ACK_TYPE, DelegationCancelScope, DelegationEventAck, DelegationEventData,
+    DelegationEventFrame, DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState,
+    DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone, DelegationSyncState,
+    MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_DEPTH, MAX_DELEGATION_EVENTS_PER_DELEGATION,
+    MAX_DELEGATION_SYNC_CURSORS, MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION,
     MAX_TOTAL_DELEGATIONS_PER_PARENT, is_valid_chat_request_id, is_valid_delegation_directory,
     is_valid_delegation_error_code, is_valid_delegation_event_identity, is_valid_delegation_id,
     is_valid_delegation_label, is_valid_delegation_task_text, is_valid_delegation_variant,
     is_valid_environment_id, is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex,
     is_valid_system_account, parse_chat_references_json, validate_delegation_event_data,
-    validate_delegation_result_summary,
+    validate_delegation_result_summary, validate_delegation_sync_batch,
+    validate_delegation_sync_done,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -1226,12 +1228,15 @@ pub enum DelegationEventsQueryResult {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DelegationStartupRecoveryReport {
     pub converged_submitting: usize,
+    pub converged_running_waiting: usize,
     pub converged_delivering_to_uncertain: usize,
     pub converged_delivering_to_delivered: usize,
     pub converged_dispatching_supplements: usize,
+    pub retried_uncertain_deliveries: usize,
+    pub retained_failed_deliveries: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1258,6 +1263,39 @@ pub enum DelegationDbError {
 impl From<rusqlite::Error> for DelegationDbError {
     fn from(err: rusqlite::Error) -> Self {
         Self::Internal(err.to_string())
+    }
+}
+
+impl std::fmt::Display for DelegationDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = match self {
+            Self::Unauthenticated => "unauthenticated",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::InvalidRequest => "invalid_request",
+            Self::BindingMismatch => "binding_mismatch",
+            Self::EnvironmentRevoked => "environment_revoked",
+            Self::ExecutionAccountMismatch => "execution_account_mismatch",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::RequestKeyConflict => "request_key_conflict",
+            Self::GenerationMismatch => "generation_mismatch",
+            Self::StaleControllerEpoch => "stale_controller_epoch",
+            Self::InvalidStateTransition => "invalid_state_transition",
+            Self::AlreadyTerminal => "already_terminal",
+            Self::DepthLimitExceeded => "depth_limit_exceeded",
+            Self::QuotaLimitExceeded => "quota_limit_exceeded",
+            Self::EventConflict => "event_conflict",
+            Self::Internal(_) => "delegation persistence failed",
+        };
+        f.write_str(code)
+    }
+}
+
+impl std::error::Error for DelegationDbError {}
+
+impl From<DelegationDbError> for StoreError {
+    fn from(err: DelegationDbError) -> Self {
+        Self::Io(std::io::Error::other(err))
     }
 }
 
@@ -2217,6 +2255,12 @@ impl Store {
             tx.commit()?;
             return Ok(Some(delegation));
         }
+        if delegation.state == DelegationState::Uncertain {
+            // Idempotent: preserve a more specific existing uncertain reason
+            // and never append a second verification_required event.
+            tx.commit()?;
+            return Ok(Some(delegation));
+        }
         tx.execute(
             "UPDATE delegations
              SET state = 'uncertain',
@@ -2279,8 +2323,15 @@ impl Store {
             return Ok(None);
         };
         if !delegation.state.is_terminal()
-            || delegation.result_delivery_state == DelegationResultDeliveryState::Delivered
+            || matches!(
+                delegation.result_delivery_state,
+                DelegationResultDeliveryState::Delivered
+                    | DelegationResultDeliveryState::Uncertain
+                    | DelegationResultDeliveryState::Failed
+            )
         {
+            // Idempotent for already uncertain deliveries (no overwrite and no
+            // duplicate verification event); failed deliveries stay untouched.
             tx.commit()?;
             return Ok(Some(delegation));
         }
@@ -2314,10 +2365,22 @@ impl Store {
     }
 
     /// Persist a validated Daemon `delegation_event` with 512-row FIFO retention,
-    /// exact `(daemon_seq, event_id)` deduplication, terminal irreversibility and
-    /// monotonic generation fencing.
+    /// a strict 512-row exact-duplicate window, strict `last_daemon_seq + 1`
+    /// continuity, terminal monotonicity and a lifecycle `uncertain` guard.
     pub fn append_daemon_delegation_event(
         &self,
+        frame: &DelegationEventFrame,
+        now: i64,
+    ) -> Result<AppendDelegationEventResult, DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::append_daemon_delegation_event_tx(&tx, frame, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn append_daemon_delegation_event_tx(
+        tx: &rusqlite::Transaction<'_>,
         frame: &DelegationEventFrame,
         now: i64,
     ) -> Result<AppendDelegationEventResult, DelegationDbError> {
@@ -2344,9 +2407,7 @@ impl Store {
         let daemon_seq =
             i64::try_from(frame.daemon_seq).map_err(|_| DelegationDbError::InvalidRequest)?;
 
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(delegation) = read_delegation_tx(&tx, &frame.delegation_id)? else {
+        let Some(delegation) = read_delegation_tx(tx, &frame.delegation_id)? else {
             return Err(DelegationDbError::NotFound);
         };
         if delegation.target_environment_id != frame.environment_id {
@@ -2361,7 +2422,9 @@ impl Store {
             return Err(DelegationDbError::GenerationMismatch);
         }
 
-        // Exact dedup check within current 512-row window.
+        // Exact duplicate check within the current 512-row retention window.
+        // Exact duplicates return the same precise ACK even when the lifecycle
+        // is already terminal or uncertain.
         let existing_by_seq: Option<(Option<String>, String, String)> = tx
             .query_row(
                 "SELECT event_id, kind, payload_json FROM delegation_events
@@ -2375,7 +2438,6 @@ impl Store {
                 && existing_kind == kind
                 && existing_payload == payload_json
             {
-                tx.commit()?;
                 return Ok(AppendDelegationEventResult::Duplicate { delegation });
             }
             return Err(DelegationDbError::EventConflict);
@@ -2392,15 +2454,23 @@ impl Store {
             return Err(DelegationDbError::EventConflict);
         }
 
-        // Already evicted from 512-row window: refuse duplicate insertion and do not regress state.
-        if daemon_seq <= delegation.last_daemon_seq {
-            tx.commit()?;
+        // Evicted/over-window duplicates, regressions and cursor gaps never
+        // write and never advance the high-water mark.
+        if daemon_seq <= delegation.last_daemon_seq
+            || daemon_seq != delegation.last_daemon_seq.saturating_add(1)
+        {
             return Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation });
         }
 
-        // Terminal states are strictly irreversible.
+        // Terminal rows only accept exact in-window duplicates (handled above).
         if delegation.state.is_terminal() {
-            tx.commit()?;
+            return Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation });
+        }
+
+        // Lifecycle `uncertain` is authoritative for recovery: no new ordinary
+        // status/progress/result_summary/terminal event may clear it, write an
+        // event, advance the high-water mark, or produce an ACK.
+        if delegation.state == DelegationState::Uncertain {
             return Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation });
         }
 
@@ -2419,7 +2489,7 @@ impl Store {
                 tx.execute(
                     "UPDATE delegations
                      SET state = ?1, uncertain_reason = NULL, needs_verification = 0, updated_at = ?2
-                     WHERE id = ?3",
+                     WHERE id = ?3 AND state IN ('running', 'waiting')",
                     params![target_state, now, frame.delegation_id],
                 )?;
             }
@@ -2430,7 +2500,8 @@ impl Store {
                 let summary_json = serde_json::to_string(summary)
                     .map_err(|_| DelegationDbError::InvalidRequest)?;
                 tx.execute(
-                    "UPDATE delegations SET result_summary_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE delegations SET result_summary_json = ?1, updated_at = ?2
+                     WHERE id = ?3 AND state IN ('running', 'waiting')",
                     params![summary_json, now, frame.delegation_id],
                 )?;
             }
@@ -2462,7 +2533,7 @@ impl Store {
                          uncertain_reason = NULL,
                          needs_verification = 0,
                          updated_at = ?4
-                     WHERE id = ?6",
+                     WHERE id = ?6 AND state IN ('running', 'waiting')",
                     params![
                         state.as_str(),
                         error_code.as_deref(),
@@ -2477,7 +2548,7 @@ impl Store {
         }
 
         let event = append_delegation_event_fifo_tx(
-            &tx,
+            tx,
             &frame.delegation_id,
             Some(daemon_seq),
             Some(&frame.event_id),
@@ -2485,14 +2556,64 @@ impl Store {
             &payload_json,
             now,
         )?;
-        let updated = read_delegation_tx(&tx, &frame.delegation_id)?
+        let updated = read_delegation_tx(tx, &frame.delegation_id)?
             .ok_or_else(|| DelegationDbError::Internal("delegation missing after event".into()))?;
-        tx.commit()?;
         Ok(AppendDelegationEventResult::Inserted {
             delegation: updated,
             event,
             became_terminal,
         })
+    }
+
+    /// Controlled test-only single-transaction batch helper. Production
+    /// `delegation_sync_batch` frames are always rejected with zero ACK and
+    /// zero writes; this helper exists so integration tests can prove that any
+    /// item failure rolls back the entire batch and never clears `uncertain`.
+    #[doc(hidden)]
+    pub fn apply_delegation_sync_batch_transaction(
+        &self,
+        batch: &DelegationSyncBatch,
+        now: i64,
+    ) -> Result<Vec<DelegationEventAck>, DelegationDbError> {
+        if !validate_delegation_sync_batch(batch) {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut acks = Vec::with_capacity(batch.events.len());
+        for item in &batch.events {
+            let frame = DelegationEventFrame {
+                message_type: clowder_protocol::DELEGATION_EVENT_TYPE.to_owned(),
+                delegation_id: item.delegation_id.clone(),
+                child_request_id: item.child_request_id.clone(),
+                child_session_id: item.child_session_id.clone(),
+                environment_id: batch.environment_id.clone(),
+                connection_generation: batch.connection_generation,
+                event_id: item.event_id.clone(),
+                daemon_seq: item.daemon_seq,
+                event: item.event.clone(),
+            };
+            match Self::append_daemon_delegation_event_tx(&tx, &frame, now)? {
+                AppendDelegationEventResult::Inserted { .. }
+                | AppendDelegationEventResult::Duplicate { .. } => {
+                    acks.push(DelegationEventAck {
+                        message_type: DELEGATION_EVENT_ACK_TYPE.to_owned(),
+                        environment_id: batch.environment_id.clone(),
+                        connection_generation: batch.connection_generation,
+                        delegation_id: item.delegation_id.clone(),
+                        child_request_id: item.child_request_id.clone(),
+                        child_session_id: item.child_session_id.clone(),
+                        event_id: item.event_id.clone(),
+                        through_daemon_seq: item.daemon_seq,
+                    });
+                }
+                AppendDelegationEventResult::IgnoredStaleOrTerminal { .. } => {
+                    return Err(DelegationDbError::InvalidStateTransition);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(acks)
     }
 
     /// Append a Server-authoritative delegation event (never accepted from Daemon)
@@ -2619,44 +2740,173 @@ impl Store {
         Ok(Some((updated, chat_event)))
     }
 
-    /// Startup recovery for delegation tables (single IMMEDIATE tx, zero replay):
-    /// - `state='submitting'` -> `state='uncertain'` (`server_restarted`)
-    /// - `result_delivery_state='delivering'` -> checks parent `chat_events(result_event_id)`:
-    ///   present => `delivered`, absent => `result_delivery_state='uncertain'`
-    ///   (`result_delivery_unconfirmed`) while keeping authoritative terminal `state` intact.
-    /// - `queued_supplements.state='dispatching'` -> `'uncertain'`.
-    pub fn recover_delegations_on_startup(
+    /// Deterministic expected cursor selection for one delegation sync round.
+    /// Total expected cursors per round are frozen at `MAX_DELEGATION_SYNC_CURSORS`
+    /// (512). Terminal rows are excluded and rows already advanced to a newer
+    /// generation sort last so the 513th+ rows are covered by later connections
+    /// instead of starving behind an already-converged prefix.
+    pub fn delegation_sync_expected_cursors(
         &self,
+        environment_id: &str,
+    ) -> Result<Vec<DelegationSyncCursor>, StoreError> {
+        debug_assert_eq!(MAX_DELEGATION_SYNC_CURSORS, 512);
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, child_request_id, reserved_child_session_id, child_session_id,
+                    last_daemon_seq, state, needs_verification
+             FROM delegations
+             WHERE target_environment_id = ?1
+               AND state IN ('submitting', 'running', 'waiting', 'uncertain')
+             ORDER BY target_connection_generation ASC, updated_at ASC, id ASC
+             LIMIT 512",
+        )?;
+        let rows = stmt.query_map(params![environment_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut cursors = Vec::new();
+        for row in rows {
+            let (
+                id,
+                child_request_id,
+                reserved_child_session_id,
+                child_session_id,
+                last_daemon_seq,
+                state_raw,
+                needs_verification,
+            ) = row?;
+            let state =
+                DelegationState::from_db_str(&state_raw).ok_or(StoreError::InvalidSchema)?;
+            cursors.push(DelegationSyncCursor {
+                delegation_id: id,
+                child_request_id,
+                child_session_id: reserved_child_session_id,
+                child_confirmed: child_session_id.is_some(),
+                last_daemon_seq: u64::try_from(last_daemon_seq.max(0)).unwrap_or(0),
+                state,
+                needs_verification: needs_verification != 0,
+            });
+        }
+        Ok(cursors)
+    }
+
+    /// Converge non-terminal delegations of the old connection generation to
+    /// `uncertain(target_disconnected)` on connection teardown. The SQL always
+    /// fences on `target_connection_generation` so a late teardown after 4409
+    /// connection replacement cannot touch rows already taken over by the new
+    /// generation. Already-terminal rows and already-uncertain rows keep their
+    /// more specific reason and are not rewritten.
+    pub fn converge_delegations_on_connection_teardown(
+        &self,
+        environment_id: &str,
+        generation: u64,
         now: i64,
-    ) -> Result<DelegationStartupRecoveryReport, StoreError> {
+    ) -> Result<usize, DelegationDbError> {
+        self.converge_delegations_generation(
+            environment_id,
+            generation,
+            "target_disconnected",
+            None,
+            false,
+            now,
+        )
+    }
+
+    /// Converge the still-current expected delegations of a timed-out sync
+    /// round to `uncertain(sync_wait_timeout)`, fenced on environment and
+    /// connection generation. Reconnected rounds run on a newer generation
+    /// `G2` while the expected rows still carry the old generation `G1 < G2`
+    /// until a valid `done(needs_verification)` advances them, so timeout
+    /// convergence accepts `target_connection_generation <= generation` and
+    /// never advances the stored generation itself.
+    pub fn converge_delegations_on_sync_timeout(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        delegation_ids: &[String],
+        now: i64,
+    ) -> Result<usize, DelegationDbError> {
+        self.converge_delegations_generation(
+            environment_id,
+            generation,
+            "sync_wait_timeout",
+            Some(delegation_ids),
+            true,
+            now,
+        )
+    }
+
+    fn converge_delegations_generation(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        reason: &str,
+        delegation_ids: Option<&[String]>,
+        include_older_generations: bool,
+        now: i64,
+    ) -> Result<usize, DelegationDbError> {
+        let gen_i64 = i64::try_from(generation).map_err(|_| DelegationDbError::InvalidRequest)?;
+        let selected = delegation_ids.map(|ids| {
+            ids.iter()
+                .cloned()
+                .collect::<std::collections::HashSet<String>>()
+        });
+        // Teardown stays strict `=` so a late 4409 teardown cannot touch rows
+        // already taken over by a newer generation; timeout convergence uses
+        // `<=` to cover reconnected rounds whose expected rows are still on
+        // an older generation, while still fencing out future generations.
+        let generation_op = if include_older_generations { "<=" } else { "=" };
+        let select_sql = format!(
+            "SELECT id FROM delegations
+             WHERE target_environment_id = ?1
+               AND target_connection_generation {generation_op} ?2
+               AND state IN ('submitting', 'running', 'waiting')
+             ORDER BY id"
+        );
+        let update_sql = format!(
+            "UPDATE delegations
+             SET state = 'uncertain',
+                 uncertain_reason = ?1,
+                 needs_verification = 1,
+                 updated_at = ?2
+             WHERE id = ?3
+               AND target_environment_id = ?4
+               AND target_connection_generation {generation_op} ?5
+               AND state IN ('submitting', 'running', 'waiting')"
+        );
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let submitting_ids: Vec<String> = {
-            let mut stmt =
-                tx.prepare("SELECT id FROM delegations WHERE state = 'submitting' ORDER BY rowid")?;
-            stmt.query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(&select_sql)?;
+            stmt.query_map(params![environment_id, gen_i64], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
         };
-        let mut converged_submitting = 0usize;
-        for id in submitting_ids {
+        let mut converged = 0usize;
+        for id in ids {
+            if let Some(filter) = selected.as_ref()
+                && !filter.contains(&id)
+            {
+                continue;
+            }
             let changed = tx.execute(
-                "UPDATE delegations
-                 SET state = 'uncertain',
-                     uncertain_reason = 'server_restarted',
-                     needs_verification = 1,
-                     updated_at = ?1
-                 WHERE id = ?2 AND state = 'submitting'",
-                params![now, id],
+                &update_sql,
+                params![reason, now, id, environment_id, gen_i64],
             )?;
             if changed == 1 {
                 let payload = serde_json::json!({
                     "kind": "verification_required",
                     "dimension": "lifecycle",
-                    "reason": "server_restarted",
+                    "reason": reason,
                 })
                 .to_string();
-                let _ = append_delegation_event_fifo_tx(
+                append_delegation_event_fifo_tx(
                     &tx,
                     &id,
                     None,
@@ -2664,106 +2914,256 @@ impl Store {
                     "verification_required",
                     &payload,
                     now,
-                );
-                converged_submitting += 1;
+                )?;
+                converged += 1;
             }
         }
+        tx.commit()?;
+        Ok(converged)
+    }
 
-        let delivering_rows: Vec<(String, String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, parent_session_id, result_event_id
-                 FROM delegations
-                 WHERE result_delivery_state = 'delivering'
-                 ORDER BY rowid",
-            )?;
-            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut converged_delivering_to_uncertain = 0usize;
-        let mut converged_delivering_to_delivered = 0usize;
-        for (id, parent_session_id, result_event_id) in delivering_rows {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(
-                         SELECT 1 FROM chat_events
-                         WHERE session_id = ?1 AND event_id = ?2
-                     )",
-                params![parent_session_id, result_event_id],
-                |row| row.get::<_, i64>(0),
-            )? != 0;
-            if exists {
-                tx.execute(
-                    "UPDATE delegations
-                     SET result_delivery_state = 'delivered',
-                         result_delivered_at = ?1,
-                         needs_verification = 0,
-                         uncertain_reason = NULL,
-                         updated_at = ?1
-                     WHERE id = ?2 AND result_delivery_state = 'delivering'",
-                    params![now, id],
-                )?;
-                let payload = serde_json::json!({
-                    "kind": "result_delivered",
-                    "result_event_id": result_event_id,
-                    "parent_session_id": parent_session_id,
-                    "delivered_at": now,
-                })
-                .to_string();
-                let _ = append_delegation_event_fifo_tx(
-                    &tx,
-                    &id,
-                    None,
-                    None,
-                    "result_delivered",
-                    &payload,
-                    now,
+    /// Startup recovery for delegation tables in two phases without nested
+    /// transactions or held SQLite locks:
+    ///
+    /// Phase A (single IMMEDIATE transaction):
+    /// - terminal `pending`/`delivering`/`uncertain` delivery rows check the
+    ///   unique parent `chat_events("{delegation_id}:result")`; existing parent
+    ///   events converge to `delivered`, while missing pending/delivering rows
+    ///   become `delivering` candidates and prior `uncertain` rows become
+    ///   one-shot retry candidates;
+    /// - `submitting` and offline `running/waiting` rows converge to
+    ///   `uncertain(server_restarted)` with one sanitized verification event;
+    /// - `failed` deliveries stay unchanged and are logged without retry;
+    /// - `queued_supplements.dispatching` converges to `uncertain`.
+    ///
+    /// Phase B (after Phase A commits and releases the DB lock):
+    /// - each projection candidate calls `project_delegation_result_to_parent`
+    ///   in its own independent IMMEDIATE transaction;
+    /// - helper failures commit `delivering -> uncertain(result_delivery_unconfirmed)`
+    ///   in a fresh independent transaction; if that write also fails the
+    ///   startup error propagates so the Server never starts listening;
+    /// - previously uncertain delivery rows are retried exactly once here and
+    ///   failures stay uncertain without appending a duplicate event.
+    pub fn recover_delegations_on_startup(
+        &self,
+        now: i64,
+    ) -> Result<DelegationStartupRecoveryReport, StoreError> {
+        let mut report = DelegationStartupRecoveryReport::default();
+        let mut candidates: Vec<(String, bool)> = Vec::new();
+        {
+            let mut conn = self.conn.lock().expect("database mutex poisoned");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let successful_states = "state IN ('succeeded', 'failed', 'cancelled', 'incomplete')";
+            let delivery_rows: Vec<(String, String, Option<String>, String)> = {
+                let sql = format!(
+                    "SELECT id, parent_session_id, result_event_id, result_delivery_state
+                     FROM delegations
+                     WHERE {successful_states}
+                       AND result_delivery_state IN ('pending', 'delivering', 'uncertain')
+                     ORDER BY rowid"
                 );
-                converged_delivering_to_delivered += 1;
-            } else {
-                tx.execute(
+                let mut stmt = tx.prepare(&sql)?;
+                stmt.query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            for (id, parent_session_id, result_event_id, delivery_state) in delivery_rows {
+                let result_event_id = result_event_id.unwrap_or_else(|| format!("{id}:result"));
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(
+                             SELECT 1 FROM chat_events
+                             WHERE session_id = ?1 AND event_id = ?2
+                         )",
+                    params![parent_session_id, result_event_id],
+                    |row| row.get::<_, i64>(0),
+                )? != 0;
+                if exists {
+                    let changed = tx.execute(
+                        "UPDATE delegations
+                         SET result_delivery_state = 'delivered',
+                             result_delivered_at = COALESCE(result_delivered_at, ?1),
+                             needs_verification = 0,
+                             uncertain_reason = NULL,
+                             updated_at = ?1
+                         WHERE id = ?2
+                           AND result_delivery_state IN ('pending', 'delivering', 'uncertain')",
+                        params![now, id],
+                    )?;
+                    if changed == 1 {
+                        let payload = serde_json::json!({
+                            "kind": "result_delivered",
+                            "result_event_id": result_event_id,
+                            "parent_session_id": parent_session_id,
+                            "delivered_at": now,
+                        })
+                        .to_string();
+                        append_delegation_event_fifo_tx(
+                            &tx,
+                            &id,
+                            None,
+                            None,
+                            "result_delivered",
+                            &payload,
+                            now,
+                        )?;
+                        report.converged_delivering_to_delivered += 1;
+                    }
+                } else if delivery_state == "uncertain" {
+                    candidates.push((id, true));
+                } else {
+                    let changed = tx.execute(
+                        "UPDATE delegations
+                         SET result_delivery_state = 'delivering',
+                             updated_at = ?1
+                         WHERE id = ?2
+                           AND result_delivery_state IN ('pending', 'delivering')",
+                        params![now, id],
+                    )?;
+                    if changed == 1 {
+                        candidates.push((id, false));
+                    }
+                }
+            }
+
+            let failed_rows: Vec<String> = {
+                let sql = format!(
+                    "SELECT id FROM delegations
+                     WHERE {successful_states} AND result_delivery_state = 'failed'
+                     ORDER BY rowid"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for id in failed_rows {
+                report.retained_failed_deliveries += 1;
+                tracing::info!(
+                    delegation_id = %id,
+                    dimension = "result_delivery",
+                    reason = "failed",
+                    "delegation result delivery failed retained without retry"
+                );
+            }
+
+            let submitting_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM delegations WHERE state = 'submitting' ORDER BY rowid",
+                )?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for id in submitting_ids {
+                let changed = tx.execute(
                     "UPDATE delegations
-                     SET result_delivery_state = 'uncertain',
-                         uncertain_reason = 'result_delivery_unconfirmed',
+                     SET state = 'uncertain',
+                         uncertain_reason = 'server_restarted',
                          needs_verification = 1,
                          updated_at = ?1
-                     WHERE id = ?2 AND result_delivery_state = 'delivering'",
+                     WHERE id = ?2 AND state = 'submitting'",
                     params![now, id],
                 )?;
-                let payload = serde_json::json!({
-                    "kind": "verification_required",
-                    "dimension": "result_delivery",
-                    "reason": "result_delivery_unconfirmed",
-                })
-                .to_string();
-                let _ = append_delegation_event_fifo_tx(
-                    &tx,
-                    &id,
-                    None,
-                    None,
-                    "verification_required",
-                    &payload,
-                    now,
-                );
-                converged_delivering_to_uncertain += 1;
+                if changed == 1 {
+                    let payload = serde_json::json!({
+                        "kind": "verification_required",
+                        "dimension": "lifecycle",
+                        "reason": "server_restarted",
+                    })
+                    .to_string();
+                    append_delegation_event_fifo_tx(
+                        &tx,
+                        &id,
+                        None,
+                        None,
+                        "verification_required",
+                        &payload,
+                        now,
+                    )?;
+                    report.converged_submitting += 1;
+                }
             }
+
+            let stranded_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM delegations
+                     WHERE state IN ('running', 'waiting')
+                     ORDER BY rowid",
+                )?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for id in stranded_ids {
+                let changed = tx.execute(
+                    "UPDATE delegations
+                     SET state = 'uncertain',
+                         uncertain_reason = 'server_restarted',
+                         needs_verification = 1,
+                         updated_at = ?1
+                     WHERE id = ?2 AND state IN ('running', 'waiting')",
+                    params![now, id],
+                )?;
+                if changed == 1 {
+                    let payload = serde_json::json!({
+                        "kind": "verification_required",
+                        "dimension": "lifecycle",
+                        "reason": "server_restarted",
+                    })
+                    .to_string();
+                    append_delegation_event_fifo_tx(
+                        &tx,
+                        &id,
+                        None,
+                        None,
+                        "verification_required",
+                        &payload,
+                        now,
+                    )?;
+                    report.converged_running_waiting += 1;
+                }
+            }
+
+            report.converged_dispatching_supplements = tx.execute(
+                "UPDATE queued_supplements
+                 SET state = 'uncertain', updated_at = ?1
+                 WHERE state = 'dispatching'",
+                params![now],
+            )?;
+
+            tx.commit()?;
         }
 
-        let converged_dispatching_supplements = tx.execute(
-            "UPDATE queued_supplements
-             SET state = 'uncertain', updated_at = ?1
-             WHERE state = 'dispatching'",
-            params![now],
-        )?;
-
-        tx.commit()?;
-        Ok(DelegationStartupRecoveryReport {
-            converged_submitting,
-            converged_delivering_to_uncertain,
-            converged_delivering_to_delivered,
-            converged_dispatching_supplements,
-        })
+        for (id, was_uncertain) in candidates {
+            if was_uncertain {
+                report.retried_uncertain_deliveries += 1;
+            }
+            let projection_failed = match self.project_delegation_result_to_parent(&id, now) {
+                Ok(Some(_)) => false,
+                Ok(None) | Err(_) => true,
+            };
+            if !projection_failed {
+                report.converged_delivering_to_delivered += 1;
+                continue;
+            }
+            let marked = self.mark_delegation_delivery_uncertain(&id, now)?;
+            let Some(_) = marked else {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "delegation disappeared during startup delivery convergence",
+                )));
+            };
+            if !was_uncertain {
+                report.converged_delivering_to_uncertain += 1;
+            }
+        }
+        Ok(report)
     }
 
     /// Apply a validated `delegation_sync_done` from the current target connection generation.
+    /// Conservative profile only accepts `needs_verification` (wire six reasons
+    /// only), never writes parent results, and advances generation atomically in
+    /// the same transaction as lifecycle convergence. A new generation is only
+    /// accepted for a current-round `done(needs_verification)` validated by the
+    /// Server round coordinator before this transaction.
     pub fn apply_delegation_sync_done(
         &self,
         environment_id: &str,
@@ -2771,96 +3171,126 @@ impl Store {
         done: &DelegationSyncDone,
         now: i64,
     ) -> Result<Vec<(String, bool)>, DelegationDbError> {
+        if !validate_delegation_sync_done(done) {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        for status in &done.delegations {
+            if status.sync_state != DelegationSyncState::NeedsVerification
+                || status.reason.is_none()
+                || status.authoritative_state.is_some()
+            {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            let reason = status.reason.expect("checked above").as_str();
+            if !matches!(
+                reason,
+                "daemon_restarted"
+                    | "buffer_truncated"
+                    | "history_incomplete"
+                    | "session_mapping_missing"
+                    | "session_binding_changed"
+                    | "snapshot_unavailable"
+            ) {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+        }
+        let gen_i64 = i64::try_from(generation).map_err(|_| DelegationDbError::InvalidRequest)?;
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let gen_i64 = i64::try_from(generation).map_err(|_| DelegationDbError::InvalidRequest)?;
         let mut capability_updates = Vec::new();
         for status in &done.delegations {
             let Some(delegation) = read_delegation_tx(&tx, &status.delegation_id)? else {
                 continue;
             };
-            if delegation.target_environment_id != environment_id {
+            if delegation.target_environment_id != environment_id
+                || delegation.target_system_account != done.expected_system_account
+            {
                 continue;
             }
             if generation < delegation.target_connection_generation {
+                // Old generation frame: zero side effects.
                 continue;
-            }
-            // Monotonically advance target_connection_generation fencing column.
-            if generation > delegation.target_connection_generation {
-                tx.execute(
-                    "UPDATE delegations SET target_connection_generation = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![gen_i64, now, delegation.id],
-                )?;
             }
             capability_updates.push((
                 delegation.target_instance_id.clone(),
                 status.supports_delegation,
             ));
-
             if delegation.state.is_terminal() {
+                // Terminal lifecycle is strictly irreversible; never regress or
+                // rewrite delivery here.
                 continue;
             }
-            match status.sync_state {
-                DelegationSyncState::Synced => {
-                    if status.child_confirmed && delegation.child_session_id.is_none() {
-                        Self::materialize_child_session_tx(&tx, &delegation, now)?;
-                        tx.execute(
-                            "UPDATE delegations
-                             SET child_session_id = reserved_child_session_id,
-                                 child_confirmed_at = ?1,
-                                 updated_at = ?1
-                             WHERE id = ?2 AND child_session_id IS NULL",
-                            params![now, delegation.id],
-                        )?;
-                    }
-                    if let Some(auth_state) = status.authoritative_state {
-                        let target_state = auth_state.to_delegation_state();
-                        if target_state.is_terminal() {
-                            let result_event_id = format!("{}:result", delegation.id);
-                            tx.execute(
-                                "UPDATE delegations
-                                 SET state = ?1,
-                                     terminal_at = ?2,
-                                     result_delivery_state = 'pending',
-                                     result_event_id = ?3,
-                                     uncertain_reason = NULL,
-                                     needs_verification = 0,
-                                     updated_at = ?2
-                                 WHERE id = ?4",
-                                params![auth_state.as_str(), now, result_event_id, delegation.id],
-                            )?;
-                        } else if matches!(
-                            auth_state,
-                            DelegationAuthoritativeState::Running
-                                | DelegationAuthoritativeState::Waiting
-                        ) {
-                            tx.execute(
-                                "UPDATE delegations
-                                 SET state = ?1,
-                                     uncertain_reason = NULL,
-                                     needs_verification = 0,
-                                     updated_at = ?2
-                                 WHERE id = ?3",
-                                params![auth_state.as_str(), now, delegation.id],
-                            )?;
-                        }
-                    }
-                }
-                DelegationSyncState::NeedsVerification => {
-                    let Some(reason) = status.reason else {
-                        continue;
-                    };
+            let Some(reason) = status.reason else {
+                continue;
+            };
+            if delegation.state == DelegationState::Uncertain {
+                // Preserve a more specific existing uncertain reason and never
+                // append a duplicate verification_required event; only advance
+                // the generation fence atomically when it is newer.
+                if generation > delegation.target_connection_generation {
                     tx.execute(
                         "UPDATE delegations
-                         SET state = 'uncertain',
-                             uncertain_reason = ?1,
-                             needs_verification = 1,
-                             updated_at = ?2
+                         SET target_connection_generation = ?1, updated_at = ?2
                          WHERE id = ?3",
-                        params![reason.as_str(), now, delegation.id],
+                        params![gen_i64, now, delegation.id],
                     )?;
                 }
+                continue;
             }
+            if !matches!(
+                delegation.state,
+                DelegationState::Submitting | DelegationState::Running | DelegationState::Waiting
+            ) {
+                continue;
+            }
+            if delegation.state == DelegationState::Submitting && status.child_confirmed {
+                Self::materialize_child_session_tx(&tx, &delegation, now)?;
+                let changed = tx.execute(
+                    "UPDATE delegations
+                     SET state = 'uncertain',
+                         child_session_id = reserved_child_session_id,
+                         child_confirmed_at = ?1,
+                         uncertain_reason = ?2,
+                         needs_verification = 1,
+                         target_connection_generation = ?3,
+                         updated_at = ?1
+                     WHERE id = ?4 AND state = 'submitting'",
+                    params![now, reason.as_str(), gen_i64, delegation.id],
+                )?;
+                if changed != 1 {
+                    return Err(DelegationDbError::InvalidStateTransition);
+                }
+            } else {
+                let changed = tx.execute(
+                    "UPDATE delegations
+                     SET state = 'uncertain',
+                         uncertain_reason = ?1,
+                         needs_verification = 1,
+                         target_connection_generation = ?2,
+                         updated_at = ?3
+                     WHERE id = ?4
+                       AND state IN ('submitting', 'running', 'waiting')",
+                    params![reason.as_str(), gen_i64, now, delegation.id],
+                )?;
+                if changed != 1 {
+                    return Err(DelegationDbError::InvalidStateTransition);
+                }
+            }
+            let payload = serde_json::json!({
+                "kind": "verification_required",
+                "dimension": "lifecycle",
+                "reason": reason.as_str(),
+            })
+            .to_string();
+            append_delegation_event_fifo_tx(
+                &tx,
+                &delegation.id,
+                None,
+                None,
+                "verification_required",
+                &payload,
+                now,
+            )?;
         }
         tx.commit()?;
         Ok(capability_updates)
