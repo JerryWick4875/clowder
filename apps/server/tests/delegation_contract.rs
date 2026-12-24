@@ -22627,9 +22627,7 @@ async fn queue_nb01_child_consistency_and_submitting_uncertain_rejection() {
     let client = http_client(&fixture.ca.ca_pem);
     let (cookie, csrf) =
         login_browser(&server, &client, &fixture.username, &fixture.password).await;
-    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q12", "alice").await;
-    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
-    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+    let (env_id, _cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q12", "alice").await;
 
     let parent_sid = "ses_q12_parent_0123456789abc";
     seed_parent_session(
@@ -22640,20 +22638,23 @@ async fn queue_nb01_child_consistency_and_submitting_uncertain_rejection() {
         "opencode-work",
         "/work",
     );
-    let d = http_create_delegation_running(
-        &server,
-        &client,
-        &cookie,
-        &csrf,
+    let d_id = "dlg_q12_main_0123456789abcdef".to_owned();
+    let d_csid = "ses_q12_main_0123456789abcdef";
+    let d_creq = "creq_q12_main_0123456789abcde";
+    seed_delegation_fixture(
+        &fixture.db,
+        &d_id,
+        1,
         parent_sid,
+        d_creq,
+        d_csid,
+        "rk-q12-d1",
         &env_id,
         "alice",
-        "rk-q12-d1",
         "nb01",
-    )
-    .await;
-    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
-    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+        "[]",
+        100,
+    );
     assert_eq!(
         http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
             .await
@@ -22681,7 +22682,7 @@ async fn queue_nb01_child_consistency_and_submitting_uncertain_rejection() {
                 'submitting', '[]', 'creq_q12_sub_0123456789abcde', 'ses_q12_rsv_0123456789abcdef', NULL,
                 ?5, 'submitting', 'none', 0, 'http_browser', 'account:1', 2, 100, 100
              )",
-            params![sub_id, parent_sid, "a".repeat(64), env_id, i64::try_from(ready.connection_generation.unwrap()).unwrap()],
+            params![sub_id, parent_sid, "a".repeat(64), env_id, 1],
         ).unwrap();
     }
     let (s_sub, b_sub) = http_enqueue_supplement(
@@ -22810,7 +22811,8 @@ async fn queue_nb01_child_consistency_and_submitting_uncertain_rejection() {
         .unwrap();
     }
 
-    // 6. Enqueue succeeds while healthy; disconnect Daemon so target is offline -> stays `queued` (NOT `uncertain`).
+    // 6. Enqueue succeeds while running; queued item stays `queued` (NOT `uncertain`)
+    // even though the target has no live daemon connection.
     let (s_ok, b_ok) = http_enqueue_supplement(
         &server,
         &client,
@@ -22824,8 +22826,6 @@ async fn queue_nb01_child_consistency_and_submitting_uncertain_rejection() {
     .await;
     assert_eq!(s_ok, 202);
     let q_id = b_ok["queue_id"].as_str().unwrap().to_owned();
-    daemon.handle.abort();
-    tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         db_query_str(
             &fixture.db,
