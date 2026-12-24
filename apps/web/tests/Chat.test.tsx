@@ -3600,3 +3600,164 @@ test('切换会话后旧会话面板的迟到预览响应不会把当前引用�
   expect(screen.queryByText(/已失效/)).toBeNull()
   expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '甲的引用')
 })
+
+test('会话视图挂载调用树只读面板：默认不请求，打开后加载，与文件互斥，切换会话关闭并清理', async () => {
+  const user = userEvent.setup()
+  function delegationNode(sessionId: string, id: string, state = 'running') {
+    return {
+      delegation_id: id,
+      parent_session_id: sessionId,
+      parent_delegation_id: null,
+      root_delegation_id: id,
+      depth: 1,
+      caller_kind: 'http_browser',
+      state,
+      uncertain_reason: null,
+      needs_verification: false,
+      error_code: null,
+      result_delivery_state: 'none',
+      result_summary: null,
+      target_snapshot: {
+        environment_id: 'env_laptop_alice',
+        instance_id: 'opencode-work',
+        system_account: 'alice',
+        directory: '/work/project',
+        canonical_directory: '/work/project',
+        provider_id: 'litellm',
+        model_id: 'glm--glm-5.4',
+        variant: 'default',
+      },
+      child_session_id: 'ses_child_0123456789abcdef',
+      child_request_id: 'creq_child_0123456789abcdef',
+      controller_kind: 'http_browser',
+      controller_id: 'browser:alice',
+      controller_epoch: 2,
+      next_action: null,
+      created_at: 100,
+      updated_at: 110,
+      terminal_at: null,
+      result_delivered_at: null,
+      queued_supplements: [],
+      cancel_operations: [],
+      children: [],
+    }
+  }
+  function delegationPage(sessionId: string, id: string) {
+    return {
+      session_id: sessionId,
+      roots: [delegationNode(sessionId, id)],
+      has_more: false,
+      next_cursor: null,
+    }
+  }
+  function emptyFileTree(sessionId: string) {
+    return {
+      request_id: 'fil_chat_empty',
+      action: 'tree',
+      ok: true,
+      binding: {
+        account: 'alice',
+        session_id: sessionId,
+        environment_id: 'env_laptop_alice',
+        instance_id: 'opencode-work',
+        system_account: 'alice',
+        connection_generation: 7,
+        root: '/work/project',
+      },
+      path: '',
+      complete: true,
+      truncated: false,
+      truncation_reason: null,
+      content_kind: 'tree',
+      nodes: [],
+      content: null,
+      size_bytes: null,
+      digest: null,
+      error: null,
+    }
+  }
+  const rootA = 'dlg_root_a_0123456789abcd'
+  const rootB = 'dlg_root_b_0123456789abcd'
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+      expect(init?.method).toBe('GET')
+      return json(200, delegationPage('clw_ses_a', rootA))
+    }
+    if (url === '/api/sessions/clw_ses_b/delegations?limit=20') {
+      expect(init?.method).toBe('GET')
+      return json(200, delegationPage('clw_ses_b', rootB))
+    }
+    if (url === '/api/sessions/clw_ses_a/files/tree?expected_generation=7') {
+      return json(200, emptyFileTree('clw_ses_a'))
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onSessionExpired = vi.fn()
+  render(<Chat {...props} onSessionExpired={onSessionExpired} />)
+
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: '调用树面板' })).toBeNull()
+  expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/delegations'))).toBe(false)
+  const treeButton = screen.getByRole('button', { name: '调用树' })
+  expect(treeButton.getAttribute('aria-expanded')).toBe('false')
+  expect(treeButton.getAttribute('aria-controls')).toBeNull()
+
+  await user.click(treeButton)
+  const panel = await screen.findByRole('complementary', { name: '调用树面板' })
+  expect(
+    await within(panel).findByRole('treeitem', { name: new RegExp(rootA) }),
+  ).toBeTruthy()
+  expect(treeButton.getAttribute('aria-expanded')).toBe('true')
+  expect(treeButton.getAttribute('aria-controls')).toBe('session-delegations-panel')
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) => String(input) === '/api/sessions/clw_ses_a/delegations?limit=20',
+    ),
+  ).toBe(true)
+
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const filesPanel = await screen.findByRole('complementary', { name: '文件面板' })
+  expect(await within(filesPanel).findByText('工作区为空')).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: '调用树面板' })).toBeNull()
+
+  await user.click(screen.getByRole('button', { name: '调用树' }))
+  const reopened = await screen.findByRole('complementary', { name: '调用树面板' })
+  expect(
+    await within(reopened).findByRole('treeitem', { name: new RegExp(rootA) }),
+  ).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: '文件面板' })).toBeNull()
+
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  expect(screen.queryByRole('complementary', { name: '调用树面板' })).toBeNull()
+  expect(screen.getByRole('button', { name: '调用树' }).getAttribute('aria-expanded')).toBe('false')
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) => String(input) === '/api/sessions/clw_ses_b/delegations?limit=20',
+    ),
+  ).toBe(false)
+
+  await user.click(screen.getByRole('button', { name: '调用树' }))
+  const panelB = await screen.findByRole('complementary', { name: '调用树面板' })
+  expect(
+    await within(panelB).findByRole('treeitem', { name: new RegExp(rootB) }),
+  ).toBeTruthy()
+  expect(within(panelB).queryByText(new RegExp(rootA))).toBeNull()
+  expect(
+    fetchMock.mock.calls.some(
+      ([input]) => String(input) === '/api/sessions/clw_ses_b/delegations?limit=20',
+    ),
+  ).toBe(true)
+  for (const [input, init] of fetchMock.mock.calls) {
+    if (String(input).includes('/delegations')) {
+      expect(init?.method).toBe('GET')
+    }
+  }
+  expect(onSessionExpired).not.toHaveBeenCalled()
+})
