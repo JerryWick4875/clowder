@@ -7436,11 +7436,30 @@ fn handle_chat_sync_batch(
                         Some(persisted) => {
                             if let Some((seq, event_id)) = persisted.ack {
                                 ack_by_session.push((item.session_id, seq, event_id));
-                                if let Some(followup) = persisted.supplement_followup
-                                    && followup.should_schedule_followup
-                                {
+                                if let Some(followup) = persisted.supplement_followup {
                                     followup_by_delegation
-                                        .insert(followup.delegation_id.clone(), followup);
+                                        .entry(followup.delegation_id.clone())
+                                        .and_modify(|existing| {
+                                            if followup.should_schedule_followup {
+                                                if !existing.should_schedule_followup {
+                                                    existing.recovery_blocked =
+                                                        followup.recovery_blocked;
+                                                    existing.target_connection_generation =
+                                                        followup.target_connection_generation;
+                                                } else {
+                                                    existing.recovery_blocked &=
+                                                        followup.recovery_blocked;
+                                                    existing.target_connection_generation =
+                                                        existing.target_connection_generation.max(
+                                                            followup.target_connection_generation,
+                                                        );
+                                                }
+                                                existing.should_schedule_followup = true;
+                                            }
+                                            existing.converged_to_materialized |=
+                                                followup.converged_to_materialized;
+                                        })
+                                        .or_insert(followup);
                                 }
                             } else {
                                 failed_sessions.insert(item.session_id);
@@ -7462,6 +7481,9 @@ fn handle_chat_sync_batch(
     };
     // T3: spawn or defer strictly AFTER all sync DB transactions committed & generation_gate released.
     for (_, followup) in followups {
+        if !followup.should_schedule_followup {
+            continue;
+        }
         if followup.target_connection_generation == generation && !followup.recovery_blocked {
             crate::delegation::spawn_supplement_materialization(
                 state.clone(),
@@ -15501,6 +15523,974 @@ mod daemon_connection_tests {
         assert!(crate::delegation::take_pending_recovery_materialization(
             &fixture_b.state.store,
             shared_dlg_id
+        ));
+    }
+
+    /// BLOCKER 1 deterministic regression: proves zero lost-wakeup window in
+    /// `materialize_next_queued_supplement` singleflight exit AND verifies
+    /// pre-decision rerun stays in the same guard lifecycle while post-decision
+    /// pre-Drop exit does not drop a newly arriving signal or delete a new
+    /// leader's slot.
+    #[tokio::test]
+    async fn singleflight_exit_window_does_not_drop_wakeup_and_preserves_new_leader() {
+        use crate::delegation::{
+            TestMaterializeHookHandle, TestMaterializeHookPoint, is_materialize_in_flight,
+        };
+
+        // --- Part 1: Exact BLOCKER 1 post-decision / pre-Drop window ---
+        let mut fixture = connection_fixture();
+        let dlg_id = "dlg_sf_exit_0123456789abcdef";
+        let parent_id = "ses_sf_par_0123456789abcdef0";
+        let child_id = "ses_sf_chd_0123456789abcdef0";
+        let child_req = "creq_sf_0123456789abcdef0123";
+        seed_delegation_child_on_fixture(
+            &fixture, dlg_id, parent_id, child_id, child_req, "rk-sf-1",
+        );
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![child_id],
+            )
+            .unwrap();
+        let (ts, _) = call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 1).await;
+        assert_eq!(ts, StatusCode::OK);
+        for (idx, text) in [(1, "sf-q1"), (2, "sf-q2"), (3, "sf-q3"), (4, "sf-q4")] {
+            let (st, _) = call_enqueue_supplement_http(
+                fixture.state.clone(),
+                browser_context(),
+                dlg_id,
+                &format!("idem-sf-{idx}"),
+                text,
+                2,
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED);
+        }
+        // Complete initial turn Succeeded + Delivered (does NOT spawn yet because we use DB helper).
+        let init_frame = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_id.into(),
+            child_request_id: child_req.into(),
+            child_session_id: child_id.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            daemon_seq: 1,
+            event_id: format!("{child_req}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = fixture
+            .state
+            .store
+            .append_daemon_delegation_event_with_chat_events(&init_frame, 20)
+            .unwrap();
+        let _ = fixture
+            .state
+            .store
+            .project_delegation_result_to_parent(dlg_id, 21)
+            .unwrap();
+
+        // Install hook strictly AFTER `finish_or_take_rerun()` returns false and
+        // strictly BEFORE `MaterializeInFlightGuard::drop` runs!
+        let exit_hook = TestMaterializeHookHandle::install(
+            &fixture.state.store,
+            dlg_id,
+            TestMaterializeHookPoint::AfterFinishDecisionBeforeDrop,
+        );
+
+        // Spawn Leader A -> materializes q1.
+        crate::delegation::spawn_supplement_materialization(
+            fixture.state.clone(),
+            dlg_id.to_owned(),
+        );
+        let out_q1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q1 must dispatch")
+        .unwrap();
+        let sub_q1: clowder_protocol::ChatSubmit = serde_json::from_str(&out_q1.payload).unwrap();
+        assert_eq!(sub_q1.text, "sf-q1");
+
+        // ACK q1 -> Leader A settles q1=materialized, decides rerun==false,
+        // removes its key atomically, disarms Drop, and pauses right BEFORE Drop!
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_q1.request_id.clone(),
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), exit_hook.wait_entered())
+            .await
+            .expect("Leader A must pause at exact post-decision pre-Drop window");
+
+        // Under the OLD buggy code, the key was still present here so T2 would set rerun=true
+        // and exit, and Leader A's Drop would delete the key -> q2 permanently stuck!
+        // Under the NEW atomic code, the key is ALREADY absent before Leader A drops!
+        assert!(
+            !is_materialize_in_flight(&fixture.state.store, dlg_id),
+            "departing leader must have atomically released singleflight key before Drop"
+        );
+
+        // Fire T2 (`handle_chat_event` Terminal(succeeded) for q1) WHILE Leader A is paused pre-Drop!
+        let ack = handle_chat_event(
+            &fixture.state,
+            &fixture.environment_id,
+            fixture.generation,
+            ChatEventFrame {
+                message_type: CHAT_EVENT_TYPE.into(),
+                request_id: sub_q1.request_id.clone(),
+                environment_id: fixture.environment_id.clone(),
+                session_id: child_id.into(),
+                event_id: Some(format!("{}:1", sub_q1.request_id)),
+                daemon_seq: Some(1),
+                event: ChatEventData::Terminal {
+                    status: "succeeded".into(),
+                    error: None,
+                },
+            },
+        );
+        assert!(ack.is_some());
+
+        // Leader B IMMEDIATELY acquires a fresh slot and dispatches q2 EVEN WHILE Leader A
+        // has NOT executed Drop yet!
+        let out_q2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q2 MUST dispatch while Leader A is paused pre-Drop")
+        .unwrap();
+        let sub_q2: clowder_protocol::ChatSubmit = serde_json::from_str(&out_q2.payload).unwrap();
+        assert_eq!(sub_q2.text, "sf-q2");
+        assert!(
+            is_materialize_in_flight(&fixture.state.store, dlg_id),
+            "Leader B must hold the live singleflight slot while awaiting q2 ACK"
+        );
+
+        // Release Leader A so its `MaterializeInFlightGuard::drop` executes NOW.
+        exit_hook.release();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Leader A's disarmed Drop MUST NOT delete Leader B's active slot!
+        assert!(
+            is_materialize_in_flight(&fixture.state.store, dlg_id),
+            "Leader A Drop must be a no-op and preserve Leader B's active slot"
+        );
+
+        // ACK q2 -> Leader B settles and exits cleanly.
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_q2.request_id.clone(),
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while is_materialize_in_flight(&fixture.state.store, dlg_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Leader B should exit cleanly after q2 ACK"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // --- Part 2: Pre-decision rerun window (signal arrives before finish_or_take_rerun) ---
+        let before_hook = TestMaterializeHookHandle::install(
+            &fixture.state.store,
+            dlg_id,
+            TestMaterializeHookPoint::BeforeFinishDecision,
+        );
+        // Complete q2 -> spawns Leader C to dispatch q3.
+        assert!(
+            handle_chat_event(
+                &fixture.state,
+                &fixture.environment_id,
+                fixture.generation,
+                ChatEventFrame {
+                    message_type: CHAT_EVENT_TYPE.into(),
+                    request_id: sub_q2.request_id.clone(),
+                    environment_id: fixture.environment_id.clone(),
+                    session_id: child_id.into(),
+                    event_id: Some(format!("{}:2", sub_q2.request_id)),
+                    daemon_seq: Some(2),
+                    event: ChatEventData::Terminal {
+                        status: "succeeded".into(),
+                        error: None,
+                    },
+                },
+            )
+            .is_some()
+        );
+        let out_q3 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q3 must dispatch")
+        .unwrap();
+        let sub_q3: clowder_protocol::ChatSubmit = serde_json::from_str(&out_q3.payload).unwrap();
+        assert_eq!(sub_q3.text, "sf-q3");
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_q3.request_id.clone(),
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), before_hook.wait_entered())
+            .await
+            .expect("Leader C must pause before finish_or_take_rerun");
+
+        // While Leader C still owns the slot, complete q3 -> sets rerun=true on Leader C's slot.
+        assert!(
+            handle_chat_event(
+                &fixture.state,
+                &fixture.environment_id,
+                fixture.generation,
+                ChatEventFrame {
+                    message_type: CHAT_EVENT_TYPE.into(),
+                    request_id: sub_q3.request_id.clone(),
+                    environment_id: fixture.environment_id.clone(),
+                    session_id: child_id.into(),
+                    event_id: Some(format!("{}:3", sub_q3.request_id)),
+                    daemon_seq: Some(3),
+                    event: ChatEventData::Terminal {
+                        status: "succeeded".into(),
+                        error: None,
+                    },
+                },
+            )
+            .is_some()
+        );
+        // No q4 dispatch yet while Leader C is paused!
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(fixture.connection.chat_outbound.try_recv().is_err());
+
+        // Release Leader C -> `finish_or_take_rerun()` sees rerun==true, keeps same guard, loops, dispatches q4!
+        before_hook.release();
+        let out_q4 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("Leader C must loop on rerun=true and dispatch q4")
+        .unwrap();
+        let sub_q4: clowder_protocol::ChatSubmit = serde_json::from_str(&out_q4.payload).unwrap();
+        assert_eq!(sub_q4.text, "sf-q4");
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_q4.request_id,
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(fixture.connection.chat_outbound.try_recv().is_err());
+    }
+
+    /// Truly concurrent T1/T2/T3 simultaneous signal injection via `tokio::sync::Barrier`:
+    /// verifies singleflight + atomic claim materialize q2 EXACTLY ONCE with 0 duplicates.
+    #[tokio::test]
+    async fn concurrent_t1_t2_t3_signals_singleflight_materialize_next_exactly_once() {
+        let mut fixture = connection_fixture();
+        let dlg_id = "dlg_conc_t123_0123456789abcd";
+        let parent_id = "ses_ct123_par_0123456789abcd";
+        let child_id = "ses_ct123_chd_0123456789abcd";
+        let child_req = "creq_ct123_0123456789abcdef0";
+        seed_delegation_child_on_fixture(
+            &fixture, dlg_id, parent_id, child_id, child_req, "rk-ct123",
+        );
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![child_id],
+            )
+            .unwrap();
+        assert_eq!(
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 1)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        for (idx, text) in [(1, "conc-q1"), (2, "conc-q2"), (3, "conc-q3")] {
+            assert_eq!(
+                call_enqueue_supplement_http(
+                    fixture.state.clone(),
+                    browser_context(),
+                    dlg_id,
+                    &format!("idem-ct123-{idx}"),
+                    text,
+                    2,
+                )
+                .await
+                .0,
+                StatusCode::ACCEPTED
+            );
+        }
+        // Complete initial turn Succeeded + Delivered, claim & materialize q1 via ChatAck.
+        let init_frame = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_id.into(),
+            child_request_id: child_req.into(),
+            child_session_id: child_id.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            daemon_seq: 1,
+            event_id: format!("{child_req}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = fixture
+            .state
+            .store
+            .append_daemon_delegation_event_with_chat_events(&init_frame, 20)
+            .unwrap();
+        let _ = fixture
+            .state
+            .store
+            .project_delegation_result_to_parent(dlg_id, 21)
+            .unwrap();
+        let claimed1 = fixture
+            .state
+            .store
+            .claim_next_queued_supplement(
+                dlg_id,
+                fixture.generation,
+                "att_ct123_1_0123456789abcdef",
+                22,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            fixture
+                .state
+                .store
+                .settle_dispatching_supplement_materialized(
+                    &claimed1.queue_id,
+                    &claimed1.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &claimed1.attempt_id,
+                    23,
+                )
+                .unwrap()
+        );
+        // Commit canonical Terminal(succeeded) for q1 and record pending recovery so T1/T2/T3
+        // all race simultaneously on the exact same delegation!
+        let req1 = claimed1.materialized_request_id.clone();
+        crate::delegation::record_pending_recovery_materialization(&fixture.state.store, dlg_id);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let t1_task = {
+            let st = fixture.state.clone();
+            let b = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                b.wait().await;
+                let _ = crate::delegation::converge_delegation_result_delivery(&st, dlg_id, 24);
+                crate::delegation::spawn_supplement_materialization(st, dlg_id.to_owned());
+            })
+        };
+        let t2_task = {
+            let st = fixture.state.clone();
+            let env = fixture.environment_id.clone();
+            let conn_gen = fixture.generation;
+            let r1 = req1.clone();
+            let b = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                b.wait().await;
+                let _ = handle_chat_event(
+                    &st,
+                    &env,
+                    conn_gen,
+                    ChatEventFrame {
+                        message_type: CHAT_EVENT_TYPE.into(),
+                        request_id: r1.clone(),
+                        environment_id: env.clone(),
+                        session_id: child_id.into(),
+                        event_id: Some(format!("{r1}:1")),
+                        daemon_seq: Some(1),
+                        event: ChatEventData::Terminal {
+                            status: "succeeded".into(),
+                            error: None,
+                        },
+                    },
+                );
+            })
+        };
+        let t3_batch_task = {
+            let st = fixture.state.clone();
+            let env = fixture.environment_id.clone();
+            let conn_gen = fixture.generation;
+            let r1 = req1.clone();
+            let b = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                b.wait().await;
+                let _ = handle_chat_sync_batch(
+                    &st,
+                    &env,
+                    "alice",
+                    conn_gen,
+                    ChatSyncBatch {
+                        message_type: CHAT_SYNC_BATCH_TYPE.into(),
+                        environment_id: env.clone(),
+                        connection_generation: conn_gen,
+                        expected_system_account: "alice".into(),
+                        verified_request_id: None,
+                        events: vec![clowder_protocol::ChatSyncEvent {
+                            session_id: child_id.into(),
+                            request_id: r1.clone(),
+                            event_id: format!("{r1}:1"),
+                            daemon_seq: 1,
+                            event: ChatEventData::Terminal {
+                                status: "succeeded".into(),
+                                error: None,
+                            },
+                        }],
+                    },
+                );
+            })
+        };
+        let t3_done_task = {
+            let st = fixture.state.clone();
+            let env = fixture.environment_id.clone();
+            let conn_gen = fixture.generation;
+            let b = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                b.wait().await;
+                handle_chat_sync_done(
+                    &st,
+                    &env,
+                    "alice",
+                    conn_gen,
+                    ChatSyncDone {
+                        message_type: CHAT_SYNC_DONE_TYPE.into(),
+                        environment_id: env.clone(),
+                        connection_generation: conn_gen,
+                        expected_system_account: "alice".into(),
+                        sessions: vec![clowder_protocol::ChatSyncSessionStatus {
+                            session_id: child_id.into(),
+                            state: ChatSyncSessionState::Synced,
+                            reason: None,
+                            unverified_request_id: None,
+                            active_interactions: vec![],
+                            interactions: vec![],
+                            supports_interrupt: true,
+                            capabilities: None,
+                        }],
+                    },
+                );
+            })
+        };
+
+        let _ = tokio::join!(t1_task, t2_task, t3_batch_task, t3_done_task);
+
+        let out_q2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q2 must be dispatched once under simultaneous T1/T2/T3")
+        .unwrap();
+        let sub_q2: clowder_protocol::ChatSubmit = serde_json::from_str(&out_q2.payload).unwrap();
+        assert_eq!(sub_q2.text, "conc-q2");
+        assert_ne!(sub_q2.request_id, req1);
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_q2.request_id,
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            fixture.connection.chat_outbound.try_recv().is_err(),
+            "simultaneous T1/T2/T3 must produce strictly 1 chat_submit frame"
+        );
+        let mat_events: i64 = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+                rusqlite::params![dlg_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mat_events, 2, "q1 + q2 each materialized strictly once");
+    }
+
+    /// Matrix #15 (Server unit): real `TargetError::Timeout` (short broker timeout)
+    /// and real `TargetError::Unavailable` (connection teardown in flight) both
+    /// settle `dispatching -> uncertain("delegation_uncertain")` with exact
+    /// `chat_requests.error` (`target_timeout` / `target_unavailable`) and keep
+    /// subsequent queued items strictly blocked.
+    #[tokio::test]
+    async fn supplement_materialize_target_timeout_and_disconnect_map_to_uncertain() {
+        // Case 1: Real TargetError::Timeout (80ms TargetBroker timeout, Daemon holds ChatSubmit without ACK).
+        let mut fixture = connection_fixture();
+        let short_presence = Arc::new(Presence::new());
+        let short_targets = Arc::new(TargetBroker::with_timeout(
+            Duration::from_millis(80),
+            Arc::clone(&short_presence),
+        ));
+        let short_conn = short_targets.connect(&fixture.environment_id).unwrap();
+        fixture.generation = short_conn.generation;
+        fixture.connection = short_conn;
+        fixture.presence = Arc::clone(&short_presence);
+        fixture.targets = Arc::clone(&short_targets);
+        fixture.state.presence = short_presence;
+        fixture.state.targets = short_targets;
+
+        let dlg_t = "dlg_q15_to_0123456789abcdef0";
+        let par_t = "ses_q15_to_par_0123456789abc";
+        let chd_t = "ses_q15_to_chd_0123456789abc";
+        let creq_t = "creq_q15_to_0123456789abcdef";
+        seed_delegation_child_on_fixture(&fixture, dlg_t, par_t, chd_t, creq_t, "rk-q15-to");
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![chd_t],
+            )
+            .unwrap();
+        assert_eq!(
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_t, 1)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (s1, b1) = call_enqueue_supplement_http(
+            fixture.state.clone(),
+            browser_context(),
+            dlg_t,
+            "idem-q15-to-1",
+            "timeout q1",
+            2,
+        )
+        .await;
+        assert_eq!(s1, StatusCode::ACCEPTED);
+        let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+        let (s2, b2) = call_enqueue_supplement_http(
+            fixture.state.clone(),
+            browser_context(),
+            dlg_t,
+            "idem-q15-to-2",
+            "timeout q2",
+            2,
+        )
+        .await;
+        assert_eq!(s2, StatusCode::ACCEPTED);
+        let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+        let init_frame = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_t.into(),
+            child_request_id: creq_t.into(),
+            child_session_id: chd_t.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            daemon_seq: 1,
+            event_id: format!("{creq_t}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = fixture
+            .state
+            .store
+            .append_daemon_delegation_event_with_chat_events(&init_frame, 20)
+            .unwrap();
+        let _ = crate::delegation::converge_delegation_result_delivery(&fixture.state, dlg_t, 21);
+
+        let out1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q1 must dispatch before timing out")
+        .unwrap();
+        let sub1: clowder_protocol::ChatSubmit = serde_json::from_str(&out1.payload).unwrap();
+        // Deliberately do NOT send ChatAck -> wait for real TargetError::Timeout!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let state_str: String = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                    rusqlite::params![&q1_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if state_str == "uncertain" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "q1 must settle to uncertain on TargetError::Timeout, got {state_str}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (q1_err, req1_state, req1_err, q2_state): (
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+        ) = {
+            let conn = fixture.state.store.conn.lock().unwrap();
+            let q1_err = conn
+                .query_row(
+                    "SELECT error_code FROM queued_supplements WHERE queue_id = ?1",
+                    rusqlite::params![&q1_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let (rs, re) = conn
+                .query_row(
+                    "SELECT state, error FROM chat_requests WHERE request_id = ?1",
+                    rusqlite::params![&sub1.request_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let q2_s = conn
+                .query_row(
+                    "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                    rusqlite::params![&q2_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (q1_err, rs, re, q2_s)
+        };
+        assert_eq!(q1_err.as_deref(), Some("delegation_uncertain"));
+        assert_eq!(req1_state, "uncertain");
+        assert_eq!(req1_err.as_deref(), Some("target_timeout"));
+        assert_eq!(q2_state, "queued");
+
+        // Case 2: Real TargetError::Unavailable via connection release while ChatSubmit is in flight.
+        let mut fixture2 = connection_fixture();
+        let dlg_d = "dlg_q15_dc_0123456789abcdef0";
+        let par_d = "ses_q15_dc_par_0123456789abc";
+        let chd_d = "ses_q15_dc_chd_0123456789abc";
+        let creq_d = "creq_q15_dc_0123456789abcdef";
+        seed_delegation_child_on_fixture(&fixture2, dlg_d, par_d, chd_d, creq_d, "rk-q15-dc");
+        fixture2
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![chd_d],
+            )
+            .unwrap();
+        assert_eq!(
+            call_takeover_http(fixture2.state.clone(), browser_context(), dlg_d, 1)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (_, bd1) = call_enqueue_supplement_http(
+            fixture2.state.clone(),
+            browser_context(),
+            dlg_d,
+            "idem-q15-dc-1",
+            "disconnect q1",
+            2,
+        )
+        .await;
+        let qd1_id = bd1["queue_id"].as_str().unwrap().to_owned();
+        let init_d = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_d.into(),
+            child_request_id: creq_d.into(),
+            child_session_id: chd_d.into(),
+            environment_id: fixture2.environment_id.clone(),
+            connection_generation: fixture2.generation,
+            daemon_seq: 1,
+            event_id: format!("{creq_d}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = fixture2
+            .state
+            .store
+            .append_daemon_delegation_event_with_chat_events(&init_d, 20)
+            .unwrap();
+        let _ = crate::delegation::converge_delegation_result_delivery(&fixture2.state, dlg_d, 21);
+
+        let out_d = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture2.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q1 must dispatch before disconnect")
+        .unwrap();
+        let sub_d: clowder_protocol::ChatSubmit = serde_json::from_str(&out_d.payload).unwrap();
+        // Tear down connection while ChatSubmit is awaiting ACK -> TargetError::Unavailable!
+        fixture2
+            .targets
+            .release_connection(&fixture2.environment_id, fixture2.generation);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let state_str: String = fixture2
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                    rusqlite::params![&qd1_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if state_str == "uncertain" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "q1 must settle to uncertain on disconnect, got {state_str}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (qd_err, rd_state, rd_err): (Option<String>, String, Option<String>) = {
+            let conn = fixture2.state.store.conn.lock().unwrap();
+            let qe = conn
+                .query_row(
+                    "SELECT error_code FROM queued_supplements WHERE queue_id = ?1",
+                    rusqlite::params![&qd1_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let (rs, re) = conn
+                .query_row(
+                    "SELECT state, error FROM chat_requests WHERE request_id = ?1",
+                    rusqlite::params![&sub_d.request_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            (qe, rs, re)
+        };
+        assert_eq!(qd_err.as_deref(), Some("delegation_uncertain"));
+        assert_eq!(rd_state, "uncertain");
+        assert_eq!(rd_err.as_deref(), Some("target_unavailable"));
+    }
+
+    /// Review non-blocking #7: in a single `handle_chat_sync_batch`, a later
+    /// non-terminal event for the same delegation MUST NOT overwrite an earlier
+    /// `should_schedule_followup == true` outcome.
+    #[tokio::test]
+    async fn chat_sync_batch_preserves_followup_true_when_followed_by_non_terminal_event() {
+        let mut fixture = connection_fixture();
+        let dlg_id = "dlg_batch_or_0123456789abcde";
+        let parent_id = "ses_bor_par_0123456789abcdef";
+        let child_id = "ses_bor_chd_0123456789abcdef";
+        let child_req = "creq_bor_0123456789abcdef012";
+        seed_delegation_child_on_fixture(
+            &fixture, dlg_id, parent_id, child_id, child_req, "rk-bor",
+        );
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![child_id],
+            )
+            .unwrap();
+        assert_eq!(
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 1)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        for (idx, text) in [(1, "bor-q1"), (2, "bor-q2")] {
+            assert_eq!(
+                call_enqueue_supplement_http(
+                    fixture.state.clone(),
+                    browser_context(),
+                    dlg_id,
+                    &format!("idem-bor-{idx}"),
+                    text,
+                    2,
+                )
+                .await
+                .0,
+                StatusCode::ACCEPTED
+            );
+        }
+        let init_frame = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_id.into(),
+            child_request_id: child_req.into(),
+            child_session_id: child_id.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            daemon_seq: 1,
+            event_id: format!("{child_req}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = fixture
+            .state
+            .store
+            .append_daemon_delegation_event_with_chat_events(&init_frame, 20)
+            .unwrap();
+        let _ = fixture
+            .state
+            .store
+            .project_delegation_result_to_parent(dlg_id, 21)
+            .unwrap();
+        let claimed1 = fixture
+            .state
+            .store
+            .claim_next_queued_supplement(
+                dlg_id,
+                fixture.generation,
+                "att_bor_1_0123456789abcdef01",
+                22,
+            )
+            .unwrap()
+            .unwrap();
+        let req1 = claimed1.materialized_request_id.clone();
+
+        // Single batch: seq 1 is Terminal(succeeded) (should_schedule_followup=true),
+        // followed by seq 2 Delta on the same request (should_schedule_followup=false).
+        let batch = ChatSyncBatch {
+            message_type: CHAT_SYNC_BATCH_TYPE.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            expected_system_account: "alice".into(),
+            verified_request_id: None,
+            events: vec![
+                clowder_protocol::ChatSyncEvent {
+                    session_id: child_id.into(),
+                    request_id: req1.clone(),
+                    event_id: format!("{req1}:1"),
+                    daemon_seq: 1,
+                    event: ChatEventData::Terminal {
+                        status: "succeeded".into(),
+                        error: None,
+                    },
+                },
+                clowder_protocol::ChatSyncEvent {
+                    session_id: child_id.into(),
+                    request_id: req1.clone(),
+                    event_id: format!("{req1}:2"),
+                    daemon_seq: 2,
+                    event: ChatEventData::Delta {
+                        message_id: "msg_after_term".into(),
+                        delta: "trailing".into(),
+                    },
+                },
+            ],
+        };
+        let acks = handle_chat_sync_batch(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            fixture.generation,
+            batch,
+        );
+        assert_eq!(acks.len(), 2);
+
+        // q2 MUST STILL be scheduled and dispatched once!
+        let out_q2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect(
+            "q2 must still dispatch even when non-terminal event follows terminal in same batch",
+        )
+        .unwrap();
+        let sub_q2: clowder_protocol::ChatSubmit = serde_json::from_str(&out_q2.payload).unwrap();
+        assert_eq!(sub_q2.text, "bor-q2");
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_q2.request_id,
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
         ));
     }
 }

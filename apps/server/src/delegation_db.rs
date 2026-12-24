@@ -7511,7 +7511,12 @@ impl Store {
         }
 
         // 6. Determine whether to emit a post-commit follow-up materialization signal.
-        // Duplicate on an already-materialized head is strictly idempotent (0 writes, 0 signals).
+        // Strictly-bound succeeded terminal Duplicate still schedules follow-up when
+        // the head is already `materialized` (or just converged), parent delivery is
+        // complete, child session is not recovery-blocked, and a same-epoch claimable
+        // queued item exists (closes the post-commit / pre-spawn crash window).
+        // Deduplication is enforced by unique `supplement_materialized` writes,
+        // `MATERIALIZE_IN_FLIGHT` singleflight, and claim tx G2/G6.
         let latest_req_id: Option<String> = tx
             .query_row(
                 "SELECT request_id FROM chat_requests
@@ -7523,7 +7528,7 @@ impl Store {
         let recovery_blocked = child_session_recovery_blocked_tx(&tx, session_id)?;
         let should_schedule_followup = is_succeeded_terminal
             && has_succeeded_terminal
-            && (!is_duplicate || converged_to_materialized)
+            && !recovery_blocked
             && latest_req_id.as_deref() == Some(request_id)
             && delegation.state == DelegationState::Succeeded
             && !delegation.needs_verification
@@ -10106,8 +10111,10 @@ mod tests {
             1
         );
 
-        // 4. Repeat Duplicate replay is strictly idempotent (0 writes, 0 events, 0 followup signal).
-        let conv_repeat = store
+        // 4. Crash after commit / before spawn (q1 is now materialized, q2 still queued):
+        //    Repeat Duplicate replay does 0 writes & 0 extra events, AND still signals
+        //    `should_schedule_followup == true` so restart recovers q2!
+        let conv_repeat_pre_claim = store
             .converge_uncertain_supplement_on_chat_event(
                 "env_q23",
                 child_sid,
@@ -10118,8 +10125,15 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert!(!conv_repeat.converged_to_materialized);
-        assert!(!conv_repeat.should_schedule_followup);
+        assert!(!conv_repeat_pre_claim.converged_to_materialized);
+        assert!(
+            conv_repeat_pre_claim.should_schedule_followup,
+            "already-materialized head Duplicate with claimable q2 must emit followup signal (BLOCKER 2)"
+        );
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM chat_events"),
+            event_count_before
+        );
         assert_eq!(
             count_rows(
                 &store,
@@ -10128,6 +10142,34 @@ mod tests {
             1
         );
 
+        // 4b. When child session is recovery-blocked (needs_verification / continuation_unavailable),
+        //     `should_schedule_followup` MUST be false.
+        store
+            .mark_session_continuation_unavailable(child_sid, "session_mapping_missing", 26)
+            .unwrap();
+        let conv_blocked = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q23",
+                child_sid,
+                &claimed1.materialized_request_id,
+                true,
+                true,
+                26,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(conv_blocked.recovery_blocked);
+        assert!(!conv_blocked.should_schedule_followup);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_session_recovery WHERE session_id = ?1",
+                params![child_sid],
+            )
+            .unwrap();
+
         // 5. Claiming next FIFO item picks q2 (q1 never resent, q3 remains queued).
         let claimed2 = store
             .claim_next_queued_supplement(dlg_id, 1, "att_q23_2_0123456789abcdef", 27)
@@ -10135,6 +10177,30 @@ mod tests {
             .expect("q2 must now be claimable");
         assert_eq!(claimed2.queue_id, "qsup_q23_2_0123456789abcdef0");
         assert_eq!(claimed2.seq, 2);
+
+        // 6. Once q2 is claimed (latest_req_id != q1 and q2 is dispatching),
+        //    repeat Duplicate of q1 is strictly 0-write / 0-event / 0-signal.
+        let conv_after_q2_claimed = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q23",
+                child_sid,
+                &claimed1.materialized_request_id,
+                true,
+                true,
+                28,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!conv_after_q2_claimed.converged_to_materialized);
+        assert!(!conv_after_q2_claimed.should_schedule_followup);
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_materialized'"
+            ),
+            1
+        );
+
         let q3_state: String = store
             .conn
             .lock()
@@ -10146,5 +10212,141 @@ mod tests {
             )
             .unwrap();
         assert_eq!(q3_state, "queued");
+    }
+
+    /// BLOCKER 2 (DB): q1 settled to `materialized` via normal `ChatAck(ok=true)`,
+    /// canonical `Terminal(succeeded)` committed to `chat_events`, crash BEFORE
+    /// post-commit spawn -> Duplicate replay emits `should_schedule_followup=true`
+    /// with 0 writes and 0 duplicate `supplement_materialized` events.
+    #[test]
+    fn queue_duplicate_terminal_on_chat_ack_materialized_head_schedules_followup_until_next_claimed()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(&dir.path().join("c.db"));
+        let dlg_id = "dlg_q23b_db_0123456789abcdef";
+        let parent_sid = "ses_q23b_par_0123456789abcde";
+        let child_sid = "ses_q23b_chd_0123456789abcde";
+        let creq_id = "creq_q23b_0123456789abcdef01";
+        seed_running_delegation_for_queue(
+            &store, dlg_id, parent_sid, child_sid, creq_id, "env_q23b",
+        );
+        for (idx, qid) in [
+            (1, "qsup_q23b_1_0123456789abcdef"),
+            (2, "qsup_q23b_2_0123456789abcdef"),
+        ] {
+            store
+                .enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id: qid,
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::ParentSession,
+                                id: parent_sid,
+                            },
+                            expected_epoch: Some(1),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 1,
+                        idempotency_key: &format!("idem-q23b-{idx}"),
+                        text: &format!("ack-materialized item {idx}"),
+                    },
+                    12 + idx,
+                )
+                .unwrap();
+        }
+        complete_initial_turn_succeeded_delivered(&store, dlg_id, creq_id, child_sid, "env_q23b");
+
+        // 1. q1 claimed and settled via normal ChatAck -> `materialized` (1 event).
+        let claimed1 = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q23b_1_0123456789abcde", 22)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .settle_dispatching_supplement_materialized(
+                    &claimed1.queue_id,
+                    &claimed1.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &claimed1.attempt_id,
+                    23,
+                )
+                .unwrap()
+        );
+        // 2. Canonical Terminal(succeeded) commits to chat_events; crash before spawn.
+        let make_terminal = || crate::db::NewChatEvent {
+            session_id: child_sid.into(),
+            request_id: claimed1.materialized_request_id.clone(),
+            daemon_seq: Some(1),
+            event_id: Some(format!("{}:1", claimed1.materialized_request_id)),
+            kind: "terminal".into(),
+            payload: serde_json::json!({"kind":"terminal","status":"succeeded"}).to_string(),
+            interaction: None,
+            expire_interactions: true,
+            now: 24,
+        };
+        assert!(matches!(
+            store.append_chat_event(make_terminal()).unwrap(),
+            crate::db::AppendChatEventResult::Inserted { .. }
+        ));
+        // 3. After restart, Daemon replays Terminal(succeeded) -> Duplicate!
+        assert!(matches!(
+            store.append_chat_event(make_terminal()).unwrap(),
+            crate::db::AppendChatEventResult::Duplicate { .. }
+        ));
+        let conv = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q23b",
+                child_sid,
+                &claimed1.materialized_request_id,
+                true,
+                true,
+                25,
+            )
+            .unwrap()
+            .expect("already-materialized head Duplicate must succeed");
+        assert!(!conv.converged_to_materialized);
+        assert!(conv.should_schedule_followup);
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_materialized'"
+            ),
+            1
+        );
+
+        // 4. After q2 is claimed & materialized, Duplicate of q1 emits should_schedule_followup=false.
+        let claimed2 = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q23b_2_0123456789abcde", 26)
+            .unwrap()
+            .expect("q2 must be claimable");
+        assert_eq!(claimed2.queue_id, "qsup_q23b_2_0123456789abcdef");
+        assert!(
+            store
+                .settle_dispatching_supplement_materialized(
+                    &claimed2.queue_id,
+                    &claimed2.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &claimed2.attempt_id,
+                    27,
+                )
+                .unwrap()
+        );
+        let conv_after = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q23b",
+                child_sid,
+                &claimed1.materialized_request_id,
+                true,
+                true,
+                28,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!conv_after.converged_to_materialized);
+        assert!(!conv_after.should_schedule_followup);
     }
 }

@@ -4917,9 +4917,14 @@ async fn delegation_child_consumes_materialized_chat_submit_with_dedup_and_no_st
         CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection)
     );
     assert_eq!(projected.supports_steer.state, CapabilityState::Unsupported);
-    if let Some(ack_caps) = ack.capabilities.as_ref() {
-        assert_eq!(ack_caps.supports_steer.state, CapabilityState::Unsupported);
-    }
+    let ack_caps = ack.capabilities.as_ref().expect(
+        "ChatAck.capabilities must be present for confirmed instance and server generation",
+    );
+    assert_eq!(
+        ack_caps.supports_steer,
+        CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection)
+    );
+    assert_eq!(ack_caps.supports_steer.state, CapabilityState::Unsupported);
 
     // Complete Turn 2 on the adopted native session (no new session created).
     wait_open_count(&h.fake, 2).await;

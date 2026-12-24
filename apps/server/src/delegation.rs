@@ -422,9 +422,11 @@ fn materialize_in_flight_table() -> &'static Mutex<HashMap<(usize, String), bool
 
 struct MaterializeInFlightGuard {
     // Strong Arc<Store> prevents allocation address reuse while the key is live in
-    // MATERIALIZE_IN_FLIGHT; Drop removes the key BEFORE Rust drops `_store`.
+    // MATERIALIZE_IN_FLIGHT; finish_or_take_rerun / Drop removes the key BEFORE
+    // Rust drops `_store`.
     _store: Arc<Store>,
     delegation_id: String,
+    active: bool,
 }
 
 impl MaterializeInFlightGuard {
@@ -435,26 +437,39 @@ impl MaterializeInFlightGuard {
         )
     }
 
-    fn take_rerun_requested(&self) -> bool {
+    /// Atomically decide under the `MATERIALIZE_IN_FLIGHT` mutex whether to
+    /// continue looping (`rerun == true` -> clear flag and keep the live slot)
+    /// or exit (`rerun == false` -> remove the key immediately and disarm `Drop`
+    /// inside the same critical section). Leaves zero window between checking
+    /// `rerun` and removing the key for a concurrent signal to lose its wakeup
+    /// or for a departing leader's `Drop` to delete a newly created leader's slot.
+    fn finish_or_take_rerun(&mut self) -> bool {
         let mut guard = materialize_in_flight_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(rerun) = guard.get_mut(&self.key()) {
-            let requested = *rerun;
+        let key = self.key();
+        if let Some(rerun) = guard.get_mut(&key)
+            && *rerun
+        {
             *rerun = false;
-            requested
-        } else {
-            false
+            return true;
         }
+        guard.remove(&key);
+        self.active = false;
+        false
     }
 }
 
 impl Drop for MaterializeInFlightGuard {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         let mut guard = materialize_in_flight_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(&self.key());
+        self.active = false;
     }
 }
 
@@ -474,7 +489,119 @@ fn acquire_materialize_slot(
     Some(MaterializeInFlightGuard {
         _store: Arc::clone(store),
         delegation_id: delegation_id.to_owned(),
+        active: true,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn is_materialize_in_flight(store: &Arc<Store>, delegation_id: &str) -> bool {
+    let key = (Arc::as_ptr(store) as usize, delegation_id.to_owned());
+    materialize_in_flight_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&key)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TestMaterializeHookPoint {
+    /// Fires after a dispatch iteration settles and releases its permit,
+    /// strictly BEFORE `finish_or_take_rerun()` inspects the rerun flag.
+    BeforeFinishDecision,
+    /// Fires strictly AFTER `finish_or_take_rerun()` returns `false` and
+    /// strictly BEFORE `MaterializeInFlightGuard::drop` runs (the exact old
+    /// BLOCKER 1 race window).
+    AfterFinishDecisionBeforeDrop,
+}
+
+#[cfg(test)]
+struct TestMaterializeHookEntry {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+type TestMaterializeHookMap =
+    HashMap<(usize, String, TestMaterializeHookPoint), TestMaterializeHookEntry>;
+
+#[cfg(test)]
+fn test_materialize_hooks() -> &'static Mutex<TestMaterializeHookMap> {
+    static HOOKS: OnceLock<Mutex<TestMaterializeHookMap>> = OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) struct TestMaterializeHookHandle {
+    key: (usize, String, TestMaterializeHookPoint),
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl TestMaterializeHookHandle {
+    pub(crate) fn install(
+        store: &Arc<Store>,
+        delegation_id: &str,
+        point: TestMaterializeHookPoint,
+    ) -> Self {
+        let key = (Arc::as_ptr(store) as usize, delegation_id.to_owned(), point);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        test_materialize_hooks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                key.clone(),
+                TestMaterializeHookEntry {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                },
+            );
+        Self {
+            key,
+            entered,
+            release,
+        }
+    }
+
+    pub(crate) async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMaterializeHookHandle {
+    fn drop(&mut self) {
+        test_materialize_hooks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+async fn maybe_pause_test_materialize_hook(
+    store: &Arc<Store>,
+    delegation_id: &str,
+    point: TestMaterializeHookPoint,
+) {
+    let key = (Arc::as_ptr(store) as usize, delegation_id.to_owned(), point);
+    let entry = test_materialize_hooks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key);
+    if let Some(entry) = entry {
+        let wait_release = entry.release.notified();
+        tokio::pin!(wait_release);
+        wait_release.as_mut().enable();
+        entry.entered.notify_one();
+        wait_release.await;
+    }
 }
 
 type PendingRecoveryMap = HashMap<(usize, String), Weak<Store>>;
@@ -581,7 +708,7 @@ fn map_target_error_to_supplement_uncertain(error: TargetError) -> (&'static str
 }
 
 async fn materialize_next_queued_supplement(state: AppState, delegation_id: String) {
-    let Some(in_flight_guard) = acquire_materialize_slot(&state.store, &delegation_id) else {
+    let Some(mut in_flight_guard) = acquire_materialize_slot(&state.store, &delegation_id) else {
         return;
     };
 
@@ -614,7 +741,21 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
 
         let Ok(Some(claimed)) = claimed else {
             drop(permit);
-            if !in_flight_guard.take_rerun_requested() {
+            #[cfg(test)]
+            maybe_pause_test_materialize_hook(
+                &state.store,
+                &delegation_id,
+                TestMaterializeHookPoint::BeforeFinishDecision,
+            )
+            .await;
+            if !in_flight_guard.finish_or_take_rerun() {
+                #[cfg(test)]
+                maybe_pause_test_materialize_hook(
+                    &state.store,
+                    &delegation_id,
+                    TestMaterializeHookPoint::AfterFinishDecisionBeforeDrop,
+                )
+                .await;
                 break;
             }
             continue;
@@ -739,7 +880,21 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
         let _ = state.delegation_updates.send(claimed.delegation.id.clone());
         drop(permit);
 
-        if !in_flight_guard.take_rerun_requested() {
+        #[cfg(test)]
+        maybe_pause_test_materialize_hook(
+            &state.store,
+            &delegation_id,
+            TestMaterializeHookPoint::BeforeFinishDecision,
+        )
+        .await;
+        if !in_flight_guard.finish_or_take_rerun() {
+            #[cfg(test)]
+            maybe_pause_test_materialize_hook(
+                &state.store,
+                &delegation_id,
+                TestMaterializeHookPoint::AfterFinishDecisionBeforeDrop,
+            )
+            .await;
             break;
         }
     }
