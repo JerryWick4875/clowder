@@ -6,7 +6,7 @@ use clowder_protocol::{
     DelegationEventFrame, DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState,
     DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone, DelegationSyncState,
     MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_DEPTH, MAX_DELEGATION_EVENTS_PER_DELEGATION,
-    MAX_DELEGATION_SYNC_CURSORS, MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION,
+    MAX_DELEGATION_SYNC_CURSORS, MAX_PRINCIPAL_ID_CHARS, MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION,
     MAX_TOTAL_DELEGATIONS_PER_PARENT, is_valid_chat_request_id, is_valid_delegation_directory,
     is_valid_delegation_error_code, is_valid_delegation_event_identity, is_valid_delegation_id,
     is_valid_delegation_label, is_valid_delegation_task_text, is_valid_delegation_variant,
@@ -1194,6 +1194,39 @@ pub struct DelegationRecord {
     pub terminal_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControllerIdentity<'a> {
+    pub(crate) kind: DelegationPrincipalKind,
+    pub(crate) id: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControllerExpectation<'a> {
+    pub(crate) identity: ControllerIdentity<'a>,
+    pub(crate) expected_epoch: Option<i64>,
+    pub(crate) bearer_token_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControllerGuardOptions {
+    pub(crate) reject_terminal: bool,
+    pub(crate) verify_child_consistency: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TakeoverDelegationOutcome {
+    pub(crate) delegation_id: String,
+    pub(crate) controller_kind: DelegationPrincipalKind,
+    pub(crate) controller_id: String,
+    pub(crate) controller_epoch: i64,
+    pub(crate) previous_controller_kind: DelegationPrincipalKind,
+    pub(crate) previous_controller_id: String,
+    pub(crate) previous_epoch: i64,
+    pub(crate) changed: bool,
+    pub(crate) event_seq: i64,
+    pub(crate) updated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationEventRecord {
     pub delegation_id: String,
@@ -1963,7 +1996,295 @@ fn verify_child_consistency_tx(
     Ok(delegation)
 }
 
+pub(crate) fn ensure_delegation_controller_tx(
+    tx: &Connection,
+    delegation_id: &str,
+    account_id: i64,
+    expectation: ControllerExpectation<'_>,
+    options: ControllerGuardOptions,
+    now: i64,
+) -> Result<DelegationRecord, DelegationDbError> {
+    check_owner_has_capability_tx(tx, account_id, Capability::Delegation)?;
+    if let Some(token_id) = expectation.bearer_token_id {
+        Store::authorize_bearer_control_tx(
+            tx,
+            account_id,
+            Some(BearerControlAuth {
+                token_id,
+                capabilities: vec![Capability::Delegation],
+            }),
+            now,
+        )?;
+    }
+    let Some(record) = read_delegation_tx(tx, delegation_id)? else {
+        return Err(DelegationDbError::NotFound);
+    };
+    if record.account_id != account_id {
+        return Err(DelegationDbError::NotFound);
+    }
+    if expectation.expected_epoch != Some(record.controller_epoch)
+        || expectation.identity.kind != record.controller_kind
+        || expectation.identity.id != record.controller_id
+    {
+        return Err(DelegationDbError::StaleControllerEpoch);
+    }
+    if options.reject_terminal && record.state.is_terminal() {
+        return Err(DelegationDbError::AlreadyTerminal);
+    }
+    if options.verify_child_consistency {
+        verify_child_consistency_tx(tx, delegation_id, account_id)?;
+    }
+    Ok(record)
+}
+
+pub(crate) fn ensure_session_controller_tx(
+    tx: &Connection,
+    session_id: &str,
+    account_id: i64,
+    expectation: Option<ControllerExpectation<'_>>,
+    now: i64,
+) -> Result<Option<DelegationRecord>, DelegationDbError> {
+    let delegation_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM delegations WHERE child_session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(delegation_id) = delegation_id else {
+        return Ok(None);
+    };
+    let Some(expectation) = expectation else {
+        return Err(DelegationDbError::StaleControllerEpoch);
+    };
+    ensure_delegation_controller_tx(
+        tx,
+        &delegation_id,
+        account_id,
+        expectation,
+        ControllerGuardOptions {
+            reject_terminal: true,
+            verify_child_consistency: true,
+        },
+        now,
+    )
+    .map(Some)
+}
+
+pub(crate) fn ensure_nested_wss_parent_delegation_tx(
+    tx: &Connection,
+    outer_delegation_id: &str,
+    account_id: i64,
+    child_session_id: &str,
+    parent_environment_id: &str,
+) -> Result<DelegationRecord, DelegationDbError> {
+    check_owner_has_capability_tx(tx, account_id, Capability::Delegation)?;
+    let Some(record) = read_delegation_tx(tx, outer_delegation_id)? else {
+        return Err(DelegationDbError::NotFound);
+    };
+    if record.account_id != account_id {
+        return Err(DelegationDbError::NotFound);
+    }
+    if record.child_session_id.as_deref() != Some(child_session_id)
+        || record.target_environment_id != parent_environment_id
+    {
+        return Err(DelegationDbError::BindingMismatch);
+    }
+    if record.controller_kind != DelegationPrincipalKind::ParentSession
+        || record.controller_epoch != 1
+        || record.controller_id != record.parent_session_id
+    {
+        return Err(DelegationDbError::StaleControllerEpoch);
+    }
+    if record.state.is_terminal() {
+        return Err(DelegationDbError::AlreadyTerminal);
+    }
+    verify_child_consistency_tx(tx, outer_delegation_id, account_id)
+}
+
 impl Store {
+    pub(crate) fn create_delegation_with_controller(
+        &self,
+        new: NewDelegation<'_>,
+        expected_controller_epoch: Option<i64>,
+        bearer_token_id: Option<&str>,
+        now: i64,
+    ) -> Result<StartDelegationResult, DelegationDbError> {
+        validate_new_delegation_code_level(&new)?;
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if new.caller_kind != DelegationPrincipalKind::ParentSession {
+            let expectation = ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind: new.caller_kind,
+                    id: new.caller_id,
+                },
+                expected_epoch: expected_controller_epoch,
+                bearer_token_id,
+            };
+            ensure_session_controller_tx(
+                &tx,
+                new.parent_session_id,
+                new.account_id,
+                Some(expectation),
+                now,
+            )?;
+        } else {
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM delegations WHERE child_session_id = ?1",
+                    params![new.parent_session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                ensure_nested_wss_parent_delegation_tx(
+                    &tx,
+                    &id,
+                    new.account_id,
+                    new.parent_session_id,
+                    new.parent_environment_id.unwrap_or_default(),
+                )?;
+            }
+        }
+        let result = Self::create_delegation_tx(&tx, new, bearer_token_id, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn takeover_delegation(
+        &self,
+        delegation_id: &str,
+        account_id: i64,
+        new_controller: ControllerIdentity<'_>,
+        expected_controller_epoch: i64,
+        bearer_token_id: Option<&str>,
+        now: i64,
+    ) -> Result<TakeoverDelegationOutcome, DelegationDbError> {
+        if !is_valid_delegation_id(delegation_id) || expected_controller_epoch < 1 {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        match new_controller.kind {
+            DelegationPrincipalKind::HttpBrowser
+                if new_controller.id != format!("account:{account_id}") =>
+            {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            DelegationPrincipalKind::HttpToken
+                if bearer_token_id.is_none()
+                    || new_controller.id
+                        != format!("token:{}", bearer_token_id.unwrap_or_default())
+                    || !new_controller.id.starts_with("token:tok_")
+                    || new_controller.id.len() > MAX_PRINCIPAL_ID_CHARS =>
+            {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            DelegationPrincipalKind::ParentSession => {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            _ => {}
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_owner_has_capability_tx(&tx, account_id, Capability::Delegation)?;
+        if let Some(token_id) = bearer_token_id {
+            Self::authorize_bearer_control_tx(
+                &tx,
+                account_id,
+                Some(BearerControlAuth {
+                    token_id,
+                    capabilities: vec![Capability::Delegation],
+                }),
+                now,
+            )?;
+        }
+        let Some(current) = read_delegation_tx(&tx, delegation_id)? else {
+            return Err(DelegationDbError::NotFound);
+        };
+        if current.account_id != account_id {
+            return Err(DelegationDbError::NotFound);
+        }
+        if current.state.is_terminal() {
+            return Err(DelegationDbError::AlreadyTerminal);
+        }
+        if current.controller_epoch != expected_controller_epoch {
+            return Err(DelegationDbError::StaleControllerEpoch);
+        }
+        let Some(epoch) = current.controller_epoch.checked_add(1) else {
+            return Err(DelegationDbError::Internal(
+                "controller_epoch overflow".into(),
+            ));
+        };
+        let changed = tx.execute(
+            "UPDATE delegations SET controller_kind = ?1, controller_id = ?2, controller_epoch = ?3, updated_at = ?4 WHERE id = ?5 AND account_id = ?6 AND controller_epoch = ?7 AND state NOT IN ('succeeded','failed','cancelled','incomplete')",
+            params![new_controller.kind.as_str(), new_controller.id, epoch, now, delegation_id, account_id, expected_controller_epoch],
+        )?;
+        if changed != 1 {
+            return Err(DelegationDbError::StaleControllerEpoch);
+        }
+        let payload = serde_json::json!({"kind":"controller_changed","controller_kind":new_controller.kind.as_str(),"controller_id":new_controller.id,"controller_epoch":epoch,"previous_epoch":current.controller_epoch}).to_string();
+        let event = append_delegation_event_fifo_tx(
+            &tx,
+            delegation_id,
+            None,
+            None,
+            "controller_changed",
+            &payload,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(TakeoverDelegationOutcome {
+            delegation_id: delegation_id.to_owned(),
+            controller_kind: new_controller.kind,
+            controller_id: new_controller.id.to_owned(),
+            controller_epoch: epoch,
+            previous_controller_kind: current.controller_kind,
+            previous_controller_id: current.controller_id,
+            previous_epoch: current.controller_epoch,
+            changed: true,
+            event_seq: event.seq,
+            updated_at: now,
+        })
+    }
+
+    pub(crate) fn check_session_controller_access(
+        &self,
+        session_id: &str,
+        account_id: i64,
+        expectation: Option<ControllerExpectation<'_>>,
+        now: i64,
+    ) -> Result<Option<DelegationRecord>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        ensure_session_controller_tx(&conn, session_id, account_id, expectation, now)
+    }
+
+    pub(crate) fn check_nested_wss_parent_delegation(
+        &self,
+        child_session_id: &str,
+        account_id: i64,
+        parent_environment_id: &str,
+    ) -> Result<Option<DelegationRecord>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![child_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map(|id| {
+            ensure_nested_wss_parent_delegation_tx(
+                &conn,
+                &id,
+                account_id,
+                child_session_id,
+                parent_environment_id,
+            )
+        })
+        .transpose()
+    }
     /// Resolve the owner account and environment record for a paired environment.
     pub fn find_environment_owner(
         &self,
@@ -2135,18 +2456,16 @@ impl Store {
     /// auth/scope, parent session + environment ownership, concurrent idempotency
     /// (with Bearer `Files` recheck before fingerprint comparison), nesting depth,
     /// parent active/total quotas, and target identity.
-    pub fn create_delegation(
-        &self,
+    fn create_delegation_tx(
+        tx: &rusqlite::Transaction<'_>,
         new: NewDelegation<'_>,
         bearer_token_id: Option<&str>,
         now: i64,
     ) -> Result<StartDelegationResult, DelegationDbError> {
         validate_new_delegation_code_level(&new)?;
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // Check owner has `delegation` capability and live Bearer token/scope.
-        check_owner_has_capability_tx(&tx, new.account_id, Capability::Delegation)?;
+        check_owner_has_capability_tx(tx, new.account_id, Capability::Delegation)?;
         let incoming_nonempty_refs = new.references_json != "[]";
         if let Some(token_id) = bearer_token_id {
             let mut required = vec![Capability::Delegation, Capability::WriteSessions];
@@ -2154,7 +2473,7 @@ impl Store {
                 required.push(Capability::Files);
             }
             Self::authorize_bearer_control_tx(
-                &tx,
+                tx,
                 new.account_id,
                 Some(BearerControlAuth {
                     token_id,
@@ -2193,7 +2512,7 @@ impl Store {
                 && (incoming_nonempty_refs || existing.references_json != "[]")
             {
                 Self::authorize_bearer_control_tx(
-                    &tx,
+                    tx,
                     new.account_id,
                     Some(BearerControlAuth {
                         token_id,
@@ -2209,7 +2528,6 @@ impl Store {
             if existing.fingerprint != new.fingerprint {
                 return Err(DelegationDbError::IdempotencyConflict);
             }
-            tx.commit()?;
             return Ok(StartDelegationResult::IdempotencyHit(existing));
         }
 
@@ -2377,16 +2695,26 @@ impl Store {
                 now,
             ],
         )?;
-        let created = read_delegation_tx(&tx, new.id)?.ok_or_else(|| {
+        let created = read_delegation_tx(tx, new.id)?.ok_or_else(|| {
             DelegationDbError::Internal("missing newly inserted delegation".into())
         })?;
-        tx.commit()?;
         Ok(StartDelegationResult::Created(created))
     }
 
-    /// Atomic NB-01 child session creation upon `delegation_submit_ack(ok=true)`.
-    /// Writes ONLY the 7 existing target columns into `chat_sessions` after
-    /// verifying parent account and target `environment_identities` status/system_account.
+    pub fn create_delegation(
+        &self,
+        new: NewDelegation<'_>,
+        bearer_token_id: Option<&str>,
+        now: i64,
+    ) -> Result<StartDelegationResult, DelegationDbError> {
+        validate_new_delegation_code_level(&new)?;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::create_delegation_tx(&tx, new, bearer_token_id, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     pub fn confirm_delegation_child_session(
         &self,
         delegation_id: &str,
@@ -3819,18 +4147,24 @@ impl Store {
         }
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(target) = read_delegation_tx(&tx, target_delegation_id)? else {
-            return Err(DelegationDbError::NotFound);
-        };
-        if target.account_id != account_id {
-            return Err(DelegationDbError::NotFound);
-        }
-        if target.controller_kind != controller_kind
-            || target.controller_id != controller_id
-            || target.controller_epoch != expected_controller_epoch
-        {
-            return Err(DelegationDbError::StaleControllerEpoch);
-        }
+        let target = ensure_delegation_controller_tx(
+            &tx,
+            target_delegation_id,
+            account_id,
+            ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind: controller_kind,
+                    id: controller_id,
+                },
+                expected_epoch: Some(expected_controller_epoch),
+                bearer_token_id: None,
+            },
+            ControllerGuardOptions {
+                reject_terminal: true,
+                verify_child_consistency: false,
+            },
+            now,
+        )?;
         for node_id in target_node_ids {
             let Some(node) = read_delegation_tx(&tx, node_id)? else {
                 return Err(DelegationDbError::BindingMismatch);
@@ -3898,15 +4232,26 @@ impl Store {
         }
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let delegation = verify_child_consistency_tx(&tx, delegation_id, account_id)?;
+        let delegation = ensure_delegation_controller_tx(
+            &tx,
+            delegation_id,
+            account_id,
+            ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind: controller_kind,
+                    id: controller_id,
+                },
+                expected_epoch: Some(expected_controller_epoch),
+                bearer_token_id: None,
+            },
+            ControllerGuardOptions {
+                reject_terminal: true,
+                verify_child_consistency: true,
+            },
+            now,
+        )?;
         if delegation.child_session_id.as_deref() != Some(child_session_id) {
             return Err(DelegationDbError::BindingMismatch);
-        }
-        if delegation.controller_kind != controller_kind
-            || delegation.controller_id != controller_id
-            || delegation.controller_epoch != expected_controller_epoch
-        {
-            return Err(DelegationDbError::StaleControllerEpoch);
         }
         let active_queue: i64 = tx.query_row(
             "SELECT COUNT(*) FROM queued_supplements
@@ -4067,6 +4412,886 @@ impl Store {
             _ => Err(DelegationDbError::Internal(
                 "delegation root missing during tree projection".into(),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use clowder_protocol::DelegationPrincipalKind;
+    use rusqlite::params;
+
+    use super::{
+        ControllerExpectation, ControllerIdentity, DelegationDbError, NewDelegation,
+        StartDelegationResult,
+    };
+    use crate::db::{
+        ChatInteractionRecord, ChatRequestRecord, ChatSessionRecord, ControlWriteError, Store,
+        test_control_sync::{
+            ControlHookResetGuard, HOOK_ENTER_TIMEOUT, HOOK_RELEASE_TIMEOUT, HookWaitOutcome,
+        },
+    };
+
+    fn seed_env(store: &Store, account_id: i64, env_id: &str, sys_acc: &str) {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO environments (id, name, created_at) VALUES (?1, ?1, 1)",
+            params![env_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO environment_identities (
+                environment_id, device_name, system_account, status, created_at
+             ) VALUES (?1, ?1, ?2, 'active', 1)",
+            params![env_id, sys_acc],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pairing_invitations (
+                id, token_hash, created_by_account_id, status, expires_at, created_at, environment_id
+             ) VALUES (?1, ?2, ?3, 'consumed', 9999999999, 1, ?4)",
+            params![format!("pair_{env_id}"), env_id.as_bytes(), account_id, env_id],
+        )
+        .unwrap();
+    }
+
+    fn seed_session(store: &Store, session_id: &str, account_id: i64, env_id: &str) {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions (
+                id, account_id, environment_id, instance_id, directory,
+                canonical_directory, provider_id, model_id, variant, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, 'opencode-work', '/work', '/work',
+                'anthropic', 'claude-sonnet', '', 1, 1
+             )",
+            params![session_id, account_id, env_id],
+        )
+        .unwrap();
+    }
+
+    // Mirrors the 21-field `NewDelegation` shape for focused race tests.
+    #[allow(clippy::too_many_arguments)]
+    fn make_new_delegation<'a>(
+        id: &'a str,
+        parent_session_id: &'a str,
+        caller_kind: DelegationPrincipalKind,
+        caller_id: &'a str,
+        parent_environment_id: Option<&'a str>,
+        request_key: &'a str,
+        fingerprint: &'a str,
+        target_env: &'a str,
+        child_request_id: &'a str,
+        reserved_child_session_id: &'a str,
+    ) -> NewDelegation<'a> {
+        NewDelegation {
+            id,
+            account_id: 1,
+            parent_session_id,
+            caller_kind,
+            caller_id,
+            parent_environment_id,
+            request_key,
+            fingerprint,
+            target_environment_id: target_env,
+            target_instance_id: "opencode-work",
+            target_system_account: "alice_os",
+            target_directory: "/work",
+            target_canonical_directory: "/work",
+            target_provider_id: "anthropic",
+            target_model_id: "claude-sonnet",
+            target_variant: "",
+            task_text: "nested task",
+            references_json: "[]",
+            child_request_id,
+            reserved_child_session_id,
+            target_connection_generation: 1,
+        }
+    }
+
+    fn session_record(store: &Store, session_id: &str) -> ChatSessionRecord {
+        store
+            .find_chat_session_for_account(session_id, 1)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn request_record(
+        request_id: &str,
+        session_id: &str,
+        env_id: &str,
+        attempt_id: &str,
+    ) -> ChatRequestRecord {
+        ChatRequestRecord {
+            request_id: request_id.to_owned(),
+            session_id: session_id.to_owned(),
+            account_id: 1,
+            environment_id: env_id.to_owned(),
+            instance_id: "opencode-work".to_owned(),
+            directory: "/work".to_owned(),
+            canonical_directory: "/work".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            model_id: "claude-sonnet".to_owned(),
+            variant: String::new(),
+            text: "hello".to_owned(),
+            references_json: "[]".to_owned(),
+            state: "submitting".to_owned(),
+            error: None,
+            attempt_id: attempt_id.to_owned(),
+            created_at: 10,
+            updated_at: 10,
+        }
+    }
+
+    fn count_rows(store: &Store, sql: &str) -> i64 {
+        let conn = store.conn.lock().unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn db_takeover_before_commit_all_control_writes_and_create_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open_for_init(&dir.path().join("race.sqlite")).unwrap();
+        let store = Arc::new(store);
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        seed_env(&store, 1, "env_root", "alice_os");
+        seed_env(&store, 1, "env_c1", "alice_os");
+        seed_env(&store, 1, "env_c2", "alice_os");
+        seed_session(&store, "ses_root_0123456789abcdef01", 1, "env_root");
+
+        // Create and confirm depth-1 delegation P1 -> child session S1 on env_c1.
+        let p1_id = "dlg_p1_race_0123456789abcdef";
+        let s1_id = "ses_s1_race_0123456789abcdef";
+        assert!(matches!(
+            store
+                .create_delegation_with_controller(
+                    make_new_delegation(
+                        p1_id,
+                        "ses_root_0123456789abcdef01",
+                        DelegationPrincipalKind::HttpBrowser,
+                        "account:1",
+                        None,
+                        "rk-p1",
+                        &"a".repeat(64),
+                        "env_c1",
+                        "creq_p1_0123456789abcdef01",
+                        s1_id,
+                    ),
+                    None,
+                    None,
+                    10,
+                )
+                .unwrap(),
+            StartDelegationResult::Created(_)
+        ));
+        store
+            .confirm_delegation_child_session(p1_id, "creq_p1_0123456789abcdef01", s1_id, 1, 11)
+            .unwrap();
+
+        // Takeover P1 to HttpBrowser (epoch 1 -> 2).
+        let t1 = store
+            .takeover_delegation(
+                p1_id,
+                1,
+                ControllerIdentity {
+                    kind: DelegationPrincipalKind::HttpBrowser,
+                    id: "account:1",
+                },
+                1,
+                None,
+                12,
+            )
+            .unwrap();
+        assert_eq!(t1.controller_epoch, 2);
+
+        let browser_exp = |epoch: i64| {
+            Some(ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind: DelegationPrincipalKind::HttpBrowser,
+                    id: "account:1",
+                },
+                expected_epoch: Some(epoch),
+                bearer_token_id: None,
+            })
+        };
+
+        // 1. start_chat_request_with_controller (epoch 2 vs takeover 2 -> 3)
+        {
+            let before_reqs = count_rows(&store, "SELECT COUNT(*) FROM chat_requests");
+            let before_idem = count_rows(&store, "SELECT COUNT(*) FROM chat_idempotency");
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                let sess = session_record(&ws, s1_id);
+                let req = request_record("req_race_start_0123456789ab", s1_id, "env_c1", "att_r1");
+                ws.start_chat_request_with_controller(
+                    &sess,
+                    &req,
+                    false,
+                    None,
+                    Some(("idem-race-1", "fp-race-1")),
+                    browser_exp(2),
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            let tk = store
+                .takeover_delegation(
+                    p1_id,
+                    1,
+                    ControllerIdentity {
+                        kind: DelegationPrincipalKind::HttpBrowser,
+                        id: "account:1",
+                    },
+                    2,
+                    None,
+                    13,
+                )
+                .unwrap();
+            assert_eq!(tk.controller_epoch, 3);
+            guard.release();
+            let res = join.join().unwrap();
+            assert!(matches!(
+                res,
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM chat_requests"),
+                before_reqs
+            );
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM chat_idempotency"),
+                before_idem
+            );
+
+            // Follow-up with new epoch 3 succeeds and seeds req_base for subsequent cases.
+            let sess = session_record(&store, s1_id);
+            let req = request_record("req_race_base_0123456789abc", s1_id, "env_c1", "att_base");
+            assert!(
+                store
+                    .start_chat_request_with_controller(
+                        &sess,
+                        &req,
+                        false,
+                        None,
+                        None,
+                        browser_exp(3)
+                    )
+                    .is_ok()
+            );
+        }
+
+        // 2. bind_chat_idempotency_with_controller (epoch 3 vs takeover 3 -> 4)
+        {
+            let before_idem = count_rows(&store, "SELECT COUNT(*) FROM chat_idempotency");
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.bind_chat_idempotency_with_controller(
+                    s1_id,
+                    1,
+                    "idem-bind-race",
+                    "fp-bind-race",
+                    "req_race_base_0123456789abc",
+                    14,
+                    None,
+                    browser_exp(3),
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        3,
+                        None,
+                        15,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                4
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM chat_idempotency"),
+                before_idem
+            );
+        }
+
+        // 3. recover_stale_chat_request_with_controller (epoch 4 vs takeover 4 -> 5)
+        {
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.recover_stale_chat_request_with_controller(
+                    s1_id,
+                    "req_race_base_0123456789abc",
+                    1,
+                    "att_base",
+                    None,
+                    16,
+                    browser_exp(4),
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        4,
+                        None,
+                        17,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                5
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            let state = store
+                .find_chat_request_for_account("req_race_base_0123456789abc", 1)
+                .unwrap()
+                .unwrap()
+                .state;
+            assert_eq!(state, "submitting");
+            // Recover with current epoch 5 so it moves to uncertain for case 4.
+            assert!(
+                store
+                    .recover_stale_chat_request_with_controller(
+                        s1_id,
+                        "req_race_base_0123456789abc",
+                        1,
+                        "att_base",
+                        None,
+                        18,
+                        browser_exp(5),
+                    )
+                    .unwrap()
+            );
+        }
+
+        // 4. claim_chat_retry_with_controller (epoch 5 vs takeover 5 -> 6)
+        {
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.claim_chat_retry_with_controller(
+                    s1_id,
+                    "req_race_base_0123456789abc",
+                    1,
+                    "att_retry_stale",
+                    None,
+                    19,
+                    browser_exp(5),
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        5,
+                        None,
+                        20,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                6
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            let row = store
+                .find_chat_request_for_account("req_race_base_0123456789abc", 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, "uncertain");
+            assert_eq!(row.attempt_id, "att_base");
+            // Accept request so stop/interaction cases have an active accepted request.
+            assert!(
+                store
+                    .accept_chat_request("req_race_base_0123456789abc", 1, "att_base", 21)
+                    .unwrap()
+            );
+        }
+
+        // 5. begin_chat_stop_with_controller (epoch 6 vs takeover 6 -> 7)
+        {
+            let before_stops = count_rows(
+                &store,
+                "SELECT COUNT(*) FROM chat_events WHERE kind = 'stop_requested'",
+            );
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.begin_chat_stop_with_controller(
+                    s1_id,
+                    "req_race_base_0123456789abc",
+                    1,
+                    None,
+                    22,
+                    browser_exp(6),
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        6,
+                        None,
+                        23,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                7
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            assert_eq!(
+                count_rows(
+                    &store,
+                    "SELECT COUNT(*) FROM chat_events WHERE kind = 'stop_requested'",
+                ),
+                before_stops
+            );
+        }
+
+        // 6. claim_chat_interaction_with_controller (epoch 7 vs takeover 7 -> 8)
+        {
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO chat_interactions (
+                        session_id, interaction_id, request_id, environment_id,
+                        connection_generation, kind, item_id, state, spec_json,
+                        created_at, updated_at
+                     ) VALUES (
+                        ?1, 'permission:per_race_1', 'req_race_base_0123456789abc', 'env_c1',
+                        1, 'permission', 'per_race_1', 'pending', '{}', 24, 24
+                     )",
+                    params![s1_id],
+                )
+                .unwrap();
+            }
+            let expected_interaction = ChatInteractionRecord {
+                session_id: s1_id.to_owned(),
+                interaction_id: "permission:per_race_1".to_owned(),
+                request_id: "req_race_base_0123456789abc".to_owned(),
+                environment_id: "env_c1".to_owned(),
+                connection_generation: 1,
+                kind: "permission".to_owned(),
+                item_id: "per_race_1".to_owned(),
+                state: "pending".to_owned(),
+                decision: None,
+                outcome: None,
+                answer_summary: None,
+                spec_json: "{}".to_owned(),
+                created_at: 24,
+                updated_at: 24,
+            };
+            let before_claimed = count_rows(
+                &store,
+                "SELECT COUNT(*) FROM chat_events WHERE kind = 'interaction_claimed'",
+            );
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let interaction_for_worker = expected_interaction.clone();
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.claim_chat_interaction_with_controller(
+                    &interaction_for_worker,
+                    1,
+                    "once",
+                    None,
+                    None,
+                    25,
+                    browser_exp(7),
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        7,
+                        None,
+                        26,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                8
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            let after_interaction = store
+                .find_chat_interaction_for_account(s1_id, "permission:per_race_1", 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_interaction.state, "pending");
+            assert_eq!(after_interaction.decision, None);
+            assert_eq!(
+                count_rows(
+                    &store,
+                    "SELECT COUNT(*) FROM chat_events WHERE kind = 'interaction_claimed'",
+                ),
+                before_claimed
+            );
+        }
+
+        // 7a. create_delegation_with_controller HTTP nested depth-2 (epoch 8 vs takeover 8 -> 9)
+        {
+            let before_dlgs = count_rows(&store, "SELECT COUNT(*) FROM delegations");
+            let before_events = count_rows(&store, "SELECT COUNT(*) FROM delegation_events");
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                let fp = "b".repeat(64);
+                ws.create_delegation_with_controller(
+                    make_new_delegation(
+                        "dlg_p2_http_race_0123456789",
+                        s1_id,
+                        DelegationPrincipalKind::HttpBrowser,
+                        "account:1",
+                        None,
+                        "rk-p2-http-race",
+                        &fp,
+                        "env_c2",
+                        "creq_p2_http_0123456789abc",
+                        "ses_s2_http_0123456789abcd",
+                    ),
+                    Some(8),
+                    None,
+                    27,
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        8,
+                        None,
+                        28,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                9
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(DelegationDbError::StaleControllerEpoch)
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM delegations"),
+                before_dlgs
+            );
+            // Only the 1 controller_changed event from takeover was added.
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM delegation_events"),
+                before_events + 1
+            );
+        }
+
+        // 7b. create_delegation_with_controller WSS nested depth-2 & depth-3
+        {
+            // Fresh untaken-over depth-1 P1_wss -> S1_wss (epoch 1, parent_session)
+            let p1_wss = "dlg_p1_wss_race_0123456789ab";
+            let s1_wss = "ses_s1_wss_race_0123456789ab";
+            assert!(matches!(
+                store
+                    .create_delegation_with_controller(
+                        make_new_delegation(
+                            p1_wss,
+                            "ses_root_0123456789abcdef01",
+                            DelegationPrincipalKind::ParentSession,
+                            "ses_root_0123456789abcdef01",
+                            Some("env_root"),
+                            "rk-p1-wss",
+                            &"c".repeat(64),
+                            "env_c1",
+                            "creq_p1_wss_0123456789abcd",
+                            s1_wss,
+                        ),
+                        None,
+                        None,
+                        30,
+                    )
+                    .unwrap(),
+                StartDelegationResult::Created(_)
+            ));
+            store
+                .confirm_delegation_child_session(
+                    p1_wss,
+                    "creq_p1_wss_0123456789abcd",
+                    s1_wss,
+                    1,
+                    31,
+                )
+                .unwrap();
+
+            // Create untaken-over depth-2 P2_wss -> S2_wss BEFORE taking over P1_wss,
+            // so we can race WSS depth-3 against takeover(P2_wss) and then WSS depth-2 against takeover(P1_wss).
+            let p2_wss = "dlg_p2_wss_race_0123456789ab";
+            let s2_wss = "ses_s2_wss_race_0123456789ab";
+            assert!(matches!(
+                store
+                    .create_delegation_with_controller(
+                        make_new_delegation(
+                            p2_wss,
+                            s1_wss,
+                            DelegationPrincipalKind::ParentSession,
+                            s1_wss,
+                            Some("env_c1"),
+                            "rk-p2-wss",
+                            &"d".repeat(64),
+                            "env_c2",
+                            "creq_p2_wss_0123456789abcd",
+                            s2_wss,
+                        ),
+                        None,
+                        None,
+                        32,
+                    )
+                    .unwrap(),
+                StartDelegationResult::Created(_)
+            ));
+            store
+                .confirm_delegation_child_session(
+                    p2_wss,
+                    "creq_p2_wss_0123456789abcd",
+                    s2_wss,
+                    1,
+                    33,
+                )
+                .unwrap();
+
+            // Race WSS depth-3 create against takeover(P2_wss, 1 -> 2).
+            let before_dlgs = count_rows(&store, "SELECT COUNT(*) FROM delegations");
+            let before_events = count_rows(&store, "SELECT COUNT(*) FROM delegation_events");
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                let fp = "e".repeat(64);
+                ws.create_delegation_with_controller(
+                    make_new_delegation(
+                        "dlg_p3_wss_race_0123456789ab",
+                        s2_wss,
+                        DelegationPrincipalKind::ParentSession,
+                        s2_wss,
+                        Some("env_c2"),
+                        "rk-p3-wss-race",
+                        &fp,
+                        "env_root",
+                        "creq_p3_wss_0123456789abcd",
+                        "ses_s3_wss_0123456789abcde",
+                    ),
+                    None,
+                    None,
+                    34,
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p2_wss,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        1,
+                        None,
+                        35,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                2
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(DelegationDbError::StaleControllerEpoch)
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM delegations"),
+                before_dlgs
+            );
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM delegation_events"),
+                before_events + 1
+            );
+
+            // Race WSS depth-2 create from S1_wss against takeover(P1_wss, 1 -> 2).
+            let before_dlgs = count_rows(&store, "SELECT COUNT(*) FROM delegations");
+            let before_events = count_rows(&store, "SELECT COUNT(*) FROM delegation_events");
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                let fp = "f".repeat(64);
+                ws.create_delegation_with_controller(
+                    make_new_delegation(
+                        "dlg_p2b_wss_race_0123456789a",
+                        s1_wss,
+                        DelegationPrincipalKind::ParentSession,
+                        s1_wss,
+                        Some("env_c1"),
+                        "rk-p2b-wss-race",
+                        &fp,
+                        "env_c2",
+                        "creq_p2b_wss_0123456789abc",
+                        "ses_s2b_wss_0123456789abcd",
+                    ),
+                    None,
+                    None,
+                    36,
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        p1_wss,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        1,
+                        None,
+                        37,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                2
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(DelegationDbError::StaleControllerEpoch)
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM delegations"),
+                before_dlgs
+            );
+            assert_eq!(
+                count_rows(&store, "SELECT COUNT(*) FROM delegation_events"),
+                before_events + 1
+            );
         }
     }
 }

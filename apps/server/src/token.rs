@@ -234,6 +234,13 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         return Some(Capability::Delegation);
     }
     if let Some(rest) = path.strip_prefix("/api/delegations/") {
+        if method == "POST"
+            && rest
+                .strip_suffix("/takeover")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Delegation);
+        }
         if method == "GET" && !rest.is_empty() && !rest.contains('/') {
             return Some(Capability::Delegation);
         }
@@ -372,6 +379,26 @@ mod tests {
                 Some(Capability::ControlInteractions),
             ),
             ("POST", "/api/delegations", Some(Capability::Delegation)),
+            (
+                "POST",
+                "/api/delegations/dlg_example/takeover",
+                Some(Capability::Delegation),
+            ),
+            ("OPTIONS", "/api/sessions", None),
+            ("OPTIONS", "/api/sessions/ses_example/stop", None),
+            (
+                "OPTIONS",
+                "/api/sessions/ses_example/interactions/item/reply",
+                None,
+            ),
+            ("OPTIONS", "/api/delegations", None),
+            ("OPTIONS", "/api/delegations/dlg_example/takeover", None),
+            ("GET", "/api/delegations/dlg_example/takeover", None),
+            ("PUT", "/api/delegations/dlg_example/takeover", None),
+            ("DELETE", "/api/delegations/dlg_example/takeover", None),
+            ("POST", "/api/delegations//takeover", None),
+            ("POST", "/api/delegations/dlg_example/takeover/extra", None),
+            ("GET", "/api/delegations", None),
             (
                 "GET",
                 "/api/delegations/dlg_example",

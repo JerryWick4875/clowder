@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use clowder_protocol::{
-    ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CALL_TYPE, DELEGATION_CANCEL_ACK_TYPE,
+    CHAT_ACK_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatReference,
+    DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CALL_TYPE, DELEGATION_CANCEL_ACK_TYPE,
     DELEGATION_CANCEL_TYPE, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE,
     DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE,
     DELEGATION_SYNC_BATCH_TYPE, DELEGATION_SYNC_DONE_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
@@ -33,7 +34,9 @@ use clowder_protocol::{
     validate_delegation_sync_request,
 };
 use clowder_server::db::{SCHEMA_VERSION, Store, StoreError};
-use clowder_server::delegation_db::{DelegationDbError, NewDelegation, StartDelegationResult};
+use clowder_server::delegation_db::{
+    AppendDelegationEventResult, DelegationDbError, NewDelegation, StartDelegationResult,
+};
 use clowder_server::presence::Presence;
 use clowder_server::targets::TargetBroker;
 use common::*;
@@ -10072,4 +10075,3477 @@ async fn delegation_read_projection_hides_references_without_files_scope_and_is_
 
     let after = delegation_db_snapshot(&fixture.db);
     assert_eq!(before, after, "read endpoints must not mutate DB/events");
+}
+
+// =========================================================================
+// #112 v0.4 controller epoch contract tests
+// (Deterministic hook-based race & failure-path unit proofs live in:
+//  #7a delegation_db::tests::db_takeover_before_commit_all_control_writes_and_create_delegation,
+//  #7b db::control_sync_tests::{hook_timeout_does_not_leak_worker,
+//      hook_guard_drop_cancels_and_reclaims_worker_on_panic},
+//  #8  server::daemon_connection_tests::takeover_before_commit_handlers_send_stop_reply_and_nested_delegate_zero_side_effects,
+//  #9  server::daemon_connection_tests::takeover_after_commit_allows_existing_operation_settlement_and_fences_followup.)
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DelegationEightFieldSnapshot {
+    controller_kind: String,
+    controller_id: String,
+    controller_epoch: i64,
+    state: String,
+    updated_at: i64,
+    last_event_seq: i64,
+    last_daemon_seq: i64,
+    event_count: i64,
+    full_db: String,
+}
+
+fn capture_delegation_snapshot(db: &Path, delegation_id: &str) -> DelegationEightFieldSnapshot {
+    let conn = Connection::open(db).unwrap();
+    let (
+        controller_kind,
+        controller_id,
+        controller_epoch,
+        state,
+        updated_at,
+        last_event_seq,
+        last_daemon_seq,
+    ): (String, String, i64, String, i64, i64, i64) = conn
+        .query_row(
+            "SELECT controller_kind, controller_id, controller_epoch, state, updated_at, last_event_seq, last_daemon_seq
+             FROM delegations WHERE id = ?1",
+            params![delegation_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    let event_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+            params![delegation_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    DelegationEightFieldSnapshot {
+        controller_kind,
+        controller_id,
+        controller_epoch,
+        state,
+        updated_at,
+        last_event_seq,
+        last_daemon_seq,
+        event_count,
+        full_db: delegation_db_snapshot(db),
+    }
+}
+
+fn assert_delegation_snapshot_unchanged(
+    before: &DelegationEightFieldSnapshot,
+    db: &Path,
+    delegation_id: &str,
+) {
+    let after = capture_delegation_snapshot(db, delegation_id);
+    assert_eq!(
+        before, &after,
+        "rejected controller write changed persistent delegation state"
+    );
+}
+
+fn assert_no_cors_headers(resp: &reqwest::Response) {
+    for (name, _) in resp.headers() {
+        assert!(
+            !name
+                .as_str()
+                .to_ascii_lowercase()
+                .starts_with("access-control-allow-"),
+            "unexpected CORS header {name} on response"
+        );
+    }
+}
+
+struct InteractiveDaemonCounters {
+    probe_count: Arc<AtomicUsize>,
+    submit_count: Arc<AtomicUsize>,
+    chat_submit_count: Arc<AtomicUsize>,
+    stop_count: Arc<AtomicUsize>,
+    interaction_count: Arc<AtomicUsize>,
+    hold_chat_ack: Arc<tokio::sync::Notify>,
+    hold_next_chat: Arc<std::sync::atomic::AtomicBool>,
+    chat_received: Arc<tokio::sync::Notify>,
+}
+
+struct InteractiveDaemonHandle {
+    counters: InteractiveDaemonCounters,
+    call_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    result_rx: tokio::sync::mpsc::UnboundedReceiver<DelegationResult>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_interactive_daemon(
+    ws: DaemonWs,
+    env_id: &str,
+    system_account: &str,
+    instance_id: &str,
+    canonical_directory: &str,
+) -> InteractiveDaemonHandle {
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let chat_submit_count = Arc::new(AtomicUsize::new(0));
+    let stop_count = Arc::new(AtomicUsize::new(0));
+    let interaction_count = Arc::new(AtomicUsize::new(0));
+    let hold_chat_ack = Arc::new(tokio::sync::Notify::new());
+    let hold_next_chat = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chat_received = Arc::new(tokio::sync::Notify::new());
+
+    let p_cnt = Arc::clone(&probe_count);
+    let s_cnt = Arc::clone(&submit_count);
+    let c_cnt = Arc::clone(&chat_submit_count);
+    let st_cnt = Arc::clone(&stop_count);
+    let i_cnt = Arc::clone(&interaction_count);
+    let hold_ack = Arc::clone(&hold_chat_ack);
+    let hold_flag = Arc::clone(&hold_next_chat);
+    let chat_rx_notify = Arc::clone(&chat_received);
+
+    let (call_tx, mut call_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (result_tx, result_rx) = tokio::sync::mpsc::unbounded_channel::<DelegationResult>();
+
+    let env_id = env_id.to_owned();
+    let system_account = system_account.to_owned();
+    let instance_id = instance_id.to_owned();
+    let canonical_directory = canonical_directory.to_owned();
+
+    let (mut sink, mut stream) = ws.split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let out_tx_calls = out_tx.clone();
+
+    let task = tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
+            while let Some(text) = out_rx.recv().await {
+                if sink.send(WsMessage::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let call_forwarder = tokio::spawn(async move {
+            while let Some(val) = call_rx.recv().await {
+                let _ = out_tx_calls.send(val.to_string());
+            }
+        });
+        while let Some(Ok(msg)) = stream.next().await {
+            let Ok(text) = msg.into_text() else {
+                continue;
+            };
+            if text.trim() == "ping" {
+                let _ = out_tx.send(json!({"type": "pong"}).to_string());
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match val.get("type").and_then(|v| v.as_str()) {
+                Some("target_request") => {
+                    p_cnt.fetch_add(1, Ordering::SeqCst);
+                    let req: TargetRequest = serde_json::from_value(val).unwrap();
+                    let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
+                        TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: env_id.clone(),
+                            action: req.action,
+                            ok: true,
+                            instances: vec![TargetInstanceView {
+                                id: instance_id.clone(),
+                                tool: "opencode".into(),
+                                tool_label: "OpenCode".into(),
+                                system_account: system_account.clone(),
+                                status: "available".into(),
+                                supports_delegation: true,
+                            }],
+                            instance_id: None,
+                            directory: None,
+                            canonical_directory: None,
+                            models: Vec::new(),
+                            interactions: vec!["permission".into(), "question".into()],
+                            supports_interrupt: true,
+                            supports_delegation: true,
+                            capabilities: None,
+                            error: None,
+                        }
+                    } else {
+                        TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: env_id.clone(),
+                            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                            ok: true,
+                            instances: Vec::new(),
+                            instance_id: req.instance_id,
+                            directory: req.directory,
+                            canonical_directory: Some(canonical_directory.clone()),
+                            models: vec![clowder_protocol::TargetModelView {
+                                provider_id: "anthropic".into(),
+                                id: "claude-sonnet".into(),
+                                name: "Claude Sonnet".into(),
+                                variants: Vec::new(),
+                                tools: true,
+                            }],
+                            interactions: vec!["permission".into(), "question".into()],
+                            supports_interrupt: true,
+                            supports_delegation: true,
+                            capabilities: None,
+                            error: None,
+                        }
+                    };
+                    let _ = out_tx.send(serde_json::to_string(&resp).unwrap());
+                }
+                Some(DELEGATION_SUBMIT_TYPE) => {
+                    s_cnt.fetch_add(1, Ordering::SeqCst);
+                    let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
+                    let ack = DelegationSubmitAck {
+                        message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+                        delegation_id: submit.delegation_id,
+                        child_request_id: submit.child_request_id,
+                        child_session_id: submit.child_session_id,
+                        environment_id: env_id.clone(),
+                        connection_generation: submit.connection_generation,
+                        ok: true,
+                        error: None,
+                        interactions: vec!["permission".into(), "question".into()],
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                    };
+                    let _ = out_tx.send(serde_json::to_string(&ack).unwrap());
+                }
+                Some(DELEGATION_RESULT_TYPE) => {
+                    if let Ok(res) = serde_json::from_value::<DelegationResult>(val) {
+                        let _ = result_tx.send(res);
+                    }
+                }
+                Some(CHAT_SUBMIT_TYPE) => {
+                    c_cnt.fetch_add(1, Ordering::SeqCst);
+                    chat_rx_notify.notify_waiters();
+                    let request_id = val["request_id"].as_str().unwrap().to_owned();
+                    let session_id = val["session_id"].as_str().unwrap().to_owned();
+                    let out_tx_chat = out_tx.clone();
+                    let env_chat = env_id.clone();
+                    let should_hold = hold_flag.swap(false, Ordering::SeqCst);
+                    let hold_ack_task = Arc::clone(&hold_ack);
+                    tokio::spawn(async move {
+                        if should_hold {
+                            hold_ack_task.notified().await;
+                        }
+                        let ack = ChatAck {
+                            message_type: CHAT_ACK_TYPE.into(),
+                            request_id,
+                            environment_id: env_chat,
+                            session_id,
+                            ok: true,
+                            error: None,
+                            interactions: vec!["permission".into(), "question".into()],
+                            supports_interrupt: true,
+                            capabilities: None,
+                        };
+                        let _ = out_tx_chat.send(serde_json::to_string(&ack).unwrap());
+                    });
+                }
+                Some(CHAT_STOP_TYPE) => {
+                    st_cnt.fetch_add(1, Ordering::SeqCst);
+                    let ack = clowder_protocol::ChatStopAck {
+                        message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.into(),
+                        request_id: val["request_id"].as_str().unwrap().to_owned(),
+                        session_id: val["session_id"].as_str().unwrap().to_owned(),
+                        environment_id: env_id.clone(),
+                        connection_generation: val["connection_generation"].as_u64().unwrap(),
+                        expected_system_account: system_account.clone(),
+                        ok: true,
+                        outcome: clowder_protocol::StopOutcome::Accepted,
+                    };
+                    let _ = out_tx.send(serde_json::to_string(&ack).unwrap());
+                }
+                Some(clowder_protocol::CHAT_INTERACTION_REPLY_TYPE) => {
+                    i_cnt.fetch_add(1, Ordering::SeqCst);
+                    let reply: clowder_protocol::ChatInteractionReply =
+                        serde_json::from_value(val).unwrap();
+                    let ack = clowder_protocol::ChatInteractionAck {
+                        message_type: clowder_protocol::CHAT_INTERACTION_ACK_TYPE.into(),
+                        interaction_id: reply.interaction_id,
+                        request_id: reply.request_id,
+                        session_id: reply.session_id,
+                        environment_id: env_id.clone(),
+                        expected_system_account: system_account.clone(),
+                        kind: reply.kind,
+                        decision: reply.decision,
+                        ok: true,
+                        outcome: clowder_protocol::InteractionOutcome::Applied,
+                    };
+                    let _ = out_tx.send(serde_json::to_string(&ack).unwrap());
+                }
+                _ => {}
+            }
+        }
+        writer.abort();
+        call_forwarder.abort();
+    });
+
+    InteractiveDaemonHandle {
+        counters: InteractiveDaemonCounters {
+            probe_count,
+            submit_count,
+            chat_submit_count,
+            stop_count,
+            interaction_count,
+            hold_chat_ack,
+            hold_next_chat,
+            chat_received,
+        },
+        call_tx,
+        result_rx,
+        task,
+    }
+}
+
+async fn seeded_epoch_fixture() -> (Fixture, TestServer, reqwest::Client, String, String, String) {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let session = "ses_epoch_parent_0123456789ab";
+    seed_account_and_env(&fixture.db, 1, "alice", "env_epoch", "alice_os");
+    seed_parent_session(
+        &fixture.db,
+        session,
+        1,
+        "env_epoch",
+        "opencode-work",
+        "/workspace",
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        "dlg_epoch_root_0123456789abc",
+        1,
+        session,
+        "creq_epoch_0123456789abc",
+        "ses_epoch_child_0123456789",
+        "epoch-request-key",
+        "env_epoch",
+        "alice_os",
+        "epoch task",
+        "[]",
+        100,
+    );
+    apply_delegation_update(
+        &fixture.db,
+        "dlg_epoch_root_0123456789abc",
+        &format!(
+            "controller_kind = 'parent_session', controller_id = '{session}', controller_epoch = 1"
+        ),
+    );
+    (
+        fixture,
+        server,
+        client,
+        cookie,
+        csrf,
+        "dlg_epoch_root_0123456789abc".into(),
+    )
+}
+
+#[tokio::test]
+async fn epoch_cas_takeover_requires_expected_epoch_and_rejects_stale() {
+    let (fixture, server, client, cookie, csrf, id) = seeded_epoch_fixture().await;
+    let before = capture_delegation_snapshot(&fixture.db, &id);
+
+    // Invalid delegation id -> 400 invalid_delegation.
+    let bad_id = client
+        .post(server.url("/api/delegations/bad!id/takeover"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id.status(), 400);
+    assert_eq!(
+        bad_id.json::<Value>().await.unwrap()["error"],
+        "invalid_delegation"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // Query parameters forbidden -> 400 invalid_query.
+    for query in ["?expected_controller_epoch=1", "?extra=1"] {
+        let resp = client
+            .post(server.url(&format!("/api/delegations/{id}/takeover{query}")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "invalid_query"
+        );
+        assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+    }
+
+    // Body > 4 KiB -> 413 frame_too_large.
+    let oversized = format!(
+        "{{\"expected_controller_epoch\":1,\"pad\":\"{}\"}}",
+        "a".repeat(4100)
+    );
+    let too_big = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Content-Type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), 413);
+    assert_eq!(
+        too_big.json::<Value>().await.unwrap()["error"],
+        "frame_too_large"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // Empty / malformed / duplicate / unknown / non-positive-int bodies -> 400 invalid_request.
+    let bad_bodies = [
+        "",
+        "{",
+        "{}",
+        r#"{"expected_controller_epoch":1,"expected_controller_epoch":1}"#,
+        r#"{"expected_controller_epoch":1,"reason":"manual"}"#,
+        r#"{"expected_controller_epoch":1,"controller_id":"account:1"}"#,
+        r#"{"expected_controller_epoch":1,"controller_kind":"http_browser"}"#,
+        r#"{"expected_controller_epoch":0}"#,
+        r#"{"expected_controller_epoch":-1}"#,
+        r#"{"expected_controller_epoch":"1"}"#,
+        r#"{"expected_controller_epoch":1.5}"#,
+        r#"{"expected_controller_epoch":null}"#,
+    ];
+    for raw in bad_bodies {
+        let resp = client
+            .post(server.url(&format!("/api/delegations/{id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("Content-Type", "application/json")
+            .body(raw)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "body={raw}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "invalid_request",
+            "body={raw}"
+        );
+        assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+    }
+
+    // Multi-principal chain: parent_session(1) -> Browser(2) -> Token A(3) -> Token B(4) -> Browser(5) -> Browser(6).
+    let (tok_a_id, tok_a_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "tok-a",
+        json!(["delegation"]),
+    )
+    .await;
+    let (tok_b_id, tok_b_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "tok-b",
+        json!(["delegation"]),
+    )
+    .await;
+
+    let first = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let body1: Value = first.json().await.unwrap();
+    assert_eq!(body1["controller_kind"], "http_browser");
+    assert_eq!(body1["controller_id"], "account:1");
+    assert_eq!(body1["controller_epoch"], 2);
+    assert_eq!(body1["previous_controller_kind"], "parent_session");
+    assert_eq!(body1["previous_epoch"], 1);
+    assert_eq!(body1["changed"], true);
+
+    // Replaying stale epoch=1 -> 409 stale_controller_epoch + snapshot unchanged.
+    let before_stale = capture_delegation_snapshot(&fixture.db, &id);
+    let stale = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+    assert_delegation_snapshot_unchanged(&before_stale, &fixture.db, &id);
+
+    // Browser(2) -> Token A(3)
+    let to_a = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_a_secret)
+        .json(&json!({"expected_controller_epoch": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(to_a.status(), 200);
+    let raw_a = to_a.text().await.unwrap();
+    assert!(!raw_a.contains(&tok_a_secret));
+    let body_a: Value = serde_json::from_str(&raw_a).unwrap();
+    assert_eq!(body_a["controller_kind"], "http_token");
+    assert_eq!(body_a["controller_id"], format!("token:{tok_a_id}"));
+    assert_eq!(body_a["controller_epoch"], 3);
+    assert_eq!(body_a["previous_epoch"], 2);
+
+    // Token A(3) -> Token B(4)
+    let to_b = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_b_secret)
+        .json(&json!({"expected_controller_epoch": 3}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(to_b.status(), 200);
+    let body_b: Value = to_b.json().await.unwrap();
+    assert_eq!(body_b["controller_kind"], "http_token");
+    assert_eq!(body_b["controller_id"], format!("token:{tok_b_id}"));
+    assert_eq!(body_b["controller_epoch"], 4);
+
+    // Token B(4) -> Browser(5) -> Browser(6) (same principal takeover increments epoch)
+    for (expected, next) in [(4, 5), (5, 6)] {
+        let resp = client
+            .post(server.url(&format!("/api/delegations/{id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": expected}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["controller_kind"], "http_browser");
+        assert_eq!(body["controller_epoch"], next);
+        assert_eq!(body["changed"], true);
+    }
+
+    // i64::MAX overflow -> 500 internal_error, no wraparound, snapshot unchanged.
+    apply_delegation_update(
+        &fixture.db,
+        &id,
+        &format!("controller_epoch = {}", i64::MAX),
+    );
+    let before_max = capture_delegation_snapshot(&fixture.db, &id);
+    let overflow = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": i64::MAX}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), 500);
+    assert_eq!(
+        overflow.json::<Value>().await.unwrap()["error"],
+        "internal_error"
+    );
+    assert_delegation_snapshot_unchanged(&before_max, &fixture.db, &id);
+}
+
+#[tokio::test]
+async fn takeover_controller_changed_event_once_and_monotonic_epoch() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    seed_account_and_env(&fixture.db, 1, "alice", "env_ev2", "alice_os");
+    let parent_ses = "ses_ev2_parent_0123456789abcd";
+    let child_ses = "ses_ev2_child_0123456789abcde";
+    let child_req = "creq_ev2_child_0123456789abcd";
+    let id = "dlg_ev2_root_0123456789abcdef";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        "env_ev2",
+        "opencode-work",
+        "/workspace",
+    );
+
+    // Seed a submitting delegation (child_session_id = NULL) so we can also test
+    // all 3 Daemon exemption entries after takeover.
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let fp = "1".repeat(64);
+    assert!(matches!(
+        store
+            .create_delegation(
+                NewDelegation {
+                    id,
+                    account_id: 1,
+                    parent_session_id: parent_ses,
+                    caller_kind: DelegationPrincipalKind::HttpBrowser,
+                    caller_id: "account:1",
+                    parent_environment_id: None,
+                    request_key: "rk-ev2",
+                    fingerprint: &fp,
+                    target_environment_id: "env_ev2",
+                    target_instance_id: "opencode-work",
+                    target_system_account: "alice_os",
+                    target_directory: "/workspace",
+                    target_canonical_directory: "/workspace",
+                    target_provider_id: "anthropic",
+                    target_model_id: "claude-sonnet",
+                    target_variant: "",
+                    task_text: "ev2 task",
+                    references_json: "[]",
+                    child_request_id: child_req,
+                    reserved_child_session_id: child_ses,
+                    target_connection_generation: 1,
+                },
+                None,
+                100,
+            )
+            .unwrap(),
+        StartDelegationResult::Created(_)
+    ));
+
+    let before_snap = capture_delegation_snapshot(&fixture.db, id);
+    let (tok_id, tok_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "tok-ev2",
+        json!(["delegation", "read_targets"]),
+    )
+    .await;
+
+    // 1 -> 2 Browser takeover while submitting.
+    let r1 = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["controller_epoch"], 2);
+    assert_eq!(b1["event_seq"], before_snap.last_event_seq + 1);
+
+    // Verify exact 5-field payload, daemon_seq IS NULL, event_id IS NULL, last_daemon_seq unchanged.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let (daemon_seq, event_id, payload_str): (Option<i64>, Option<String>, String) = conn
+            .query_row(
+                "SELECT daemon_seq, event_id, payload_json FROM delegation_events
+                 WHERE delegation_id = ?1 AND kind = 'controller_changed' ORDER BY seq DESC LIMIT 1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(daemon_seq, None);
+        assert_eq!(event_id, None);
+        let parsed: Value = serde_json::from_str(&payload_str).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(
+            obj.len(),
+            5,
+            "controller_changed payload must have exactly 5 fields"
+        );
+        assert_eq!(obj["kind"], "controller_changed");
+        assert_eq!(obj["controller_kind"], "http_browser");
+        assert_eq!(obj["controller_id"], "account:1");
+        assert_eq!(obj["controller_epoch"], 2);
+        assert_eq!(obj["previous_epoch"], 1);
+        let after1 = capture_delegation_snapshot(&fixture.db, id);
+        assert_eq!(after1.last_event_seq, before_snap.last_event_seq + 1);
+        assert_eq!(after1.last_daemon_seq, before_snap.last_daemon_seq);
+    }
+
+    // 2 -> 3 Token takeover; verify #100 detail and #110 tree/list endpoints immediately reflect epoch=3 & no secret leak.
+    let r2 = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_secret)
+        .json(&json!({"expected_controller_epoch": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    let detail: Value = client
+        .get(server.url(&format!("/api/delegations/{id}")))
+        .bearer_auth(&tok_secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["controller_epoch"], 3);
+    assert_eq!(detail["controller_kind"], "http_token");
+    assert_eq!(detail["controller_id"], format!("token:{tok_id}"));
+    assert!(!detail.to_string().contains(&tok_secret));
+
+    let tree: Value = client
+        .get(server.url(&format!("/api/delegations/{id}/tree")))
+        .bearer_auth(&tok_secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tree["tree"]["controller_epoch"], 3);
+    assert_eq!(tree["tree"]["controller_id"], format!("token:{tok_id}"));
+
+    let list: Value = client
+        .get(server.url(&format!("/api/sessions/{parent_ses}/delegations")))
+        .bearer_auth(&tok_secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["roots"][0]["controller_epoch"], 3);
+
+    // 3 Daemon exemption entries after takeover:
+    // (1) confirm_delegation_child_session
+    let confirmed = store
+        .confirm_delegation_child_session(id, child_req, child_ses, 1, 120)
+        .unwrap();
+    assert_eq!(confirmed.child_session_id.as_deref(), Some(child_ses));
+    assert_eq!(confirmed.controller_epoch, 3);
+
+    // (2) append_daemon_delegation_event (terminal)
+    let terminal_frame = DelegationEventFrame {
+        message_type: DELEGATION_EVENT_TYPE.into(),
+        delegation_id: id.into(),
+        child_request_id: child_req.into(),
+        child_session_id: child_ses.into(),
+        environment_id: "env_ev2".into(),
+        connection_generation: 1,
+        event_id: format!("{child_req}:1"),
+        daemon_seq: 1,
+        event: DelegationEventData::Terminal {
+            state: DelegationTerminalState::Succeeded,
+            error_code: None,
+            summary: Some(DelegationResultSummary {
+                text: "Done after takeover".into(),
+                truncated: false,
+                error_code: None,
+            }),
+        },
+    };
+    assert!(matches!(
+        store
+            .append_daemon_delegation_event(&terminal_frame, 125)
+            .unwrap(),
+        AppendDelegationEventResult::Inserted { .. }
+    ));
+
+    // (3) project_delegation_result_to_parent (single <delegation_id>:result, idempotent on replay)
+    let (_, proj1_event) = store
+        .project_delegation_result_to_parent(id, 130)
+        .unwrap()
+        .unwrap();
+    assert!(proj1_event.is_some());
+    let (_, proj2_event) = store
+        .project_delegation_result_to_parent(id, 131)
+        .unwrap()
+        .unwrap();
+    assert!(proj2_event.is_none());
+    let conn = Connection::open(&fixture.db).unwrap();
+    let result_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1 AND event_id = ?2",
+            params![parent_ses, format!("{id}:result")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(result_count, 1);
+    let final_snap = capture_delegation_snapshot(&fixture.db, id);
+    assert_eq!(final_snap.controller_epoch, 3);
+    assert_eq!(final_snap.last_daemon_seq, 1);
+}
+
+#[tokio::test]
+async fn stale_controller_interaction_reply_rejected_before_arbitration() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-r3", "alice_os").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = spawn_interactive_daemon(ws, &env_id, "alice_os", "opencode-work", "/workspace");
+
+    let parent_ses = "ses_r3_parent_0123456789abcde";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // Create real delegation via HTTP so target capabilities (permission + question) are populated.
+    let created = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-r3-create")
+        .json(&json!({
+            "parent_session_id": parent_ses,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "wait for interaction",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(created.status().as_u16(), 200..=202));
+    let dlg: Value = created.json().await.unwrap();
+    let id = dlg["delegation_id"].as_str().unwrap().to_owned();
+    let child_ses = dlg["child_session_id"].as_str().unwrap().to_owned();
+    let child_req = dlg["child_request_id"].as_str().unwrap().to_owned();
+
+    // Seed accepted chat_request + pending permission & question interactions on child_ses.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (
+                request_id, session_id, account_id, environment_id, instance_id,
+                directory, canonical_directory, provider_id, model_id, variant,
+                text, references_json, state, attempt_id, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, 1, ?3, 'opencode-work', '/workspace', '/workspace',
+                'anthropic', 'claude-sonnet', '', 'hello', '[]', 'accepted',
+                'att_r3_0123456789abcdef', 100, 100
+             )",
+            params![&child_req, &child_ses, &env_id],
+        )
+        .unwrap();
+        let perm_spec = json!({
+            "kind":"permission",
+            "permission_id":"per_r3_1",
+            "action":"write",
+            "resources":[{"raw":"a.txt","resolved":"/workspace/a.txt","outside_workspace":false}],
+            "message":"Allow write?",
+            "source_tool":"call_1",
+            "working_directory":"/workspace",
+            "options":["once","reject"]
+        })
+        .to_string();
+        let q_spec = json!({
+            "kind":"question",
+            "form_id":"q_r3_1",
+            "title":"Pick",
+            "description":"Choose one",
+            "cancellable":true,
+            "unsupported":false,
+            "fields":[{
+                "key":"opt",
+                "title":"Option",
+                "kind":"string",
+                "required":true,
+                "custom":false,
+                "options":[{"value":"yes","label":"Yes"}]
+            }]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO chat_interactions (
+                session_id, interaction_id, request_id, environment_id,
+                connection_generation, kind, item_id, state, spec_json, created_at, updated_at
+             ) VALUES
+                (?1, 'permission:per_r3_1', ?2, ?3, ?4, 'permission', 'per_r3_1', 'pending', ?5, 100, 100),
+                (?1, 'question:q_r3_1', ?2, ?3, ?4, 'question', 'q_r3_1', 'pending', ?6, 100, 100)",
+            params![&child_ses, &child_req, &env_id, ready.connection_generation.unwrap() as i64, perm_spec, q_spec],
+        )
+        .unwrap();
+    }
+
+    let (_, tok_a_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "tok-r3-a",
+        json!(["delegation", "control_interactions"]),
+    )
+    .await;
+
+    // (a) Before any takeover (controller = parent_session, epoch 1): Browser & Token rejected 409,
+    // interactions remain pending, 0 interaction_claimed events, 0 Daemon frames.
+    let before = capture_delegation_snapshot(&fixture.db, &id);
+    for hdr in [None, Some("1")] {
+        let mut req = client
+            .post(server.url(&format!(
+                "/api/sessions/{child_ses}/interactions/permission:per_r3_1/reply"
+            )))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"decision": "once"}));
+        if let Some(v) = hdr {
+            req = req.header("X-Controller-Epoch", v);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 409);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "stale_controller_epoch"
+        );
+    }
+    let untaken_tok = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_ses}/interactions/question:q_r3_1/reply"
+        )))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "1")
+        .json(&json!({"decision": "cancel"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(untaken_tok.status(), 409);
+    assert_eq!(
+        untaken_tok.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+    assert_eq!(daemon.counters.interaction_count.load(Ordering::SeqCst), 0);
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_interactions WHERE session_id = ?1 AND state = 'pending'",
+                params![&child_ses],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pending, 2,
+            "rejected replies must leave both interactions pending"
+        );
+        let claimed_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1 AND kind = 'interaction_claimed'",
+                params![&child_ses],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed_events, 0);
+    }
+
+    // BLOCKER-1 regression: malformed JSON body WITHOUT X-Controller-Epoch -> 400 invalid_request (NOT 409).
+    let malformed = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_ses}/interactions/permission:per_r3_1/reply"
+        )))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Content-Type", "application/json")
+        .body("{not-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(
+        malformed.json::<Value>().await.unwrap()["error"],
+        "invalid_request"
+    );
+
+    // (b) Token A takes over (1 -> 2), Browser takes over (2 -> 3).
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{id}/takeover")))
+            .bearer_auth(&tok_a_secret)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": 2}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Token A with stale epoch 2 rejected 409; pending untouched; 0 frames.
+    let before_stale = capture_delegation_snapshot(&fixture.db, &id);
+    for (iid, payload) in [
+        ("permission:per_r3_1", json!({"decision": "once"})),
+        ("question:q_r3_1", json!({"decision": "cancel"})),
+    ] {
+        let resp = client
+            .post(server.url(&format!(
+                "/api/sessions/{child_ses}/interactions/{iid}/reply"
+            )))
+            .bearer_auth(&tok_a_secret)
+            .header("X-Controller-Epoch", "2")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "stale_controller_epoch"
+        );
+    }
+    assert_eq!(daemon.counters.interaction_count.load(Ordering::SeqCst), 0);
+    assert_delegation_snapshot_unchanged(&before_stale, &fixture.db, &id);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_interactions WHERE session_id = ?1 AND state = 'pending'",
+                params![&child_ses],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pending, 2,
+            "stale controller replies must not claim interactions"
+        );
+        let claimed_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1 AND kind = 'interaction_claimed'",
+                params![&child_ses],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed_events, 0);
+    }
+
+    // (c) Current controller Browser with epoch 3 succeeds 202 for both permission & question.
+    let perm_ok = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_ses}/interactions/permission:per_r3_1/reply"
+        )))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(perm_ok.status(), 202);
+    assert_eq!(perm_ok.json::<Value>().await.unwrap()["state"], "claimed");
+
+    let q_ok = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_ses}/interactions/question:q_r3_1/reply"
+        )))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({"decision": "cancel"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_ok.status(), 202);
+    assert_eq!(q_ok.json::<Value>().await.unwrap()["state"], "claimed");
+
+    // (d) Even after permission is already claimed/applied, old controller Token A (epoch 2)
+    // still gets 409 stale_controller_epoch (strictly before interaction.state != pending!).
+    let post_claim_stale = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_ses}/interactions/permission:per_r3_1/reply"
+        )))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "2")
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_claim_stale.status(), 409);
+    assert_eq!(
+        post_claim_stale.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+
+    daemon.task.abort();
+}
+
+#[tokio::test]
+async fn non_delegation_chat_and_reply_remain_epoch_free() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-p4", "alice_os").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = spawn_interactive_daemon(ws, &env_id, "alice_os", "opencode-work", "/workspace");
+
+    let plain_ses = "ses_plain_epoch_0123456789ab";
+    seed_parent_session(
+        &fixture.db,
+        plain_ses,
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // Plain non-delegation chat: send, stop, reply, depth-1 delegate ALL succeed WITHOUT X-Controller-Epoch.
+    let send_ok = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "request_id": "req_plain_send_0123456789abc",
+            "session_id": plain_ses,
+            "connection_generation": ready.connection_generation,
+            "text": "plain message"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_ok.status(), 202);
+
+    let stop_ok = client
+        .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"connection_generation": ready.connection_generation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_ok.status(), 202);
+
+    // Seed pending interaction on plain_ses and reply without header -> 202.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let spec = json!({
+            "kind":"permission",
+            "permission_id":"per_plain_1",
+            "action":"write",
+            "resources":[{"raw":"a.txt","resolved":"/workspace/a.txt","outside_workspace":false}],
+            "message":"Allow?",
+            "source_tool":"call_1",
+            "working_directory":"/workspace",
+            "options":["once","reject"]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO chat_interactions (
+                session_id, interaction_id, request_id, environment_id,
+                connection_generation, kind, item_id, state, spec_json, created_at, updated_at
+             ) VALUES (?1, 'permission:per_plain_1', 'req_plain_send_0123456789abc', ?2, ?3, 'permission', 'per_plain_1', 'pending', ?4, 100, 100)",
+            params![plain_ses, &env_id, ready.connection_generation.unwrap() as i64, spec],
+        )
+        .unwrap();
+    }
+    let reply_ok = client
+        .post(server.url(&format!(
+            "/api/sessions/{plain_ses}/interactions/permission:per_plain_1/reply"
+        )))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_ok.status(), 202);
+
+    let dlg_ok = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-plain-d1")
+        .json(&json!({
+            "parent_session_id": plain_ses,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "depth-1 from plain root",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(dlg_ok.status().as_u16(), 200..=202));
+    let dlg_id = dlg_ok.json::<Value>().await.unwrap()["delegation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Complete X-Controller-Epoch header boundary matrix.
+    let invalid_headers = [
+        "",
+        "  ",
+        " 2",
+        "2 ",
+        "\t2",
+        "+1",
+        "-1",
+        "0",
+        "00",
+        "01",
+        "1a",
+        "1.0",
+        "9223372036854775808",
+    ];
+    for bad in invalid_headers {
+        let resp = client
+            .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("X-Controller-Epoch", bad)
+            .json(&json!({"connection_generation": ready.connection_generation}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "header={bad:?}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "invalid_request",
+            "header={bad:?}"
+        );
+    }
+    // Duplicate headers (both identical "2","2" and distinct "2","3") -> 400 invalid_request.
+    for (v1, v2) in [("2", "2"), ("2", "3")] {
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert("Cookie", cookie.parse().unwrap());
+        hdrs.insert("Origin", server.origin().parse().unwrap());
+        hdrs.insert("X-CSRF-Token", csrf.parse().unwrap());
+        hdrs.append("x-controller-epoch", v1.parse().unwrap());
+        hdrs.append("X-Controller-Epoch", v2.parse().unwrap());
+        let resp = client
+            .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+            .headers(hdrs)
+            .json(&json!({"connection_generation": ready.connection_generation}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "invalid_request"
+        );
+    }
+    // Non-UTF8 header bytes -> 400 invalid_request.
+    {
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert("Cookie", cookie.parse().unwrap());
+        hdrs.insert("Origin", server.origin().parse().unwrap());
+        hdrs.insert("X-CSRF-Token", csrf.parse().unwrap());
+        hdrs.insert(
+            "X-Controller-Epoch",
+            reqwest::header::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        let resp = client
+            .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+            .headers(hdrs)
+            .json(&json!({"connection_generation": ready.connection_generation}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "invalid_request"
+        );
+    }
+    // Case-insensitive valid i64::MAX on plain session passes header parser (202).
+    let max_ok = client
+        .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-CONTROLLER-EPOCH", i64::MAX.to_string())
+        .json(&json!({"connection_generation": ready.connection_generation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(max_ok.status(), 202);
+
+    // D2 Priority: cross-origin / bad CSRF -> 403 strictly BEFORE malformed X-Controller-Epoch (400).
+    let cross_origin = client
+        .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "not-a-number")
+        .json(&json!({"connection_generation": ready.connection_generation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), 403);
+    assert_eq!(
+        cross_origin.json::<Value>().await.unwrap()["error"],
+        "cross_origin"
+    );
+
+    let bad_csrf = client
+        .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", "wrong-csrf")
+        .header("X-Controller-Epoch", "not-a-number")
+        .json(&json!({"connection_generation": ready.connection_generation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), 403);
+    assert_eq!(
+        bad_csrf.json::<Value>().await.unwrap()["error"],
+        "invalid_csrf"
+    );
+
+    // After CSRF, malformed header is rejected 400 strictly before body/idempotency/target probe.
+    let probe_before = daemon.counters.probe_count.load(Ordering::SeqCst);
+    let hdr_before_body = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "+1")
+        .header("Content-Type", "application/json")
+        .body("{{{broken-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hdr_before_body.status(), 400);
+    assert_eq!(
+        hdr_before_body.json::<Value>().await.unwrap()["error"],
+        "invalid_request"
+    );
+    assert_eq!(
+        daemon.counters.probe_count.load(Ordering::SeqCst),
+        probe_before
+    );
+
+    // All 5 write endpoints OPTIONS negative matrix: anonymous 401, Bearer 403, Browser 405, ZERO CORS headers.
+    let (_, bearer_all) =
+        create_token(&server, &client, &cookie, &csrf, "opt-all", json!("all")).await;
+    let endpoints = [
+        "/api/sessions".to_owned(),
+        format!("/api/sessions/{plain_ses}/stop"),
+        format!("/api/sessions/{plain_ses}/interactions/permission:per_plain_1/reply"),
+        "/api/delegations".to_owned(),
+        format!("/api/delegations/{dlg_id}/takeover"),
+    ];
+    for ep in &endpoints {
+        let anon = client
+            .request(reqwest::Method::OPTIONS, server.url(ep))
+            .header("Origin", "https://evil.example")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "X-Controller-Epoch")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anon.status(), 401, "anon OPTIONS {ep}");
+        assert_no_cors_headers(&anon);
+
+        let br = client
+            .request(reqwest::Method::OPTIONS, server.url(ep))
+            .bearer_auth(&bearer_all)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(br.status(), 403, "bearer OPTIONS {ep}");
+        assert_no_cors_headers(&br);
+
+        let browser = client
+            .request(reqwest::Method::OPTIONS, server.url(ep))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser.status(), 405, "browser OPTIONS {ep}");
+        assert_no_cors_headers(&browser);
+    }
+
+    daemon.task.abort();
+}
+
+#[tokio::test]
+async fn owner_isolation_and_takeover_auth_matrix() {
+    let (fixture, server, client, cookie_a, csrf_a, id) = seeded_epoch_fixture().await;
+    let child_a = "ses_epoch_child_0123456789";
+
+    // Seed an interaction on child_a so we can test cross-account /reply (BLOCKER-1 Oracle check).
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (
+                request_id, session_id, account_id, environment_id, instance_id,
+                directory, canonical_directory, provider_id, model_id, variant,
+                text, references_json, state, attempt_id, created_at, updated_at
+             ) VALUES (
+                'req_auth_m5_0123456789abcdef', ?1, 1, 'env_epoch', 'opencode-work',
+                '/workspace', '/workspace', 'anthropic', 'claude-sonnet', '',
+                'hi', '[]', 'accepted', 'att_auth_m5_0123456789', 100, 100
+             )",
+            params![child_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_interactions (
+                session_id, interaction_id, request_id, environment_id,
+                connection_generation, kind, item_id, state, spec_json, created_at, updated_at
+             ) VALUES (?1, 'permission:per_m5', 'req_auth_m5_0123456789abcdef', 'env_epoch', 1, 'permission', 'per_m5', 'pending', '{}', 100, 100)",
+            params![child_a],
+        )
+        .unwrap();
+    }
+
+    // Create real Account B with password hash so B logs in via real /api/auth/login & /api/tokens.
+    {
+        let hash_b = clowder_server::auth::hash_password("bob-secret-pass-123!").unwrap();
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, username, password_hash, capabilities, created_at)
+             VALUES (2, 'bob_m5', ?1, ?2, 1)",
+            params![
+                hash_b,
+                serde_json::to_string(&full_owner_capabilities()).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let (cookie_b, csrf_b, _) = login_ok(&server, &client, "bob_m5", "bob-secret-pass-123!").await;
+    let (_, bearer_b) = create_token(
+        &server,
+        &client,
+        &cookie_b,
+        &csrf_b,
+        "bob-all",
+        json!("all"),
+    )
+    .await;
+
+    let (tok_read_id, tok_read_secret) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "a-read",
+        json!(["read_targets"]),
+    )
+    .await;
+    let _ = tok_read_id;
+    let (_, tok_dlg_only) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "a-dlg-only",
+        json!(["delegation"]),
+    )
+    .await;
+    let (tok_rev_id, tok_rev_secret) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "a-rev",
+        json!(["delegation", "control_stop", "control_interactions"]),
+    )
+    .await;
+    let (tok_exp_id, tok_exp_secret) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "a-exp",
+        json!(["delegation"]),
+    )
+    .await;
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE external_tokens SET expires_at = 1 WHERE id = ?1",
+            params![&tok_exp_id],
+        )
+        .unwrap();
+    }
+
+    let before = capture_delegation_snapshot(&fixture.db, &id);
+
+    // 1. Anonymous -> 401 unauthenticated.
+    let anon = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+    assert_eq!(
+        anon.json::<Value>().await.unwrap()["error"],
+        "unauthenticated"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 2. Bearer + Cookie -> 401 bearer_cookie_conflict.
+    let conflict = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_dlg_only)
+        .header("Cookie", &cookie_a)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 401);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["error"],
+        "bearer_cookie_conflict"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 3. Cross-origin / bad CSRF -> 403.
+    let xorig = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xorig.status(), 403);
+    assert_eq!(
+        xorig.json::<Value>().await.unwrap()["error"],
+        "cross_origin"
+    );
+
+    let bad_csrf = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), 403);
+    assert_eq!(
+        bad_csrf.json::<Value>().await.unwrap()["error"],
+        "invalid_csrf"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 4. Bearer missing `delegation` scope -> 403 forbidden.
+    let no_scope = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_read_secret)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_scope.status(), 403);
+    assert_eq!(
+        no_scope.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 5. Expired Bearer -> 401 unauthenticated.
+    let exp_resp = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_exp_secret)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), 401);
+    let exp_text = exp_resp.text().await.unwrap();
+    assert!(!exp_text.contains(&tok_exp_secret));
+    assert_eq!(
+        serde_json::from_str::<Value>(&exp_text).unwrap()["error"],
+        "unauthenticated"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 6. Revoked Bearer -> 401 unauthenticated on takeover AND on child session write WITHOUT X-Controller-Epoch!
+    let revoke = client
+        .post(server.url(&format!("/api/tokens/{tok_rev_id}/revoke")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke.status(), 204);
+    for (url, body) in [
+        (
+            server.url(&format!("/api/delegations/{id}/takeover")),
+            json!({"expected_controller_epoch": 1}),
+        ),
+        (
+            server.url(&format!("/api/sessions/{child_a}/stop")),
+            json!({"connection_generation": 1}),
+        ),
+        (
+            server.url(&format!(
+                "/api/sessions/{child_a}/interactions/permission:per_m5/reply"
+            )),
+            json!({"decision": "once"}),
+        ),
+    ] {
+        let resp = client
+            .post(url)
+            .bearer_auth(&tok_rev_secret)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "unauthenticated"
+        );
+    }
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 7. Remove owner `delegation` capability -> Cookie AND Bearer both get 403 forbidden
+    // (including missing X-Controller-Epoch on /stop & /reply: BLOCKER-1 regression!).
+    set_owner_capabilities(
+        &fixture.db,
+        1,
+        &[
+            "read_targets",
+            "write_sessions",
+            "control_stop",
+            "control_interactions",
+        ],
+    );
+    let cap_cookie_tk = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_cookie_tk.status(), 403);
+    assert_eq!(
+        cap_cookie_tk.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+
+    let cap_bearer_tk = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_dlg_only)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_bearer_tk.status(), 403);
+    assert_eq!(
+        cap_bearer_tk.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+
+    // Missing X-Controller-Epoch on child session /stop & /reply still returns 403 forbidden when owner lacks delegation cap!
+    let cap_cookie_stop = client
+        .post(server.url(&format!("/api/sessions/{child_a}/stop")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&json!({"connection_generation": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_cookie_stop.status(), 403);
+    assert_eq!(
+        cap_cookie_stop.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+
+    let cap_cookie_reply = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_a}/interactions/permission:per_m5/reply"
+        )))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .json(&json!({"decision": "once"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_cookie_reply.status(), 403);
+    assert_eq!(
+        cap_cookie_reply.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // Restore account A capabilities.
+    set_owner_capabilities(&fixture.db, 1, &full_owner_capabilities());
+
+    // 8. Cross-account B isolation (Cookie & Bearer, WITH and WITHOUT X-Controller-Epoch -> ALWAYS 404 not_found, NEVER 409!).
+    for use_bearer in [false, true] {
+        for epoch_hdr in [None, Some("1")] {
+            let apply_auth = |mut req: reqwest::RequestBuilder| {
+                if use_bearer {
+                    req = req.bearer_auth(&bearer_b);
+                } else {
+                    req = req
+                        .header("Cookie", &cookie_b)
+                        .header("Origin", server.origin())
+                        .header("X-CSRF-Token", &csrf_b);
+                }
+                if let Some(v) = epoch_hdr {
+                    req = req.header("X-Controller-Epoch", v);
+                }
+                req
+            };
+
+            let r_tk =
+                apply_auth(client.post(server.url(&format!("/api/delegations/{id}/takeover"))))
+                    .json(&json!({"expected_controller_epoch": 1}))
+                    .send()
+                    .await
+                    .unwrap();
+            assert_eq!(r_tk.status(), 404);
+            assert_eq!(r_tk.json::<Value>().await.unwrap()["error"], "not_found");
+
+            let r_stop =
+                apply_auth(client.post(server.url(&format!("/api/sessions/{child_a}/stop"))))
+                    .json(&json!({"connection_generation": 1}))
+                    .send()
+                    .await
+                    .unwrap();
+            assert_eq!(r_stop.status(), 404);
+            assert_eq!(r_stop.json::<Value>().await.unwrap()["error"], "not_found");
+
+            let r_reply = apply_auth(client.post(server.url(&format!(
+                "/api/sessions/{child_a}/interactions/permission:per_m5/reply"
+            ))))
+            .json(&json!({"decision": "once"}))
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(r_reply.status(), 404);
+            assert_eq!(r_reply.json::<Value>().await.unwrap()["error"], "not_found");
+
+            let r_send = apply_auth(client.post(server.url("/api/sessions")))
+                .json(&json!({
+                    "request_id": "req_bob_cross_0123456789abcd",
+                    "session_id": child_a,
+                    "connection_generation": 1,
+                    "text": "cross account"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_send.status(), 404);
+            assert_eq!(r_send.json::<Value>().await.unwrap()["error"], "not_found");
+
+            let r_dlg = apply_auth(client.post(server.url("/api/delegations")))
+                .header("Idempotency-Key", "idem-bob-cross")
+                .json(&json!({
+                    "parent_session_id": child_a,
+                    "target": target_body("env_epoch", "alice_os", "/workspace"),
+                    "task_text": "cross nested",
+                    "references": []
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_dlg.status(), 404);
+            assert_eq!(r_dlg.json::<Value>().await.unwrap()["error"], "not_found");
+        }
+    }
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 9. Bearer holding ONLY `delegation` scope succeeds 200 on takeover.
+    let dlg_only_ok = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .bearer_auth(&tok_dlg_only)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dlg_only_ok.status(), 200);
+    assert_eq!(
+        dlg_only_ok.json::<Value>().await.unwrap()["controller_epoch"],
+        2
+    );
+}
+
+#[tokio::test]
+async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-6a", "alice_os").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = spawn_interactive_daemon(ws, &env_id, "alice_os", "opencode-work", "/workspace");
+
+    let parent_ses = "ses_6a_parent_0123456789abcde";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // Create depth-1 delegation P1 -> S1 via real HTTP.
+    let created = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-6a-p1")
+        .json(&json!({
+            "parent_session_id": parent_ses,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "depth-1 6a",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(created.status().as_u16(), 200..=202));
+    let p1_body: Value = created.json().await.unwrap();
+    let p1_id = p1_body["delegation_id"].as_str().unwrap().to_owned();
+    let s1_id = p1_body["child_session_id"].as_str().unwrap().to_owned();
+
+    let (_, tok_a_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "tok-6a-a",
+        json!(["delegation", "write_sessions", "control_stop"]),
+    )
+    .await;
+
+    // Browser takes over P1 (1 -> 2) and seeds an accepted request (with Idempotency-Key),
+    // an uncertain request, and a stale submitting request on S1.
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{p1_id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let seed_send = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .header("Idempotency-Key", "idem-6a-chat-ok")
+        .json(&json!({
+            "request_id": "req_6a_ok_0123456789abcdef01",
+            "session_id": &s1_id,
+            "connection_generation": ready.connection_generation,
+            "text": "initial turn"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed_send.status(), 202);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (
+                request_id, session_id, account_id, environment_id, instance_id,
+                directory, canonical_directory, provider_id, model_id, variant,
+                text, references_json, state, attempt_id, created_at, updated_at
+             ) VALUES
+                ('req_6a_unc_0123456789abcdef0', ?1, 1, ?2, 'opencode-work', '/workspace', '/workspace', 'anthropic', 'claude-sonnet', '', 'retry me', '[]', 'uncertain', 'att_6a_unc', 100, 100),
+                ('req_6a_sub_0123456789abcdef0', ?1, 1, ?2, 'opencode-work', '/workspace', '/workspace', 'anthropic', 'claude-sonnet', '', 'recover me', '[]', 'submitting', 'att_6a_dead_sub', 100, 100)",
+            params![&s1_id, &env_id],
+        )
+        .unwrap();
+    }
+
+    // Token A takes over P1 (2 -> 3); Browser (epoch 2) & missing header are now STALE.
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{p1_id}/takeover")))
+            .bearer_auth(&tok_a_secret)
+            .json(&json!({"expected_controller_epoch": 2}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Capture snapshots & counters BEFORE sending stale requests (NO self-comparison!).
+    let before = capture_delegation_snapshot(&fixture.db, &p1_id);
+    let chat_before = daemon.counters.chat_submit_count.load(Ordering::SeqCst);
+    let stop_before = daemon.counters.stop_count.load(Ordering::SeqCst);
+    let probe_before = daemon.counters.probe_count.load(Ordering::SeqCst);
+    let submit_before = daemon.counters.submit_count.load(Ordering::SeqCst);
+    let (reqs_before, idem_before, events_before): (i64, i64, i64) = {
+        let conn = Connection::open(&fixture.db).unwrap();
+        (
+            conn.query_row("SELECT COUNT(*) FROM chat_requests", [], |r| r.get(0))
+                .unwrap(),
+            conn.query_row("SELECT COUNT(*) FROM chat_idempotency", [], |r| r.get(0))
+                .unwrap(),
+            conn.query_row("SELECT COUNT(*) FROM chat_events", [], |r| r.get(0))
+                .unwrap(),
+        )
+    };
+
+    // (a) send: continuation (stale epoch & missing header), Idempotency-Key hit (same & conflicting payload,
+    //     and omitting session_id!), request_id hit (same & conflicting payload, and omitting session_id!),
+    //     uncertain retry, stale submitting recovery -> ALL 409 stale_controller_epoch, 0 outbound!
+    let send_cases: Vec<(Option<&str>, Option<&str>, Value)> = vec![
+        // Continuation with stale epoch 2
+        (
+            Some("2"),
+            None,
+            json!({"request_id":"req_6a_stale_cont_0123456789","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"stale cont"}),
+        ),
+        // Continuation without X-Controller-Epoch header
+        (
+            None,
+            None,
+            json!({"request_id":"req_6a_nohdr_cont_0123456789","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"no hdr"}),
+        ),
+        // Idempotency-Key hit (same payload)
+        (
+            Some("2"),
+            Some("idem-6a-chat-ok"),
+            json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"initial turn"}),
+        ),
+        // Idempotency-Key hit (conflicting payload + omitted session_id -> STILL 409 stale_controller_epoch, NOT idempotency_conflict!)
+        (
+            Some("2"),
+            Some("idem-6a-chat-ok"),
+            json!({"request_id":"req_6a_other_id_0123456789ab","environment_id":&env_id,"instance_id":"opencode-work","directory":"/workspace","canonical_directory":"/workspace","connection_generation":ready.connection_generation,"model":{"provider_id":"anthropic","id":"claude-sonnet","variant":""},"text":"different payload"}),
+        ),
+        // request_id hit (same payload)
+        (
+            Some("2"),
+            None,
+            json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"initial turn"}),
+        ),
+        // request_id hit (conflicting payload + omitted session_id -> STILL 409 stale_controller_epoch, NOT request_conflict!)
+        (
+            Some("2"),
+            None,
+            json!({"request_id":"req_6a_ok_0123456789abcdef01","text":"tampered text"}),
+        ),
+        // uncertain retry
+        (
+            Some("2"),
+            None,
+            json!({"request_id":"req_6a_unc_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"retry me"}),
+        ),
+        // stale submitting recovery
+        (
+            Some("2"),
+            None,
+            json!({"request_id":"req_6a_sub_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"recover me"}),
+        ),
+    ];
+    for (idx, (epoch_hdr, idem_hdr, body)) in send_cases.into_iter().enumerate() {
+        let mut req = client
+            .post(server.url("/api/sessions"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&body);
+        if let Some(ep) = epoch_hdr {
+            req = req.header("X-Controller-Epoch", ep);
+        }
+        if let Some(ik) = idem_hdr {
+            req = req.header("Idempotency-Key", ik);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 409, "send_case #{idx}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "stale_controller_epoch",
+            "send_case #{idx}"
+        );
+    }
+
+    // (b) stop with stale epoch 2 -> 409 stale_controller_epoch.
+    let stale_stop = client
+        .post(server.url(&format!("/api/sessions/{s1_id}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .json(&json!({"connection_generation": ready.connection_generation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_stop.status(), 409);
+    assert_eq!(
+        stale_stop.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+
+    // (c) HTTP nested POST /api/delegations (depth-2 from S1) with stale epoch 2 -> 409 + 4 zero side effects.
+    let stale_nested = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .header("Idempotency-Key", "idem-6a-nested-stale")
+        .json(&json!({
+            "parent_session_id": &s1_id,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "stale nested http",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_nested.status(), 409);
+    assert_eq!(
+        stale_nested.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+
+    // Verify ZERO side effects across all stale send/stop/nested-delegate attempts!
+    assert_eq!(
+        daemon.counters.chat_submit_count.load(Ordering::SeqCst),
+        chat_before
+    );
+    assert_eq!(
+        daemon.counters.stop_count.load(Ordering::SeqCst),
+        stop_before
+    );
+    assert_eq!(
+        daemon.counters.probe_count.load(Ordering::SeqCst),
+        probe_before
+    );
+    assert_eq!(
+        daemon.counters.submit_count.load(Ordering::SeqCst),
+        submit_before
+    );
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &p1_id);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM chat_requests", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            reqs_before,
+            "stale send requests must not insert chat_requests rows"
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM chat_idempotency", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            idem_before,
+            "stale send requests must not insert chat_idempotency rows"
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM chat_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            events_before,
+            "stale stop must not append chat_events"
+        );
+        let (unc_state, sub_state, ok_state): (String, String, String) = (
+            conn.query_row(
+                "SELECT state FROM chat_requests WHERE request_id = 'req_6a_unc_0123456789abcdef0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT state FROM chat_requests WHERE request_id = 'req_6a_sub_0123456789abcdef0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT state FROM chat_requests WHERE request_id = 'req_6a_ok_0123456789abcdef01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        );
+        assert_eq!(unc_state, "uncertain");
+        assert_eq!(sub_state, "submitting");
+        assert_eq!(ok_state, "accepted");
+    }
+
+    // Current controller Token A (epoch 3) succeeds on send (continuation, idem hit, uncertain retry, stale submitting),
+    // stop, and HTTP nested delegate depth-2 -> depth-3!
+    let ok_cont = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({"request_id":"req_6a_tok_cont_0123456789ab","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"new ctrl cont"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cont.status(), 202);
+
+    let ok_idem = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "3")
+        .header("Idempotency-Key", "idem-6a-chat-ok")
+        .json(&json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"initial turn"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_idem.status(), 202);
+
+    let ok_unc = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({"request_id":"req_6a_unc_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"retry me"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_unc.status(), 202);
+
+    let ok_sub = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({"request_id":"req_6a_sub_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"recover me"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sub.status(), 202);
+
+    let ok_stop = client
+        .post(server.url(&format!("/api/sessions/{s1_id}/stop")))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({"connection_generation": ready.connection_generation}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_stop.status(), 202);
+
+    // Depth-2 HTTP nested delegate by current controller Token A (epoch 3) -> succeeds!
+    let ok_d2 = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "3")
+        .header("Idempotency-Key", "idem-6a-d2-ok")
+        .json(&json!({
+            "parent_session_id": &s1_id,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "depth-2 http ok",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(ok_d2.status().as_u16(), 200..=202));
+    let p2_body: Value = ok_d2.json().await.unwrap();
+    let p2_id = p2_body["delegation_id"].as_str().unwrap().to_owned();
+    let s2_id = p2_body["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(p2_body["depth"], 2);
+
+    // Takeover P2 (1 -> 2 Token A), verify Browser (stale/no-hdr) blocked 409, Token A (epoch 2) creates depth-3!
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{p2_id}/takeover")))
+            .bearer_auth(&tok_a_secret)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let stale_d3 = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .header("Idempotency-Key", "idem-6a-d3-stale")
+        .json(&json!({
+            "parent_session_id": &s2_id,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "stale d3",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_d3.status(), 409);
+    assert_eq!(
+        stale_d3.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+
+    let ok_d3 = client
+        .post(server.url("/api/delegations"))
+        .bearer_auth(&tok_a_secret)
+        .header("X-Controller-Epoch", "2")
+        .header("Idempotency-Key", "idem-6a-d3-ok")
+        .json(&json!({
+            "parent_session_id": &s2_id,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "depth-3 http ok",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(ok_d3.status().as_u16(), 200..=202));
+    assert_eq!(ok_d3.json::<Value>().await.unwrap()["depth"], 3);
+
+    daemon.task.abort();
+}
+
+#[tokio::test]
+async fn nested_wss_depth2_and_depth3_legacy_auth_and_takeover_fencing() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+
+    // Pair & connect 3 real Daemons: E0 (root S0), E1 (depth-1 child S1), E2 (depth-2 child S2).
+    let (e0_id, c0) = pair_daemon(&server, &client, &cookie, &csrf, "dev-e0", "alice_os").await;
+    let (e1_id, c1) = pair_daemon(&server, &client, &cookie, &csrf, "dev-e1", "alice_os").await;
+    let (e2_id, c2) = pair_daemon(&server, &client, &cookie, &csrf, "dev-e2", "alice_os").await;
+    let (ws0, r0) = connect_daemon(&server, &fixture, &c0).await;
+    let (ws1, r1) = connect_daemon(&server, &fixture, &c1).await;
+    let (ws2, r2) = connect_daemon(&server, &fixture, &c2).await;
+
+    let mut d0 = spawn_interactive_daemon(ws0, &e0_id, "alice_os", "opencode-work", "/workspace");
+    let mut d1 = spawn_interactive_daemon(ws1, &e1_id, "alice_os", "opencode-work", "/workspace");
+    let mut d2 = spawn_interactive_daemon(ws2, &e2_id, "alice_os", "opencode-work", "/workspace");
+
+    let s0_id = "ses_wss_s0_0123456789abcdef0";
+    seed_parent_session(&fixture.db, s0_id, 1, &e0_id, "opencode-work", "/workspace");
+
+    let make_wss_delegate = |call_id: &str,
+                             env_id: &str,
+                             gen_num: u64,
+                             sys_acct: &str,
+                             parent_ses: &str,
+                             req_key: &str,
+                             target_env: &str| {
+        json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": call_id,
+            "environment_id": env_id,
+            "connection_generation": gen_num,
+            "expected_system_account": sys_acct,
+            "parent_session_id": parent_ses,
+            "action": "delegate_task",
+            "request_key": req_key,
+            "target": target_body(target_env, "alice_os", "/workspace"),
+            "task_text": format!("wss task {call_id}"),
+            "references": [],
+            "wait_timeout_secs": 1
+        })
+    };
+
+    // ① S0 on E0 -> WSS delegate_task -> creates depth-1 P1 (confirms S1 on E1).
+    d0.call_tx
+        .send(make_wss_delegate(
+            "call_wss_d1_0123456789abcdef",
+            &e0_id,
+            r0.connection_generation.unwrap(),
+            "alice_os",
+            s0_id,
+            "rk-wss-d1",
+            &e1_id,
+        ))
+        .unwrap();
+    let res1 = tokio::time::timeout(Duration::from_secs(5), d0.result_rx.recv())
+        .await
+        .expect("d1 result timeout")
+        .unwrap();
+    assert!(res1.ok, "depth-1 WSS create failed: {:?}", res1.error);
+    let p1_id = res1.delegation_id.unwrap();
+    let (s1_id, p1_ctrl_id, p1_epoch): (String, String, i64) = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row(
+            "SELECT child_session_id, controller_id, controller_epoch FROM delegations WHERE id = ?1",
+            params![&p1_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(p1_ctrl_id, s0_id);
+    assert_eq!(p1_epoch, 1);
+
+    // ② S1 on E1 -> WSS delegate_task -> creates depth-2 P2 (confirms S2 on E2).
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_d2_0123456789abcdef",
+            &e1_id,
+            r1.connection_generation.unwrap(),
+            "alice_os",
+            &s1_id,
+            "rk-wss-d2",
+            &e2_id,
+        ))
+        .unwrap();
+    let res2 = tokio::time::timeout(Duration::from_secs(5), d1.result_rx.recv())
+        .await
+        .expect("d2 result timeout")
+        .unwrap();
+    assert!(res2.ok, "depth-2 WSS create failed: {:?}", res2.error);
+    let p2_id = res2.delegation_id.unwrap();
+    let (s2_id, p2_depth, p2_ctrl_id, p2_epoch, p2_parent_dlg): (String, i64, String, i64, String) =
+        Connection::open(&fixture.db)
+            .unwrap()
+            .query_row(
+                "SELECT child_session_id, depth, controller_id, controller_epoch, parent_delegation_id FROM delegations WHERE id = ?1",
+                params![&p2_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+    assert_eq!(p2_depth, 2);
+    assert_eq!(p2_ctrl_id, s1_id);
+    assert_eq!(p2_epoch, 1);
+    assert_eq!(p2_parent_dlg, p1_id);
+
+    // ③ S2 on E2 -> WSS delegate_task -> creates depth-3 P3 targeting E0.
+    d2.call_tx
+        .send(make_wss_delegate(
+            "call_wss_d3_0123456789abcdef",
+            &e2_id,
+            r2.connection_generation.unwrap(),
+            "alice_os",
+            &s2_id,
+            "rk-wss-d3",
+            &e0_id,
+        ))
+        .unwrap();
+    let res3 = tokio::time::timeout(Duration::from_secs(5), d2.result_rx.recv())
+        .await
+        .expect("d3 result timeout")
+        .unwrap();
+    assert!(res3.ok, "depth-3 WSS create failed: {:?}", res3.error);
+    let p3_id = res3.delegation_id.unwrap();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let (p3_depth, p3_ctrl_id, p3_parent, p3_root): (i64, String, String, String) = conn
+            .query_row(
+                "SELECT depth, controller_id, parent_delegation_id, root_delegation_id FROM delegations WHERE id = ?1",
+                params![&p3_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(p3_depth, 3);
+        assert_eq!(p3_ctrl_id, s2_id);
+        assert_eq!(p3_parent, p2_id);
+        assert_eq!(p3_root, p1_id);
+    }
+
+    // ④ HTTP takeover depth-2 P2 (1 -> 2): S2 on E2 sending depth-3 (BOTH old & new request_key)
+    //    must fail with `stale_controller_epoch` and 4 zero-side-effect invariants!
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{p2_id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let snap_p2 = capture_delegation_snapshot(&fixture.db, &p2_id);
+    let e0_probe_before = d0.counters.probe_count.load(Ordering::SeqCst);
+    let e0_submit_before = d0.counters.submit_count.load(Ordering::SeqCst);
+    for (cid, rk) in [
+        ("call_wss_d3_oldrk_01234567", "rk-wss-d3"),
+        ("call_wss_d3_newrk_01234567", "rk-wss-d3-after-tk"),
+    ] {
+        d2.call_tx
+            .send(make_wss_delegate(
+                cid,
+                &e2_id,
+                r2.connection_generation.unwrap(),
+                "alice_os",
+                &s2_id,
+                rk,
+                &e0_id,
+            ))
+            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(3), d2.result_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!r.ok);
+        assert_eq!(r.error.as_deref(), Some("stale_controller_epoch"));
+    }
+    assert_eq!(
+        d0.counters.probe_count.load(Ordering::SeqCst),
+        e0_probe_before
+    );
+    assert_eq!(
+        d0.counters.submit_count.load(Ordering::SeqCst),
+        e0_submit_before
+    );
+    assert_delegation_snapshot_unchanged(&snap_p2, &fixture.db, &p2_id);
+
+    // ⑤ HTTP takeover depth-1 P1 (1 -> 2): S1 on E1 sending depth-2 (old & new rk) fails
+    //    `stale_controller_epoch` with 4 zero side effects; new HTTP controller (epoch 2) succeeds!
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{p1_id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let snap_p1 = capture_delegation_snapshot(&fixture.db, &p1_id);
+    let e2_probe_before = d2.counters.probe_count.load(Ordering::SeqCst);
+    let e2_submit_before = d2.counters.submit_count.load(Ordering::SeqCst);
+    for (cid, rk) in [
+        ("call_wss_d2_oldrk_01234567", "rk-wss-d2"),
+        ("call_wss_d2_newrk_01234567", "rk-wss-d2-after-tk"),
+    ] {
+        d1.call_tx
+            .send(make_wss_delegate(
+                cid,
+                &e1_id,
+                r1.connection_generation.unwrap(),
+                "alice_os",
+                &s1_id,
+                rk,
+                &e2_id,
+            ))
+            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!r.ok);
+        assert_eq!(r.error.as_deref(), Some("stale_controller_epoch"));
+    }
+    assert_eq!(
+        d2.counters.probe_count.load(Ordering::SeqCst),
+        e2_probe_before
+    );
+    assert_eq!(
+        d2.counters.submit_count.load(Ordering::SeqCst),
+        e2_submit_before
+    );
+    assert_delegation_snapshot_unchanged(&snap_p1, &fixture.db, &p1_id);
+
+    // New HTTP controller (Browser with X-Controller-Epoch: 2) succeeds creating depth-2 under S1!
+    let http_after_tk = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .header("Idempotency-Key", "idem-wss-http-d2-ok")
+        .json(&json!({
+            "parent_session_id": &s1_id,
+            "target": target_body(&e2_id, "alice_os", "/workspace"),
+            "task_text": "http after wss takeover",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(http_after_tk.status().as_u16(), 200..=202));
+
+    // ⑥ Verify ALL 7 WSS rejection classes separately with 4 zero-side-effect invariants each!
+    // Seed auxiliary records: foreign account B session, unconfirmed child delegation,
+    // taken-over sibling on E1, and untaken-over terminal delegation on E1.
+    let foreign_ses = "ses_wss_foreign_0123456789ab";
+    seed_account_and_env(&fixture.db, 2, "bob_wss", "env_bob_wss", "bob_os");
+    seed_parent_session(
+        &fixture.db,
+        foreign_ses,
+        2,
+        "env_bob_wss",
+        "opencode-work",
+        "/workspace",
+    );
+
+    let unconfirmed_reserved = "ses_wss_unconf_0123456789abc";
+    let term_dlg_id = "dlg_wss_term_0123456789abcde";
+    let term_child_ses = "ses_wss_term_c_0123456789abc";
+    let sib_dlg_id = "dlg_wss_sib_0123456789abcdef";
+    let sib_child_ses = "ses_wss_sib_c_0123456789abcd";
+    seed_delegation_fixture(
+        &fixture.db,
+        term_dlg_id,
+        1,
+        s0_id,
+        "creq_wss_term_0123456789abcd",
+        term_child_ses,
+        "rk-wss-term-outer",
+        &e1_id,
+        "alice_os",
+        "terminal outer",
+        "[]",
+        100,
+    );
+    apply_delegation_update(
+        &fixture.db,
+        term_dlg_id,
+        &format!(
+            "controller_kind = 'parent_session', controller_id = '{s0_id}', controller_epoch = 1, state = 'succeeded', terminal_at = 110, result_delivery_state = 'pending', result_event_id = id || ':result'"
+        ),
+    );
+    seed_delegation_fixture(
+        &fixture.db,
+        sib_dlg_id,
+        1,
+        s0_id,
+        "creq_wss_sib_0123456789abcde",
+        sib_child_ses,
+        "rk-wss-sib-outer",
+        &e1_id,
+        "alice_os",
+        "sibling outer",
+        "[]",
+        100,
+    );
+    assert_eq!(
+        client
+            .post(server.url(&format!("/api/delegations/{sib_dlg_id}/takeover")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"expected_controller_epoch": 1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let full_before_7 = delegation_db_snapshot(&fixture.db);
+    let p_sum = || {
+        d0.counters.probe_count.load(Ordering::SeqCst)
+            + d1.counters.probe_count.load(Ordering::SeqCst)
+            + d2.counters.probe_count.load(Ordering::SeqCst)
+    };
+    let s_sum = || {
+        d0.counters.submit_count.load(Ordering::SeqCst)
+            + d1.counters.submit_count.load(Ordering::SeqCst)
+            + d2.counters.submit_count.load(Ordering::SeqCst)
+    };
+    let probes_before_7 = p_sum();
+    let submits_before_7 = s_sum();
+
+    // (1) Stale/wrong connection_generation -> silently dropped (no frame!).
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_badgen_0123456789ab",
+            &e1_id,
+            r1.connection_generation.unwrap() + 999,
+            "alice_os",
+            &s1_id,
+            "rk-wss-badgen",
+            &e2_id,
+        ))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), d1.result_rx.recv())
+            .await
+            .is_err(),
+        "stale connection_generation must be silently dropped"
+    );
+
+    // (2) call.environment_id != conn_environment_id -> environment_mismatch.
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_badenv_0123456789ab",
+            &e0_id,
+            r1.connection_generation.unwrap(),
+            "alice_os",
+            &s1_id,
+            "rk-wss-badenv",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_env = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_env.ok);
+    assert_eq!(err_env.error.as_deref(), Some("environment_mismatch"));
+
+    // (3) expected_system_account mismatch -> execution_account_mismatch.
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_badacct_0123456789a",
+            &e1_id,
+            r1.connection_generation.unwrap(),
+            "wrong_os_user",
+            &s1_id,
+            "rk-wss-badacct",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_acct = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_acct.ok);
+    assert_eq!(
+        err_acct.error.as_deref(),
+        Some("execution_account_mismatch")
+    );
+
+    // (4) Cross-environment forged parent_session_id (E0 spoofing S1 on E1) -> binding_mismatch.
+    d0.call_tx
+        .send(make_wss_delegate(
+            "call_wss_spoof_0123456789abc",
+            &e0_id,
+            r0.connection_generation.unwrap(),
+            "alice_os",
+            &s1_id,
+            "rk-wss-spoof",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_bind = tokio::time::timeout(Duration::from_secs(3), d0.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_bind.ok);
+    assert_eq!(err_bind.error.as_deref(), Some("binding_mismatch"));
+
+    // (5a) Cross-account parent_session_id -> not_found.
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_xacct_0123456789abc",
+            &e1_id,
+            r1.connection_generation.unwrap(),
+            "alice_os",
+            foreign_ses,
+            "rk-wss-xacct",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_xacct = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_xacct.ok);
+    assert_eq!(err_xacct.error.as_deref(), Some("not_found"));
+
+    // (5b) Unconfirmed reserved_child_session_id -> not_found.
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_unconf_0123456789ab",
+            &e1_id,
+            r1.connection_generation.unwrap(),
+            "alice_os",
+            unconfirmed_reserved,
+            "rk-wss-unconf",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_unconf = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_unconf.ok);
+    assert_eq!(err_unconf.error.as_deref(), Some("not_found"));
+
+    // (6) Taken-over sibling on E1 -> stale_controller_epoch.
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_sib_0123456789abcde",
+            &e1_id,
+            r1.connection_generation.unwrap(),
+            "alice_os",
+            sib_child_ses,
+            "rk-wss-sib-nested",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_sib = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_sib.ok);
+    assert_eq!(err_sib.error.as_deref(), Some("stale_controller_epoch"));
+
+    // (7) Untaken-over terminal outer delegation -> already_terminal.
+    d1.call_tx
+        .send(make_wss_delegate(
+            "call_wss_term_0123456789abcd",
+            &e1_id,
+            r1.connection_generation.unwrap(),
+            "alice_os",
+            term_child_ses,
+            "rk-wss-term-nested",
+            &e2_id,
+        ))
+        .unwrap();
+    let err_term = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!err_term.ok);
+    assert_eq!(err_term.error.as_deref(), Some("already_terminal"));
+
+    // Assert ALL 4 zero-side-effect invariants across all 7 WSS rejection classes!
+    assert_eq!(delegation_db_snapshot(&fixture.db), full_before_7);
+    assert_eq!(p_sum(), probes_before_7);
+    assert_eq!(s_sum(), submits_before_7);
+
+    // ⑦ Read-only WSS GetDelegation and ListTargets remain ok: true after takeover!
+    d1.call_tx
+        .send(json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": "call_wss_get_0123456789abcde",
+            "environment_id": &e1_id,
+            "connection_generation": r1.connection_generation.unwrap(),
+            "expected_system_account": "alice_os",
+            "parent_session_id": &s1_id,
+            "action": "get_delegation",
+            "delegation_id": &p2_id
+        }))
+        .unwrap();
+    let get_res = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(get_res.ok, "GetDelegation must stay ok after takeover");
+
+    d1.call_tx
+        .send(json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": "call_wss_list_0123456789abcd",
+            "environment_id": &e1_id,
+            "connection_generation": r1.connection_generation.unwrap(),
+            "expected_system_account": "alice_os",
+            "parent_session_id": &s1_id,
+            "action": "list_targets"
+        }))
+        .unwrap();
+    let list_res = tokio::time::timeout(Duration::from_secs(3), d1.result_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(list_res.ok, "ListTargets must stay ok after takeover");
+
+    d0.task.abort();
+    d1.task.abort();
+    d2.task.abort();
+}
+
+#[tokio::test]
+async fn concurrent_takeover_single_winner_and_post_commit_settlement_e2e() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-c10", "alice_os").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = spawn_interactive_daemon(ws, &env_id, "alice_os", "opencode-work", "/workspace");
+
+    let parent_ses = "ses_c10_parent_0123456789abcd";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace",
+    );
+
+    let created = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-c10-p1")
+        .json(&json!({
+            "parent_session_id": parent_ses,
+            "target": target_body(&env_id, "alice_os", "/workspace"),
+            "task_text": "c10 task",
+            "references": [],
+            "wait_timeout_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(created.status().as_u16(), 200..=202));
+    let dlg: Value = created.json().await.unwrap();
+    let id = dlg["delegation_id"].as_str().unwrap().to_owned();
+    let child_ses = dlg["child_session_id"].as_str().unwrap().to_owned();
+    let child_req = dlg["child_request_id"].as_str().unwrap().to_owned();
+
+    // (a) 6 concurrent takeover requests competing for epoch=1 -> strictly 1x 200, 5x 409,
+    //     epoch == 2, and strictly 1 controller_changed event.
+    let url = server.url(&format!("/api/delegations/{id}/takeover"));
+    let mut futs = Vec::new();
+    for _ in 0..6 {
+        let c = client.clone();
+        let u = url.clone();
+        let ck = cookie.clone();
+        let or = server.origin();
+        let cs = csrf.clone();
+        futs.push(async move {
+            c.post(u)
+                .header("Cookie", ck)
+                .header("Origin", or)
+                .header("X-CSRF-Token", cs)
+                .json(&json!({"expected_controller_epoch": 1}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        });
+    }
+    let statuses = futures_util::future::join_all(futs).await;
+    assert_eq!(statuses.iter().filter(|&&s| s == 200).count(), 1);
+    assert_eq!(statuses.iter().filter(|&&s| s == 409).count(), 5);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let epoch: i64 = conn
+            .query_row(
+                "SELECT controller_epoch FROM delegations WHERE id = ?1",
+                params![&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, 2);
+        let ev_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'controller_changed'",
+                params![&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ev_count, 1);
+    }
+
+    // (b) Concurrent takeover(2 -> 3) vs old-controller reply(epoch=2) on pending interaction:
+    //     never double-win or half-write.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (
+                request_id, session_id, account_id, environment_id, instance_id,
+                directory, canonical_directory, provider_id, model_id, variant,
+                text, references_json, state, attempt_id, created_at, updated_at
+             ) VALUES (?1, ?2, 1, ?3, 'opencode-work', '/workspace', '/workspace', 'anthropic', 'claude-sonnet', '', 'hi', '[]', 'accepted', 'att_c10_1', 100, 100)",
+            params![&child_req, &child_ses, &env_id],
+        )
+        .unwrap();
+        let spec = json!({
+            "kind":"permission",
+            "permission_id":"per_c10_race",
+            "action":"write",
+            "resources":[{"raw":"a.txt","resolved":"/workspace/a.txt","outside_workspace":false}],
+            "message":"Allow?",
+            "source_tool":"call_1",
+            "working_directory":"/workspace",
+            "options":["once","reject"]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO chat_interactions (
+                session_id, interaction_id, request_id, environment_id,
+                connection_generation, kind, item_id, state, spec_json, created_at, updated_at
+             ) VALUES (?1, 'permission:per_c10_race', ?2, ?3, ?4, 'permission', 'per_c10_race', 'pending', ?5, 100, 100)",
+            params![&child_ses, &child_req, &env_id, ready.connection_generation.unwrap() as i64, spec],
+        )
+        .unwrap();
+    }
+    let (_, tok_new) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "tok-c10",
+        json!(["delegation", "write_sessions", "control_interactions"]),
+    )
+    .await;
+    let tk_fut = client
+        .post(&url)
+        .bearer_auth(&tok_new)
+        .json(&json!({"expected_controller_epoch": 2}))
+        .send();
+    let reply_fut = client
+        .post(server.url(&format!(
+            "/api/sessions/{child_ses}/interactions/permission:per_c10_race/reply"
+        )))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .json(&json!({"decision": "once"}))
+        .send();
+    let (tk_r, reply_r) = tokio::join!(tk_fut, reply_fut);
+    let tk_r = tk_r.unwrap();
+    let reply_r = reply_r.unwrap();
+    assert_eq!(tk_r.status(), 200);
+    let reply_status = reply_r.status().as_u16();
+    assert!(
+        matches!(reply_status, 202 | 409),
+        "unexpected concurrent reply status {reply_status}"
+    );
+    if reply_status == 409 {
+        assert_eq!(
+            reply_r.json::<Value>().await.unwrap()["error"],
+            "stale_controller_epoch"
+        );
+        // Since old reply was fenced, new controller at epoch 3 cleanly claims it!
+        let new_claim = client
+            .post(server.url(&format!(
+                "/api/sessions/{child_ses}/interactions/permission:per_c10_race/reply"
+            )))
+            .bearer_auth(&tok_new)
+            .header("X-Controller-Epoch", "3")
+            .json(&json!({"decision": "once"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(new_claim.status(), 202);
+    } else {
+        // Old reply won before takeover -> subsequent old reply at epoch 2 is fenced 409.
+        let followup = client
+            .post(server.url(&format!(
+                "/api/sessions/{child_ses}/interactions/permission:per_c10_race/reply"
+            )))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("X-Controller-Epoch", "2")
+            .json(&json!({"decision": "once"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(followup.status(), 409);
+        assert_eq!(
+            followup.json::<Value>().await.unwrap()["error"],
+            "stale_controller_epoch"
+        );
+    }
+
+    // (c) E2E post-commit settlement convergence: hold Daemon ChatAck while HTTP takeover(3 -> 4) commits,
+    //     then release ChatAck -> in-flight send converges to 202/accepted, follow-up by old controller gets 409!
+    daemon.counters.hold_next_chat.store(true, Ordering::SeqCst);
+    let inflight_send = tokio::spawn({
+        let c = client.clone();
+        let u = server.url("/api/sessions");
+        let tk = tok_new.clone();
+        let cs = child_ses.clone();
+        let gen_num = ready.connection_generation;
+        async move {
+            c.post(u)
+                .bearer_auth(&tk)
+                .header("X-Controller-Epoch", "3")
+                .json(&json!({
+                    "request_id": "req_c10_inflight_0123456789a",
+                    "session_id": cs,
+                    "connection_generation": gen_num,
+                    "text": "inflight before takeover"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        daemon.counters.chat_received.notified(),
+    )
+    .await
+    .expect("daemon must receive committed chat_submit");
+
+    // Takeover 3 -> 4 to Browser while chat_submit is in flight.
+    let tk_inflight = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 3}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk_inflight.status(), 200);
+
+    // Release Daemon ACK -> already-committed send settles cleanly!
+    daemon.counters.hold_chat_ack.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), inflight_send)
+            .await
+            .unwrap()
+            .unwrap(),
+        202
+    );
+    let settled_state: String = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row(
+            "SELECT state FROM chat_requests WHERE request_id = 'req_c10_inflight_0123456789a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(settled_state, "accepted");
+
+    // Old controller (Token, epoch 3) follow-up send -> 409 stale_controller_epoch; new controller Browser (epoch 4) -> 202!
+    let stale_after = client
+        .post(server.url("/api/sessions"))
+        .bearer_auth(&tok_new)
+        .header("X-Controller-Epoch", "3")
+        .json(&json!({
+            "request_id": "req_c10_stale_after_01234567",
+            "session_id": &child_ses,
+            "connection_generation": ready.connection_generation,
+            "text": "stale after"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_after.status(), 409);
+    assert_eq!(
+        stale_after.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+
+    let new_after = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "4")
+        .json(&json!({
+            "request_id": "req_c10_new_after_0123456789",
+            "session_id": &child_ses,
+            "connection_generation": ready.connection_generation,
+            "text": "new ctrl ok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_after.status(), 202);
+
+    daemon.task.abort();
+}
+
+#[tokio::test]
+async fn takeover_state_matrix_submitting_uncertain_terminal_and_512_fifo_retention() {
+    let (fixture, server, client, cookie, csrf, id) = seeded_epoch_fixture().await;
+    let store = Store::open_initialized(&fixture.db).unwrap();
+
+    // 1. `submitting` (child_session_id = NULL) allows takeover (1 -> 2) without forging child_session_id.
+    apply_delegation_update(
+        &fixture.db,
+        &id,
+        "state = 'submitting', child_session_id = NULL, child_confirmed_at = NULL, error_code = NULL",
+    );
+    let tk_sub = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk_sub.status(), 200);
+    assert_eq!(tk_sub.json::<Value>().await.unwrap()["controller_epoch"], 2);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let (st, child): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, child_session_id FROM delegations WHERE id = ?1",
+                params![&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "submitting");
+        assert_eq!(child, None);
+    }
+
+    // 2. `uncertain` allows takeover (2 -> 3) and strictly preserves state, needs_verification=1, uncertain_reason.
+    apply_delegation_update(
+        &fixture.db,
+        &id,
+        "state = 'uncertain', needs_verification = 1, uncertain_reason = 'submit_timeout', error_code = 'delivery_uncertain'",
+    );
+    let tk_unc = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk_unc.status(), 200);
+    assert_eq!(tk_unc.json::<Value>().await.unwrap()["controller_epoch"], 3);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let (st, nv, reason): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT state, needs_verification, uncertain_reason FROM delegations WHERE id = ?1",
+                params![&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "uncertain");
+        assert_eq!(nv, 1);
+        assert_eq!(reason.as_deref(), Some("submit_timeout"));
+    }
+
+    // 3. All 4 terminal states reject takeover with 409 `already_terminal` (BOTH matching epoch 3 AND stale epoch 1!)
+    //    and preserve all 8 snapshot fields unchanged (D4: terminal strictly before stale!).
+    for (term_state, err_sql) in [
+        ("succeeded", "NULL"),
+        ("failed", "'execution_failed'"),
+        ("cancelled", "NULL"),
+        ("incomplete", "'delivery_uncertain'"),
+    ] {
+        apply_delegation_update(
+            &fixture.db,
+            &id,
+            &format!(
+                "state = '{term_state}', needs_verification = 0, uncertain_reason = NULL, terminal_at = 200, error_code = {err_sql}, result_delivery_state = 'pending', result_event_id = id || ':result', result_delivered_at = NULL"
+            ),
+        );
+        let before_term = capture_delegation_snapshot(&fixture.db, &id);
+        for expected_ep in [3, 1] {
+            let resp = client
+                .post(server.url(&format!("/api/delegations/{id}/takeover")))
+                .header("Cookie", &cookie)
+                .header("Origin", server.origin())
+                .header("X-CSRF-Token", &csrf)
+                .json(&json!({"expected_controller_epoch": expected_ep}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 409, "state={term_state} ep={expected_ep}");
+            assert_eq!(
+                resp.json::<Value>().await.unwrap()["error"],
+                "already_terminal",
+                "state={term_state} ep={expected_ep}"
+            );
+            assert_delegation_snapshot_unchanged(&before_term, &fixture.db, &id);
+        }
+    }
+
+    // 4. 512 FIFO retention: reset to running, fill to exactly seq=512 (window 1..=512),
+    //    then real POST /takeover (3 -> 4) lands `controller_changed` at seq=513,
+    //    evicting seq=1 (window 2..=513), after_seq=1 -> 410 cursor_expired, epoch=4 retained!
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "DELETE FROM delegation_events WHERE delegation_id = ?1",
+            params![&id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'running', terminal_at = NULL, error_code = NULL, result_delivery_state = 'none', result_event_id = NULL, result_delivered_at = NULL, last_event_seq = 0, child_session_id = 'ses_epoch_child_0123456789', child_confirmed_at = 101 WHERE id = ?1",
+            params![&id],
+        )
+        .unwrap();
+    }
+    for n in 1..=512 {
+        store
+            .append_server_delegation_event(&id, "progress", &format!("{{\"n\":{n}}}"), 1000 + n)
+            .unwrap();
+    }
+    let tk_513 = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 3}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk_513.status(), 200);
+    let b513: Value = tk_513.json().await.unwrap();
+    assert_eq!(b513["controller_epoch"], 4);
+    assert_eq!(b513["event_seq"], 513);
+
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let (count, min_seq, max_seq): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MIN(seq), MAX(seq) FROM delegation_events WHERE delegation_id = ?1",
+                params![&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 512);
+        assert_eq!(min_seq, 2);
+        assert_eq!(max_seq, 513);
+    }
+
+    let expired = client
+        .get(server.url(&format!("/api/delegations/{id}/events?after_seq=1")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 410);
+    assert_eq!(
+        expired.json::<Value>().await.unwrap()["error"],
+        "cursor_expired"
+    );
+
+    let detail: Value = client
+        .get(server.url(&format!("/api/delegations/{id}")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["controller_epoch"], 4);
+}
+
+#[tokio::test]
+async fn delegation_guard_primitives_fence_cancel_and_queue_helpers() {
+    let (fixture, server, client, cookie, csrf, id) = seeded_epoch_fixture().await;
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let child_ses = "ses_epoch_child_0123456789";
+
+    // Takeover via real HTTP 1 -> 2 to HttpBrowser ("account:1").
+    let tk = client
+        .post(server.url(&format!("/api/delegations/{id}/takeover")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk.status(), 200);
+
+    // 1. Old controller (ParentSession, epoch 1) and stale Browser (epoch 1) rejected with STRICT StaleControllerEpoch.
+    let before = capture_delegation_snapshot(&fixture.db, &id);
+    for (kind, cid, ep) in [
+        (
+            DelegationPrincipalKind::ParentSession,
+            "ses_epoch_parent_0123456789ab",
+            1,
+        ),
+        (DelegationPrincipalKind::HttpBrowser, "account:1", 1),
+    ] {
+        assert_eq!(
+            store.record_cancel_operation(
+                "can_stale_12_0123456789abc",
+                1,
+                &id,
+                &[&id],
+                DelegationCancelScope::Tree,
+                kind,
+                cid,
+                ep,
+                "cancel-key-stale",
+                110,
+            ),
+            Err(DelegationDbError::StaleControllerEpoch)
+        );
+        assert_eq!(
+            store.enqueue_delegation_supplement(
+                "qsup_stale_12_0123456789ab",
+                1,
+                &id,
+                child_ses,
+                kind,
+                cid,
+                ep,
+                "queue-key-stale",
+                "next",
+                110,
+            ),
+            Err(DelegationDbError::StaleControllerEpoch)
+        );
+    }
+    assert_delegation_snapshot_unchanged(&before, &fixture.db, &id);
+
+    // 2. Current controller (HttpBrowser, "account:1", epoch 2) succeeds for both helpers!
+    store
+        .record_cancel_operation(
+            "can_ok_12_0123456789abcdef",
+            1,
+            &id,
+            &[&id],
+            DelegationCancelScope::Child,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            2,
+            "cancel-key-ok",
+            115,
+        )
+        .unwrap();
+    let seq = store
+        .enqueue_delegation_supplement(
+            "qsup_ok_12_0123456789abcde",
+            1,
+            &id,
+            child_ses,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            2,
+            "queue-key-ok",
+            "follow-up turn",
+            116,
+        )
+        .unwrap();
+    assert_eq!(seq, 1);
+
+    // 3. Revoke owner `delegation` capability -> STRICT Forbidden for both helpers!
+    set_owner_capabilities(&fixture.db, 1, &["read_targets", "write_sessions"]);
+    let before_cap = capture_delegation_snapshot(&fixture.db, &id);
+    assert_eq!(
+        store.record_cancel_operation(
+            "can_forb_12_0123456789abcd",
+            1,
+            &id,
+            &[&id],
+            DelegationCancelScope::Child,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            2,
+            "cancel-key-forb",
+            120,
+        ),
+        Err(DelegationDbError::Forbidden)
+    );
+    assert_eq!(
+        store.enqueue_delegation_supplement(
+            "qsup_forb_12_0123456789abc",
+            1,
+            &id,
+            child_ses,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            2,
+            "queue-key-forb",
+            "forbidden",
+            120,
+        ),
+        Err(DelegationDbError::Forbidden)
+    );
+    assert_delegation_snapshot_unchanged(&before_cap, &fixture.db, &id);
+
+    // 4. Restore capability and move delegation to terminal -> STRICT AlreadyTerminal for both helpers!
+    set_owner_capabilities(&fixture.db, 1, &full_owner_capabilities());
+    apply_delegation_update(
+        &fixture.db,
+        &id,
+        "state = 'succeeded', terminal_at = 125, result_delivery_state = 'pending', result_event_id = id || ':result'",
+    );
+    let before_term = capture_delegation_snapshot(&fixture.db, &id);
+    assert_eq!(
+        store.record_cancel_operation(
+            "can_term_12_0123456789abcd",
+            1,
+            &id,
+            &[&id],
+            DelegationCancelScope::Child,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            2,
+            "cancel-key-term",
+            130,
+        ),
+        Err(DelegationDbError::AlreadyTerminal)
+    );
+    assert_eq!(
+        store.enqueue_delegation_supplement(
+            "qsup_term_12_0123456789abc",
+            1,
+            &id,
+            child_ses,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            2,
+            "queue-key-term",
+            "after terminal",
+            130,
+        ),
+        Err(DelegationDbError::AlreadyTerminal)
+    );
+    assert_delegation_snapshot_unchanged(&before_term, &fixture.db, &id);
 }

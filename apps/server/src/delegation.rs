@@ -36,9 +36,10 @@ use crate::auth;
 use crate::chat_references::{ReferenceVerifyError, verify_new_references};
 use crate::db::{BearerControlAuth, DirectoryRecord};
 use crate::delegation_db::{
-    AppendDelegationEventResult, DelegationCancelOperationRecord, DelegationDbError,
-    DelegationEventCursor, DelegationEventsQueryResult, DelegationQueuedSupplementRecord,
-    DelegationReadNode, DelegationRecord, NewDelegation, StartDelegationResult,
+    AppendDelegationEventResult, ControllerIdentity, DelegationCancelOperationRecord,
+    DelegationDbError, DelegationEventCursor, DelegationEventsQueryResult,
+    DelegationQueuedSupplementRecord, DelegationReadNode, DelegationRecord, NewDelegation,
+    StartDelegationResult,
 };
 use crate::server::{
     AppState, AuthContext, AuthMethod, ChatReferenceHttp, DaemonSocketControl,
@@ -123,7 +124,7 @@ fn parse_required_idempotency_key(headers: &HeaderMap) -> Result<String, Respons
     Ok(text.to_owned())
 }
 
-fn delegation_db_error_response(err: DelegationDbError) -> Response {
+pub(crate) fn delegation_db_error_response(err: DelegationDbError) -> Response {
     match err {
         DelegationDbError::Unauthenticated => {
             error_response(StatusCode::UNAUTHORIZED, "unauthenticated")
@@ -173,6 +174,122 @@ fn delegation_db_error_response(err: DelegationDbError) -> Response {
             tracing::error!("delegation persistence failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
+    }
+}
+
+pub(crate) fn parse_optional_controller_epoch(
+    headers: &HeaderMap,
+) -> Result<Option<i64>, Response> {
+    let mut values = headers.get_all("x-controller-epoch").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    let Ok(text) = value.to_str() else {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request"));
+    };
+    if text.is_empty()
+        || !text.as_bytes().iter().all(u8::is_ascii_digit)
+        || text.as_bytes().first() == Some(&b'0')
+    {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    text.parse::<i64>()
+        .map(Some)
+        .map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid_request"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TakeoverPayload {
+    expected_controller_epoch: i64,
+}
+
+const MAX_TAKEOVER_HTTP_BODY_BYTES: usize = 4096;
+
+pub(crate) fn controller_from_auth_context(
+    context: &AuthContext,
+) -> (DelegationPrincipalKind, String, Option<&str>) {
+    match &context.method {
+        AuthMethod::Browser(_) => (
+            DelegationPrincipalKind::HttpBrowser,
+            format!("account:{}", context.account_id),
+            None,
+        ),
+        AuthMethod::Bearer(bearer) => (
+            DelegationPrincipalKind::HttpToken,
+            format!("token:{}", bearer.token_id),
+            Some(bearer.token_id.as_str()),
+        ),
+    }
+}
+
+pub(crate) async fn takeover_delegation_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(delegation_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    if uri.query().is_some() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
+    }
+    if !is_valid_delegation_id(&delegation_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_delegation");
+    }
+    if let Some(cl) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        && cl > MAX_TAKEOVER_HTTP_BODY_BYTES
+    {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large");
+    }
+    let bytes = match axum::body::to_bytes(body, MAX_TAKEOVER_HTTP_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large"),
+    };
+    let Ok(payload) = serde_json::from_slice::<TakeoverPayload>(&bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if payload.expected_controller_epoch < 1 {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let (kind, controller_id, token_id) = controller_from_auth_context(&context);
+    match state.store.takeover_delegation(
+        &delegation_id,
+        context.account_id,
+        ControllerIdentity {
+            kind,
+            id: &controller_id,
+        },
+        payload.expected_controller_epoch,
+        token_id,
+        auth::now_unix_secs(),
+    ) {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "delegation_id": outcome.delegation_id,
+                "controller_kind": outcome.controller_kind.as_str(),
+                "controller_id": outcome.controller_id,
+                "controller_epoch": outcome.controller_epoch,
+                "previous_controller_kind": outcome.previous_controller_kind.as_str(),
+                "previous_controller_id": outcome.previous_controller_id,
+                "previous_epoch": outcome.previous_epoch,
+                "changed": outcome.changed,
+                "event_seq": outcome.event_seq,
+                "updated_at": outcome.updated_at,
+            })),
+        )
+            .into_response(),
+        Err(error) => delegation_db_error_response(error),
     }
 }
 
@@ -786,6 +903,10 @@ pub(crate) async fn create_delegation_http(
     {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
+    let expected_controller_epoch = match parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
 
     // 2. Body size limit (81,920 B -> 413 frame_too_large).
     if let Some(cl) = headers
@@ -871,19 +992,22 @@ pub(crate) async fn create_delegation_http(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-
-    let (caller_kind, caller_id, bearer_token_id) = match &context.method {
-        AuthMethod::Browser(_) => (
-            DelegationPrincipalKind::HttpBrowser,
-            format!("account:{}", context.account_id),
-            None,
-        ),
-        AuthMethod::Bearer(bearer) => (
-            DelegationPrincipalKind::HttpToken,
-            format!("token:{}", bearer.token_id),
-            Some(bearer.token_id.as_str()),
-        ),
-    };
+    let (caller_kind, caller_id, bearer_token_id) = controller_from_auth_context(&context);
+    if let Err(error) = state.store.check_session_controller_access(
+        &parent_session.id,
+        context.account_id,
+        Some(crate::delegation_db::ControllerExpectation {
+            identity: ControllerIdentity {
+                kind: caller_kind,
+                id: &caller_id,
+            },
+            expected_epoch: expected_controller_epoch,
+            bearer_token_id,
+        }),
+        auth::now_unix_secs(),
+    ) {
+        return delegation_db_error_response(error);
+    }
 
     // 8. R4 Idempotency pre-check BEFORE online parent verification or target probe:
     // recheck Bearer Files scope first, then compare R1 generation-free fingerprint,
@@ -1017,7 +1141,7 @@ pub(crate) async fn create_delegation_http(
         ) {
             return Err(DelegationDbError::InvalidStateTransition);
         }
-        state.store.create_delegation(
+        state.store.create_delegation_with_controller(
             NewDelegation {
                 id: &delegation_id,
                 account_id: context.account_id,
@@ -1041,6 +1165,7 @@ pub(crate) async fn create_delegation_http(
                 reserved_child_session_id: &reserved_child_session_id,
                 target_connection_generation: probe.generation,
             },
+            expected_controller_epoch,
             bearer_token_id,
             create_now,
         )
@@ -1615,6 +1740,15 @@ pub(crate) async fn handle_delegation_call(
                 .wait_timeout_secs
                 .unwrap_or(DEFAULT_SYNC_WAIT_TIMEOUT_SECS);
 
+            if let Err(error) = state.store.check_nested_wss_parent_delegation(
+                &call.parent_session_id,
+                account_id,
+                &conn_environment_id,
+            ) {
+                reply_err(delegation_db_error_code(&error));
+                return;
+            }
+
             // Idempotency pre-check BEFORE online reference verify or target probe.
             if let Ok(Some(existing)) = state.store.find_delegation_by_idempotency(
                 account_id,
@@ -1750,7 +1884,7 @@ pub(crate) async fn handle_delegation_call(
                 ) {
                     return Err(DelegationDbError::InvalidStateTransition);
                 }
-                state.store.create_delegation(
+                state.store.create_delegation_with_controller(
                     NewDelegation {
                         id: &delegation_id,
                         account_id,
@@ -1774,6 +1908,7 @@ pub(crate) async fn handle_delegation_call(
                         reserved_child_session_id: &reserved_child_session_id,
                         target_connection_generation: probe.generation,
                     },
+                    None,
                     None,
                     create_now,
                 )

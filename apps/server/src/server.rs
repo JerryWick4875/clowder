@@ -303,6 +303,10 @@ pub fn build_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/api/delegations/{id}/takeover",
+            post(crate::delegation::takeover_delegation_http).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/delegations/{id}",
             get(crate::delegation::get_delegation_http),
         )
@@ -3677,6 +3681,10 @@ async fn stop_chat(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
+    let expected_epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
     let Ok(Json(payload)) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
@@ -3694,6 +3702,24 @@ async fn stop_chat(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
+    let (controller_kind, controller_id, bearer_token_id) =
+        crate::delegation::controller_from_auth_context(&context);
+    let controller_expectation = crate::delegation_db::ControllerExpectation {
+        identity: crate::delegation_db::ControllerIdentity {
+            kind: controller_kind,
+            id: &controller_id,
+        },
+        expected_epoch,
+        bearer_token_id,
+    };
+    if let Err(error) = state.store.check_session_controller_access(
+        &session.id,
+        context.account_id,
+        Some(controller_expectation),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     let record = match chat_environment_error(&state, &context, &session.environment_id) {
         Ok(record) => record,
         Err((status, code)) => return chat_error_with_state(status, code, "failed"),
@@ -3726,12 +3752,13 @@ async fn stop_chat(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
-    match state.store.begin_chat_stop(
+    match state.store.begin_chat_stop_with_controller(
         &session.id,
         &active.request_id,
         context.account_id,
         context.control_authorization(crate::token::Capability::ControlStop),
         auth::now_unix_secs(),
+        Some(controller_expectation),
     ) {
         Ok(crate::db::BeginChatStopResult::Created(event)) => {
             broadcast_chat_record(&state, context.account_id, event);
@@ -3746,7 +3773,12 @@ async fn stop_chat(
         Ok(crate::db::BeginChatStopResult::NoActiveTurn) => {
             return chat_error_with_state(StatusCode::CONFLICT, "no_active_turn", "failed");
         }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
+            return crate::delegation::delegation_db_error_response(error);
+        }
+        Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        )) => {
             return token_store_error(err);
         }
         Err(_) => {
@@ -3970,9 +4002,39 @@ async fn reply_chat_interaction(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
+    let expected_epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
     let Ok(Json(payload)) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
+    let session = match state
+        .store
+        .find_chat_session_for_account(&session_id, context.account_id)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    let (controller_kind, controller_id, bearer_token_id) =
+        crate::delegation::controller_from_auth_context(&context);
+    let controller_expectation = crate::delegation_db::ControllerExpectation {
+        identity: crate::delegation_db::ControllerIdentity {
+            kind: controller_kind,
+            id: &controller_id,
+        },
+        expected_epoch,
+        bearer_token_id,
+    };
+    if let Err(error) = state.store.check_session_controller_access(
+        &session.id,
+        context.account_id,
+        Some(controller_expectation),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     let Ok(decision) = serde_json::from_value::<InteractionDecision>(json!(payload.decision))
     else {
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_decision");
@@ -4044,14 +4106,7 @@ async fn reply_chat_interaction(
             &interaction.state,
         );
     }
-    let instance_id = match state
-        .store
-        .find_chat_session_for_account(&session_id, context.account_id)
-    {
-        Ok(Some(session)) => session.instance_id,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
-        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    };
+    let instance_id = session.instance_id;
     if !state.targets.supports_interaction_for_session(
         &interaction.environment_id,
         interaction.connection_generation,
@@ -4145,13 +4200,14 @@ async fn reply_chat_interaction(
         &interaction.environment_id,
         interaction.connection_generation,
         || {
-            let result = state.store.claim_chat_interaction(
+            let result = state.store.claim_chat_interaction_with_controller(
                 &interaction,
                 context.account_id,
                 decision.as_str(),
                 answer_summary.as_deref(),
                 context.control_authorization(crate::token::Capability::ControlInteractions),
                 auth::now_unix_secs(),
+                Some(controller_expectation),
             );
             if let Ok(crate::db::ClaimInteractionResult::Claimed(_, event)) = &result {
                 broadcast_chat_record(&state, context.account_id, event.clone());
@@ -4160,10 +4216,15 @@ async fn reply_chat_interaction(
         },
     ) {
         Some(Ok(result)) => result,
-        Some(Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded))) => {
+        Some(Err(crate::db::ControlWriteError::Delegation(error))) => {
+            return crate::delegation::delegation_db_error_response(error);
+        }
+        Some(Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        ))) => {
             return token_store_error(err);
         }
-        Some(Err(_)) => {
+        Some(Err(crate::db::ControlWriteError::Store(_))) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
         None => {
@@ -4714,12 +4775,20 @@ async fn respond_submitting_chat(
     context: &AuthContext,
     existing: crate::db::ChatRequestRecord,
     connection_generation: Option<u64>,
+    expected_epoch: Option<i64>,
 ) -> Response {
+    let (controller_kind, controller_id, bearer_token_id) =
+        crate::delegation::controller_from_auth_context(context);
+    let controller_expectation = crate::delegation_db::ControllerExpectation {
+        identity: crate::delegation_db::ControllerIdentity {
+            kind: controller_kind,
+            id: &controller_id,
+        },
+        expected_epoch,
+        bearer_token_id,
+    };
     if references_are_nonempty(&existing.references_json) && !has_files_scope(context) {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
-    }
-    if state.chat_attempts.is_active(&existing.attempt_id) {
-        return respond_existing_chat(state, context, existing).await;
     }
     let existing_session = match state
         .store
@@ -4729,6 +4798,17 @@ async fn respond_submitting_chat(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
+    if let Err(error) = state.store.check_session_controller_access(
+        &existing_session.id,
+        context.account_id,
+        Some(controller_expectation),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
+    if state.chat_attempts.is_active(&existing.attempt_id) {
+        return respond_existing_chat(state, context, existing).await;
+    }
     if let Some(bot_id) = existing_session.bot_id.as_deref() {
         let bot = match state.store.find_bot_for_account(bot_id, context.account_id) {
             Ok(Some(bot)) => bot,
@@ -4740,7 +4820,8 @@ async fn respond_submitting_chat(
         }
     }
     let now = auth::now_unix_secs();
-    match state.store.recover_stale_chat_request(
+    match state.store.recover_stale_chat_request_with_controller(
+        &existing.session_id,
         &existing.request_id,
         context.account_id,
         &existing.attempt_id,
@@ -4750,6 +4831,7 @@ async fn respond_submitting_chat(
             references_are_nonempty(&existing.references_json),
         ),
         now,
+        Some(controller_expectation),
     ) {
         Ok(_) => {
             let current =
@@ -4758,18 +4840,27 @@ async fn respond_submitting_chat(
                     Err(response) => return response,
                 };
             if current.state == "uncertain" {
-                return resubmit_uncertain_chat(state, context, current, connection_generation)
-                    .await;
+                return resubmit_uncertain_chat(
+                    state,
+                    context,
+                    current,
+                    connection_generation,
+                    expected_epoch,
+                )
+                .await;
             }
             respond_existing_chat(state, context, current).await
         }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
-            token_store_error(err)
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
+            crate::delegation::delegation_db_error_response(error)
         }
-        Err(StoreError::BotDeleted) => {
+        Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        )) => token_store_error(err),
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDeleted)) => {
             chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed")
         }
-        Err(StoreError::BotDisabled) => {
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDisabled)) => {
             chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed")
         }
         Err(_) => {
@@ -4797,6 +4888,20 @@ async fn send_chat(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
+    let expected_epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
+    let (controller_kind, controller_id, bearer_token_id) =
+        crate::delegation::controller_from_auth_context(&context);
+    let controller_expectation = crate::delegation_db::ControllerExpectation {
+        identity: crate::delegation_db::ControllerIdentity {
+            kind: controller_kind,
+            id: &controller_id,
+        },
+        expected_epoch,
+        bearer_token_id,
+    };
     let payload = match payload {
         Ok(Json(payload)) => payload,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -4878,6 +4983,14 @@ async fn send_chat(
             {
                 return error_response(StatusCode::FORBIDDEN, "forbidden");
             }
+            if let Err(error) = state.store.check_session_controller_access(
+                &existing_session.id,
+                context.account_id,
+                Some(controller_expectation),
+                auth::now_unix_secs(),
+            ) {
+                return crate::delegation::delegation_db_error_response(error);
+            }
             if stored_fingerprint != fingerprint {
                 return chat_error_with_state(
                     StatusCode::CONFLICT,
@@ -4928,6 +5041,14 @@ async fn send_chat(
         {
             return error_response(StatusCode::FORBIDDEN, "forbidden");
         }
+        if let Err(error) = state.store.check_session_controller_access(
+            &existing_session.id,
+            context.account_id,
+            Some(controller_expectation),
+            now,
+        ) {
+            return crate::delegation::delegation_db_error_response(error);
+        }
         if !chat_payload_matches_request(
             &payload,
             &references_json,
@@ -4944,7 +5065,8 @@ async fn send_chat(
                     "failed",
                 );
             };
-            if let Err(error) = state.store.bind_chat_idempotency(
+            if let Err(error) = state.store.bind_chat_idempotency_with_controller(
+                &existing_session.id,
                 context.account_id,
                 idempotency_key.as_deref().unwrap_or_default(),
                 fingerprint,
@@ -4955,19 +5077,28 @@ async fn send_chat(
                     existing_session.bot_id.as_deref(),
                     references_are_nonempty(&existing.references_json),
                 ),
+                Some(controller_expectation),
             ) {
                 return match error {
-                    StoreError::IdempotencyConflict => chat_error_with_state(
-                        StatusCode::CONFLICT,
-                        "idempotency_conflict",
-                        "failed",
-                    ),
-                    StoreError::RequestConflict => {
+                    crate::db::ControlWriteError::Delegation(error) => {
+                        crate::delegation::delegation_db_error_response(error)
+                    }
+                    crate::db::ControlWriteError::Store(StoreError::IdempotencyConflict) => {
+                        chat_error_with_state(
+                            StatusCode::CONFLICT,
+                            "idempotency_conflict",
+                            "failed",
+                        )
+                    }
+                    crate::db::ControlWriteError::Store(StoreError::RequestConflict) => {
                         chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed")
                     }
-                    StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
-                        token_store_error(error)
-                    }
+                    crate::db::ControlWriteError::Store(
+                        StoreError::TokenNotFound | StoreError::TokenScopeExceeded,
+                    ) => token_store_error(match error {
+                        crate::db::ControlWriteError::Store(error) => error,
+                        _ => unreachable!(),
+                    }),
                     _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
                 };
             }
@@ -4979,6 +5110,7 @@ async fn send_chat(
                 &context,
                 existing,
                 payload.connection_generation,
+                expected_epoch,
             )
             .await;
         }
@@ -4988,6 +5120,7 @@ async fn send_chat(
                 &context,
                 existing,
                 payload.connection_generation,
+                expected_epoch,
             )
             .await;
         }
@@ -5304,6 +5437,14 @@ async fn send_chat(
         )
     };
 
+    if let Err(error) = state.store.check_session_controller_access(
+        &session.id,
+        context.account_id,
+        Some(controller_expectation),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     let generation =
         match resolve_chat_connection_generation(payload.connection_generation, &session) {
             Ok(generation) => generation,
@@ -5393,59 +5534,52 @@ async fn send_chat(
         updated_at: now,
     };
     let create = create_session;
-    let start_result = match state.store.start_chat_request(
+    let start_result = match state.store.start_chat_request_with_controller(
         &session,
         &request,
         create,
         chat_control_authorization(&context, session.bot_id.as_deref(), payload_has_references),
         idempotency_key.as_deref().zip(fingerprint.as_deref()),
+        Some(controller_expectation),
     ) {
         Ok(result) => result,
-        Err(StoreError::IdempotencyConflict) => {
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
             state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "idempotency_conflict", "failed");
+            return crate::delegation::delegation_db_error_response(error);
         }
-        Err(StoreError::RequestConflict) => {
-            state.chat_attempts.finish(&attempt_id);
-            tracing::warn!(
-                account_id = context.account_id,
-                request_id = %request_id,
-                "chat request id belongs to another account"
-            );
-            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
-        }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
-            state.chat_attempts.finish(&attempt_id);
-            return token_store_error(err);
-        }
-        Err(StoreError::BotDeleted) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
-        }
-        Err(StoreError::BotDisabled) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
-        }
-        Err(StoreError::BotSessionConflict) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_version_conflict", "failed");
-        }
-        Err(StoreError::BotSessionInvalid) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_session_invalid", "failed");
-        }
-        Err(StoreError::EnvironmentNotFound) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(
-                StatusCode::CONFLICT,
-                "environment_unavailable",
-                "failed",
-            );
-        }
-        Err(_) => {
-            state.chat_attempts.finish(&attempt_id);
-            tracing::error!("chat request creation failed");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        Err(crate::db::ControlWriteError::Store(error)) => {
+            return match error {
+                StoreError::IdempotencyConflict => {
+                    chat_error_with_state(StatusCode::CONFLICT, "idempotency_conflict", "failed")
+                }
+                StoreError::RequestConflict => {
+                    chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed")
+                }
+                StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
+                    token_store_error(error)
+                }
+                StoreError::BotDeleted => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed")
+                }
+                StoreError::BotDisabled => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed")
+                }
+                StoreError::BotSessionConflict => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_version_conflict", "failed")
+                }
+                StoreError::BotSessionInvalid => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_session_invalid", "failed")
+                }
+                StoreError::EnvironmentNotFound => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "environment_unavailable", "failed")
+                }
+                _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            };
         }
     };
     match start_result {
@@ -5530,7 +5664,8 @@ async fn send_chat(
                         "failed",
                     );
                 };
-                if let Err(error) = state.store.bind_chat_idempotency(
+                if let Err(error) = state.store.bind_chat_idempotency_with_controller(
+                    &request.session_id,
                     context.account_id,
                     idempotency_key.as_deref().unwrap_or_default(),
                     fingerprint,
@@ -5541,31 +5676,56 @@ async fn send_chat(
                         bot_id.as_deref(),
                         references_are_nonempty(&request.references_json),
                     ),
+                    Some(controller_expectation),
                 ) {
                     return match error {
-                        StoreError::IdempotencyConflict => chat_error_with_state(
-                            StatusCode::CONFLICT,
-                            "idempotency_conflict",
-                            "failed",
-                        ),
-                        StoreError::RequestConflict => chat_error_with_state(
-                            StatusCode::CONFLICT,
-                            "request_conflict",
-                            "failed",
-                        ),
-                        StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
-                            token_store_error(error)
+                        crate::db::ControlWriteError::Delegation(error) => {
+                            crate::delegation::delegation_db_error_response(error)
                         }
+                        crate::db::ControlWriteError::Store(StoreError::IdempotencyConflict) => {
+                            chat_error_with_state(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "failed",
+                            )
+                        }
+                        crate::db::ControlWriteError::Store(StoreError::RequestConflict) => {
+                            chat_error_with_state(
+                                StatusCode::CONFLICT,
+                                "request_conflict",
+                                "failed",
+                            )
+                        }
+                        crate::db::ControlWriteError::Store(
+                            StoreError::TokenNotFound | StoreError::TokenScopeExceeded,
+                        ) => token_store_error(match error {
+                            crate::db::ControlWriteError::Store(error) => error,
+                            _ => unreachable!(),
+                        }),
                         _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
                     };
                 }
                 return respond_idempotent_chat(&state, &context, request).await;
             }
             if request.state == "uncertain" {
-                return resubmit_uncertain_chat(&state, &context, request, Some(generation)).await;
+                return resubmit_uncertain_chat(
+                    &state,
+                    &context,
+                    request,
+                    Some(generation),
+                    expected_epoch,
+                )
+                .await;
             }
             if request.state == "submitting" {
-                return respond_submitting_chat(&state, &context, request, Some(generation)).await;
+                return respond_submitting_chat(
+                    &state,
+                    &context,
+                    request,
+                    Some(generation),
+                    expected_epoch,
+                )
+                .await;
             }
             respond_existing_chat(&state, &context, request).await
         }
@@ -5590,7 +5750,18 @@ async fn resubmit_uncertain_chat(
     context: &AuthContext,
     existing: crate::db::ChatRequestRecord,
     connection_generation: Option<u64>,
+    expected_epoch: Option<i64>,
 ) -> Response {
+    let (controller_kind, controller_id, bearer_token_id) =
+        crate::delegation::controller_from_auth_context(context);
+    let controller_expectation = crate::delegation_db::ControllerExpectation {
+        identity: crate::delegation_db::ControllerIdentity {
+            kind: controller_kind,
+            id: &controller_id,
+        },
+        expected_epoch,
+        bearer_token_id,
+    };
     if references_are_nonempty(&existing.references_json) && !has_files_scope(context) {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -5604,6 +5775,14 @@ async fn resubmit_uncertain_chat(
         }
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
+    if let Err(error) = state.store.check_session_controller_access(
+        &session.id,
+        context.account_id,
+        Some(controller_expectation),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     if let Some(bot_id) = session.bot_id.as_deref() {
         let bot = match state.store.find_bot_for_account(bot_id, context.account_id) {
             Ok(Some(bot)) => bot,
@@ -5644,7 +5823,8 @@ async fn resubmit_uncertain_chat(
     // Register before claiming so a concurrent retry observing the new
     // submitting row always sees this attempt as active.
     state.chat_attempts.register(&attempt_id);
-    let claimed = match state.store.claim_chat_retry(
+    let claimed = match state.store.claim_chat_retry_with_controller(
+        &existing.session_id,
         &existing.request_id,
         context.account_id,
         &attempt_id,
@@ -5654,23 +5834,30 @@ async fn resubmit_uncertain_chat(
             references_are_nonempty(&existing.references_json),
         ),
         now,
+        Some(controller_expectation),
     ) {
         Ok(Some((claimed, row))) => (claimed, row),
         Ok(None) => {
             state.chat_attempts.finish(&attempt_id);
             return error_response(StatusCode::NOT_FOUND, "not_found");
         }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+        Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        )) => {
             state.chat_attempts.finish(&attempt_id);
             return token_store_error(err);
         }
-        Err(StoreError::BotDeleted) => {
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDeleted)) => {
             state.chat_attempts.finish(&attempt_id);
             return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
         }
-        Err(StoreError::BotDisabled) => {
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDisabled)) => {
             state.chat_attempts.finish(&attempt_id);
             return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
+        }
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
+            state.chat_attempts.finish(&attempt_id);
+            return crate::delegation::delegation_db_error_response(error);
         }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);
@@ -12847,5 +13034,1239 @@ mod daemon_connection_tests {
         }
         drop(incoming_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+    }
+
+    fn browser_mutation_headers(epoch: Option<i64>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("https://test.local"));
+        headers.insert("x-csrf-token", HeaderValue::from_static("csrf"));
+        if let Some(epoch) = epoch {
+            headers.insert(
+                "x-controller-epoch",
+                HeaderValue::from_str(&epoch.to_string()).unwrap(),
+            );
+        }
+        headers
+    }
+
+    async fn read_response_json(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        (status, body)
+    }
+
+    async fn call_takeover_http(
+        state: AppState,
+        context: AuthContext,
+        delegation_id: &str,
+        expected_epoch: i64,
+    ) -> (StatusCode, serde_json::Value) {
+        let headers = match &context.method {
+            AuthMethod::Browser(_) => browser_mutation_headers(None),
+            AuthMethod::Bearer(_) => HeaderMap::new(),
+        };
+        let uri: Uri = format!("https://test.local/api/delegations/{delegation_id}/takeover")
+            .parse()
+            .unwrap();
+        let body = axum::body::Body::from(
+            json!({ "expected_controller_epoch": expected_epoch }).to_string(),
+        );
+        let response = crate::delegation::takeover_delegation_http(
+            State(state),
+            Extension(context),
+            AxumPath(delegation_id.to_owned()),
+            headers,
+            uri,
+            body,
+        )
+        .await;
+        read_response_json(response).await
+    }
+
+    fn seed_delegation_child_on_fixture(
+        fixture: &ConnectionFixture,
+        delegation_id: &str,
+        parent_session_id: &str,
+        child_session_id: &str,
+        child_request_id: &str,
+        request_key: &str,
+    ) {
+        let conn = fixture.state.store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_sessions (
+                id, account_id, environment_id, instance_id, directory,
+                canonical_directory, provider_id, model_id, variant, created_at, updated_at
+             ) VALUES (
+                ?1, 1, ?2, 'opencode-work', '/tmp/work', '/tmp/work',
+                'openai', 'gpt-5', 'default', 1, 1
+             )",
+            rusqlite::params![parent_session_id, &fixture.environment_id],
+        )
+        .unwrap();
+        drop(conn);
+        let fp = format!("{:0>64}", delegation_id.len());
+        let new = crate::delegation_db::NewDelegation {
+            id: delegation_id,
+            account_id: 1,
+            parent_session_id,
+            caller_kind: clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+            caller_id: "account:1",
+            parent_environment_id: None,
+            request_key,
+            fingerprint: &fp,
+            target_environment_id: &fixture.environment_id,
+            target_instance_id: "opencode-work",
+            target_system_account: "alice",
+            target_directory: "/tmp/work",
+            target_canonical_directory: "/tmp/work",
+            target_provider_id: "openai",
+            target_model_id: "gpt-5",
+            target_variant: "default",
+            task_text: "unit race task",
+            references_json: "[]",
+            child_request_id,
+            reserved_child_session_id: child_session_id,
+            target_connection_generation: fixture.generation,
+        };
+        assert!(matches!(
+            fixture
+                .state
+                .store
+                .create_delegation_with_controller(new, None, None, 10)
+                .unwrap(),
+            crate::delegation_db::StartDelegationResult::Created(_)
+        ));
+        fixture
+            .state
+            .store
+            .confirm_delegation_child_session(
+                delegation_id,
+                child_request_id,
+                child_session_id,
+                fixture.generation,
+                11,
+            )
+            .unwrap();
+        let conn = fixture.state.store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (
+                request_id, session_id, account_id, environment_id, instance_id,
+                directory, canonical_directory, provider_id, model_id, variant,
+                text, references_json, state, attempt_id, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, 1, ?3, 'opencode-work', '/tmp/work', '/tmp/work',
+                'openai', 'gpt-5', 'default', 'seed', '[]', 'accepted',
+                ?4, 11, 11
+             )",
+            rusqlite::params![
+                child_request_id,
+                child_session_id,
+                &fixture.environment_id,
+                format!("att_{child_request_id}")
+            ],
+        )
+        .unwrap();
+    }
+
+    fn seed_permission_for_session(
+        fixture: &ConnectionFixture,
+        session_id: &str,
+        request_id: &str,
+        item_id: &str,
+    ) -> ChatInteractionRecord {
+        let event = serde_json::from_value::<ChatEventData>(json!({
+            "kind":"permission",
+            "permission_id":item_id,
+            "action":"write",
+            "resources":[{
+                "raw":"allowed.txt",
+                "resolved":"/tmp/work/allowed.txt",
+                "outside_workspace":false
+            }],
+            "message":"Write the requested file",
+            "source_tool":"call_1",
+            "working_directory":"/tmp/work",
+            "options":["once","reject"]
+        }))
+        .unwrap();
+        let frame = ChatEventFrame {
+            message_type: CHAT_EVENT_TYPE.to_owned(),
+            request_id: request_id.to_owned(),
+            environment_id: fixture.environment_id.clone(),
+            session_id: session_id.to_owned(),
+            event_id: None,
+            daemon_seq: None,
+            event: event.clone(),
+        };
+        let interaction = new_chat_interaction(&frame, fixture.generation).unwrap();
+        let interaction_id = interaction.interaction_id.clone();
+        fixture
+            .state
+            .store
+            .append_chat_event(NewChatEvent {
+                session_id: session_id.to_owned(),
+                request_id: request_id.to_owned(),
+                daemon_seq: None,
+                event_id: None,
+                kind: "permission".into(),
+                payload: serde_json::to_string(&event).unwrap(),
+                interaction: Some(interaction),
+                expire_interactions: false,
+                now: 20,
+            })
+            .unwrap();
+        fixture
+            .state
+            .store
+            .find_chat_interaction_for_account(session_id, &interaction_id, 1)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn bearer_context_with_scopes(
+        fixture: &ConnectionFixture,
+        token_id: &str,
+        secret: &str,
+        scopes: &[crate::token::Capability],
+    ) -> AuthContext {
+        let now = auth::now_unix_secs();
+        fixture
+            .state
+            .store
+            .create_external_token(crate::db::NewExternalToken {
+                id: token_id,
+                token_hash: &auth::hash_token(secret),
+                account_id: 1,
+                name: token_id,
+                selection: &crate::token::ScopeSelection::Explicit(
+                    scopes.iter().copied().collect(),
+                ),
+                caller_token_id: None,
+                now,
+            })
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {secret}")).unwrap(),
+        );
+        let BearerLookupResult::Authenticated(authenticated) =
+            bearer_from_headers(&fixture.state, &headers).unwrap()
+        else {
+            panic!("test bearer token must authenticate")
+        };
+        AuthContext {
+            account_id: authenticated.account_id,
+            username: authenticated.username,
+            method: AuthMethod::Bearer(BearerAuth {
+                token_id: authenticated.token_id,
+                effective_scope: authenticated.effective_scope,
+            }),
+        }
+    }
+
+    fn spawn_target_check_responder(
+        targets: Arc<TargetBroker>,
+        pending: crate::targets::PendingResponses,
+        mut outbound: mpsc::UnboundedReceiver<crate::targets::TargetOutbound>,
+        environment_id: String,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(req) = outbound.recv().await {
+                let parsed: serde_json::Value = serde_json::from_str(&req.payload).unwrap();
+                let request_id = parsed["request_id"].as_str().unwrap().to_owned();
+                let action = parsed["action"].as_str().unwrap().to_owned();
+                let response = clowder_protocol::TargetResponse {
+                    message_type: clowder_protocol::TARGET_RESPONSE_TYPE.to_owned(),
+                    request_id,
+                    environment_id: environment_id.clone(),
+                    action,
+                    ok: true,
+                    instances: Vec::new(),
+                    instance_id: Some("opencode-work".to_owned()),
+                    directory: Some("/tmp/work".to_owned()),
+                    canonical_directory: Some("/tmp/work".to_owned()),
+                    models: vec![clowder_protocol::TargetModelView {
+                        provider_id: "openai".to_owned(),
+                        id: "gpt-5".to_owned(),
+                        name: "GPT-5".to_owned(),
+                        variants: vec!["default".to_owned()],
+                        tools: true,
+                    }],
+                    interactions: vec!["permission".to_owned()],
+                    supports_interrupt: true,
+                    supports_delegation: true,
+                    capabilities: None,
+                    error: None,
+                };
+                targets.complete(&pending, response);
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn takeover_before_commit_handlers_send_stop_reply_and_nested_delegate_zero_side_effects()
+    {
+        use crate::db::test_control_sync::{
+            ControlHookResetGuard, HOOK_ENTER_TIMEOUT, HOOK_RELEASE_TIMEOUT, HookWaitOutcome,
+            WORKER_RECLAIM_TIMEOUT,
+        };
+
+        let mut fixture = connection_fixture();
+        fixture.targets.set_interrupt_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+        fixture.targets.set_interaction_capabilities(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            vec!["permission".into()],
+        );
+        fixture.targets.set_delegation_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+        let p1_id = "dlg_h8_root_0123456789abcdef";
+        let parent_id = "ses_h8_parent_0123456789abcd";
+        let child_id = "ses_h8_child_0123456789abcde";
+        let child_req = "creq_h8_child_0123456789abcd";
+        seed_delegation_child_on_fixture(
+            &fixture, p1_id, parent_id, child_id, child_req, "rk-h8-p1",
+        );
+
+        // Initial takeover 1 -> 2 to HttpBrowser.
+        let (status, body) =
+            call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 1).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["controller_epoch"], 2);
+
+        // 1. send_chat handler race (epoch 2 vs takeover 2 -> 3)
+        {
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let state = fixture.state.clone();
+            let req_id = "req_h8_send_stale_0123456789".to_owned();
+            let payload = SendChatPayload {
+                request_id: req_id.clone(),
+                session_id: Some(child_id.to_owned()),
+                environment_id: None,
+                instance_id: None,
+                directory: None,
+                canonical_directory: None,
+                connection_generation: Some(fixture.generation),
+                model: None,
+                bot_id: None,
+                choice: None,
+                text: "stale send".into(),
+                references: Vec::new(),
+            };
+            let handle = spawn_control(async move {
+                let _mark = mark;
+                send_chat(
+                    State(state),
+                    Extension(browser_context()),
+                    browser_mutation_headers(Some(2)),
+                    "https://test.local/api/sessions".parse().unwrap(),
+                    Ok(Json(payload)),
+                )
+                .await
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts, tb) =
+                call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 2).await;
+            assert_eq!(ts, StatusCode::OK);
+            assert_eq!(tb["controller_epoch"], 3);
+            guard.release();
+            let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("send_chat must finish")
+                .unwrap();
+            let (st, js) = read_response_json(resp).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(js["error"], "stale_controller_epoch");
+            assert!(fixture.connection.chat_outbound.try_recv().is_err());
+            assert!(
+                fixture
+                    .state
+                    .store
+                    .find_chat_request_for_account(&req_id, 1)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        // 2. stop_chat handler race (epoch 3 vs takeover 3 -> 4)
+        {
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let state = fixture.state.clone();
+            let generation = fixture.generation;
+            let handle = spawn_control(async move {
+                let _mark = mark;
+                stop_chat(
+                    State(state),
+                    Extension(browser_context()),
+                    AxumPath(child_id.to_owned()),
+                    browser_mutation_headers(Some(3)),
+                    format!("https://test.local/api/sessions/{child_id}/stop")
+                        .parse()
+                        .unwrap(),
+                    Ok(Json(StopChatPayload {
+                        connection_generation: generation,
+                    })),
+                )
+                .await
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts, tb) =
+                call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 3).await;
+            assert_eq!(ts, StatusCode::OK);
+            assert_eq!(tb["controller_epoch"], 4);
+            guard.release();
+            let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("stop_chat must finish")
+                .unwrap();
+            let (st, js) = read_response_json(resp).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(js["error"], "stale_controller_epoch");
+            assert!(fixture.connection.stop_outbound.try_recv().is_err());
+            let detail = fixture
+                .state
+                .store
+                .chat_session_detail(child_id, 1)
+                .unwrap()
+                .unwrap();
+            assert!(!detail.stop_pending);
+            assert!(
+                detail
+                    .events
+                    .iter()
+                    .all(|e| e.kind != "stop_requested" && e.kind != "stop_failed")
+            );
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        // 3. reply_chat_interaction handler race (epoch 4 vs takeover 4 -> 5)
+        {
+            let pending = seed_permission_for_session(&fixture, child_id, child_req, "per_h8_race");
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let state = fixture.state.clone();
+            let interaction_id = pending.interaction_id.clone();
+            let handle = spawn_control(async move {
+                let _mark = mark;
+                reply_chat_interaction(
+                    State(state),
+                    Extension(browser_context()),
+                    AxumPath((child_id.to_owned(), interaction_id.clone())),
+                    browser_mutation_headers(Some(4)),
+                    format!("https://test.local/api/sessions/{child_id}/interactions/{interaction_id}/reply")
+                        .parse()
+                        .unwrap(),
+                    Ok(Json(InteractionReplyPayload {
+                        decision: "once".into(),
+                        answer: None,
+                        message: None,
+                    })),
+                )
+                .await
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts, tb) =
+                call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 4).await;
+            assert_eq!(ts, StatusCode::OK);
+            assert_eq!(tb["controller_epoch"], 5);
+            guard.release();
+            let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("reply_chat_interaction must finish")
+                .unwrap();
+            let (st, js) = read_response_json(resp).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(js["error"], "stale_controller_epoch");
+            assert!(fixture.connection.interaction_outbound.try_recv().is_err());
+            let after = fixture
+                .state
+                .store
+                .find_chat_interaction_for_account(child_id, &pending.interaction_id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.state, "pending");
+            assert_eq!(after.decision, None);
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        let p_wss = "dlg_h8_wss_0123456789abcdef0";
+        let s_wss = "ses_h8_wss_child_0123456789a";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            p_wss,
+            parent_id,
+            s_wss,
+            "creq_h8_wss_0123456789abcdef",
+            "rk-h8-pwss",
+        );
+
+        // Spawn target_check responder for handlers 4 & 5.
+        let responder = spawn_target_check_responder(
+            Arc::clone(&fixture.targets),
+            Arc::clone(&fixture.connection.pending),
+            fixture.connection.outbound,
+            fixture.environment_id.clone(),
+        );
+
+        // 4. create_delegation_http nested handler race (epoch 5 vs takeover 5 -> 6)
+        {
+            let before_dlgs: i64 = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+                .unwrap();
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let state = fixture.state.clone();
+            let env_id = fixture.environment_id.clone();
+            let mut headers = browser_mutation_headers(Some(5));
+            headers.insert(
+                "idempotency-key",
+                HeaderValue::from_static("idem-h8-http-nested"),
+            );
+            let req_body = json!({
+                "parent_session_id": child_id,
+                "target": {
+                    "environment_id": env_id,
+                    "instance_id": "opencode-work",
+                    "system_account": "alice",
+                    "directory": "/tmp/work",
+                    "provider_id": "openai",
+                    "model_id": "gpt-5",
+                    "variant": "default"
+                },
+                "task_text": "nested http task",
+                "references": []
+            })
+            .to_string();
+            let handle = spawn_control(async move {
+                let _mark = mark;
+                crate::delegation::create_delegation_http(
+                    State(state),
+                    Extension(browser_context()),
+                    headers,
+                    "https://test.local/api/delegations".parse().unwrap(),
+                    axum::body::Body::from(req_body),
+                )
+                .await
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts, tb) =
+                call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 5).await;
+            assert_eq!(ts, StatusCode::OK);
+            assert_eq!(tb["controller_epoch"], 6);
+            guard.release();
+            let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("create_delegation_http must finish")
+                .unwrap();
+            let (st, js) = read_response_json(resp).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(js["error"], "stale_controller_epoch");
+            assert!(
+                fixture
+                    .connection
+                    .delegation_submit_outbound
+                    .try_recv()
+                    .is_err()
+            );
+            let after_dlgs: i64 = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(after_dlgs, before_dlgs);
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        // 5. handle_delegation_call(DelegateTask) WSS nested handler race (un-taken-over P_wss epoch 1 vs takeover 1 -> 2)
+        {
+            let before_dlgs: i64 = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+                .unwrap();
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+            let call = clowder_protocol::DelegationCall {
+                message_type: clowder_protocol::DELEGATION_CALL_TYPE.to_owned(),
+                call_id: "call_h8_wss_0123456789abcdef".to_owned(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: fixture.generation,
+                expected_system_account: "alice".to_owned(),
+                parent_session_id: s_wss.to_owned(),
+                action: clowder_protocol::DelegationCallAction::DelegateTask,
+                request_key: Some("rk-h8-wss-nested".to_owned()),
+                target: Some(clowder_protocol::DelegationTargetSpec {
+                    environment_id: fixture.environment_id.clone(),
+                    instance_id: "opencode-work".to_owned(),
+                    system_account: "alice".to_owned(),
+                    directory: "/tmp/work".to_owned(),
+                    provider_id: "openai".to_owned(),
+                    model_id: "gpt-5".to_owned(),
+                    variant: "default".to_owned(),
+                }),
+                task_text: Some("nested wss task".to_owned()),
+                references: Some(Vec::new()),
+                wait_timeout_secs: Some(5),
+                delegation_id: None,
+            };
+            let state = fixture.state.clone();
+            let env_id = fixture.environment_id.clone();
+            let generation = fixture.generation;
+            let handle = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let _mark = mark;
+                    crate::delegation::handle_delegation_call(
+                        state,
+                        env_id,
+                        "alice".to_owned(),
+                        generation,
+                        call,
+                        control_tx,
+                    )
+                    .await;
+                })
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts, tb) =
+                call_takeover_http(fixture.state.clone(), browser_context(), p_wss, 1).await;
+            assert_eq!(ts, StatusCode::OK);
+            assert_eq!(tb["controller_epoch"], 2);
+            guard.release();
+            tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("handle_delegation_call must finish")
+                .unwrap();
+            let sent = tokio::time::timeout(Duration::from_secs(1), control_rx.recv())
+                .await
+                .expect("expected delegation_result frame")
+                .expect("control frame");
+            let DaemonSocketControl::Send(Message::Text(text)) = sent else {
+                panic!("expected text delegation_result frame");
+            };
+            let res: clowder_protocol::DelegationResult = serde_json::from_str(&text).unwrap();
+            assert!(!res.ok);
+            assert_eq!(res.error.as_deref(), Some("stale_controller_epoch"));
+            assert!(
+                fixture
+                    .connection
+                    .delegation_submit_outbound
+                    .try_recv()
+                    .is_err()
+            );
+            let after_dlgs: i64 = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(after_dlgs, before_dlgs);
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn takeover_after_commit_allows_existing_operation_settlement_and_fences_followup() {
+        let mut fixture = connection_fixture();
+        fixture.targets.set_interrupt_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+        fixture.targets.set_interaction_capabilities(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            vec!["permission".into()],
+        );
+        let p1_id = "dlg_h9_root_0123456789abcdef";
+        let parent_id = "ses_h9_parent_0123456789abcd";
+        let child_id = "ses_h9_child_0123456789abcde";
+        let child_req = "creq_h9_child_0123456789abcd";
+        seed_delegation_child_on_fixture(
+            &fixture, p1_id, parent_id, child_id, child_req, "rk-h9-p1",
+        );
+
+        let token_a = bearer_context_with_scopes(
+            &fixture,
+            "tok_h9_ctrl_a_0123456789abcd",
+            "clw_token_h9_ctrl_a_0000000000000000000000000000",
+            &[
+                crate::token::Capability::Delegation,
+                crate::token::Capability::WriteSessions,
+                crate::token::Capability::ControlStop,
+                crate::token::Capability::ControlInteractions,
+            ],
+        );
+
+        // Token A takes over 1 -> 2.
+        let (st, js) = call_takeover_http(fixture.state.clone(), token_a.clone(), p1_id, 1).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(js["controller_epoch"], 2);
+
+        // (a1) send_chat committed -> takeover 2 -> 3 -> Daemon ACK settles to `accepted`.
+        let req_ack = "req_h9_ack_0123456789abcdef0".to_owned();
+        let mut h_send_ack = tokio::spawn({
+            let state = fixture.state.clone();
+            let ctx = token_a.clone();
+            let generation = fixture.generation;
+            let req_id = req_ack.clone();
+            async move {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("2"));
+                send_chat(
+                    State(state),
+                    Extension(ctx),
+                    h,
+                    "https://test.local/api/sessions".parse().unwrap(),
+                    Ok(Json(SendChatPayload {
+                        request_id: req_id,
+                        session_id: Some(child_id.to_owned()),
+                        environment_id: None,
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        connection_generation: Some(generation),
+                        model: None,
+                        bot_id: None,
+                        choice: None,
+                        text: "post-commit ack".into(),
+                        references: Vec::new(),
+                    })),
+                )
+                .await
+            }
+        });
+        let outbound = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("chat_outbound must receive committed send")
+        .unwrap();
+        assert!(outbound.payload.contains(&req_ack));
+
+        // Browser takes over 2 -> 3 while send is in flight.
+        let (st, js) = call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 2).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(js["controller_epoch"], 3);
+
+        // Daemon ACK settles the already-committed send cleanly.
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: req_ack.clone(),
+                environment_id: fixture.environment_id.clone(),
+                session_id: child_id.to_owned(),
+                ok: true,
+                error: None,
+                interactions: Vec::new(),
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        let send_resp = tokio::time::timeout(Duration::from_secs(2), &mut h_send_ack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(send_resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            fixture
+                .state
+                .store
+                .find_chat_request_for_account(&req_ack, 1)
+                .unwrap()
+                .unwrap()
+                .state,
+            "accepted"
+        );
+
+        // (a2) send_chat committed -> takeover -> waiter cancelled -> ChatDispatchGuard::drop marks `uncertain`,
+        // then old controller retry is fenced 409, new controller retry succeeds!
+        let (st, _) = call_takeover_http(fixture.state.clone(), token_a.clone(), p1_id, 3).await;
+        assert_eq!(st, StatusCode::OK);
+        let req_unc = "req_h9_unc_0123456789abcdef0".to_owned();
+        let h_send_unc = tokio::spawn({
+            let state = fixture.state.clone();
+            let ctx = token_a.clone();
+            let generation = fixture.generation;
+            let req_id = req_unc.clone();
+            async move {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("4"));
+                send_chat(
+                    State(state),
+                    Extension(ctx),
+                    h,
+                    "https://test.local/api/sessions".parse().unwrap(),
+                    Ok(Json(SendChatPayload {
+                        request_id: req_id,
+                        session_id: Some(child_id.to_owned()),
+                        environment_id: None,
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        connection_generation: Some(generation),
+                        model: None,
+                        bot_id: None,
+                        choice: None,
+                        text: "post-commit uncertain".into(),
+                        references: Vec::new(),
+                    })),
+                )
+                .await
+            }
+        });
+        let outbound = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("chat_outbound must receive second committed send")
+        .unwrap();
+        assert!(outbound.payload.contains(&req_unc));
+
+        // Browser takes over 4 -> 5, then abort waiter so ChatDispatchGuard::drop runs mark_chat_request_uncertain.
+        let (st, js) = call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 4).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(js["controller_epoch"], 5);
+        h_send_unc.abort();
+        let _ = h_send_unc.await;
+        assert_eq!(
+            fixture
+                .state
+                .store
+                .find_chat_request_for_account(&req_unc, 1)
+                .unwrap()
+                .unwrap()
+                .state,
+            "uncertain"
+        );
+
+        // Old controller A retries `req_unc` with old epoch 4 -> 409 stale_controller_epoch, 0 outbound.
+        let stale_retry = send_chat(
+            State(fixture.state.clone()),
+            Extension(token_a.clone()),
+            {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("4"));
+                h
+            },
+            "https://test.local/api/sessions".parse().unwrap(),
+            Ok(Json(SendChatPayload {
+                request_id: req_unc.clone(),
+                session_id: Some(child_id.to_owned()),
+                environment_id: None,
+                instance_id: None,
+                directory: None,
+                canonical_directory: None,
+                connection_generation: Some(fixture.generation),
+                model: None,
+                bot_id: None,
+                choice: None,
+                text: "post-commit uncertain".into(),
+                references: Vec::new(),
+            })),
+        )
+        .await;
+        let (st, js) = read_response_json(stale_retry).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(js["error"], "stale_controller_epoch");
+        assert!(fixture.connection.chat_outbound.try_recv().is_err());
+
+        // New controller Browser retries `req_unc` with epoch 5 -> succeeds!
+        let mut h_new_retry = tokio::spawn({
+            let state = fixture.state.clone();
+            let generation = fixture.generation;
+            let req_id = req_unc.clone();
+            async move {
+                send_chat(
+                    State(state),
+                    Extension(browser_context()),
+                    browser_mutation_headers(Some(5)),
+                    "https://test.local/api/sessions".parse().unwrap(),
+                    Ok(Json(SendChatPayload {
+                        request_id: req_id,
+                        session_id: Some(child_id.to_owned()),
+                        environment_id: None,
+                        instance_id: None,
+                        directory: None,
+                        canonical_directory: None,
+                        connection_generation: Some(generation),
+                        model: None,
+                        bot_id: None,
+                        choice: None,
+                        text: "post-commit uncertain".into(),
+                        references: Vec::new(),
+                    })),
+                )
+                .await
+            }
+        });
+        let outbound = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("new controller retry must dispatch")
+        .unwrap();
+        assert!(outbound.payload.contains(&req_unc));
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: req_unc.clone(),
+                environment_id: fixture.environment_id.clone(),
+                session_id: child_id.to_owned(),
+                ok: true,
+                error: None,
+                interactions: Vec::new(),
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), &mut h_new_retry)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+
+        // (b) stop_chat committed -> takeover -> Daemon failure settles via fail_chat_stop,
+        // then old controller stop is 409 and new controller stop succeeds.
+        let (st, _) = call_takeover_http(fixture.state.clone(), token_a.clone(), p1_id, 5).await;
+        assert_eq!(st, StatusCode::OK);
+        let mut h_stop = tokio::spawn({
+            let state = fixture.state.clone();
+            let ctx = token_a.clone();
+            let generation = fixture.generation;
+            async move {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("6"));
+                stop_chat(
+                    State(state),
+                    Extension(ctx),
+                    AxumPath(child_id.to_owned()),
+                    h,
+                    format!("https://test.local/api/sessions/{child_id}/stop")
+                        .parse()
+                        .unwrap(),
+                    Ok(Json(StopChatPayload {
+                        connection_generation: generation,
+                    })),
+                )
+                .await
+            }
+        });
+        let stop_out = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.stop_outbound.recv(),
+        )
+        .await
+        .expect("stop_outbound must receive committed stop")
+        .unwrap();
+        let stop_req_id =
+            serde_json::from_str::<serde_json::Value>(&stop_out.payload).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+        // Browser takes over 6 -> 7 while stop is in flight.
+        let (st, _) = call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 6).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fixture.targets.complete_stop(
+            &fixture.connection.stop_pending,
+            clowder_protocol::ChatStopAck {
+                message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.into(),
+                request_id: stop_req_id.clone(),
+                session_id: child_id.to_owned(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: fixture.generation,
+                expected_system_account: "alice".into(),
+                ok: false,
+                outcome: StopOutcome::Failed,
+            },
+        ));
+        let stop_resp = tokio::time::timeout(Duration::from_secs(2), &mut h_stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop_resp.status(), StatusCode::BAD_GATEWAY);
+        let detail = fixture
+            .state
+            .store
+            .chat_session_detail(child_id, 1)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !detail.stop_pending,
+            "fail_chat_stop must clear stop_pending"
+        );
+        assert!(detail.events.iter().any(|e| e.kind == "stop_failed"));
+
+        // Old controller A follow-up stop with epoch 6 -> 409 stale_controller_epoch.
+        let stale_stop = stop_chat(
+            State(fixture.state.clone()),
+            Extension(token_a.clone()),
+            AxumPath(child_id.to_owned()),
+            {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("6"));
+                h
+            },
+            format!("https://test.local/api/sessions/{child_id}/stop")
+                .parse()
+                .unwrap(),
+            Ok(Json(StopChatPayload {
+                connection_generation: fixture.generation,
+            })),
+        )
+        .await;
+        let (st, js) = read_response_json(stale_stop).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(js["error"], "stale_controller_epoch");
+        assert!(fixture.connection.stop_outbound.try_recv().is_err());
+
+        // New controller Browser stop with epoch 7 -> succeeds!
+        let mut h_new_stop = tokio::spawn({
+            let state = fixture.state.clone();
+            let generation = fixture.generation;
+            async move {
+                stop_chat(
+                    State(state),
+                    Extension(browser_context()),
+                    AxumPath(child_id.to_owned()),
+                    browser_mutation_headers(Some(7)),
+                    format!("https://test.local/api/sessions/{child_id}/stop")
+                        .parse()
+                        .unwrap(),
+                    Ok(Json(StopChatPayload {
+                        connection_generation: generation,
+                    })),
+                )
+                .await
+            }
+        });
+        let stop_out2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.stop_outbound.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stop_req_id2 =
+            serde_json::from_str::<serde_json::Value>(&stop_out2.payload).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(fixture.targets.complete_stop(
+            &fixture.connection.stop_pending,
+            clowder_protocol::ChatStopAck {
+                message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.into(),
+                request_id: stop_req_id2,
+                session_id: child_id.to_owned(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: fixture.generation,
+                expected_system_account: "alice".into(),
+                ok: true,
+                outcome: StopOutcome::Accepted,
+            },
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), &mut h_new_stop)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+
+        // (c) reply_chat_interaction committed -> takeover -> settle_chat_interaction converges,
+        // then old controller follow-up reply is 409, new controller reply succeeds.
+        let (st, _) = call_takeover_http(fixture.state.clone(), token_a.clone(), p1_id, 7).await;
+        assert_eq!(st, StatusCode::OK);
+        let inter1 = seed_permission_for_session(&fixture, child_id, &req_ack, "per_h9_post1");
+        let reply_resp = reply_chat_interaction(
+            State(fixture.state.clone()),
+            Extension(token_a.clone()),
+            AxumPath((child_id.to_owned(), inter1.interaction_id.clone())),
+            {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("8"));
+                h
+            },
+            format!(
+                "https://test.local/api/sessions/{child_id}/interactions/{}/reply",
+                inter1.interaction_id
+            )
+            .parse()
+            .unwrap(),
+            Ok(Json(InteractionReplyPayload {
+                decision: "once".into(),
+                answer: None,
+                message: None,
+            })),
+        )
+        .await;
+        assert_eq!(reply_resp.status(), StatusCode::ACCEPTED);
+        let inter_out = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.interaction_outbound.recv(),
+        )
+        .await
+        .expect("interaction_outbound must receive claimed reply")
+        .unwrap();
+        assert!(inter_out.payload.contains(&inter1.interaction_id));
+
+        // Browser takes over 8 -> 9 while interaction dispatch is awaiting ACK.
+        let (st, _) = call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 8).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fixture.targets.complete_interaction(
+            &fixture.connection.interaction_pending,
+            clowder_protocol::ChatInteractionAck {
+                message_type: clowder_protocol::CHAT_INTERACTION_ACK_TYPE.into(),
+                interaction_id: inter1.interaction_id.clone(),
+                request_id: req_ack.clone(),
+                session_id: child_id.to_owned(),
+                environment_id: fixture.environment_id.clone(),
+                expected_system_account: "alice".into(),
+                kind: InteractionKind::Permission,
+                decision: InteractionDecision::Once,
+                ok: true,
+                outcome: InteractionOutcome::Applied,
+            },
+        ));
+        // Poll briefly for background dispatch_interaction_reply to settle the interaction.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = fixture
+                .state
+                .store
+                .find_chat_interaction_for_account(child_id, &inter1.interaction_id, 1)
+                .unwrap()
+                .unwrap();
+            if current.state == "applied" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "interaction must settle to applied after takeover, got {}",
+                current.state
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Old controller A follow-up reply with epoch 8 -> 409 stale_controller_epoch.
+        let stale_reply = reply_chat_interaction(
+            State(fixture.state.clone()),
+            Extension(token_a.clone()),
+            AxumPath((child_id.to_owned(), inter1.interaction_id.clone())),
+            {
+                let mut h = HeaderMap::new();
+                h.insert("x-controller-epoch", HeaderValue::from_static("8"));
+                h
+            },
+            format!(
+                "https://test.local/api/sessions/{child_id}/interactions/{}/reply",
+                inter1.interaction_id
+            )
+            .parse()
+            .unwrap(),
+            Ok(Json(InteractionReplyPayload {
+                decision: "once".into(),
+                answer: None,
+                message: None,
+            })),
+        )
+        .await;
+        let (st, js) = read_response_json(stale_reply).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(js["error"], "stale_controller_epoch");
+
+        // New controller Browser replies to a new pending interaction with epoch 9 -> 202!
+        let inter2 = seed_permission_for_session(&fixture, child_id, &req_ack, "per_h9_post2");
+        let new_reply = reply_chat_interaction(
+            State(fixture.state.clone()),
+            Extension(browser_context()),
+            AxumPath((child_id.to_owned(), inter2.interaction_id.clone())),
+            browser_mutation_headers(Some(9)),
+            format!(
+                "https://test.local/api/sessions/{child_id}/interactions/{}/reply",
+                inter2.interaction_id
+            )
+            .parse()
+            .unwrap(),
+            Ok(Json(InteractionReplyPayload {
+                decision: "once".into(),
+                answer: None,
+                message: None,
+            })),
+        )
+        .await;
+        assert_eq!(new_reply.status(), StatusCode::ACCEPTED);
+        let inter_out2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.interaction_outbound.recv(),
+        )
+        .await
+        .expect("new controller reply must dispatch")
+        .unwrap();
+        assert!(inter_out2.payload.contains(&inter2.interaction_id));
     }
 }
