@@ -3,6 +3,7 @@
 //! verification & projection, and fail-closed capability gating (S5 #100).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -12,9 +13,10 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use clowder_protocol::{
-    ChatReference, DEFAULT_SYNC_WAIT_TIMEOUT_SECS, DELEGATION_EVENT_ACK_TYPE,
-    DELEGATION_EVENTS_DEFAULT_LIMIT, DELEGATION_EVENTS_MAX_LIMIT, DELEGATION_RESULT_TYPE,
-    DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE, DelegationCall, DelegationCallAction,
+    CHAT_STOP_TYPE, ChatReference, ChatStop, DEFAULT_SYNC_WAIT_TIMEOUT_SECS,
+    DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENTS_DEFAULT_LIMIT, DELEGATION_EVENTS_MAX_LIMIT,
+    DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE, DelegationCall,
+    DelegationCallAction, DelegationCancel, DelegationCancelAck, DelegationCancelScope,
     DelegationChatReferenceWire, DelegationEventAck, DelegationEventFrame,
     DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
     DelegationResultDeliveryState, DelegationResultSummary, DelegationState, DelegationSubmit,
@@ -25,8 +27,8 @@ use clowder_protocol::{
     MAX_DELEGATION_TASK_TEXT_BYTES, MAX_SYNC_WAIT_TIMEOUT_SECS, canonical_delegation_references,
     compact_delegation_result_error, compute_delegation_fingerprint, is_valid_delegation_id,
     is_valid_delegation_task_text, is_valid_request_key, parse_chat_references_json,
-    validate_delegation_call, validate_delegation_event_frame, validate_delegation_result,
-    validate_delegation_sync_done, validate_delegation_target_spec,
+    validate_delegation_call, validate_delegation_cancel_ack, validate_delegation_event_frame,
+    validate_delegation_result, validate_delegation_sync_done, validate_delegation_target_spec,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,10 +38,12 @@ use crate::auth;
 use crate::chat_references::{ReferenceVerifyError, verify_new_references};
 use crate::db::{BearerControlAuth, DirectoryRecord};
 use crate::delegation_db::{
-    AppendDelegationEventResult, ControllerIdentity, DelegationCancelOperationRecord,
-    DelegationDbError, DelegationEventCursor, DelegationEventsQueryResult,
-    DelegationQueuedSupplementRecord, DelegationReadNode, DelegationRecord, NewDelegation,
-    StartDelegationResult,
+    AppendDelegationEventResult, BeginCancelError, BeginCancelParams, BeginCancelResult,
+    CancelDispatchItem, CancelLiveSnapshot, CancelOperationDetail, CancelOperationStatus,
+    CancelTargetSettlementInput, CancelTransportFailure, ControllerExpectation, ControllerIdentity,
+    CurrentTurnKind, DelegationCancelOperationRecord, DelegationDbError, DelegationEventCursor,
+    DelegationEventsQueryResult, DelegationQueuedSupplementRecord, DelegationReadNode,
+    DelegationRecord, NewDelegation, StartDelegationResult,
 };
 use crate::server::{
     AppState, AuthContext, AuthMethod, ChatReferenceHttp, DaemonSocketControl,
@@ -208,6 +212,372 @@ pub(crate) struct TakeoverPayload {
 }
 
 const MAX_TAKEOVER_HTTP_BODY_BYTES: usize = 4096;
+const MAX_CANCEL_HTTP_BODY_BYTES: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelDelegationHttpRequest {
+    scope: DelegationCancelScope,
+    expected_controller_epoch: i64,
+}
+
+fn cancel_detail_response(
+    detail: &CancelOperationDetail,
+    turn_hint: Option<CurrentTurnKind>,
+    idempotent_replay: bool,
+    cancelled_supplements_count: usize,
+) -> Response {
+    let status = match detail.status {
+        CancelOperationStatus::Accepted
+        | CancelOperationStatus::PartiallyConfirmed
+        | CancelOperationStatus::Unconfirmed => StatusCode::ACCEPTED,
+        CancelOperationStatus::Confirmed | CancelOperationStatus::Failed => StatusCode::OK,
+    };
+    (
+        status,
+        Json(json!({
+            "cancel_id": detail.cancel_id,
+            "root_delegation_id": detail.root_delegation_id,
+            "target_delegation_id": detail.target_delegation_id,
+            "scope": detail.scope.as_str(),
+            "status": detail.status.as_str(),
+            "expected_controller_epoch": detail.expected_controller_epoch,
+            "idempotent_replay": idempotent_replay,
+            "target_turn_kind": turn_hint.map(CurrentTurnKind::as_str),
+            "terminates_delegation_on_interrupt": turn_hint.map(CurrentTurnKind::terminates_delegation_on_interrupt),
+            "cancelled_supplements_count": cancelled_supplements_count,
+            "created_at": detail.created_at,
+            "updated_at": detail.updated_at,
+            "targets": detail.targets.iter().map(|target| json!({
+                "delegation_id": target.delegation_id,
+                "outcome": target.outcome.as_str(),
+                "error_code": target.error_code,
+                "updated_at": target.updated_at,
+            })).collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
+}
+
+fn map_target_error_to_cancel_transport(error: TargetError) -> CancelTransportFailure {
+    match error {
+        TargetError::Timeout => CancelTransportFailure::Timeout,
+        TargetError::GenerationMismatch => CancelTransportFailure::GenerationMismatch,
+        TargetError::Unavailable => CancelTransportFailure::Unavailable,
+        TargetError::ConcurrencyLimit => CancelTransportFailure::ConcurrencyLimit,
+        TargetError::Mismatch => CancelTransportFailure::Mismatch,
+        TargetError::InvalidResponse => CancelTransportFailure::InvalidResponse,
+    }
+}
+
+pub(crate) async fn cancel_delegation_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(delegation_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    // 1. Browser CSRF & same-origin strictly before Idempotency-Key and JSON parsing.
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    if uri.query().is_some() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
+    }
+    if !is_valid_delegation_id(&delegation_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_delegation");
+    }
+    // External Bearer requires both Delegation and ControlStop (also re-verified inside IMMEDIATE tx).
+    if let AuthMethod::Bearer(bearer) = &context.method
+        && (!bearer.effective_scope.contains(&Capability::Delegation)
+            || !bearer.effective_scope.contains(&Capability::ControlStop))
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let idempotency_key = match parse_required_idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|size| size > MAX_CANCEL_HTTP_BODY_BYTES)
+    {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large");
+    }
+    let bytes = match axum::body::to_bytes(body, MAX_CANCEL_HTTP_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large"),
+    };
+    let Ok(payload) = serde_json::from_slice::<CancelDelegationHttpRequest>(&bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if payload.expected_controller_epoch < 1 {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+
+    // Stage 1 (no write lock): sample live connection generations & root supports_interrupt.
+    let mut live = CancelLiveSnapshot::default();
+    match state.store.list_cancel_subtree_env_hints(
+        &delegation_id,
+        context.account_id,
+        payload.scope,
+    ) {
+        Ok(Some((root, env_ids))) => {
+            for env_id in env_ids {
+                if let Some(live_gen) = state.presence.current_generation(&env_id) {
+                    live.env_generations.insert(env_id, live_gen);
+                }
+            }
+            if let Some(&live_gen) = live.env_generations.get(&root.target_environment_id) {
+                live.root_supports_interrupt = state.targets.supports_interrupt_for_session(
+                    &root.target_environment_id,
+                    live_gen,
+                    &root.target_instance_id,
+                    root.child_session_id.as_deref(),
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return delegation_db_error_response(err),
+    }
+
+    // Stage 2 (single IMMEDIATE tx): epoch CAS -> idempotency -> planning & persistence.
+    let (kind, controller_id, token_id) = controller_from_auth_context(&context);
+    let cancel_id = format!("can_{}", &auth::generate_token()[..24]);
+    let begin_result = match state.store.begin_cancel_operation(
+        BeginCancelParams {
+            cancel_id: &cancel_id,
+            account_id: context.account_id,
+            target_delegation_id: &delegation_id,
+            scope: payload.scope,
+            expectation: ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind,
+                    id: &controller_id,
+                },
+                expected_epoch: Some(payload.expected_controller_epoch),
+                bearer_token_id: token_id,
+            },
+            expected_controller_epoch: payload.expected_controller_epoch,
+            idempotency_key: &idempotency_key,
+        },
+        &live,
+        auth::now_unix_secs(),
+    ) {
+        Ok(res) => res,
+        Err(BeginCancelError::CapabilityUnsupported) => {
+            return error_response(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported");
+        }
+        Err(BeginCancelError::Db(err)) => return delegation_db_error_response(err),
+    };
+
+    let (
+        created_detail,
+        turn_hint,
+        cancelled_supplements_count,
+        dispatch_plan,
+        immediate_project_ids,
+        stop_chat_event,
+    ) = match begin_result {
+        BeginCancelResult::IdempotentHit { detail, turn_hint } => {
+            return cancel_detail_response(&detail, turn_hint, true, 0);
+        }
+        BeginCancelResult::Created {
+            detail,
+            turn_hint,
+            cancelled_supplements_count,
+            dispatch_plan,
+            immediate_project_ids,
+            stop_chat_event,
+        } => (
+            detail,
+            turn_hint,
+            cancelled_supplements_count,
+            dispatch_plan,
+            immediate_project_ids,
+            stop_chat_event,
+        ),
+    };
+
+    // Stage 3 (DB lock released): parent projections, stop_requested broadcast,
+    // concurrent wire dispatch, and per-target atomic IMMEDIATE settlement.
+    let now = auth::now_unix_secs();
+    for project_id in immediate_project_ids {
+        if let Ok(Some((delivered, Some(chat_event)))) = state
+            .store
+            .project_delegation_result_to_parent(&project_id, now)
+        {
+            broadcast_chat_record(&state, delivered.account_id, chat_event);
+        }
+    }
+    if let Some((account_id, chat_event)) = stop_chat_event {
+        broadcast_chat_record(&state, account_id, chat_event);
+    }
+
+    if !dispatch_plan.is_empty() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, item) in dispatch_plan.into_iter().enumerate() {
+            let targets = Arc::clone(&state.targets);
+            let op_cancel_id = created_detail.cancel_id.clone();
+            join_set.spawn(async move {
+                match item {
+                    CancelDispatchItem::ChatStop {
+                        delegation_id: target_dlg_id,
+                        environment_id,
+                        connection_generation,
+                        expected_system_account,
+                        session_id,
+                        request_id,
+                    } => {
+                        let stop = ChatStop {
+                            message_type: CHAT_STOP_TYPE.to_owned(),
+                            request_id,
+                            session_id,
+                            environment_id,
+                            connection_generation,
+                            expected_system_account: expected_system_account.clone(),
+                        };
+                        let input = match targets
+                            .stop_chat(connection_generation, &expected_system_account, stop)
+                            .await
+                        {
+                            Ok(ack) => CancelTargetSettlementInput::ChatStopAck(ack.outcome),
+                            Err(err) => CancelTargetSettlementInput::ChatStopTransportError(
+                                map_target_error_to_cancel_transport(err),
+                            ),
+                        };
+                        (idx, target_dlg_id, input)
+                    }
+                    CancelDispatchItem::DelegationCancel {
+                        delegation_id: target_dlg_id,
+                        environment_id,
+                        connection_generation,
+                        expected_system_account,
+                        child_request_id,
+                        child_session_id,
+                        scope,
+                    } => {
+                        let frame = DelegationCancel {
+                            message_type: clowder_protocol::DELEGATION_CANCEL_TYPE.to_owned(),
+                            cancel_id: op_cancel_id,
+                            delegation_id: target_dlg_id.clone(),
+                            child_request_id,
+                            child_session_id,
+                            environment_id,
+                            connection_generation,
+                            expected_system_account,
+                            scope,
+                        };
+                        let input = match targets.send_delegation_cancel(frame).await {
+                            Ok(ack) => CancelTargetSettlementInput::DelegationCancelAck {
+                                outcome: ack.outcome,
+                                error: ack.error,
+                            },
+                            Err(err) => {
+                                CancelTargetSettlementInput::DelegationCancelTransportError(
+                                    map_target_error_to_cancel_transport(err),
+                                )
+                            }
+                        };
+                        (idx, target_dlg_id, input)
+                    }
+                }
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(entry) => results.push(entry),
+                Err(_) => {
+                    tracing::error!(
+                        cancel_id = %created_detail.cancel_id,
+                        "cancel dispatch task aborted unexpectedly"
+                    );
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            }
+        }
+        // Settle in deterministic plan order; each target runs in its own atomic
+        // IMMEDIATE transaction. Any write failure returns 500 (never stale Stage-2 snapshot).
+        results.sort_by_key(|(idx, _, _)| *idx);
+        for (_, target_dlg_id, input) in results {
+            match state.store.settle_cancel_operation_target(
+                &created_detail.cancel_id,
+                &target_dlg_id,
+                input,
+                auth::now_unix_secs(),
+            ) {
+                Ok(settled) => {
+                    if let Some((account_id, chat_event)) = settled.stop_failed_event {
+                        broadcast_chat_record(&state, account_id, chat_event);
+                    }
+                }
+                Err(_) => {
+                    tracing::error!(
+                        cancel_id = %created_detail.cancel_id,
+                        delegation_id = %target_dlg_id,
+                        "cancel target settlement persistence failed"
+                    );
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                }
+            }
+        }
+    }
+
+    let _ = state
+        .delegation_updates
+        .send(created_detail.target_delegation_id.clone());
+
+    // Always re-read latest authoritative DB state after all settlements succeed.
+    match state
+        .store
+        .read_cancel_operation_detail(&created_detail.cancel_id)
+    {
+        Ok(Some(latest)) => {
+            cancel_detail_response(&latest, turn_hint, false, cancelled_supplements_count)
+        }
+        Ok(None) | Err(_) => {
+            tracing::error!(
+                cancel_id = %created_detail.cancel_id,
+                "failed to re-read cancel operation after settlement"
+            );
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
+pub(crate) fn handle_delegation_cancel_ack(
+    state: &AppState,
+    conn_environment_id: &str,
+    conn_generation: u64,
+    pending: &crate::targets::DelegationCancelPendingResponses,
+    ack: DelegationCancelAck,
+) -> bool {
+    if !validate_delegation_cancel_ack(&ack)
+        || ack.environment_id != conn_environment_id
+        || ack.connection_generation != conn_generation
+    {
+        return false;
+    }
+    if state
+        .targets
+        .complete_delegation_cancel(pending, ack.clone())
+    {
+        return true;
+    }
+    // No active Stage-3 waiter: late ACK after same-generation timeout.
+    let now = auth::now_unix_secs();
+    let _ = state
+        .targets
+        .with_generation_current(conn_environment_id, conn_generation, || {
+            state.store.apply_late_delegation_cancel_ack(&ack, now)
+        });
+    false
+}
 
 pub(crate) fn controller_from_auth_context(
     context: &AuthContext,
@@ -2236,14 +2606,22 @@ pub(crate) fn handle_delegation_event(
         state
             .targets
             .with_generation_current(conn_environment_id, conn_generation, || {
-                state.store.append_daemon_delegation_event(&frame, now)
+                state
+                    .store
+                    .append_daemon_delegation_event_with_chat_events(&frame, now)
             })?;
     match result {
-        Ok(AppendDelegationEventResult::Inserted {
-            delegation,
-            became_terminal,
-            ..
-        }) => {
+        Ok((
+            AppendDelegationEventResult::Inserted {
+                delegation,
+                became_terminal,
+                ..
+            },
+            chat_events,
+        )) => {
+            for (account_id, chat_event) in chat_events {
+                broadcast_chat_record(state, account_id, chat_event);
+            }
             if became_terminal
                 && let Ok(Some((delivered, chat_event))) = state
                     .store
@@ -2264,7 +2642,7 @@ pub(crate) fn handle_delegation_event(
                 through_daemon_seq: frame.daemon_seq,
             })
         }
-        Ok(AppendDelegationEventResult::Duplicate { .. }) => Some(DelegationEventAck {
+        Ok((AppendDelegationEventResult::Duplicate { .. }, _)) => Some(DelegationEventAck {
             message_type: DELEGATION_EVENT_ACK_TYPE.to_owned(),
             environment_id: conn_environment_id.to_owned(),
             connection_generation: conn_generation,
@@ -2274,7 +2652,7 @@ pub(crate) fn handle_delegation_event(
             event_id: frame.event_id,
             through_daemon_seq: frame.daemon_seq,
         }),
-        Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }) | Err(_) => None,
+        Ok((AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }, _)) | Err(_) => None,
     }
 }
 

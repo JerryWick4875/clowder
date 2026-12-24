@@ -13,16 +13,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clowder_protocol::{
-    ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE,
-    DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_DONE_TYPE,
-    DELEGATION_SYNC_REQUEST_TYPE, DelegationDaemonStatus, DelegationEventAck, DelegationEventData,
-    DelegationEventFrame, DelegationResultSummary, DelegationSubmit, DelegationSubmitAck,
-    DelegationSyncCursor, DelegationSyncDone, DelegationSyncRequest, DelegationSyncState,
-    DelegationSyncStatus, DelegationTerminalState, DelegationVerificationReason,
-    MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_EVENT_PAYLOAD_BYTES,
-    MAX_DELEGATION_EVENTS_PER_DELEGATION, MAX_DELEGATION_PROGRESS_SUMMARY_BYTES,
-    MAX_DELEGATION_RESULT_SUMMARY_BYTES, MAX_DELEGATION_SYNC_CURSORS,
-    canonical_delegation_references, is_valid_delegation_error_code, validate_delegation_event_ack,
+    ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CANCEL_ACK_TYPE, DELEGATION_CANCEL_TYPE,
+    DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE, DELEGATION_SUBMIT_ACK_TYPE,
+    DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_DONE_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
+    DelegationCancel, DelegationCancelAck, DelegationCancelAckOutcome, DelegationDaemonStatus,
+    DelegationEventAck, DelegationEventData, DelegationEventFrame, DelegationResultSummary,
+    DelegationSubmit, DelegationSubmitAck, DelegationSyncCursor, DelegationSyncDone,
+    DelegationSyncRequest, DelegationSyncState, DelegationSyncStatus, DelegationTerminalState,
+    DelegationVerificationReason, MAX_ACTIVE_CHILDREN_PER_PARENT,
+    MAX_DELEGATION_EVENT_PAYLOAD_BYTES, MAX_DELEGATION_EVENTS_PER_DELEGATION,
+    MAX_DELEGATION_PROGRESS_SUMMARY_BYTES, MAX_DELEGATION_RESULT_SUMMARY_BYTES,
+    MAX_DELEGATION_SYNC_CURSORS, canonical_delegation_references, is_valid_delegation_error_code,
+    validate_delegation_cancel, validate_delegation_cancel_ack, validate_delegation_event_ack,
     validate_delegation_event_data, validate_delegation_event_frame,
     validate_delegation_result_summary, validate_delegation_submit, validate_delegation_submit_ack,
     validate_delegation_sync_done, validate_delegation_sync_request,
@@ -55,6 +57,7 @@ const DEFAULT_REPLAY_WINDOW: usize = 64;
 #[derive(Debug, Clone)]
 pub enum DelegationInbound {
     Submit(DelegationSubmit),
+    Cancel(DelegationCancel),
     EventAck(DelegationEventAck),
     SyncRequest(DelegationSyncRequest),
     Ignore,
@@ -71,6 +74,12 @@ pub fn parse_delegation_inbound_text(text: &str) -> DelegationInbound {
         return DelegationInbound::Ignore;
     };
     match frame_type {
+        DELEGATION_CANCEL_TYPE => match serde_json::from_value::<DelegationCancel>(value) {
+            Ok(cancel) if validate_delegation_cancel(&cancel).is_ok() => {
+                DelegationInbound::Cancel(cancel)
+            }
+            _ => DelegationInbound::Ignore,
+        },
         DELEGATION_SUBMIT_TYPE => match serde_json::from_value::<DelegationSubmit>(value) {
             Ok(submit) if validate_delegation_submit(&submit).is_ok() => {
                 DelegationInbound::Submit(submit)
@@ -147,9 +156,11 @@ struct ChildState {
     fingerprint: SubmitFingerprint,
     ack: DelegationSubmitAck,
     terminal: bool,
+    terminal_state: Option<DelegationTerminalState>,
     next_seq: u64,
     outbox_bytes: usize,
     text_progress_sent: bool,
+    cancel_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -207,8 +218,11 @@ pub struct DelegationService {
     out_tx: tokio::sync::Mutex<Option<mpsc::Sender<Message>>>,
     submit_lock: tokio::sync::Mutex<()>,
     cancel_tx: watch::Sender<bool>,
+    cancel_permits: Arc<tokio::sync::Semaphore>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
+
+const MAX_IN_FLIGHT_CANCEL_TASKS: usize = 32;
 
 impl DelegationService {
     pub fn new(
@@ -239,6 +253,7 @@ impl DelegationService {
             out_tx: tokio::sync::Mutex::new(Some(out_tx)),
             submit_lock: tokio::sync::Mutex::new(()),
             cancel_tx,
+            cancel_permits: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_CANCEL_TASKS)),
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -266,6 +281,208 @@ impl DelegationService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
+    }
+
+    pub fn spawn_cancel(self: &Arc<Self>, cancel: DelegationCancel) {
+        if !self.is_connected() || *self.cancel_tx.borrow() {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.cancel_permits).try_acquire_owned() else {
+            eprintln!(
+                "delegation_cancel rejected: in-flight cancel concurrency limit exceeded (cancel_id={})",
+                cancel.cancel_id
+            );
+            let ack = DelegationCancelAck {
+                message_type: DELEGATION_CANCEL_ACK_TYPE.to_owned(),
+                cancel_id: cancel.cancel_id,
+                delegation_id: cancel.delegation_id,
+                environment_id: cancel.environment_id,
+                connection_generation: cancel.connection_generation,
+                ok: false,
+                outcome: DelegationCancelAckOutcome::Rejected,
+                error: Some("limit_exceeded".to_owned()),
+            };
+            if validate_delegation_cancel_ack(&ack)
+                && let Ok(text) = serde_json::to_string(&ack)
+            {
+                let _ = self.try_send_sync_done(Message::Text(text.into()));
+            }
+            return;
+        };
+        let service = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            service.handle_cancel(cancel).await;
+        });
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    async fn handle_cancel(&self, cancel: DelegationCancel) {
+        if !self.is_connected() || *self.cancel_tx.borrow() {
+            return;
+        }
+        if cancel.environment_id != self.environment_id {
+            self.send_cancel_ack(
+                &cancel,
+                false,
+                DelegationCancelAckOutcome::Rejected,
+                Some("environment_mismatch"),
+            )
+            .await;
+            return;
+        }
+        if self.chat.delegation_account_status().is_err()
+            || cancel.expected_system_account != self.paired_system_account
+        {
+            self.send_cancel_ack(
+                &cancel,
+                false,
+                DelegationCancelAckOutcome::Rejected,
+                Some("execution_account_mismatch"),
+            )
+            .await;
+            return;
+        }
+        let generation_ok = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .server_generation
+            == Some(cancel.connection_generation);
+        if !generation_ok {
+            self.send_cancel_ack(
+                &cancel,
+                false,
+                DelegationCancelAckOutcome::Rejected,
+                Some("generation_mismatch"),
+            )
+            .await;
+            return;
+        }
+        let child = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .children
+            .get(&cancel.child_request_id)
+            .cloned();
+        let Some(child) = child else {
+            self.send_cancel_ack(&cancel, true, DelegationCancelAckOutcome::NotFound, None)
+                .await;
+            return;
+        };
+        if child.ack.delegation_id != cancel.delegation_id
+            || child.ack.child_session_id != cancel.child_session_id
+        {
+            self.send_cancel_ack(
+                &cancel,
+                false,
+                DelegationCancelAckOutcome::Rejected,
+                Some("binding_mismatch"),
+            )
+            .await;
+            return;
+        }
+        if child.terminal {
+            let outcome = if child.terminal_state == Some(DelegationTerminalState::Cancelled) {
+                DelegationCancelAckOutcome::Cancelled
+            } else {
+                DelegationCancelAckOutcome::AlreadyTerminal
+            };
+            self.send_cancel_ack(&cancel, true, outcome, None).await;
+            return;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .children
+            .get_mut(&cancel.child_request_id)
+            .expect("child was checked above")
+            .cancel_requested = true;
+        match self
+            .chat
+            .interrupt_delegation_child(
+                &cancel.child_session_id,
+                &cancel.child_request_id,
+                &mut self.cancel_tx.subscribe(),
+            )
+            .await
+        {
+            Ok(true) => {
+                self.send_cancel_ack(&cancel, true, DelegationCancelAckOutcome::Cancelling, None)
+                    .await
+            }
+            Ok(false) => {
+                // Re-check child.terminal in case the turn finished concurrently.
+                let latest_terminal = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .children
+                    .get(&cancel.child_request_id)
+                    .filter(|c| c.terminal)
+                    .map(|c| c.terminal_state);
+                let outcome = match latest_terminal {
+                    Some(Some(DelegationTerminalState::Cancelled)) => {
+                        DelegationCancelAckOutcome::Cancelled
+                    }
+                    Some(_) => DelegationCancelAckOutcome::AlreadyTerminal,
+                    None => DelegationCancelAckOutcome::NotFound,
+                };
+                self.send_cancel_ack(&cancel, true, outcome, None).await
+            }
+            Err(ChatError::Cancelled) => {}
+            Err(ChatError::CapabilityUnsupported) => {
+                self.send_cancel_ack(
+                    &cancel,
+                    false,
+                    DelegationCancelAckOutcome::Rejected,
+                    Some("capability_unsupported"),
+                )
+                .await
+            }
+            Err(_) => {
+                self.send_cancel_ack(
+                    &cancel,
+                    false,
+                    DelegationCancelAckOutcome::Rejected,
+                    Some("query_failed"),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn send_cancel_ack(
+        &self,
+        cancel: &DelegationCancel,
+        ok: bool,
+        outcome: DelegationCancelAckOutcome,
+        error: Option<&str>,
+    ) {
+        if !self.is_connected() || *self.cancel_tx.borrow() {
+            return;
+        }
+        let ack = DelegationCancelAck {
+            message_type: DELEGATION_CANCEL_ACK_TYPE.to_owned(),
+            cancel_id: cancel.cancel_id.clone(),
+            delegation_id: cancel.delegation_id.clone(),
+            environment_id: cancel.environment_id.clone(),
+            connection_generation: cancel.connection_generation,
+            ok,
+            outcome,
+            error: error.map(str::to_owned),
+        };
+        if validate_delegation_cancel_ack(&ack)
+            && let Ok(text) = serde_json::to_string(&ack)
+        {
+            let _ = self.send_out(Message::Text(text.into())).await;
+        }
     }
 
     /// Second-stage validation and full child lifecycle for one valid submit.
@@ -449,6 +666,16 @@ impl DelegationService {
             self.send_failure_ack(&submit, "query_failed").await;
             return;
         }
+        // Reserve the cancellable request before publishing the ACK or the
+        // running status. The child turn adopts this entry instead of
+        // inserting a second one after the submit handshake.
+        self.chat.register_delegation_child_active(
+            submit.environment_id.clone(),
+            submit.instance_id.clone(),
+            write.native_session_id.clone(),
+            submit.child_session_id.clone(),
+            submit.child_request_id.clone(),
+        );
         {
             let mut state = self
                 .state
@@ -460,9 +687,11 @@ impl DelegationService {
                     fingerprint,
                     ack: success_ack.clone(),
                     terminal: false,
+                    terminal_state: None,
                     next_seq: 1,
                     outbox_bytes: 0,
                     text_progress_sent: false,
+                    cancel_requested: false,
                 },
             );
         }
@@ -560,6 +789,17 @@ impl DelegationService {
                             },
                         )
                         .await;
+                } else if matches!(turn_result.status, TurnStatus::Interrupted { .. }) {
+                    let _ = self
+                        .emit_terminal(
+                            child_request_id,
+                            DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Cancelled,
+                                error_code: None,
+                                summary: None,
+                            },
+                        )
+                        .await;
                 } else {
                     let _ = self
                         .emit_terminal(
@@ -577,7 +817,27 @@ impl DelegationService {
                 self.emit_limit_exceeded_terminal(child_request_id).await;
             }
             Err(ChatError::Cancelled) => {
-                self.release_active(child_request_id);
+                let explicitly_cancelled = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .children
+                    .get(child_request_id)
+                    .is_some_and(|child| child.cancel_requested && !child.terminal);
+                if explicitly_cancelled {
+                    let _ = self
+                        .emit_terminal(
+                            child_request_id,
+                            DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Cancelled,
+                                error_code: None,
+                                summary: None,
+                            },
+                        )
+                        .await;
+                } else {
+                    self.release_active(child_request_id);
+                }
             }
             Err(_) => {
                 let _ = self
@@ -615,12 +875,20 @@ impl DelegationService {
                 _ => return Ok(()),
             }
         }
+        let terminal_state = match &event {
+            DelegationEventData::Terminal { state, .. } => Some(*state),
+            _ => None,
+        };
         let result = self.enqueue_event(child_request_id, event).await;
-        self.mark_child_terminal(child_request_id);
+        self.mark_child_terminal(child_request_id, terminal_state);
         result
     }
 
-    fn mark_child_terminal(&self, child_request_id: &str) {
+    fn mark_child_terminal(
+        &self,
+        child_request_id: &str,
+        terminal_state: Option<DelegationTerminalState>,
+    ) {
         let mut state = self
             .state
             .lock()
@@ -631,6 +899,7 @@ impl DelegationService {
             && !child.terminal
         {
             child.terminal = true;
+            child.terminal_state = terminal_state;
             became_terminal = true;
         }
         if became_terminal {
@@ -676,6 +945,9 @@ impl DelegationService {
                 "query_failed",
                 session_row,
             )
+            .await;
+        self.chat
+            .clear_delegation_child_active_by_request(child_request_id)
             .await;
         let mut state = self
             .state
@@ -1073,12 +1345,22 @@ impl DelegationService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *tasks)
         };
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let abort_handles: Vec<tokio::task::AbortHandle> = handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        if tokio::time::timeout(Duration::from_secs(5), async {
             for handle in handles {
                 let _ = handle.await;
             }
         })
-        .await;
+        .await
+        .is_err()
+        {
+            for abort_handle in abort_handles {
+                abort_handle.abort();
+            }
+        }
         let mut state = self
             .state
             .lock()

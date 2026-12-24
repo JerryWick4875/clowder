@@ -352,6 +352,10 @@ where
                                 delegation.spawn_submit(submit);
                                 true
                             }
+                            DelegationInbound::Cancel(cancel) => {
+                                delegation.spawn_cancel(cancel);
+                                true
+                            }
                             DelegationInbound::EventAck(ack) => {
                                 delegation.handle_event_ack(ack);
                                 true
