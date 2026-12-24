@@ -19397,11 +19397,22 @@ impl QueueFakeDaemon {
         let st = Arc::clone(&state);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
         let handle = tokio::spawn(async move {
+            let mut liveness = tokio::time::interval(Duration::from_millis(500));
+            liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
                     Some(out_msg) = rx.recv() => {
                         if ws.send(out_msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = liveness.tick() => {
+                        if ws
+                            .send(WsMessage::Text("ping".to_string().into()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
