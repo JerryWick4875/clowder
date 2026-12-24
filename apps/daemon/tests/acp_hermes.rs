@@ -687,6 +687,25 @@ fn find_hermes_home(root: &Path) -> PathBuf {
     entries[0].path().join("home").join(".hermes")
 }
 
+fn read_isolated_api_key(hermes_home: &Path) -> String {
+    let config = std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap();
+    config
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("api_key: "))
+        .expect("isolated config api_key")
+        .trim()
+        .to_owned()
+}
+
+fn assert_random_placeholder(token: &str) {
+    assert_ne!(token, HERMES_DUMMY_API_KEY);
+    let hex = token
+        .strip_prefix("clowder-hermes-")
+        .expect("random placeholder prefix");
+    assert_eq!(hex.len(), 64);
+    assert!(hex.chars().all(|ch| ch.is_ascii_hexdigit()));
+}
+
 fn pid_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -1999,6 +2018,186 @@ async fn hermes_probe_and_chat_homes_and_placeholders_are_isolated() {
 }
 
 #[tokio::test]
+async fn hermes_relaunch_reuses_placeholder_and_keeps_existing_session_usable() {
+    let fixture = make_fixture(&json!({}));
+    write_scenario(
+        &fixture,
+        &json!({
+            "load_replay": 2,
+            "list_sessions": [{
+                "sessionId": "fake-session-1",
+                "cwd": fixture.workspace.to_string_lossy(),
+            }],
+        }),
+    );
+    let adapter = launch(
+        &fixture,
+        AdapterPurpose::Chat,
+        Some(&fixture.model),
+        Some("restart-session"),
+    )
+    .await
+    .unwrap();
+    let hermes_home = find_hermes_home(&fixture.root);
+    let first_token = read_isolated_api_key(&hermes_home);
+    assert_random_placeholder(&first_token);
+    let outcome = adapter
+        .create_session(SessionCreateRequest {
+            directory: fixture.workspace.clone(),
+            model: fixture.model.clone(),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let native_session_id = outcome.info.id.clone();
+    let mut first_turn = adapter
+        .open_turn(
+            &native_session_id,
+            TurnRequest {
+                text: "hello before restart".into(),
+                model: fixture.model.clone(),
+                effort: None,
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let first_events = collect_turn_events(&mut first_turn).await;
+    assert!(
+        first_events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ExecutionSucceeded { .. }))
+    );
+    adapter.shutdown().await;
+
+    // Relaunching the same Clowder session reopens the same isolated home and
+    // must keep the exact placeholder bound to the Hermes session.
+    let adapter = launch(
+        &fixture,
+        AdapterPurpose::Chat,
+        Some(&fixture.model),
+        Some("restart-session"),
+    )
+    .await
+    .unwrap();
+    let second_token = read_isolated_api_key(&hermes_home);
+    assert_eq!(second_token, first_token);
+    let config_text = std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap();
+    assert!(!config_text.contains("SOURCE_SECRET_MARKER"));
+    use std::os::unix::fs::MetadataExt;
+    let config_meta = std::fs::metadata(hermes_home.join("config.yaml")).unwrap();
+    assert_eq!(config_meta.mode() & 0o777, 0o600);
+    let caps = adapter
+        .adopt_session(SessionAdoptRequest {
+            native_session_id: native_session_id.clone(),
+            directory: fixture.workspace.clone(),
+            model: fixture.model.clone(),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap()
+        .expect("relaunch adopts the existing Hermes session");
+    assert!(caps.supports_history_replay);
+    let mut second_turn = adapter
+        .open_turn(
+            &native_session_id,
+            TurnRequest {
+                text: "continue after restart".into(),
+                model: fixture.model.clone(),
+                effort: None,
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let second_events = collect_turn_events(&mut second_turn).await;
+    assert!(
+        second_events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ExecutionSucceeded { .. }))
+    );
+    adapter.shutdown().await;
+    let sessions_after_restart = std::fs::read_dir(fixture.root.join(HERMES_SESSIONS_DIR))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sessions_after_restart.len(),
+        1,
+        "relaunch must reuse the same isolated home"
+    );
+
+    // A genuinely new session home still gets fresh random placeholder bytes.
+    let other = launch(
+        &fixture,
+        AdapterPurpose::Chat,
+        Some(&fixture.model),
+        Some("another-session"),
+    )
+    .await
+    .unwrap();
+    let other_root = std::fs::read_dir(fixture.root.join(HERMES_SESSIONS_DIR))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| path != sessions_after_restart.first().unwrap())
+        .expect("new session directory");
+    let other_home = other_root.join("home").join(".hermes");
+    let third_token = read_isolated_api_key(&other_home);
+    assert_random_placeholder(&third_token);
+    assert_ne!(third_token, first_token);
+    other.shutdown().await;
+}
+
+#[tokio::test]
+async fn hermes_relaunch_replaces_non_placeholder_config_key() {
+    let fixture = make_fixture(&json!({}));
+    let adapter = launch(
+        &fixture,
+        AdapterPurpose::Chat,
+        Some(&fixture.model),
+        Some("foreign-key-session"),
+    )
+    .await
+    .unwrap();
+    let hermes_home = find_hermes_home(&fixture.root);
+    let original_token = read_isolated_api_key(&hermes_home);
+    adapter.shutdown().await;
+    // An unexpected non-placeholder value in the isolated config must never
+    // be reused or copied back; the launcher generates a fresh placeholder.
+    let config_path = hermes_home.join("config.yaml");
+    let replaced = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("api_key:") {
+                "  api_key: SOURCE_SECRET_MARKER_DO_NOT_COPY".to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&config_path, replaced).unwrap();
+    let adapter = launch(
+        &fixture,
+        AdapterPurpose::Chat,
+        Some(&fixture.model),
+        Some("foreign-key-session"),
+    )
+    .await
+    .unwrap();
+    let token = read_isolated_api_key(&hermes_home);
+    assert_random_placeholder(&token);
+    assert_ne!(token, original_token);
+    let config_text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!config_text.contains("SOURCE_SECRET_MARKER"));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
 async fn hermes_config_default_and_load_edges_fail_closed() {
     // reasoning_effort advertised without "default": default selection rejected.
     let fixture = make_fixture(&json!({
@@ -2457,6 +2656,37 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
     assert!(connect.is_err(), "broker listener must close on stop");
 }
 
+#[tokio::test]
+async fn hermes_loopback_broker_rebinds_preferred_port_for_restart() {
+    let placeholder = "clowder-hermes-restart-token-0123456789abcdef";
+    let first = HermesBroker::start("http://127.0.0.1:9", "real-key-marker", placeholder)
+        .await
+        .unwrap();
+    let base_url = first.base_url().to_owned();
+    let port: u16 = base_url
+        .strip_prefix("http://127.0.0.1:")
+        .expect("loopback broker URL")
+        .parse()
+        .unwrap();
+    first.stop().await;
+    assert!(
+        TcpStream::connect(base_url.trim_start_matches("http://"))
+            .await
+            .is_err(),
+        "first broker listener must be closed before rebinding"
+    );
+    let second = HermesBroker::start_with_preferred_port(
+        "http://127.0.0.1:9",
+        "real-key-marker",
+        placeholder,
+        Some(port),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.base_url(), base_url);
+    second.stop().await;
+}
+
 // ---- real Hermes test (ignored; requires real hermes-acp + LITELLM env) ------------------
 
 fn env_or_blocked(name: &str) -> String {
@@ -2746,4 +2976,206 @@ async fn hermes_real_two_turns_emit_end_turn_in_order() {
         find_hermes_home_processes(&hermes_home).is_empty(),
         "real hermes gateway/descendants must be cleaned after shutdown"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires real hermes-acp 1.0.0 and controlled LITELLM_BASE_URL/LITELLM_API_KEY"]
+async fn hermes_real_restart_reuses_placeholder_and_resumes_session() {
+    let home = PathBuf::from(env_or_blocked("HOME"));
+    let binary = std::env::var("HERMES_ACP_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(".local").join("bin").join("hermes-acp"));
+    if !binary.is_file() {
+        panic!("BLOCKED: real hermes-acp binary is unavailable");
+    }
+    let installs = match std::env::var("HERMES_INSTALLS_SOURCE") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => home.join(".hermes").join("installs"),
+    };
+    let installs = std::fs::canonicalize(&installs)
+        .unwrap_or_else(|_| panic!("BLOCKED: real Hermes installs source is unavailable"));
+    let base_url = env_or_blocked("LITELLM_BASE_URL");
+    let api_key = env_or_blocked("LITELLM_API_KEY");
+    let upstream_host = url::Url::parse(&base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .expect("BLOCKED: LITELLM_BASE_URL is not a valid URL");
+    let model_id = match std::env::var("CLOWDER_HERMES_TEST_MODEL") {
+        Ok(value) if !value.trim().is_empty() => {
+            if value.contains(':') {
+                value
+            } else {
+                format!("custom:{value}")
+            }
+        }
+        _ => "custom:kimi--kimi-for-coding".to_owned(),
+    };
+    let raw_model = model_id.strip_prefix("custom:").unwrap_or(&model_id);
+
+    let work = temp_workdir();
+    let workspace = work.path().join("workspace");
+    let other_workspace = work.path().join("other-workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&other_workspace).unwrap();
+    let workspace = std::fs::canonicalize(&workspace).unwrap();
+    let other_workspace = std::fs::canonicalize(&other_workspace).unwrap();
+    let config_source = work.path().join("config.yaml");
+    std::fs::write(&config_source, format!("model:\n  default: {raw_model}\n")).unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let root = work.path().join("instance-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let def = InstanceDef {
+        id: "hm-real-restart".into(),
+        tool: "hermes".into(),
+        binary,
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: vec![
+            ConfigSource {
+                kind: ConfigSourceKind::HermesConfigReadOnly,
+                path: Some(config_source),
+                endpoint: None,
+            },
+            ConfigSource {
+                kind: ConfigSourceKind::HermesInstallsReadOnlyLink,
+                path: Some(installs.clone()),
+                endpoint: None,
+            },
+        ],
+        root: root.clone(),
+        allowed_directories: vec![workspace.clone(), other_workspace.clone()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(current_system_account().unwrap()),
+    };
+    let model = ModelSelection::new("hermes", model_id, "default");
+    let factory = clowder_daemon::acp::HermesStubFactory;
+    let options = AdapterLaunchOptions::default();
+    let adapter = factory
+        .launch(AdapterLaunchRequest {
+            def: &def,
+            purpose: AdapterPurpose::Chat,
+            model: Some(&model),
+            session_id: Some("real-hermes-restart-session"),
+            launch_options: &options,
+        })
+        .await
+        .expect("real hermes initialize before restart");
+    let outcome = adapter
+        .create_session(SessionCreateRequest {
+            directory: workspace.clone(),
+            model: model.clone(),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .expect("real hermes session/new before restart");
+    let session_id = outcome.info.id.clone();
+    let mut first = adapter
+        .open_turn(
+            &session_id,
+            TurnRequest {
+                text: "Reply with exactly the single word alpha.".into(),
+                model: model.clone(),
+                effort: None,
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .expect("open real turn before restart");
+    let first_events = collect_turn_events(&mut first).await;
+    let first_text = first_events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::TextEnded { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("turn before restart TextEnded");
+    assert!(
+        first_text.to_ascii_lowercase().contains("alpha"),
+        "unexpected first response"
+    );
+    assert_eq!(first.terminal(), Some(&TurnStatus::Succeeded));
+    let hermes_home = find_hermes_home(&root);
+    let first_placeholder = read_isolated_api_key(&hermes_home);
+    assert_random_placeholder(&first_placeholder);
+    tokio::time::timeout(Duration::from_secs(15), adapter.shutdown())
+        .await
+        .expect("bounded real hermes shutdown before restart");
+    assert!(
+        find_hermes_home_processes(&hermes_home).is_empty(),
+        "real hermes gateway must be cleaned before restart"
+    );
+
+    // Simulated gen=2: a fresh adapter process/broker reopens the same
+    // isolated home and must keep the placeholder bound to the session.
+    let adapter = factory
+        .launch(AdapterLaunchRequest {
+            def: &def,
+            purpose: AdapterPurpose::Chat,
+            model: Some(&model),
+            session_id: Some("real-hermes-restart-session"),
+            launch_options: &options,
+        })
+        .await
+        .expect("real hermes initialize after restart");
+    let second_placeholder = read_isolated_api_key(&hermes_home);
+    assert_eq!(second_placeholder, first_placeholder);
+    let config_text = std::fs::read_to_string(hermes_home.join("config.yaml")).unwrap();
+    assert!(!config_text.contains(&api_key));
+    assert!(!config_text.contains(&upstream_host));
+    assert!(!scan_files_for(&api_key, &hermes_home));
+    let loaded = adapter
+        .adopt_session(SessionAdoptRequest {
+            native_session_id: session_id.clone(),
+            directory: workspace.clone(),
+            model: model.clone(),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .expect("real hermes adopts existing session after restart");
+    assert!(loaded.is_some());
+    let mut second = adapter
+        .open_turn(
+            &session_id,
+            TurnRequest {
+                text: "In my previous message I asked you to reply with a single word. Reply with just that word.".into(),
+                model: model.clone(),
+                effort: None,
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .expect("open real turn after restart");
+    let second_events = collect_turn_events(&mut second).await;
+    let second_ended = second_events
+        .iter()
+        .position(|event| matches!(event, AdapterEvent::TextEnded { .. }))
+        .expect("turn after restart TextEnded");
+    let second_terminal = second_events
+        .iter()
+        .position(|event| matches!(event, AdapterEvent::ExecutionSucceeded { .. }))
+        .expect("turn after restart succeeded");
+    assert!(second_ended < second_terminal);
+    let second_text = second_events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::TextEnded { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        second_text.to_ascii_lowercase().contains("alpha"),
+        "turn after restart must recall the first word"
+    );
+    assert_eq!(second.terminal(), Some(&TurnStatus::Succeeded));
+    tokio::time::timeout(Duration::from_secs(15), adapter.shutdown())
+        .await
+        .expect("bounded real hermes shutdown after restart");
+    assert!(
+        find_hermes_home_processes(&hermes_home).is_empty(),
+        "real hermes gateway/descendants must be cleaned after restart"
+    );
+    assert!(!scan_files_for(&upstream_host, &hermes_home));
 }
