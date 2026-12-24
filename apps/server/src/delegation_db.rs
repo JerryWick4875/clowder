@@ -1,17 +1,21 @@
 //! Server SQLite v8 delegation schema, strict schema validation and
 //! transactional invariants (S5 #100).
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use clowder_protocol::{
-    DELEGATION_EVENT_ACK_TYPE, DelegationCancelScope, DelegationEventAck, DelegationEventData,
-    DelegationEventFrame, DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState,
-    DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone, DelegationSyncState,
+    DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
+    DelegationCancelScope, DelegationEventAck, DelegationEventData, DelegationEventFrame,
+    DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState, DelegationSyncBatch,
+    DelegationSyncCursor, DelegationSyncDone, DelegationSyncState, DelegationTerminalState,
     MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_DEPTH, MAX_DELEGATION_EVENTS_PER_DELEGATION,
     MAX_DELEGATION_SYNC_CURSORS, MAX_PRINCIPAL_ID_CHARS, MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION,
-    MAX_TOTAL_DELEGATIONS_PER_PARENT, is_valid_chat_request_id, is_valid_delegation_directory,
-    is_valid_delegation_error_code, is_valid_delegation_event_identity, is_valid_delegation_id,
-    is_valid_delegation_label, is_valid_delegation_task_text, is_valid_delegation_variant,
-    is_valid_environment_id, is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex,
-    is_valid_system_account, parse_chat_references_json, validate_delegation_event_data,
+    MAX_TOTAL_DELEGATIONS_PER_PARENT, StopOutcome, is_valid_chat_request_id,
+    is_valid_delegation_directory, is_valid_delegation_error_code,
+    is_valid_delegation_event_identity, is_valid_delegation_id, is_valid_delegation_label,
+    is_valid_delegation_task_text, is_valid_delegation_variant, is_valid_environment_id,
+    is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex, is_valid_system_account,
+    parse_chat_references_json, validate_delegation_cancel_ack, validate_delegation_event_data,
     validate_delegation_result_summary, validate_delegation_sync_batch,
     validate_delegation_sync_done,
 };
@@ -1306,6 +1310,890 @@ pub(crate) struct DelegationReadNode {
 pub(crate) struct DelegationRootsPage {
     pub roots: Vec<DelegationReadNode>,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CancelOperationStatus {
+    Accepted,
+    PartiallyConfirmed,
+    Confirmed,
+    Unconfirmed,
+    Failed,
+}
+
+impl CancelOperationStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::PartiallyConfirmed => "partially_confirmed",
+            Self::Confirmed => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub(crate) fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "accepted" => Some(Self::Accepted),
+            "partially_confirmed" => Some(Self::PartiallyConfirmed),
+            "confirmed" => Some(Self::Confirmed),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CancelTargetOutcome {
+    Pending,
+    Cancelled,
+    Cancelling,
+    EpochFenced,
+    Unconfirmed,
+    AlreadyTerminal,
+    Failed,
+}
+
+impl CancelTargetOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Cancelled => "cancelled",
+            Self::Cancelling => "cancelling",
+            Self::EpochFenced => "epoch_fenced",
+            Self::Unconfirmed => "unconfirmed",
+            Self::AlreadyTerminal => "already_terminal",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub(crate) fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "cancelled" => Some(Self::Cancelled),
+            "cancelling" => Some(Self::Cancelling),
+            "epoch_fenced" => Some(Self::EpochFenced),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "already_terminal" => Some(Self::AlreadyTerminal),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CurrentTurnKind {
+    InitialDelegation,
+    Continuation,
+}
+
+impl CurrentTurnKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InitialDelegation => "initial_delegation_turn",
+            Self::Continuation => "continuation_turn",
+        }
+    }
+
+    pub(crate) fn terminates_delegation_on_interrupt(self) -> bool {
+        matches!(self, Self::InitialDelegation)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CurrentTurnStopBinding {
+    pub(crate) request_id: String,
+    pub(crate) stop_requested_seq: i64,
+    pub(crate) is_initial_delegation_turn: bool,
+    pub(crate) is_marker_still_active: bool,
+}
+
+impl CurrentTurnStopBinding {
+    pub(crate) fn turn_kind(&self) -> CurrentTurnKind {
+        if self.is_initial_delegation_turn {
+            CurrentTurnKind::InitialDelegation
+        } else {
+            CurrentTurnKind::Continuation
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CancelTargetDetailRecord {
+    pub(crate) delegation_id: String,
+    pub(crate) outcome: CancelTargetOutcome,
+    pub(crate) error_code: Option<String>,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CancelOperationDetail {
+    pub(crate) cancel_id: String,
+    pub(crate) root_delegation_id: String,
+    pub(crate) target_delegation_id: String,
+    pub(crate) scope: DelegationCancelScope,
+    pub(crate) status: CancelOperationStatus,
+    pub(crate) expected_controller_epoch: i64,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+    pub(crate) targets: Vec<CancelTargetDetailRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CancelLiveSnapshot {
+    pub(crate) env_generations: HashMap<String, u64>,
+    pub(crate) root_supports_interrupt: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BeginCancelParams<'a> {
+    pub(crate) cancel_id: &'a str,
+    pub(crate) account_id: i64,
+    pub(crate) target_delegation_id: &'a str,
+    pub(crate) scope: DelegationCancelScope,
+    pub(crate) expectation: ControllerExpectation<'a>,
+    pub(crate) expected_controller_epoch: i64,
+    pub(crate) idempotency_key: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CancelDispatchItem {
+    ChatStop {
+        delegation_id: String,
+        environment_id: String,
+        connection_generation: u64,
+        expected_system_account: String,
+        session_id: String,
+        request_id: String,
+    },
+    DelegationCancel {
+        delegation_id: String,
+        environment_id: String,
+        connection_generation: u64,
+        expected_system_account: String,
+        child_request_id: String,
+        child_session_id: String,
+        scope: DelegationCancelScope,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BeginCancelResult {
+    IdempotentHit {
+        detail: CancelOperationDetail,
+        turn_hint: Option<CurrentTurnKind>,
+    },
+    Created {
+        detail: CancelOperationDetail,
+        turn_hint: Option<CurrentTurnKind>,
+        cancelled_supplements_count: usize,
+        dispatch_plan: Vec<CancelDispatchItem>,
+        immediate_project_ids: Vec<String>,
+        stop_chat_event: Option<(i64, ChatEventRecord)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BeginCancelError {
+    Db(DelegationDbError),
+    CapabilityUnsupported,
+}
+
+impl From<DelegationDbError> for BeginCancelError {
+    fn from(err: DelegationDbError) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<rusqlite::Error> for BeginCancelError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(DelegationDbError::from(err))
+    }
+}
+
+impl From<StoreError> for BeginCancelError {
+    fn from(err: StoreError) -> Self {
+        Self::Db(DelegationDbError::from(err))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelTransportFailure {
+    Timeout,
+    GenerationMismatch,
+    Unavailable,
+    ConcurrencyLimit,
+    Mismatch,
+    InvalidResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CancelTargetSettlementInput {
+    ChatStopAck(StopOutcome),
+    ChatStopTransportError(CancelTransportFailure),
+    DelegationCancelAck {
+        outcome: DelegationCancelAckOutcome,
+        error: Option<String>,
+    },
+    DelegationCancelTransportError(CancelTransportFailure),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SettleCancelTargetResult {
+    pub(crate) updated: bool,
+    pub(crate) stop_failed_event: Option<(i64, ChatEventRecord)>,
+}
+
+/// Delegation target / cancel_outcome error code whitelist (S5-100 §5.4).
+pub(crate) fn validate_cancel_target_error_code(
+    error_code: Option<&str>,
+) -> Result<(), DelegationDbError> {
+    if let Some(code) = error_code
+        && !is_valid_delegation_error_code(code)
+    {
+        return Err(DelegationDbError::InvalidRequest);
+    }
+    Ok(())
+}
+
+/// ADR-0018 chat_events(stop_failed) payload error whitelist (strictly distinct
+/// from delegation target whitelist).
+pub(crate) fn validate_chat_stop_failed_error_code(code: &str) -> Result<(), DelegationDbError> {
+    if matches!(
+        code,
+        "not_active"
+            | "unauthorized"
+            | "conflict"
+            | "stop_failed"
+            | "target_generation_mismatch"
+            | "target_unavailable"
+            | "target_mismatch"
+    ) {
+        Ok(())
+    } else {
+        Err(DelegationDbError::InvalidRequest)
+    }
+}
+
+/// Total deterministic aggregation over non-empty `CancelTargetOutcome` sets.
+/// Enforces the non-empty target set invariant: empty slice MUST fail closed
+/// with `DelegationDbError::InvalidRequest` (never silently `Failed`).
+pub(crate) fn aggregate_cancel_status(
+    outcomes: &[CancelTargetOutcome],
+) -> Result<CancelOperationStatus, DelegationDbError> {
+    if outcomes.is_empty() {
+        return Err(DelegationDbError::InvalidRequest);
+    }
+    let has_confirmed = outcomes.iter().any(|o| {
+        matches!(
+            o,
+            CancelTargetOutcome::Cancelled | CancelTargetOutcome::AlreadyTerminal
+        )
+    });
+    let has_in_flight = outcomes.iter().any(|o| {
+        matches!(
+            o,
+            CancelTargetOutcome::Pending | CancelTargetOutcome::Cancelling
+        )
+    });
+    let has_unconfirmed = outcomes
+        .iter()
+        .any(|o| matches!(o, CancelTargetOutcome::Unconfirmed));
+    let has_non_confirmed = outcomes.iter().any(|o| {
+        matches!(
+            o,
+            CancelTargetOutcome::Pending
+                | CancelTargetOutcome::Cancelling
+                | CancelTargetOutcome::EpochFenced
+                | CancelTargetOutcome::Unconfirmed
+                | CancelTargetOutcome::Failed
+        )
+    });
+
+    let status = if has_confirmed && !has_non_confirmed {
+        CancelOperationStatus::Confirmed
+    } else if has_confirmed {
+        CancelOperationStatus::PartiallyConfirmed
+    } else if has_in_flight {
+        CancelOperationStatus::Accepted
+    } else if has_unconfirmed {
+        CancelOperationStatus::Unconfirmed
+    } else {
+        CancelOperationStatus::Failed
+    };
+    Ok(status)
+}
+
+pub(crate) fn cancel_queued_supplements_for_delegation_tx(
+    tx: &Connection,
+    account_id: i64,
+    delegation_id: &str,
+    now: i64,
+) -> Result<usize, DelegationDbError> {
+    let changed = tx.execute(
+        "UPDATE queued_supplements
+         SET state = 'cancelled', updated_at = ?1
+         WHERE account_id = ?2 AND delegation_id = ?3 AND state = 'queued'",
+        params![now, account_id, delegation_id],
+    )?;
+    Ok(changed)
+}
+
+fn is_descendant_taken_over(node: &DelegationRecord) -> bool {
+    !(node.controller_kind == DelegationPrincipalKind::ParentSession
+        && node.controller_epoch == 1
+        && node.controller_id == node.parent_session_id)
+}
+
+fn cancel_stop_requested_event_id(cancel_id: &str) -> String {
+    format!("cancel:{cancel_id}:stop_requested")
+}
+
+fn cancel_stop_failed_event_id(cancel_id: &str) -> String {
+    format!("cancel:{cancel_id}:stop_failed")
+}
+
+fn is_target_unsettled(outcome: CancelTargetOutcome, error_code: Option<&str>) -> bool {
+    matches!(
+        outcome,
+        CancelTargetOutcome::Pending | CancelTargetOutcome::Cancelling
+    ) || (outcome == CancelTargetOutcome::Unconfirmed && error_code == Some("cancel_unconfirmed"))
+}
+
+fn lookup_current_turn_binding_tx(
+    tx: &Connection,
+    delegation: &DelegationRecord,
+    cancel_id: &str,
+    ignore_terminal_for_marker_activity: bool,
+) -> Result<Option<CurrentTurnStopBinding>, DelegationDbError> {
+    let Some(child_session_id) = delegation.child_session_id.as_deref() else {
+        return Ok(None);
+    };
+    let req_event_id = cancel_stop_requested_event_id(cancel_id);
+    let Some((request_id, stop_requested_seq)): Option<(String, i64)> = tx
+        .query_row(
+            "SELECT request_id, seq
+             FROM chat_events
+             WHERE session_id = ?1
+               AND event_id = ?2
+               AND kind = 'stop_requested'",
+            params![child_session_id, req_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let latest_sql = if ignore_terminal_for_marker_activity {
+        "SELECT seq, kind, event_id
+         FROM chat_events
+         WHERE session_id = ?1 AND request_id = ?2
+           AND kind IN ('stop_requested', 'stop_failed')
+         ORDER BY seq DESC LIMIT 1"
+    } else {
+        "SELECT seq, kind, event_id
+         FROM chat_events
+         WHERE session_id = ?1 AND request_id = ?2
+           AND kind IN ('stop_requested', 'stop_failed', 'terminal')
+         ORDER BY seq DESC LIMIT 1"
+    };
+    let latest: Option<(i64, String, Option<String>)> = tx
+        .query_row(latest_sql, params![child_session_id, request_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    let is_marker_still_active = matches!(
+        latest,
+        Some((seq, ref kind, ref eid))
+            if seq == stop_requested_seq
+                && kind == "stop_requested"
+                && eid.as_deref() == Some(req_event_id.as_str())
+    );
+    Ok(Some(CurrentTurnStopBinding {
+        is_initial_delegation_turn: request_id == delegation.child_request_id,
+        request_id,
+        stop_requested_seq,
+        is_marker_still_active,
+    }))
+}
+
+fn read_chat_terminal_status_tx(
+    tx: &Connection,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Option<String>, DelegationDbError> {
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload
+             FROM chat_events
+             WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'
+             ORDER BY seq DESC LIMIT 1",
+            params![session_id, request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&payload)
+        .map_err(|err| DelegationDbError::Internal(err.to_string()))?;
+    Ok(parsed
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
+}
+
+fn parse_cancel_scope_db(raw: &str) -> Result<DelegationCancelScope, DelegationDbError> {
+    match raw {
+        "current_turn" => Ok(DelegationCancelScope::CurrentTurn),
+        "child" => Ok(DelegationCancelScope::Child),
+        "tree" => Ok(DelegationCancelScope::Tree),
+        _ => Err(DelegationDbError::Internal(format!(
+            "invalid cancel scope in db: {raw}"
+        ))),
+    }
+}
+
+fn read_cancel_operation_detail_tx(
+    tx: &Connection,
+    cancel_id: &str,
+) -> Result<Option<CancelOperationDetail>, DelegationDbError> {
+    let header: Option<(String, String, String, String, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT root_delegation_id, target_delegation_id, scope, status,
+                    expected_controller_epoch, created_at, updated_at
+             FROM cancel_operations
+             WHERE cancel_id = ?1",
+            params![cancel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        root_delegation_id,
+        target_delegation_id,
+        scope_raw,
+        status_raw,
+        expected_controller_epoch,
+        created_at,
+        updated_at,
+    )) = header
+    else {
+        return Ok(None);
+    };
+    let scope = parse_cancel_scope_db(&scope_raw)?;
+    let status = CancelOperationStatus::from_db_str(&status_raw).ok_or_else(|| {
+        DelegationDbError::Internal(format!("invalid cancel status in db: {status_raw}"))
+    })?;
+    let mut stmt = tx.prepare(
+        "SELECT delegation_id, outcome, error_code, updated_at
+         FROM cancel_operation_targets
+         WHERE cancel_id = ?1
+         ORDER BY delegation_id ASC",
+    )?;
+    let raw_targets = stmt
+        .query_map(params![cancel_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut targets = Vec::with_capacity(raw_targets.len());
+    for (delegation_id, outcome_raw, error_code, target_updated_at) in raw_targets {
+        let outcome = CancelTargetOutcome::from_db_str(&outcome_raw).ok_or_else(|| {
+            DelegationDbError::Internal(format!(
+                "invalid cancel target outcome in db: {outcome_raw}"
+            ))
+        })?;
+        targets.push(CancelTargetDetailRecord {
+            delegation_id,
+            outcome,
+            error_code,
+            updated_at: target_updated_at,
+        });
+    }
+    Ok(Some(CancelOperationDetail {
+        cancel_id: cancel_id.to_owned(),
+        root_delegation_id,
+        target_delegation_id,
+        scope,
+        status,
+        expected_controller_epoch,
+        created_at,
+        updated_at,
+        targets,
+    }))
+}
+
+fn recompute_and_update_cancel_operation_status_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cancel_id: &str,
+    now: i64,
+) -> Result<CancelOperationStatus, DelegationDbError> {
+    let outcomes: Vec<CancelTargetOutcome> = {
+        let mut stmt = tx.prepare(
+            "SELECT outcome FROM cancel_operation_targets
+             WHERE cancel_id = ?1
+             ORDER BY delegation_id ASC",
+        )?;
+        let raw = stmt
+            .query_map(params![cancel_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut parsed = Vec::with_capacity(raw.len());
+        for value in raw {
+            let outcome = CancelTargetOutcome::from_db_str(&value).ok_or_else(|| {
+                DelegationDbError::Internal(format!("invalid cancel target outcome: {value}"))
+            })?;
+            parsed.push(outcome);
+        }
+        parsed
+    };
+    let status = aggregate_cancel_status(&outcomes)?;
+    tx.execute(
+        "UPDATE cancel_operations SET status = ?1, updated_at = ?2 WHERE cancel_id = ?3",
+        params![status.as_str(), now, cancel_id],
+    )?;
+    Ok(status)
+}
+
+fn append_cancel_outcome_event_tx(
+    tx: &rusqlite::Transaction<'_>,
+    delegation_id: &str,
+    cancel_id: &str,
+    scope: DelegationCancelScope,
+    outcome: CancelTargetOutcome,
+    error_code: Option<&str>,
+    now: i64,
+) -> Result<(), DelegationDbError> {
+    validate_cancel_target_error_code(error_code)?;
+    let payload = serde_json::json!({
+        "kind": "cancel_outcome",
+        "cancel_id": cancel_id,
+        "scope": scope.as_str(),
+        "outcome": outcome.as_str(),
+        "error_code": error_code,
+    })
+    .to_string();
+    append_delegation_event_fifo_tx(
+        tx,
+        delegation_id,
+        None,
+        None,
+        "cancel_outcome",
+        &payload,
+        now,
+    )?;
+    Ok(())
+}
+
+fn write_cancel_stop_failed_if_active_tx(
+    tx: &rusqlite::Transaction<'_>,
+    delegation: &DelegationRecord,
+    cancel_id: &str,
+    stop_failed_error: &str,
+    now: i64,
+) -> Result<Option<(i64, ChatEventRecord)>, DelegationDbError> {
+    validate_chat_stop_failed_error_code(stop_failed_error)?;
+    let Some(child_session_id) = delegation.child_session_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(binding) = lookup_current_turn_binding_tx(tx, delegation, cancel_id, false)? else {
+        return Ok(None);
+    };
+    if !binding.is_marker_still_active {
+        return Ok(None);
+    }
+    let event_id = cancel_stop_failed_event_id(cancel_id);
+    let payload = serde_json::json!({
+        "kind": "stop_failed",
+        "error": stop_failed_error,
+    })
+    .to_string();
+    let record = Store::append_event_with_identity_tx(
+        tx,
+        child_session_id,
+        &binding.request_id,
+        None,
+        Some(&event_id),
+        "stop_failed",
+        &payload,
+        now,
+    )
+    .map_err(|err| DelegationDbError::Internal(err.to_string()))?;
+    Ok(Some((delegation.account_id, record)))
+}
+
+fn nb01_error_code(err: &DelegationDbError) -> &'static str {
+    match err {
+        DelegationDbError::EnvironmentRevoked => "environment_revoked",
+        DelegationDbError::ExecutionAccountMismatch => "execution_account_mismatch",
+        DelegationDbError::BindingMismatch => "binding_mismatch",
+        DelegationDbError::NotFound => "not_found",
+        _ => "binding_mismatch",
+    }
+}
+
+fn environment_status_tx(
+    tx: &Connection,
+    environment_id: &str,
+) -> Result<Option<String>, DelegationDbError> {
+    Ok(tx
+        .query_row(
+            "SELECT status FROM environment_identities WHERE environment_id = ?1",
+            params![environment_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn converge_cancel_targets_on_delegation_terminal_tx(
+    tx: &rusqlite::Transaction<'_>,
+    delegation: &DelegationRecord,
+    terminal_state: DelegationTerminalState,
+    now: i64,
+) -> Result<Vec<(i64, ChatEventRecord)>, DelegationDbError> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT t.cancel_id, c.scope
+             FROM cancel_operation_targets t
+             JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+             WHERE t.delegation_id = ?1
+               AND (t.outcome IN ('pending', 'cancelling')
+                    OR (t.outcome = 'unconfirmed' AND t.error_code = 'cancel_unconfirmed'))
+             ORDER BY c.created_at ASC, t.cancel_id ASC",
+        )?;
+        stmt.query_map(params![delegation.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut chat_events = Vec::new();
+    for (cancel_id, scope_raw) in rows {
+        let scope = parse_cancel_scope_db(&scope_raw)?;
+        let (new_outcome, new_error, stop_failed_code) = match scope {
+            DelegationCancelScope::Child | DelegationCancelScope::Tree => {
+                if terminal_state == DelegationTerminalState::Cancelled {
+                    (CancelTargetOutcome::Cancelled, None, None)
+                } else {
+                    (CancelTargetOutcome::AlreadyTerminal, None, None)
+                }
+            }
+            DelegationCancelScope::CurrentTurn => {
+                match lookup_current_turn_binding_tx(tx, delegation, &cancel_id, false)? {
+                    Some(binding) if binding.is_initial_delegation_turn => {
+                        if binding.is_marker_still_active {
+                            if terminal_state == DelegationTerminalState::Cancelled {
+                                (CancelTargetOutcome::Cancelled, None, None)
+                            } else {
+                                (CancelTargetOutcome::AlreadyTerminal, None, None)
+                            }
+                        } else {
+                            (
+                                CancelTargetOutcome::Unconfirmed,
+                                Some("already_terminal"),
+                                None,
+                            )
+                        }
+                    }
+                    Some(binding) => {
+                        let child_session_id = delegation.child_session_id.as_deref();
+                        let chat_terminal = match child_session_id {
+                            Some(sid) => {
+                                read_chat_terminal_status_tx(tx, sid, &binding.request_id)?
+                            }
+                            None => None,
+                        };
+                        match chat_terminal.as_deref() {
+                            Some("interrupted") => (CancelTargetOutcome::Cancelled, None, None),
+                            Some(_) => (CancelTargetOutcome::AlreadyTerminal, None, None),
+                            None => (
+                                CancelTargetOutcome::Unconfirmed,
+                                Some("already_terminal"),
+                                Some("not_active"),
+                            ),
+                        }
+                    }
+                    None => (
+                        CancelTargetOutcome::Unconfirmed,
+                        Some("already_terminal"),
+                        None,
+                    ),
+                }
+            }
+        };
+        validate_cancel_target_error_code(new_error)?;
+        tx.execute(
+            "UPDATE cancel_operation_targets
+             SET outcome = ?1, error_code = ?2, updated_at = ?3
+             WHERE cancel_id = ?4 AND delegation_id = ?5",
+            params![
+                new_outcome.as_str(),
+                new_error,
+                now,
+                cancel_id,
+                delegation.id
+            ],
+        )?;
+        recompute_and_update_cancel_operation_status_tx(tx, &cancel_id, now)?;
+        append_cancel_outcome_event_tx(
+            tx,
+            &delegation.id,
+            &cancel_id,
+            scope,
+            new_outcome,
+            new_error,
+            now,
+        )?;
+        if let Some(code) = stop_failed_code
+            && let Some(ev) =
+                write_cancel_stop_failed_if_active_tx(tx, delegation, &cancel_id, code, now)?
+        {
+            chat_events.push(ev);
+        }
+    }
+    Ok(chat_events)
+}
+
+fn converge_or_seal_unsettled_cancel_targets_tx(
+    tx: &rusqlite::Transaction<'_>,
+    delegation_filter: Option<&str>,
+    now: i64,
+) -> Result<(), DelegationDbError> {
+    let rows: Vec<(String, String, String)> = match delegation_filter {
+        Some(delegation_id) => {
+            let mut stmt = tx.prepare(
+                "SELECT t.cancel_id, t.delegation_id, c.scope
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.delegation_id = ?1
+                   AND (t.outcome IN ('pending', 'cancelling')
+                        OR (t.outcome = 'unconfirmed' AND t.error_code = 'cancel_unconfirmed'))
+                 ORDER BY c.created_at ASC, t.cancel_id ASC, t.delegation_id ASC",
+            )?;
+            stmt.query_map(params![delegation_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        }
+        None => {
+            let mut stmt = tx.prepare(
+                "SELECT t.cancel_id, t.delegation_id, c.scope
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.outcome IN ('pending', 'cancelling')
+                    OR (t.outcome = 'unconfirmed' AND t.error_code = 'cancel_unconfirmed')
+                 ORDER BY c.created_at ASC, t.cancel_id ASC, t.delegation_id ASC",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+
+    for (cancel_id, delegation_id, scope_raw) in rows {
+        let scope = parse_cancel_scope_db(&scope_raw)?;
+        let Some(delegation) = read_delegation_tx(tx, &delegation_id)? else {
+            continue;
+        };
+        let (new_outcome, new_error, stop_failed_code) = match scope {
+            DelegationCancelScope::Child | DelegationCancelScope::Tree => match delegation.state {
+                DelegationState::Cancelled => (CancelTargetOutcome::Cancelled, None, None),
+                DelegationState::Succeeded
+                | DelegationState::Failed
+                | DelegationState::Incomplete => (CancelTargetOutcome::AlreadyTerminal, None, None),
+                _ => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("delegation_uncertain"),
+                    None,
+                ),
+            },
+            DelegationCancelScope::CurrentTurn => {
+                match lookup_current_turn_binding_tx(tx, &delegation, &cancel_id, false)? {
+                    Some(binding) if binding.is_initial_delegation_turn => match delegation.state {
+                        DelegationState::Cancelled => (CancelTargetOutcome::Cancelled, None, None),
+                        DelegationState::Succeeded
+                        | DelegationState::Failed
+                        | DelegationState::Incomplete => {
+                            (CancelTargetOutcome::AlreadyTerminal, None, None)
+                        }
+                        _ => (
+                            CancelTargetOutcome::Unconfirmed,
+                            Some("delegation_uncertain"),
+                            Some("target_unavailable"),
+                        ),
+                    },
+                    Some(binding) => {
+                        // Continuation turn: NEVER settle as cancelled/already_terminal
+                        // purely from D.state — require exact (child_session_id, owned_request_id)
+                        // chat_events(kind='terminal').
+                        let child_session_id = delegation.child_session_id.as_deref();
+                        let chat_terminal = match child_session_id {
+                            Some(sid) => {
+                                read_chat_terminal_status_tx(tx, sid, &binding.request_id)?
+                            }
+                            None => None,
+                        };
+                        match chat_terminal.as_deref() {
+                            Some("interrupted") => (CancelTargetOutcome::Cancelled, None, None),
+                            Some(_) => (CancelTargetOutcome::AlreadyTerminal, None, None),
+                            None if delegation.state.is_terminal() => (
+                                CancelTargetOutcome::Unconfirmed,
+                                Some("already_terminal"),
+                                Some("not_active"),
+                            ),
+                            None => (
+                                CancelTargetOutcome::Unconfirmed,
+                                Some("delegation_uncertain"),
+                                Some("target_unavailable"),
+                            ),
+                        }
+                    }
+                    None => (
+                        CancelTargetOutcome::Unconfirmed,
+                        Some("delegation_uncertain"),
+                        None,
+                    ),
+                }
+            }
+        };
+        validate_cancel_target_error_code(new_error)?;
+        tx.execute(
+            "UPDATE cancel_operation_targets
+             SET outcome = ?1, error_code = ?2, updated_at = ?3
+             WHERE cancel_id = ?4 AND delegation_id = ?5",
+            params![
+                new_outcome.as_str(),
+                new_error,
+                now,
+                cancel_id,
+                delegation_id
+            ],
+        )?;
+        recompute_and_update_cancel_operation_status_tx(tx, &cancel_id, now)?;
+        append_cancel_outcome_event_tx(
+            tx,
+            &delegation_id,
+            &cancel_id,
+            scope,
+            new_outcome,
+            new_error,
+            now,
+        )?;
+        if let Some(code) = stop_failed_code {
+            let _ = write_cancel_stop_failed_if_active_tx(tx, &delegation, &cancel_id, code, now)?;
+        }
+    }
+    Ok(())
 }
 
 const DELEGATION_READ_CANCEL_LIMIT: i64 = 20;
@@ -3029,18 +3917,27 @@ impl Store {
         frame: &DelegationEventFrame,
         now: i64,
     ) -> Result<AppendDelegationEventResult, DelegationDbError> {
+        let (result, _) = self.append_daemon_delegation_event_with_chat_events(frame, now)?;
+        Ok(result)
+    }
+
+    pub(crate) fn append_daemon_delegation_event_with_chat_events(
+        &self,
+        frame: &DelegationEventFrame,
+        now: i64,
+    ) -> Result<(AppendDelegationEventResult, Vec<(i64, ChatEventRecord)>), DelegationDbError> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = Self::append_daemon_delegation_event_tx(&tx, frame, now)?;
+        let (result, chat_events) = Self::append_daemon_delegation_event_tx(&tx, frame, now)?;
         tx.commit()?;
-        Ok(result)
+        Ok((result, chat_events))
     }
 
     fn append_daemon_delegation_event_tx(
         tx: &rusqlite::Transaction<'_>,
         frame: &DelegationEventFrame,
         now: i64,
-    ) -> Result<AppendDelegationEventResult, DelegationDbError> {
+    ) -> Result<(AppendDelegationEventResult, Vec<(i64, ChatEventRecord)>), DelegationDbError> {
         if !is_valid_delegation_event_identity(
             &frame.child_request_id,
             &frame.event_id,
@@ -3095,7 +3992,10 @@ impl Store {
                 && existing_kind == kind
                 && existing_payload == payload_json
             {
-                return Ok(AppendDelegationEventResult::Duplicate { delegation });
+                return Ok((
+                    AppendDelegationEventResult::Duplicate { delegation },
+                    Vec::new(),
+                ));
             }
             return Err(DelegationDbError::EventConflict);
         }
@@ -3116,19 +4016,28 @@ impl Store {
         if daemon_seq <= delegation.last_daemon_seq
             || daemon_seq != delegation.last_daemon_seq.saturating_add(1)
         {
-            return Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation });
+            return Ok((
+                AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation },
+                Vec::new(),
+            ));
         }
 
         // Terminal rows only accept exact in-window duplicates (handled above).
         if delegation.state.is_terminal() {
-            return Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation });
+            return Ok((
+                AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation },
+                Vec::new(),
+            ));
         }
 
         // Lifecycle `uncertain` is authoritative for recovery: no new ordinary
         // status/progress/result_summary/terminal event may clear it, write an
         // event, advance the high-water mark, or produce an ACK.
         if delegation.state == DelegationState::Uncertain {
-            return Ok(AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation });
+            return Ok((
+                AppendDelegationEventResult::IgnoredStaleOrTerminal { delegation },
+                Vec::new(),
+            ));
         }
 
         // Non-terminal events cannot transition `submitting` without child confirmation.
@@ -3137,6 +4046,7 @@ impl Store {
         }
 
         let mut became_terminal = false;
+        let mut terminal_state_reached: Option<DelegationTerminalState> = None;
         match &frame.event {
             DelegationEventData::Status { state } => {
                 let target_state = match state {
@@ -3201,6 +4111,7 @@ impl Store {
                     ],
                 )?;
                 became_terminal = true;
+                terminal_state_reached = Some(*state);
             }
         }
 
@@ -3213,13 +4124,32 @@ impl Store {
             &payload_json,
             now,
         )?;
-        let updated = read_delegation_tx(tx, &frame.delegation_id)?
+        let mut updated = read_delegation_tx(tx, &frame.delegation_id)?
             .ok_or_else(|| DelegationDbError::Internal("delegation missing after event".into()))?;
-        Ok(AppendDelegationEventResult::Inserted {
-            delegation: updated,
-            event,
-            became_terminal,
-        })
+        let mut chat_events = Vec::new();
+        if let Some(term_state) = terminal_state_reached {
+            if term_state == DelegationTerminalState::Cancelled {
+                cancel_queued_supplements_for_delegation_tx(
+                    tx,
+                    updated.account_id,
+                    &updated.id,
+                    now,
+                )?;
+            }
+            chat_events =
+                converge_cancel_targets_on_delegation_terminal_tx(tx, &updated, term_state, now)?;
+            updated = read_delegation_tx(tx, &frame.delegation_id)?.ok_or_else(|| {
+                DelegationDbError::Internal("delegation missing after cancel convergence".into())
+            })?;
+        }
+        Ok((
+            AppendDelegationEventResult::Inserted {
+                delegation: updated,
+                event,
+                became_terminal,
+            },
+            chat_events,
+        ))
     }
 
     /// Controlled test-only single-transaction batch helper. Production
@@ -3251,8 +4181,11 @@ impl Store {
                 event: item.event.clone(),
             };
             match Self::append_daemon_delegation_event_tx(&tx, &frame, now)? {
-                AppendDelegationEventResult::Inserted { .. }
-                | AppendDelegationEventResult::Duplicate { .. } => {
+                (
+                    AppendDelegationEventResult::Inserted { .. }
+                    | AppendDelegationEventResult::Duplicate { .. },
+                    _,
+                ) => {
                     acks.push(DelegationEventAck {
                         message_type: DELEGATION_EVENT_ACK_TYPE.to_owned(),
                         environment_id: batch.environment_id.clone(),
@@ -3264,7 +4197,7 @@ impl Store {
                         through_daemon_seq: item.daemon_seq,
                     });
                 }
-                AppendDelegationEventResult::IgnoredStaleOrTerminal { .. } => {
+                (AppendDelegationEventResult::IgnoredStaleOrTerminal { .. }, _) => {
                     return Err(DelegationDbError::InvalidStateTransition);
                 }
             }
@@ -3572,8 +4505,34 @@ impl Store {
                     &payload,
                     now,
                 )?;
+                converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&id), now)?;
                 converged += 1;
             }
+        }
+        // Also seal any remaining unsettled cancel targets on delegations matching
+        // the exact same environment/generation/selection filter (e.g. already uncertain/terminal).
+        let extra_cancel_sql = format!(
+            "SELECT DISTINCT d.id
+             FROM delegations d
+             JOIN cancel_operation_targets t ON t.delegation_id = d.id
+             WHERE d.target_environment_id = ?1
+               AND d.target_connection_generation {generation_op} ?2
+               AND (t.outcome IN ('pending', 'cancelling')
+                    OR (t.outcome = 'unconfirmed' AND t.error_code = 'cancel_unconfirmed'))
+             ORDER BY d.id"
+        );
+        let extra_ids: Vec<String> = {
+            let mut stmt = tx.prepare(&extra_cancel_sql)?;
+            stmt.query_map(params![environment_id, gen_i64], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+        };
+        for id in extra_ids {
+            if let Some(filter) = selected.as_ref()
+                && !filter.contains(&id)
+            {
+                continue;
+            }
+            converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&id), now)?;
         }
         tx.commit()?;
         Ok(converged)
@@ -3786,6 +4745,12 @@ impl Store {
                  WHERE state = 'dispatching'",
                 params![now],
             )?;
+
+            converge_or_seal_unsettled_cancel_targets_tx(&tx, None, now).map_err(|err| {
+                StoreError::Io(std::io::Error::other(format!(
+                    "startup cancel target convergence failed: {err:?}"
+                )))
+            })?;
 
             tx.commit()?;
         }
@@ -4203,6 +5168,1187 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Stage 1 read-only snapshot of target delegation + environment IDs involved
+    /// in a cancel request so the HTTP handler can sample live connection generations
+    /// and `supports_interrupt` without holding the SQLite lock across `.await`.
+    pub(crate) fn list_cancel_subtree_env_hints(
+        &self,
+        target_delegation_id: &str,
+        account_id: i64,
+        scope: DelegationCancelScope,
+    ) -> Result<Option<(DelegationRecord, Vec<String>)>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let Some(root) = read_delegation_tx(&conn, target_delegation_id)? else {
+            return Ok(None);
+        };
+        if root.account_id != account_id {
+            return Ok(None);
+        }
+        let mut envs = HashSet::new();
+        envs.insert(root.target_environment_id.clone());
+        if scope == DelegationCancelScope::Tree {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT target_environment_id
+                 FROM delegations
+                 WHERE account_id = ?1 AND root_delegation_id = ?2",
+            )?;
+            let extra = stmt
+                .query_map(params![account_id, root.root_delegation_id], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            envs.extend(extra);
+        }
+        Ok(Some((root, envs.into_iter().collect())))
+    }
+
+    /// Stage 2 single-`IMMEDIATE`-transaction admission for `POST /api/delegations/{id}/cancel`
+    /// enforcing #112 controller epoch CAS (before idempotency replay), 4-column
+    /// idempotency fingerprint, B1 1-to-1 `cancel:{cancel_id}:stop_requested`
+    /// exclusive marker ownership, D5 cross-scope concurrency rules, and B3
+    /// root-never-fenced BFS pruning with sibling continuation.
+    pub(crate) fn begin_cancel_operation(
+        &self,
+        params: BeginCancelParams<'_>,
+        live: &CancelLiveSnapshot,
+        now: i64,
+    ) -> Result<BeginCancelResult, BeginCancelError> {
+        if !is_valid_delegation_id(params.cancel_id)
+            || !is_valid_delegation_id(params.target_delegation_id)
+            || !is_valid_request_key(params.idempotency_key)
+            || params.expected_controller_epoch < 1
+        {
+            return Err(DelegationDbError::InvalidRequest.into());
+        }
+
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Live owner & External Bearer dual capability check (Delegation + ControlStop)
+        check_owner_has_capability_tx(&tx, params.account_id, Capability::Delegation)?;
+        if let Some(token_id) = params.expectation.bearer_token_id {
+            Self::authorize_bearer_control_tx(
+                &tx,
+                params.account_id,
+                Some(BearerControlAuth {
+                    token_id,
+                    capabilities: vec![Capability::Delegation, Capability::ControlStop],
+                }),
+                now,
+            )?;
+        }
+
+        // 2. #112 controller identity + epoch CAS on ROOT target `D`
+        //    STRICTLY BEFORE idempotency replay & terminal!
+        //    Root `D` is NEVER marked `epoch_fenced` once this passes.
+        let root_target = ensure_delegation_controller_tx(
+            &tx,
+            params.target_delegation_id,
+            params.account_id,
+            params.expectation,
+            ControllerGuardOptions {
+                reject_terminal: false,
+                verify_child_consistency: false,
+            },
+            now,
+        )?;
+
+        // 3. Idempotency lookup (idempotent replay exception runs BEFORE unsettled & terminal!)
+        let existing_idem: Option<(String, String, String, String, i64)> = tx
+            .query_row(
+                "SELECT cancel_id, scope, requested_by_controller_kind,
+                        requested_by_controller_id, expected_controller_epoch
+                 FROM cancel_operations
+                 WHERE account_id = ?1 AND target_delegation_id = ?2 AND idempotency_key = ?3",
+                params![
+                    params.account_id,
+                    params.target_delegation_id,
+                    params.idempotency_key
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((
+            existing_id,
+            existing_scope,
+            existing_kind,
+            existing_ctrl_id,
+            existing_epoch,
+        )) = existing_idem
+        {
+            if existing_scope == params.scope.as_str()
+                && existing_kind == params.expectation.identity.kind.as_str()
+                && existing_ctrl_id == params.expectation.identity.id
+                && existing_epoch == params.expected_controller_epoch
+            {
+                let detail =
+                    read_cancel_operation_detail_tx(&tx, &existing_id)?.ok_or_else(|| {
+                        DelegationDbError::Internal("cancel operation missing on replay".into())
+                    })?;
+                let turn_hint = if params.scope == DelegationCancelScope::CurrentTurn {
+                    lookup_current_turn_binding_tx(&tx, &root_target, &existing_id, true)?
+                        .map(|binding| binding.turn_kind())
+                } else {
+                    None
+                };
+                tx.commit()?;
+                return Ok(BeginCancelResult::IdempotentHit { detail, turn_hint });
+            }
+            return Err(DelegationDbError::IdempotencyConflict.into());
+        }
+
+        // 4. Target terminal guard for NEW cancel operations
+        if root_target.state.is_terminal() {
+            return Err(DelegationDbError::AlreadyTerminal.into());
+        }
+
+        struct PlannedTarget {
+            delegation_id: String,
+            outcome: CancelTargetOutcome,
+            error_code: Option<&'static str>,
+            fenced: bool,
+        }
+
+        let mut planned_targets: Vec<PlannedTarget> = Vec::new();
+        let mut dispatch_plan: Vec<CancelDispatchItem> = Vec::new();
+        let mut immediate_project_ids: Vec<String> = Vec::new();
+        let mut cancelled_supplements_count: usize = 0;
+        let mut turn_hint: Option<CurrentTurnKind> = None;
+        let mut stop_chat_event: Option<(i64, ChatEventRecord)> = None;
+
+        match params.scope {
+            DelegationCancelScope::CurrentTurn => {
+                // Guard A: Single unsettled current_turn per (account_id, target_delegation_id)
+                let has_unsettled_ct: Option<String> = tx
+                    .query_row(
+                        "SELECT c.cancel_id
+                         FROM cancel_operations c
+                         JOIN cancel_operation_targets t
+                           ON t.cancel_id = c.cancel_id
+                          AND t.delegation_id = c.target_delegation_id
+                         WHERE c.account_id = ?1
+                           AND c.target_delegation_id = ?2
+                           AND c.scope = 'current_turn'
+                           AND (t.outcome IN ('pending', 'cancelling')
+                                OR (t.outcome = 'unconfirmed'
+                                    AND t.error_code = 'cancel_unconfirmed'))
+                         LIMIT 1",
+                        params![params.account_id, root_target.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if has_unsettled_ct.is_some() {
+                    return Err(DelegationDbError::InvalidStateTransition.into());
+                }
+
+                // Guard B (D5): No downgrade to current_turn while child/tree is unsettled on D
+                let has_unsettled_upgrade: Option<String> = tx
+                    .query_row(
+                        "SELECT c.cancel_id
+                         FROM cancel_operation_targets t
+                         JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                         WHERE c.account_id = ?1
+                           AND t.delegation_id = ?2
+                           AND c.scope IN ('child', 'tree')
+                           AND (t.outcome IN ('pending', 'cancelling')
+                                OR (t.outcome = 'unconfirmed'
+                                    AND t.error_code = 'cancel_unconfirmed'))
+                         LIMIT 1",
+                        params![params.account_id, root_target.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if has_unsettled_upgrade.is_some() {
+                    return Err(DelegationDbError::InvalidStateTransition.into());
+                }
+
+                // Guard C: submitting cannot use current_turn
+                if root_target.state == DelegationState::Submitting {
+                    return Err(DelegationDbError::InvalidStateTransition.into());
+                }
+
+                if root_target.state == DelegationState::Uncertain {
+                    planned_targets.push(PlannedTarget {
+                        delegation_id: root_target.id.clone(),
+                        outcome: CancelTargetOutcome::Unconfirmed,
+                        error_code: Some("delegation_uncertain"),
+                        fenced: false,
+                    });
+                } else {
+                    let env_status =
+                        environment_status_tx(&tx, &root_target.target_environment_id)?;
+                    if env_status.as_deref() != Some("active") {
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: root_target.id.clone(),
+                            outcome: CancelTargetOutcome::Unconfirmed,
+                            error_code: Some("environment_revoked"),
+                            fenced: false,
+                        });
+                    } else {
+                        match live.env_generations.get(&root_target.target_environment_id) {
+                            None => {
+                                planned_targets.push(PlannedTarget {
+                                    delegation_id: root_target.id.clone(),
+                                    outcome: CancelTargetOutcome::Unconfirmed,
+                                    error_code: Some("environment_offline"),
+                                    fenced: false,
+                                });
+                            }
+                            Some(&live_gen)
+                                if live_gen != root_target.target_connection_generation =>
+                            {
+                                planned_targets.push(PlannedTarget {
+                                    delegation_id: root_target.id.clone(),
+                                    outcome: CancelTargetOutcome::Unconfirmed,
+                                    error_code: Some("generation_mismatch"),
+                                    fenced: false,
+                                });
+                            }
+                            Some(_) => {
+                                verify_child_consistency_tx(
+                                    &tx,
+                                    &root_target.id,
+                                    params.account_id,
+                                )?;
+                                let child_session_id = root_target
+                                    .child_session_id
+                                    .as_deref()
+                                    .ok_or(DelegationDbError::BindingMismatch)?;
+
+                                // Active chat_requests check (LIMIT 2; >= 2 fails closed)
+                                let active_requests: Vec<String> = {
+                                    let mut stmt = tx.prepare(
+                                        "SELECT r.request_id
+                                         FROM chat_requests r
+                                         WHERE r.session_id = ?1
+                                           AND r.account_id = ?2
+                                           AND r.state = 'accepted'
+                                           AND NOT EXISTS (
+                                               SELECT 1 FROM chat_events e
+                                               WHERE e.session_id = r.session_id
+                                                 AND e.request_id = r.request_id
+                                                 AND e.kind = 'terminal'
+                                           )
+                                         ORDER BY r.rowid ASC
+                                         LIMIT 2",
+                                    )?;
+                                    stmt.query_map(
+                                        params![child_session_id, params.account_id],
+                                        |row| row.get(0),
+                                    )?
+                                    .collect::<Result<Vec<_>, _>>()?
+                                };
+                                if active_requests.len() >= 2 {
+                                    return Err(DelegationDbError::InvalidStateTransition.into());
+                                }
+                                let (target_request_id, kind) =
+                                    if let Some(req_only) = active_requests.into_iter().next() {
+                                        (req_only, CurrentTurnKind::Continuation)
+                                    } else {
+                                        (
+                                            root_target.child_request_id.clone(),
+                                            CurrentTurnKind::InitialDelegation,
+                                        )
+                                    };
+
+                                if !live.root_supports_interrupt {
+                                    return Err(BeginCancelError::CapabilityUnsupported);
+                                }
+
+                                // Guard D (B1-1): Exclusive stop marker ownership
+                                let latest_marker: Option<String> = tx
+                                    .query_row(
+                                        "SELECT kind
+                                         FROM chat_events
+                                         WHERE session_id = ?1
+                                           AND request_id = ?2
+                                           AND kind IN ('stop_requested', 'stop_failed', 'terminal')
+                                         ORDER BY seq DESC LIMIT 1",
+                                        params![child_session_id, target_request_id],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?;
+                                if matches!(
+                                    latest_marker.as_deref(),
+                                    Some("stop_requested" | "terminal")
+                                ) {
+                                    return Err(DelegationDbError::InvalidStateTransition.into());
+                                }
+
+                                let marker_event_id =
+                                    cancel_stop_requested_event_id(params.cancel_id);
+                                let chat_event = Store::append_event_with_identity_tx(
+                                    &tx,
+                                    child_session_id,
+                                    &target_request_id,
+                                    None,
+                                    Some(&marker_event_id),
+                                    "stop_requested",
+                                    r#"{"kind":"stop_requested"}"#,
+                                    now,
+                                )
+                                .map_err(|err| DelegationDbError::Internal(err.to_string()))?;
+                                stop_chat_event = Some((params.account_id, chat_event));
+                                turn_hint = Some(kind);
+                                planned_targets.push(PlannedTarget {
+                                    delegation_id: root_target.id.clone(),
+                                    outcome: CancelTargetOutcome::Pending,
+                                    error_code: None,
+                                    fenced: false,
+                                });
+                                dispatch_plan.push(CancelDispatchItem::ChatStop {
+                                    delegation_id: root_target.id.clone(),
+                                    environment_id: root_target.target_environment_id.clone(),
+                                    connection_generation: root_target.target_connection_generation,
+                                    expected_system_account: root_target
+                                        .target_system_account
+                                        .clone(),
+                                    session_id: child_session_id.to_owned(),
+                                    request_id: target_request_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            DelegationCancelScope::Child => {
+                cancelled_supplements_count += cancel_queued_supplements_for_delegation_tx(
+                    &tx,
+                    params.account_id,
+                    &root_target.id,
+                    now,
+                )?;
+                match root_target.state {
+                    DelegationState::Submitting => {
+                        let result_event_id = format!("{}:result", root_target.id);
+                        tx.execute(
+                            "UPDATE delegations
+                             SET state = 'cancelled',
+                                 terminal_at = ?1,
+                                 result_delivery_state = 'pending',
+                                 result_event_id = ?2,
+                                 uncertain_reason = NULL,
+                                 needs_verification = 0,
+                                 updated_at = ?1
+                             WHERE id = ?3 AND state = 'submitting'",
+                            params![now, result_event_id, root_target.id],
+                        )?;
+                        immediate_project_ids.push(root_target.id.clone());
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: root_target.id.clone(),
+                            outcome: CancelTargetOutcome::Cancelled,
+                            error_code: None,
+                            fenced: false,
+                        });
+                    }
+                    DelegationState::Uncertain => {
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: root_target.id.clone(),
+                            outcome: CancelTargetOutcome::Unconfirmed,
+                            error_code: Some("delegation_uncertain"),
+                            fenced: false,
+                        });
+                    }
+                    DelegationState::Running | DelegationState::Waiting => {
+                        let env_status =
+                            environment_status_tx(&tx, &root_target.target_environment_id)?;
+                        if env_status.as_deref() != Some("active") {
+                            planned_targets.push(PlannedTarget {
+                                delegation_id: root_target.id.clone(),
+                                outcome: CancelTargetOutcome::Unconfirmed,
+                                error_code: Some("environment_revoked"),
+                                fenced: false,
+                            });
+                        } else {
+                            match live.env_generations.get(&root_target.target_environment_id) {
+                                None => {
+                                    planned_targets.push(PlannedTarget {
+                                        delegation_id: root_target.id.clone(),
+                                        outcome: CancelTargetOutcome::Unconfirmed,
+                                        error_code: Some("environment_offline"),
+                                        fenced: false,
+                                    });
+                                }
+                                Some(&live_gen)
+                                    if live_gen != root_target.target_connection_generation =>
+                                {
+                                    planned_targets.push(PlannedTarget {
+                                        delegation_id: root_target.id.clone(),
+                                        outcome: CancelTargetOutcome::Unconfirmed,
+                                        error_code: Some("generation_mismatch"),
+                                        fenced: false,
+                                    });
+                                }
+                                Some(_) => {
+                                    verify_child_consistency_tx(
+                                        &tx,
+                                        &root_target.id,
+                                        params.account_id,
+                                    )?;
+                                    let child_session_id = root_target
+                                        .child_session_id
+                                        .clone()
+                                        .ok_or(DelegationDbError::BindingMismatch)?;
+                                    planned_targets.push(PlannedTarget {
+                                        delegation_id: root_target.id.clone(),
+                                        outcome: CancelTargetOutcome::Pending,
+                                        error_code: None,
+                                        fenced: false,
+                                    });
+                                    dispatch_plan.push(CancelDispatchItem::DelegationCancel {
+                                        delegation_id: root_target.id.clone(),
+                                        environment_id: root_target.target_environment_id.clone(),
+                                        connection_generation: root_target
+                                            .target_connection_generation,
+                                        expected_system_account: root_target
+                                            .target_system_account
+                                            .clone(),
+                                        child_request_id: root_target.child_request_id.clone(),
+                                        child_session_id,
+                                        scope: DelegationCancelScope::Child,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(DelegationDbError::AlreadyTerminal.into()),
+                }
+            }
+            DelegationCancelScope::Tree => {
+                // Deterministic BFS starting at root_target (root NEVER fenced;
+                // strict descendants fenced by `parent_fenced || is_descendant_taken_over`;
+                // fenced subtree pruned without affecting any sibling).
+                let all_rows = read_delegation_rows_by_roots_tx(
+                    &tx,
+                    params.account_id,
+                    std::slice::from_ref(&root_target.root_delegation_id),
+                )?;
+                let mut rows_by_id: HashMap<String, DelegationRecord> =
+                    HashMap::with_capacity(all_rows.len());
+                let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+                for row in all_rows {
+                    if let Some(parent_id) = &row.parent_delegation_id {
+                        children_by_parent
+                            .entry(parent_id.clone())
+                            .or_default()
+                            .push(row.id.clone());
+                    }
+                    rows_by_id.insert(row.id.clone(), row);
+                }
+
+                let mut visited: HashSet<String> = HashSet::new();
+                let mut queue: VecDeque<(String, bool)> = VecDeque::new();
+                visited.insert(root_target.id.clone());
+                queue.push_back((root_target.id.clone(), false));
+
+                while let Some((node_id, parent_fenced)) = queue.pop_front() {
+                    let Some(node) = rows_by_id.get(&node_id) else {
+                        continue;
+                    };
+                    if node.depth > MAX_DELEGATION_DEPTH {
+                        continue;
+                    }
+                    let is_root = node.id == root_target.id;
+                    let node_fenced = !is_root && (parent_fenced || is_descendant_taken_over(node));
+
+                    if let Some(children) = children_by_parent.get(&node.id) {
+                        for child_id in children {
+                            if visited.insert(child_id.clone()) {
+                                queue.push_back((child_id.clone(), node_fenced));
+                            }
+                        }
+                    }
+
+                    if node_fenced {
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: node.id.clone(),
+                            outcome: CancelTargetOutcome::EpochFenced,
+                            error_code: Some("epoch_fenced"),
+                            fenced: true,
+                        });
+                        continue;
+                    }
+
+                    cancelled_supplements_count += cancel_queued_supplements_for_delegation_tx(
+                        &tx,
+                        params.account_id,
+                        &node.id,
+                        now,
+                    )?;
+
+                    if node.state.is_terminal() {
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: node.id.clone(),
+                            outcome: CancelTargetOutcome::AlreadyTerminal,
+                            error_code: None,
+                            fenced: false,
+                        });
+                    } else if node.state == DelegationState::Submitting {
+                        let result_event_id = format!("{}:result", node.id);
+                        tx.execute(
+                            "UPDATE delegations
+                             SET state = 'cancelled',
+                                 terminal_at = ?1,
+                                 result_delivery_state = 'pending',
+                                 result_event_id = ?2,
+                                 uncertain_reason = NULL,
+                                 needs_verification = 0,
+                                 updated_at = ?1
+                             WHERE id = ?3 AND state = 'submitting'",
+                            params![now, result_event_id, node.id],
+                        )?;
+                        immediate_project_ids.push(node.id.clone());
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: node.id.clone(),
+                            outcome: CancelTargetOutcome::Cancelled,
+                            error_code: None,
+                            fenced: false,
+                        });
+                    } else if node.state == DelegationState::Uncertain {
+                        planned_targets.push(PlannedTarget {
+                            delegation_id: node.id.clone(),
+                            outcome: CancelTargetOutcome::Unconfirmed,
+                            error_code: Some("delegation_uncertain"),
+                            fenced: false,
+                        });
+                    } else {
+                        let env_status = environment_status_tx(&tx, &node.target_environment_id)?;
+                        if env_status.as_deref() != Some("active") {
+                            planned_targets.push(PlannedTarget {
+                                delegation_id: node.id.clone(),
+                                outcome: CancelTargetOutcome::Unconfirmed,
+                                error_code: Some("environment_revoked"),
+                                fenced: false,
+                            });
+                        } else {
+                            match live.env_generations.get(&node.target_environment_id) {
+                                None => {
+                                    planned_targets.push(PlannedTarget {
+                                        delegation_id: node.id.clone(),
+                                        outcome: CancelTargetOutcome::Unconfirmed,
+                                        error_code: Some("environment_offline"),
+                                        fenced: false,
+                                    });
+                                }
+                                Some(&live_gen)
+                                    if live_gen != node.target_connection_generation =>
+                                {
+                                    planned_targets.push(PlannedTarget {
+                                        delegation_id: node.id.clone(),
+                                        outcome: CancelTargetOutcome::Unconfirmed,
+                                        error_code: Some("generation_mismatch"),
+                                        fenced: false,
+                                    });
+                                }
+                                Some(_) => {
+                                    match verify_child_consistency_tx(
+                                        &tx,
+                                        &node.id,
+                                        params.account_id,
+                                    ) {
+                                        Ok(_) => {
+                                            let Some(child_session_id) =
+                                                node.child_session_id.clone()
+                                            else {
+                                                if is_root {
+                                                    return Err(
+                                                        DelegationDbError::BindingMismatch.into()
+                                                    );
+                                                }
+                                                planned_targets.push(PlannedTarget {
+                                                    delegation_id: node.id.clone(),
+                                                    outcome: CancelTargetOutcome::Failed,
+                                                    error_code: Some("binding_mismatch"),
+                                                    fenced: false,
+                                                });
+                                                continue;
+                                            };
+                                            planned_targets.push(PlannedTarget {
+                                                delegation_id: node.id.clone(),
+                                                outcome: CancelTargetOutcome::Pending,
+                                                error_code: None,
+                                                fenced: false,
+                                            });
+                                            dispatch_plan.push(
+                                                CancelDispatchItem::DelegationCancel {
+                                                    delegation_id: node.id.clone(),
+                                                    environment_id: node
+                                                        .target_environment_id
+                                                        .clone(),
+                                                    connection_generation: node
+                                                        .target_connection_generation,
+                                                    expected_system_account: node
+                                                        .target_system_account
+                                                        .clone(),
+                                                    child_request_id: node.child_request_id.clone(),
+                                                    child_session_id,
+                                                    scope: DelegationCancelScope::Tree,
+                                                },
+                                            );
+                                        }
+                                        Err(err) => {
+                                            if is_root {
+                                                return Err(err.into());
+                                            }
+                                            planned_targets.push(PlannedTarget {
+                                                delegation_id: node.id.clone(),
+                                                outcome: CancelTargetOutcome::Failed,
+                                                error_code: Some(nb01_error_code(&err)),
+                                                fenced: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enforce non-empty, root-first, unique target set invariant.
+        if planned_targets.is_empty() || planned_targets[0].delegation_id != root_target.id {
+            return Err(DelegationDbError::InvalidRequest.into());
+        }
+        let mut unique_ids = HashSet::with_capacity(planned_targets.len());
+        for target in &planned_targets {
+            if !unique_ids.insert(target.delegation_id.as_str()) {
+                return Err(DelegationDbError::InvalidRequest.into());
+            }
+            validate_cancel_target_error_code(target.error_code)?;
+        }
+
+        let outcomes: Vec<CancelTargetOutcome> =
+            planned_targets.iter().map(|t| t.outcome).collect();
+        let status = aggregate_cancel_status(&outcomes)?;
+
+        tx.execute(
+            "INSERT INTO cancel_operations (
+                cancel_id, account_id, root_delegation_id, target_delegation_id,
+                scope, requested_by_controller_kind, requested_by_controller_id,
+                expected_controller_epoch, idempotency_key, status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                params.cancel_id,
+                params.account_id,
+                root_target.root_delegation_id,
+                params.target_delegation_id,
+                params.scope.as_str(),
+                params.expectation.identity.kind.as_str(),
+                params.expectation.identity.id,
+                params.expected_controller_epoch,
+                params.idempotency_key,
+                status.as_str(),
+                now
+            ],
+        )?;
+
+        let cancel_requested_payload = serde_json::json!({
+            "kind": "cancel_requested",
+            "cancel_id": params.cancel_id,
+            "scope": params.scope.as_str(),
+            "controller_epoch": params.expected_controller_epoch,
+        })
+        .to_string();
+
+        for target in &planned_targets {
+            tx.execute(
+                "INSERT INTO cancel_operation_targets
+                    (cancel_id, delegation_id, outcome, error_code, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    params.cancel_id,
+                    target.delegation_id,
+                    target.outcome.as_str(),
+                    target.error_code,
+                    now
+                ],
+            )?;
+            if !target.fenced {
+                append_delegation_event_fifo_tx(
+                    &tx,
+                    &target.delegation_id,
+                    None,
+                    None,
+                    "cancel_requested",
+                    &cancel_requested_payload,
+                    now,
+                )?;
+                if target.outcome != CancelTargetOutcome::Pending {
+                    append_cancel_outcome_event_tx(
+                        &tx,
+                        &target.delegation_id,
+                        params.cancel_id,
+                        params.scope,
+                        target.outcome,
+                        target.error_code,
+                        now,
+                    )?;
+                }
+            }
+        }
+
+        let detail = read_cancel_operation_detail_tx(&tx, params.cancel_id)?.ok_or_else(|| {
+            DelegationDbError::Internal("cancel operation missing after insert".into())
+        })?;
+        tx.commit()?;
+        Ok(BeginCancelResult::Created {
+            detail,
+            turn_hint,
+            cancelled_supplements_count,
+            dispatch_plan,
+            immediate_project_ids,
+            stop_chat_event,
+        })
+    }
+
+    pub(crate) fn read_cancel_operation_detail(
+        &self,
+        cancel_id: &str,
+    ) -> Result<Option<CancelOperationDetail>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        read_cancel_operation_detail_tx(&conn, cancel_id)
+    }
+
+    /// Single-target atomic `IMMEDIATE` settlement for Stage 3 wire ACKs and
+    /// transport failures. Any failure inside this transaction rolls back the
+    /// entire target settlement cleanly.
+    pub(crate) fn settle_cancel_operation_target(
+        &self,
+        cancel_id: &str,
+        delegation_id: &str,
+        input: CancelTargetSettlementInput,
+        now: i64,
+    ) -> Result<SettleCancelTargetResult, DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result =
+            Self::settle_cancel_operation_target_tx(&tx, cancel_id, delegation_id, input, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn settle_cancel_operation_target_tx(
+        tx: &rusqlite::Transaction<'_>,
+        cancel_id: &str,
+        delegation_id: &str,
+        input: CancelTargetSettlementInput,
+        now: i64,
+    ) -> Result<SettleCancelTargetResult, DelegationDbError> {
+        let row: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT c.scope, t.outcome, t.error_code
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.cancel_id = ?1 AND t.delegation_id = ?2",
+                params![cancel_id, delegation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((scope_raw, current_outcome_raw, current_error_code)) = row else {
+            return Ok(SettleCancelTargetResult {
+                updated: false,
+                stop_failed_event: None,
+            });
+        };
+        let scope = parse_cancel_scope_db(&scope_raw)?;
+        let current_outcome =
+            CancelTargetOutcome::from_db_str(&current_outcome_raw).ok_or_else(|| {
+                DelegationDbError::Internal(format!(
+                    "invalid cancel target outcome in db: {current_outcome_raw}"
+                ))
+            })?;
+        if !is_target_unsettled(current_outcome, current_error_code.as_deref()) {
+            return Ok(SettleCancelTargetResult {
+                updated: false,
+                stop_failed_event: None,
+            });
+        }
+        let Some(delegation) = read_delegation_tx(tx, delegation_id)? else {
+            return Ok(SettleCancelTargetResult {
+                updated: false,
+                stop_failed_event: None,
+            });
+        };
+
+        let (new_outcome, new_error_owned, stop_failed_code): (
+            CancelTargetOutcome,
+            Option<String>,
+            Option<&'static str>,
+        ) = match input {
+            CancelTargetSettlementInput::ChatStopAck(StopOutcome::Accepted) => {
+                (CancelTargetOutcome::Cancelling, None, None)
+            }
+            CancelTargetSettlementInput::ChatStopAck(StopOutcome::NotActive) => {
+                let binding = lookup_current_turn_binding_tx(tx, &delegation, cancel_id, false)?;
+                match binding {
+                    Some(b) if b.is_initial_delegation_turn => match delegation.state {
+                        DelegationState::Cancelled => (CancelTargetOutcome::Cancelled, None, None),
+                        DelegationState::Succeeded
+                        | DelegationState::Failed
+                        | DelegationState::Incomplete => {
+                            (CancelTargetOutcome::AlreadyTerminal, None, None)
+                        }
+                        DelegationState::Uncertain => (
+                            CancelTargetOutcome::Unconfirmed,
+                            Some("delegation_uncertain".to_owned()),
+                            Some("not_active"),
+                        ),
+                        _ => {
+                            tracing::warn!(
+                                cancel_id = %cancel_id,
+                                delegation_id = %delegation_id,
+                                "chat_stop_ack(not_active) while initial delegation turn still active"
+                            );
+                            (
+                                CancelTargetOutcome::Failed,
+                                Some("invalid_state_transition".to_owned()),
+                                Some("not_active"),
+                            )
+                        }
+                    },
+                    Some(b) => {
+                        let chat_terminal = match delegation.child_session_id.as_deref() {
+                            Some(sid) => read_chat_terminal_status_tx(tx, sid, &b.request_id)?,
+                            None => None,
+                        };
+                        match chat_terminal.as_deref() {
+                            Some("interrupted") => (CancelTargetOutcome::Cancelled, None, None),
+                            Some(_) => (CancelTargetOutcome::AlreadyTerminal, None, None),
+                            None if delegation.state == DelegationState::Uncertain => (
+                                CancelTargetOutcome::Unconfirmed,
+                                Some("delegation_uncertain".to_owned()),
+                                Some("not_active"),
+                            ),
+                            None if delegation.state.is_terminal() => (
+                                CancelTargetOutcome::Unconfirmed,
+                                Some("already_terminal".to_owned()),
+                                Some("not_active"),
+                            ),
+                            None => {
+                                tracing::warn!(
+                                    cancel_id = %cancel_id,
+                                    delegation_id = %delegation_id,
+                                    "chat_stop_ack(not_active) while continuation turn still active"
+                                );
+                                (
+                                    CancelTargetOutcome::Failed,
+                                    Some("invalid_state_transition".to_owned()),
+                                    Some("not_active"),
+                                )
+                            }
+                        }
+                    }
+                    None => (
+                        CancelTargetOutcome::Failed,
+                        Some("invalid_state_transition".to_owned()),
+                        None,
+                    ),
+                }
+            }
+            CancelTargetSettlementInput::ChatStopAck(StopOutcome::Unauthorized) => (
+                CancelTargetOutcome::Failed,
+                Some("binding_mismatch".to_owned()),
+                Some("unauthorized"),
+            ),
+            CancelTargetSettlementInput::ChatStopAck(StopOutcome::Conflict) => (
+                CancelTargetOutcome::Failed,
+                Some("invalid_state_transition".to_owned()),
+                Some("conflict"),
+            ),
+            CancelTargetSettlementInput::ChatStopAck(StopOutcome::Failed) => (
+                CancelTargetOutcome::Failed,
+                Some("query_failed".to_owned()),
+                Some("stop_failed"),
+            ),
+            CancelTargetSettlementInput::ChatStopTransportError(failure) => match failure {
+                CancelTransportFailure::Timeout => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("cancel_unconfirmed".to_owned()),
+                    None,
+                ),
+                CancelTransportFailure::GenerationMismatch => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("generation_mismatch".to_owned()),
+                    Some("target_generation_mismatch"),
+                ),
+                CancelTransportFailure::Unavailable | CancelTransportFailure::ConcurrencyLimit => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("environment_offline".to_owned()),
+                    Some("target_unavailable"),
+                ),
+                CancelTransportFailure::Mismatch | CancelTransportFailure::InvalidResponse => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("target_unavailable".to_owned()),
+                    Some("target_mismatch"),
+                ),
+            },
+            CancelTargetSettlementInput::DelegationCancelAck { outcome, error } => match outcome {
+                DelegationCancelAckOutcome::Cancelling => {
+                    (CancelTargetOutcome::Cancelling, None, None)
+                }
+                DelegationCancelAckOutcome::Cancelled => match delegation.state {
+                    DelegationState::Cancelled => (CancelTargetOutcome::Cancelled, None, None),
+                    DelegationState::Succeeded
+                    | DelegationState::Failed
+                    | DelegationState::Incomplete => {
+                        (CancelTargetOutcome::AlreadyTerminal, None, None)
+                    }
+                    // NEVER forge terminal from ACK!
+                    _ => (CancelTargetOutcome::Cancelling, None, None),
+                },
+                DelegationCancelAckOutcome::AlreadyTerminal => match delegation.state {
+                    DelegationState::Cancelled => (CancelTargetOutcome::Cancelled, None, None),
+                    DelegationState::Succeeded
+                    | DelegationState::Failed
+                    | DelegationState::Incomplete => {
+                        (CancelTargetOutcome::AlreadyTerminal, None, None)
+                    }
+                    // Wait for authoritative terminal event!
+                    _ => (CancelTargetOutcome::Cancelling, None, None),
+                },
+                DelegationCancelAckOutcome::NotFound => match delegation.state {
+                    DelegationState::Cancelled => (CancelTargetOutcome::Cancelled, None, None),
+                    DelegationState::Succeeded
+                    | DelegationState::Failed
+                    | DelegationState::Incomplete => {
+                        (CancelTargetOutcome::AlreadyTerminal, None, None)
+                    }
+                    _ => (
+                        CancelTargetOutcome::Failed,
+                        Some("not_found".to_owned()),
+                        None,
+                    ),
+                },
+                DelegationCancelAckOutcome::Rejected => {
+                    let err_code = error
+                        .filter(|code| is_valid_delegation_error_code(code))
+                        .unwrap_or_else(|| "query_failed".to_owned());
+                    (CancelTargetOutcome::Failed, Some(err_code), None)
+                }
+            },
+            CancelTargetSettlementInput::DelegationCancelTransportError(failure) => match failure {
+                CancelTransportFailure::Timeout => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("cancel_unconfirmed".to_owned()),
+                    None,
+                ),
+                CancelTransportFailure::GenerationMismatch => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("generation_mismatch".to_owned()),
+                    None,
+                ),
+                CancelTransportFailure::Unavailable | CancelTransportFailure::ConcurrencyLimit => (
+                    CancelTargetOutcome::Unconfirmed,
+                    Some("environment_offline".to_owned()),
+                    None,
+                ),
+                CancelTransportFailure::Mismatch | CancelTransportFailure::InvalidResponse => (
+                    CancelTargetOutcome::Failed,
+                    Some("query_failed".to_owned()),
+                    None,
+                ),
+            },
+        };
+
+        validate_cancel_target_error_code(new_error_owned.as_deref())?;
+
+        // Monotonic guard: do not downgrade `cancelling` back to `unconfirmed(cancel_unconfirmed)`
+        // or write duplicate identical transitions.
+        if current_outcome == CancelTargetOutcome::Cancelling
+            && new_outcome == CancelTargetOutcome::Unconfirmed
+            && new_error_owned.as_deref() == Some("cancel_unconfirmed")
+        {
+            return Ok(SettleCancelTargetResult {
+                updated: false,
+                stop_failed_event: None,
+            });
+        }
+        if new_outcome == current_outcome && new_error_owned == current_error_code {
+            return Ok(SettleCancelTargetResult {
+                updated: false,
+                stop_failed_event: None,
+            });
+        }
+
+        tx.execute(
+            "UPDATE cancel_operation_targets
+             SET outcome = ?1, error_code = ?2, updated_at = ?3
+             WHERE cancel_id = ?4 AND delegation_id = ?5",
+            params![
+                new_outcome.as_str(),
+                new_error_owned.as_deref(),
+                now,
+                cancel_id,
+                delegation_id
+            ],
+        )?;
+        recompute_and_update_cancel_operation_status_tx(tx, cancel_id, now)?;
+        append_cancel_outcome_event_tx(
+            tx,
+            delegation_id,
+            cancel_id,
+            scope,
+            new_outcome,
+            new_error_owned.as_deref(),
+            now,
+        )?;
+        let stop_failed_event = if scope == DelegationCancelScope::CurrentTurn
+            && let Some(code) = stop_failed_code
+        {
+            write_cancel_stop_failed_if_active_tx(tx, &delegation, cancel_id, code, now)?
+        } else {
+            None
+        };
+        Ok(SettleCancelTargetResult {
+            updated: true,
+            stop_failed_event,
+        })
+    }
+
+    /// Monotonic late-ACK convergence after a same-generation transport timeout.
+    /// ONLY upgrades targets currently in `unconfirmed(cancel_unconfirmed)` whose
+    /// delegation matches `(environment_id, connection_generation)` exactly.
+    pub(crate) fn apply_late_delegation_cancel_ack(
+        &self,
+        ack: &DelegationCancelAck,
+        now: i64,
+    ) -> Result<bool, DelegationDbError> {
+        if !validate_delegation_cancel_ack(ack) {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(delegation) = read_delegation_tx(&tx, &ack.delegation_id)? else {
+            return Ok(false);
+        };
+        if delegation.target_environment_id != ack.environment_id
+            || delegation.target_connection_generation != ack.connection_generation
+        {
+            return Ok(false);
+        }
+        let current: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT outcome, error_code
+                 FROM cancel_operation_targets
+                 WHERE cancel_id = ?1 AND delegation_id = ?2",
+                params![ack.cancel_id, ack.delegation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if !matches!(
+            current,
+            Some((ref outcome, Some(ref code)))
+                if outcome == "unconfirmed" && code == "cancel_unconfirmed"
+        ) {
+            return Ok(false);
+        }
+        let settled = Self::settle_cancel_operation_target_tx(
+            &tx,
+            &ack.cancel_id,
+            &ack.delegation_id,
+            CancelTargetSettlementInput::DelegationCancelAck {
+                outcome: ack.outcome,
+                error: ack.error.clone(),
+            },
+            now,
+        )?;
+        tx.commit()?;
+        Ok(settled.updated)
+    }
+
+    /// Converge an unsettled continuation-turn `current_turn` cancel operation
+    /// when a Daemon `chat_event(Terminal { status })` is newly inserted.
+    /// Enforces all 4 B1 1-to-1 ownership invariants; strict no-op otherwise.
+    pub(crate) fn converge_current_turn_cancels_on_chat_terminal(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        terminal_status: &str,
+        now: i64,
+    ) -> Result<bool, DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let delegation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(delegation_id) = delegation_id else {
+            return Ok(false);
+        };
+        let Some(delegation) = read_delegation_tx(&tx, &delegation_id)? else {
+            return Ok(false);
+        };
+        let cancel_id: Option<String> = tx
+            .query_row(
+                "SELECT t.cancel_id
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.delegation_id = ?1
+                   AND c.scope = 'current_turn'
+                   AND (t.outcome IN ('pending', 'cancelling')
+                        OR (t.outcome = 'unconfirmed' AND t.error_code = 'cancel_unconfirmed'))
+                 ORDER BY c.created_at ASC, t.cancel_id ASC
+                 LIMIT 1",
+                params![delegation.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(cancel_id) = cancel_id else {
+            return Ok(false);
+        };
+        // Condition (i)-(iv): ignore `terminal` rows when checking marker activity
+        // because the `terminal` row itself was just inserted right before this call.
+        let Some(binding) = lookup_current_turn_binding_tx(&tx, &delegation, &cancel_id, true)?
+        else {
+            return Ok(false);
+        };
+        if binding.request_id != request_id
+            || binding.is_initial_delegation_turn
+            || !binding.is_marker_still_active
+        {
+            return Ok(false);
+        }
+
+        let new_outcome = if terminal_status == "interrupted" {
+            CancelTargetOutcome::Cancelled
+        } else {
+            CancelTargetOutcome::AlreadyTerminal
+        };
+        tx.execute(
+            "UPDATE cancel_operation_targets
+             SET outcome = ?1, error_code = NULL, updated_at = ?2
+             WHERE cancel_id = ?3 AND delegation_id = ?4",
+            params![new_outcome.as_str(), now, cancel_id, delegation.id],
+        )?;
+        recompute_and_update_cancel_operation_status_tx(&tx, &cancel_id, now)?;
+        append_cancel_outcome_event_tx(
+            &tx,
+            &delegation.id,
+            &cancel_id,
+            DelegationCancelScope::CurrentTurn,
+            new_outcome,
+            None,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Minimal persistent next-turn supplement enqueue enforcing NB-01 child
@@ -5293,5 +7439,473 @@ mod tests {
                 before_events + 1
             );
         }
+    }
+
+    #[test]
+    fn db_cancel_aggregation_truth_table_and_empty_set_guard() {
+        use super::{
+            CancelOperationStatus, CancelTargetOutcome, aggregate_cancel_status,
+            validate_cancel_target_error_code, validate_chat_stop_failed_error_code,
+        };
+
+        // 0. Empty set guard: MUST fail closed with InvalidRequest (never Failed).
+        assert_eq!(
+            aggregate_cancel_status(&[]),
+            Err(DelegationDbError::InvalidRequest)
+        );
+
+        // Exhaustively verify all 2^5 = 32 subsets over {C, I, U, F, E}.
+        let c_variants = [
+            CancelTargetOutcome::Cancelled,
+            CancelTargetOutcome::AlreadyTerminal,
+        ];
+        let i_variants = [
+            CancelTargetOutcome::Pending,
+            CancelTargetOutcome::Cancelling,
+        ];
+
+        for mask in 0u8..32 {
+            let has_c = (mask & 0b00001) != 0;
+            let has_i = (mask & 0b00010) != 0;
+            let has_u = (mask & 0b00100) != 0;
+            let has_f = (mask & 0b01000) != 0;
+            let has_e = (mask & 0b10000) != 0;
+
+            let expected = if mask == 0 {
+                Err(DelegationDbError::InvalidRequest)
+            } else if has_c && !(has_i || has_u || has_f || has_e) {
+                Ok(CancelOperationStatus::Confirmed)
+            } else if has_c {
+                Ok(CancelOperationStatus::PartiallyConfirmed)
+            } else if has_i {
+                Ok(CancelOperationStatus::Accepted)
+            } else if has_u {
+                Ok(CancelOperationStatus::Unconfirmed)
+            } else {
+                Ok(CancelOperationStatus::Failed)
+            };
+
+            let c_choices: &[Option<CancelTargetOutcome>] = if has_c {
+                &[Some(c_variants[0]), Some(c_variants[1])]
+            } else {
+                &[None]
+            };
+            let i_choices: &[Option<CancelTargetOutcome>] = if has_i {
+                &[Some(i_variants[0]), Some(i_variants[1])]
+            } else {
+                &[None]
+            };
+
+            for &c_opt in c_choices {
+                for &i_opt in i_choices {
+                    let mut set = Vec::new();
+                    if let Some(c) = c_opt {
+                        set.push(c);
+                    }
+                    if let Some(i) = i_opt {
+                        set.push(i);
+                    }
+                    if has_u {
+                        set.push(CancelTargetOutcome::Unconfirmed);
+                    }
+                    if has_f {
+                        set.push(CancelTargetOutcome::Failed);
+                    }
+                    if has_e {
+                        set.push(CancelTargetOutcome::EpochFenced);
+                    }
+                    assert_eq!(
+                        aggregate_cancel_status(&set),
+                        expected,
+                        "truth table mismatch for mask={mask:05b} set={set:?}"
+                    );
+                }
+            }
+        }
+
+        // Key explicit combinations from v0.3 §2.4.
+        assert_eq!(
+            aggregate_cancel_status(&[CancelTargetOutcome::EpochFenced]),
+            Ok(CancelOperationStatus::Failed)
+        );
+        assert_eq!(
+            aggregate_cancel_status(&[
+                CancelTargetOutcome::Cancelled,
+                CancelTargetOutcome::EpochFenced
+            ]),
+            Ok(CancelOperationStatus::PartiallyConfirmed)
+        );
+        assert_eq!(
+            aggregate_cancel_status(&[
+                CancelTargetOutcome::Cancelled,
+                CancelTargetOutcome::AlreadyTerminal
+            ]),
+            Ok(CancelOperationStatus::Confirmed)
+        );
+
+        // Dual error code whitelist strict separation (v0.3 §3.1).
+        assert_eq!(validate_cancel_target_error_code(None), Ok(()));
+        for valid_delegation_code in [
+            "epoch_fenced",
+            "cancel_unconfirmed",
+            "delegation_uncertain",
+            "already_terminal",
+            "environment_offline",
+            "environment_revoked",
+            "generation_mismatch",
+            "target_unavailable",
+            "invalid_state_transition",
+            "binding_mismatch",
+            "query_failed",
+            "not_found",
+            "limit_exceeded",
+        ] {
+            assert_eq!(
+                validate_cancel_target_error_code(Some(valid_delegation_code)),
+                Ok(()),
+                "delegation target whitelist should accept {valid_delegation_code}"
+            );
+        }
+        // ADR-0018 stop_failed-only codes MUST be rejected by delegation target whitelist.
+        for stop_only_code in [
+            "not_active",
+            "unauthorized",
+            "conflict",
+            "stop_failed",
+            "target_generation_mismatch",
+            "target_mismatch",
+            "bogus_code",
+            "",
+        ] {
+            assert_eq!(
+                validate_cancel_target_error_code(Some(stop_only_code)),
+                Err(DelegationDbError::InvalidRequest),
+                "delegation target whitelist must reject {stop_only_code}"
+            );
+        }
+
+        // ADR-0018 stop_failed whitelist accepts ONLY the exact 7 codes.
+        for valid_stop_code in [
+            "not_active",
+            "unauthorized",
+            "conflict",
+            "stop_failed",
+            "target_generation_mismatch",
+            "target_unavailable",
+            "target_mismatch",
+        ] {
+            assert_eq!(
+                validate_chat_stop_failed_error_code(valid_stop_code),
+                Ok(()),
+                "stop_failed whitelist should accept {valid_stop_code}"
+            );
+        }
+        // Delegation-only codes MUST be rejected by ADR-0018 stop_failed whitelist.
+        for delegation_only_code in [
+            "epoch_fenced",
+            "cancel_unconfirmed",
+            "delegation_uncertain",
+            "already_terminal",
+            "environment_offline",
+            "environment_revoked",
+            "generation_mismatch",
+            "invalid_state_transition",
+            "query_failed",
+            "binding_mismatch",
+            "",
+        ] {
+            assert_eq!(
+                validate_chat_stop_failed_error_code(delegation_only_code),
+                Err(DelegationDbError::InvalidRequest),
+                "stop_failed whitelist must reject {delegation_only_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn db_cancel_aggregation_and_takeover_before_commit_race() {
+        use std::collections::HashMap;
+
+        use clowder_protocol::DelegationCancelScope;
+
+        use super::{
+            BeginCancelError, BeginCancelParams, BeginCancelResult, CancelLiveSnapshot,
+            CancelOperationStatus, CancelTargetOutcome,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open_for_init(&dir.path().join("db16.sqlite")).unwrap();
+        let store = Arc::new(store);
+        store.create_initial_account("owner", "hash", 1).unwrap();
+        seed_env(&store, 1, "env_root", "alice_os");
+        seed_env(&store, 1, "env_c1", "alice_os");
+
+        let parent_sid = "ses_db16_parent_0123456789ab";
+        let child_sid = "ses_db16_child_0123456789abc";
+        let dlg_id = "dlg_db16_root_0123456789abcd";
+        let creq_id = "creq_db16_child_0123456789ab";
+        seed_session(&store, parent_sid, 1, "env_root");
+        let fp = "a".repeat(64);
+        let created = store
+            .create_delegation_with_controller(
+                make_new_delegation(
+                    dlg_id,
+                    parent_sid,
+                    DelegationPrincipalKind::HttpBrowser,
+                    "account:1",
+                    None,
+                    "rk-db16-root",
+                    &fp,
+                    "env_c1",
+                    creq_id,
+                    child_sid,
+                ),
+                None,
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(matches!(created, StartDelegationResult::Created(_)));
+        store
+            .confirm_delegation_child_session(dlg_id, creq_id, child_sid, 1, 11)
+            .unwrap();
+
+        // Enqueue a supplement under initial ParentSession controller (epoch 1),
+        // then takeover to HttpBrowser (epoch 2) before racing cancel at epoch 2 vs takeover 2 -> 3.
+        store
+            .enqueue_delegation_supplement(
+                "que_db16_supp_0123456789abcd",
+                1,
+                dlg_id,
+                child_sid,
+                DelegationPrincipalKind::ParentSession,
+                parent_sid,
+                1,
+                "idem-que-db16",
+                "follow-up work",
+                12,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .takeover_delegation(
+                    dlg_id,
+                    1,
+                    ControllerIdentity {
+                        kind: DelegationPrincipalKind::HttpBrowser,
+                        id: "account:1",
+                    },
+                    1,
+                    None,
+                    13,
+                )
+                .unwrap()
+                .controller_epoch,
+            2
+        );
+
+        // 1. takeover-before-commit race on begin_cancel_operation(Child) at epoch 2 vs takeover 2 -> 3
+        let idem_race_key = format!("{}{}", "idem-cancel-db16-", "race");
+        let idem_ok_key = format!("{}{}", "idem-cancel-db16-", "ok");
+        let before_ops = count_rows(&store, "SELECT COUNT(*) FROM cancel_operations");
+        let before_targets = count_rows(&store, "SELECT COUNT(*) FROM cancel_operation_targets");
+        let before_cancel_events = count_rows(
+            &store,
+            "SELECT COUNT(*) FROM delegation_events WHERE kind IN ('cancel_requested', 'cancel_outcome')",
+        );
+        let mut live = CancelLiveSnapshot {
+            env_generations: HashMap::from([("env_c1".to_owned(), 1)]),
+            root_supports_interrupt: true,
+        };
+        {
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let live_clone = live.clone();
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.begin_cancel_operation(
+                    BeginCancelParams {
+                        cancel_id: "can_db16_race_0123456789abcd",
+                        account_id: 1,
+                        target_delegation_id: dlg_id,
+                        scope: DelegationCancelScope::Child,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::HttpBrowser,
+                                id: "account:1",
+                            },
+                            expected_epoch: Some(2),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 2,
+                        idempotency_key: &idem_race_key,
+                    },
+                    &live_clone,
+                    15,
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        dlg_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        2,
+                        None,
+                        16,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                3
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(BeginCancelError::Db(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        // Assert zero side effects from the fenced cancel attempt.
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM cancel_operations"),
+            before_ops
+        );
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM cancel_operation_targets"),
+            before_targets
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind IN ('cancel_requested', 'cancel_outcome')"
+            ),
+            before_cancel_events
+        );
+        let q_state: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = 'que_db16_supp_0123456789abcd'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_state, "queued");
+
+        // 2. Commit a cancel at epoch 3, then verify startup recovery seals it atomically
+        //    and fails closed (rolling back Phase A) if a DB write fails inside Phase A.
+        live.env_generations.insert("env_c1".to_owned(), 1);
+        let cancel_id = "can_db16_ok_0123456789abcdef";
+        let created = store
+            .begin_cancel_operation(
+                BeginCancelParams {
+                    cancel_id,
+                    account_id: 1,
+                    target_delegation_id: dlg_id,
+                    scope: DelegationCancelScope::Child,
+                    expectation: ControllerExpectation {
+                        identity: ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        expected_epoch: Some(3),
+                        bearer_token_id: None,
+                    },
+                    expected_controller_epoch: 3,
+                    idempotency_key: &idem_ok_key,
+                },
+                &live,
+                20,
+            )
+            .unwrap();
+        assert!(matches!(created, BeginCancelResult::Created { .. }));
+        let q_state_after: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = 'que_db16_supp_0123456789abcd'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_state_after, "cancelled");
+
+        // Inject a trigger that fails cancel_outcome insertion during startup recovery -> whole Phase A rolls back.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_startup_cancel_outcome
+                 BEFORE INSERT ON delegation_events
+                 WHEN NEW.kind = 'cancel_outcome'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_startup_cancel_outcome_fail');
+                 END;",
+            )
+            .unwrap();
+        assert!(store.recover_delegations_on_startup(25).is_err());
+        // Verify Phase A rolled back completely: delegation is still running and cancel target is still pending.
+        assert_eq!(
+            store
+                .find_delegation_for_account(dlg_id, 1)
+                .unwrap()
+                .unwrap()
+                .state,
+            super::DelegationState::Running
+        );
+        let detail_after_rollback = store
+            .read_cancel_operation_detail(cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_after_rollback.status,
+            CancelOperationStatus::Accepted
+        );
+        assert_eq!(
+            detail_after_rollback.targets[0].outcome,
+            CancelTargetOutcome::Pending
+        );
+
+        // Drop trigger -> startup recovery succeeds and seals target to unconfirmed(delegation_uncertain).
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_startup_cancel_outcome;")
+            .unwrap();
+        let report = store.recover_delegations_on_startup(26).unwrap();
+        assert_eq!(report.converged_running_waiting, 1);
+        assert_eq!(
+            store
+                .find_delegation_for_account(dlg_id, 1)
+                .unwrap()
+                .unwrap()
+                .state,
+            super::DelegationState::Uncertain
+        );
+        let sealed = store
+            .read_cancel_operation_detail(cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed.status, CancelOperationStatus::Unconfirmed);
+        assert_eq!(sealed.targets[0].outcome, CancelTargetOutcome::Unconfirmed);
+        assert_eq!(
+            sealed.targets[0].error_code.as_deref(),
+            Some("delegation_uncertain")
+        );
     }
 }

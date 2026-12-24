@@ -11250,7 +11250,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         .json(&json!({
             "request_id": "req_plain_send_0123456789abc",
             "session_id": plain_ses,
-            "connection_generation": ready.connection_generation,
+            "connection_generation": ready.connection_generation.unwrap(),
             "text": "plain message"
         }))
         .send()
@@ -11263,7 +11263,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         .header("Cookie", &cookie)
         .header("Origin", server.origin())
         .header("X-CSRF-Token", &csrf)
-        .json(&json!({"connection_generation": ready.connection_generation}))
+        .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
         .send()
         .await
         .unwrap();
@@ -11350,7 +11350,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
             .header("Origin", server.origin())
             .header("X-CSRF-Token", &csrf)
             .header("X-Controller-Epoch", bad)
-            .json(&json!({"connection_generation": ready.connection_generation}))
+            .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
             .send()
             .await
             .unwrap();
@@ -11372,7 +11372,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         let resp = client
             .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
             .headers(hdrs)
-            .json(&json!({"connection_generation": ready.connection_generation}))
+            .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
             .send()
             .await
             .unwrap();
@@ -11395,7 +11395,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         let resp = client
             .post(server.url(&format!("/api/sessions/{plain_ses}/stop")))
             .headers(hdrs)
-            .json(&json!({"connection_generation": ready.connection_generation}))
+            .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
             .send()
             .await
             .unwrap();
@@ -11412,7 +11412,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         .header("Origin", server.origin())
         .header("X-CSRF-Token", &csrf)
         .header("X-CONTROLLER-EPOCH", i64::MAX.to_string())
-        .json(&json!({"connection_generation": ready.connection_generation}))
+        .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
         .send()
         .await
         .unwrap();
@@ -11425,7 +11425,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         .header("Origin", "https://evil.example")
         .header("X-CSRF-Token", &csrf)
         .header("X-Controller-Epoch", "not-a-number")
-        .json(&json!({"connection_generation": ready.connection_generation}))
+        .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
         .send()
         .await
         .unwrap();
@@ -11441,7 +11441,7 @@ async fn non_delegation_chat_and_reply_remain_epoch_free() {
         .header("Origin", server.origin())
         .header("X-CSRF-Token", "wrong-csrf")
         .header("X-Controller-Epoch", "not-a-number")
-        .json(&json!({"connection_generation": ready.connection_generation}))
+        .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
         .send()
         .await
         .unwrap();
@@ -12003,7 +12003,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .json(&json!({
             "request_id": "req_6a_ok_0123456789abcdef01",
             "session_id": &s1_id,
-            "connection_generation": ready.connection_generation,
+            "connection_generation": ready.connection_generation.unwrap(),
             "text": "initial turn"
         }))
         .send()
@@ -12064,31 +12064,31 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         (
             Some("2"),
             None,
-            json!({"request_id":"req_6a_stale_cont_0123456789","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"stale cont"}),
+            json!({"request_id":"req_6a_stale_cont_0123456789","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"stale cont"}),
         ),
         // Continuation without X-Controller-Epoch header
         (
             None,
             None,
-            json!({"request_id":"req_6a_nohdr_cont_0123456789","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"no hdr"}),
+            json!({"request_id":"req_6a_nohdr_cont_0123456789","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"no hdr"}),
         ),
         // Idempotency-Key hit (same payload)
         (
             Some("2"),
             Some("idem-6a-chat-ok"),
-            json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"initial turn"}),
+            json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"initial turn"}),
         ),
         // Idempotency-Key hit (conflicting payload + omitted session_id -> STILL 409 stale_controller_epoch, NOT idempotency_conflict!)
         (
             Some("2"),
             Some("idem-6a-chat-ok"),
-            json!({"request_id":"req_6a_other_id_0123456789ab","environment_id":&env_id,"instance_id":"opencode-work","directory":"/workspace","canonical_directory":"/workspace","connection_generation":ready.connection_generation,"model":{"provider_id":"anthropic","id":"claude-sonnet","variant":""},"text":"different payload"}),
+            json!({"request_id":"req_6a_other_id_0123456789ab","environment_id":&env_id,"instance_id":"opencode-work","directory":"/workspace","canonical_directory":"/workspace","connection_generation":ready.connection_generation.unwrap(),"model":{"provider_id":"anthropic","id":"claude-sonnet","variant":""},"text":"different payload"}),
         ),
         // request_id hit (same payload)
         (
             Some("2"),
             None,
-            json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"initial turn"}),
+            json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"initial turn"}),
         ),
         // request_id hit (conflicting payload + omitted session_id -> STILL 409 stale_controller_epoch, NOT request_conflict!)
         (
@@ -12100,13 +12100,13 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         (
             Some("2"),
             None,
-            json!({"request_id":"req_6a_unc_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"retry me"}),
+            json!({"request_id":"req_6a_unc_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"retry me"}),
         ),
         // stale submitting recovery
         (
             Some("2"),
             None,
-            json!({"request_id":"req_6a_sub_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"recover me"}),
+            json!({"request_id":"req_6a_sub_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"recover me"}),
         ),
     ];
     for (idx, (epoch_hdr, idem_hdr, body)) in send_cases.into_iter().enumerate() {
@@ -12138,7 +12138,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .header("Origin", server.origin())
         .header("X-CSRF-Token", &csrf)
         .header("X-Controller-Epoch", "2")
-        .json(&json!({"connection_generation": ready.connection_generation}))
+        .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
         .send()
         .await
         .unwrap();
@@ -12244,7 +12244,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .post(server.url("/api/sessions"))
         .bearer_auth(&tok_a_secret)
         .header("X-Controller-Epoch", "3")
-        .json(&json!({"request_id":"req_6a_tok_cont_0123456789ab","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"new ctrl cont"}))
+        .json(&json!({"request_id":"req_6a_tok_cont_0123456789ab","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"new ctrl cont"}))
         .send()
         .await
         .unwrap();
@@ -12255,7 +12255,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .bearer_auth(&tok_a_secret)
         .header("X-Controller-Epoch", "3")
         .header("Idempotency-Key", "idem-6a-chat-ok")
-        .json(&json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"initial turn"}))
+        .json(&json!({"request_id":"req_6a_ok_0123456789abcdef01","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"initial turn"}))
         .send()
         .await
         .unwrap();
@@ -12265,7 +12265,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .post(server.url("/api/sessions"))
         .bearer_auth(&tok_a_secret)
         .header("X-Controller-Epoch", "3")
-        .json(&json!({"request_id":"req_6a_unc_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"retry me"}))
+        .json(&json!({"request_id":"req_6a_unc_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"retry me"}))
         .send()
         .await
         .unwrap();
@@ -12275,7 +12275,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .post(server.url("/api/sessions"))
         .bearer_auth(&tok_a_secret)
         .header("X-Controller-Epoch", "3")
-        .json(&json!({"request_id":"req_6a_sub_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation,"text":"recover me"}))
+        .json(&json!({"request_id":"req_6a_sub_0123456789abcdef0","session_id":&s1_id,"connection_generation":ready.connection_generation.unwrap(),"text":"recover me"}))
         .send()
         .await
         .unwrap();
@@ -12285,7 +12285,7 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
         .post(server.url(&format!("/api/sessions/{s1_id}/stop")))
         .bearer_auth(&tok_a_secret)
         .header("X-Controller-Epoch", "3")
-        .json(&json!({"connection_generation": ready.connection_generation}))
+        .json(&json!({"connection_generation": ready.connection_generation.unwrap()}))
         .send()
         .await
         .unwrap();
@@ -13111,7 +13111,7 @@ async fn concurrent_takeover_single_winner_and_post_commit_settlement_e2e() {
         let u = server.url("/api/sessions");
         let tk = tok_new.clone();
         let cs = child_ses.clone();
-        let gen_num = ready.connection_generation;
+        let gen_num = ready.connection_generation.unwrap();
         async move {
             c.post(u)
                 .bearer_auth(&tk)
@@ -13175,7 +13175,7 @@ async fn concurrent_takeover_single_winner_and_post_commit_settlement_e2e() {
         .json(&json!({
             "request_id": "req_c10_stale_after_01234567",
             "session_id": &child_ses,
-            "connection_generation": ready.connection_generation,
+            "connection_generation": ready.connection_generation.unwrap(),
             "text": "stale after"
         }))
         .send()
@@ -13196,7 +13196,7 @@ async fn concurrent_takeover_single_winner_and_post_commit_settlement_e2e() {
         .json(&json!({
             "request_id": "req_c10_new_after_0123456789",
             "session_id": &child_ses,
-            "connection_generation": ready.connection_generation,
+            "connection_generation": ready.connection_generation.unwrap(),
             "text": "new ctrl ok"
         }))
         .send()
@@ -13548,4 +13548,5783 @@ async fn delegation_guard_primitives_fence_cancel_and_queue_helpers() {
         Err(DelegationDbError::AlreadyTerminal)
     );
     assert_delegation_snapshot_unchanged(&before_term, &fixture.db, &id);
+}
+
+// ============================================================================
+// #114 (S5-3B) Current-turn / child / tree cancel propagation integration tests
+// (22 required contract tests: #1-#12, #19-#24, #29-#32)
+// ============================================================================
+
+struct CancelDaemonBehavior {
+    env_id: String,
+    system_account: String,
+    instance_id: String,
+    canonical_directory: String,
+    supports_interrupt: bool,
+    supports_delegation: bool,
+    chat_stop_outcome: clowder_protocol::StopOutcome,
+    chat_stop_hold: bool,
+    cancel_outcome: DelegationCancelAckOutcome,
+    cancel_error: Option<String>,
+    cancel_hold: bool,
+    received_chat_stops: Vec<clowder_protocol::ChatStop>,
+    received_delegation_cancels: Vec<DelegationCancel>,
+    received_chat_submits: Vec<clowder_protocol::ChatSubmit>,
+}
+
+impl CancelDaemonBehavior {
+    fn new(env_id: &str, system_account: &str) -> Self {
+        Self {
+            env_id: env_id.to_owned(),
+            system_account: system_account.to_owned(),
+            instance_id: "opencode-work".to_owned(),
+            canonical_directory: "/work".to_owned(),
+            supports_interrupt: true,
+            supports_delegation: true,
+            chat_stop_outcome: clowder_protocol::StopOutcome::Accepted,
+            chat_stop_hold: false,
+            cancel_outcome: DelegationCancelAckOutcome::Cancelling,
+            cancel_error: None,
+            cancel_hold: false,
+            received_chat_stops: Vec::new(),
+            received_delegation_cancels: Vec::new(),
+            received_chat_submits: Vec::new(),
+        }
+    }
+}
+
+struct CancelFakeDaemon {
+    state: Arc<std::sync::Mutex<CancelDaemonBehavior>>,
+    tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl CancelFakeDaemon {
+    fn spawn(mut ws: DaemonWs, behavior: CancelDaemonBehavior) -> Self {
+        let state = Arc::new(std::sync::Mutex::new(behavior));
+        let st = Arc::clone(&state);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(out_msg) = rx.recv() => {
+                        if ws.send(out_msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = ws.next() => {
+                        let Some(Ok(msg)) = incoming else {
+                            break;
+                        };
+                        let Ok(text) = msg.into_text() else {
+                            continue;
+                        };
+                        if text.trim() == "ping" {
+                            let _ = ws
+                                .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                                .await;
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str) {
+                            Some("target_request") => {
+                                let req: TargetRequest = serde_json::from_value(val).unwrap();
+                                let (env_id, sys_acc, inst_id, dir, sup_int, sup_del) = {
+                                    let g = st.lock().unwrap();
+                                    (
+                                        g.env_id.clone(),
+                                        g.system_account.clone(),
+                                        g.instance_id.clone(),
+                                        g.canonical_directory.clone(),
+                                        g.supports_interrupt,
+                                        g.supports_delegation,
+                                    )
+                                };
+                                let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
+                                    TargetResponse {
+                                        message_type: TARGET_RESPONSE_TYPE.into(),
+                                        request_id: req.request_id,
+                                        environment_id: env_id,
+                                        action: req.action,
+                                        ok: true,
+                                        instances: vec![TargetInstanceView {
+                                            id: inst_id,
+                                            tool: "opencode".into(),
+                                            tool_label: "OpenCode".into(),
+                                            system_account: sys_acc,
+                                            status: "available".into(),
+                                            supports_delegation: sup_del,
+                                        }],
+                                        instance_id: None,
+                                        directory: None,
+                                        canonical_directory: None,
+                                        models: Vec::new(),
+                                        interactions: Vec::new(),
+                                        supports_interrupt: sup_int,
+                                        supports_delegation: sup_del,
+                                        capabilities: None,
+                                        error: None,
+                                    }
+                                } else {
+                                    TargetResponse {
+                                        message_type: TARGET_RESPONSE_TYPE.into(),
+                                        request_id: req.request_id,
+                                        environment_id: env_id,
+                                        action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                                        ok: true,
+                                        instances: Vec::new(),
+                                        instance_id: req.instance_id,
+                                        directory: req.directory,
+                                        canonical_directory: Some(dir),
+                                        models: Vec::new(),
+                                        interactions: vec!["permission".into()],
+                                        supports_interrupt: sup_int,
+                                        supports_delegation: sup_del,
+                                        capabilities: None,
+                                        error: None,
+                                    }
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&resp).unwrap().into()))
+                                    .await;
+                            }
+                            Some(DELEGATION_SUBMIT_TYPE) => {
+                                let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
+                                let (env_id, sup_int, sup_del) = {
+                                    let g = st.lock().unwrap();
+                                    (g.env_id.clone(), g.supports_interrupt, g.supports_delegation)
+                                };
+                                let ack = DelegationSubmitAck {
+                                    message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+                                    delegation_id: submit.delegation_id,
+                                    child_request_id: submit.child_request_id,
+                                    child_session_id: submit.child_session_id,
+                                    environment_id: env_id,
+                                    connection_generation: submit.connection_generation,
+                                    ok: true,
+                                    error: None,
+                                    interactions: vec!["permission".into()],
+                                    supports_interrupt: sup_int,
+                                    supports_delegation: sup_del,
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                                    .await;
+                            }
+                            Some(CHAT_SUBMIT_TYPE) => {
+                                let submit: clowder_protocol::ChatSubmit =
+                                    serde_json::from_value(val).unwrap();
+                                let (env_id, sup_int) = {
+                                    let mut g = st.lock().unwrap();
+                                    g.received_chat_submits.push(submit.clone());
+                                    (g.env_id.clone(), g.supports_interrupt)
+                                };
+                                let ack = ChatAck {
+                                    message_type: CHAT_ACK_TYPE.into(),
+                                    request_id: submit.request_id,
+                                    session_id: submit.session_id,
+                                    environment_id: env_id,
+                                    ok: true,
+                                    error: None,
+                                    interactions: vec!["permission".into()],
+                                    supports_interrupt: sup_int,
+                                    capabilities: None,
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                                    .await;
+                            }
+                            Some(CHAT_STOP_TYPE) => {
+                                let stop: clowder_protocol::ChatStop =
+                                    serde_json::from_value(val).unwrap();
+                                let (hold, outcome) = {
+                                    let mut g = st.lock().unwrap();
+                                    g.received_chat_stops.push(stop.clone());
+                                    (g.chat_stop_hold, g.chat_stop_outcome)
+                                };
+                                if !hold {
+                                    let ack = clowder_protocol::ChatStopAck {
+                                        message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.into(),
+                                        request_id: stop.request_id,
+                                        session_id: stop.session_id,
+                                        environment_id: stop.environment_id,
+                                        connection_generation: stop.connection_generation,
+                                        expected_system_account: stop.expected_system_account,
+                                        ok: outcome == clowder_protocol::StopOutcome::Accepted,
+                                        outcome,
+                                    };
+                                    let _ = ws
+                                        .send(WsMessage::Text(
+                                            serde_json::to_string(&ack).unwrap().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            Some(DELEGATION_CANCEL_TYPE) => {
+                                let cancel: DelegationCancel =
+                                    serde_json::from_value(val).unwrap();
+                                let (hold, outcome, error) = {
+                                    let mut g = st.lock().unwrap();
+                                    g.received_delegation_cancels.push(cancel.clone());
+                                    (g.cancel_hold, g.cancel_outcome, g.cancel_error.clone())
+                                };
+                                if !hold {
+                                    let ok = outcome != DelegationCancelAckOutcome::Rejected;
+                                    let ack = DelegationCancelAck {
+                                        message_type: DELEGATION_CANCEL_ACK_TYPE.into(),
+                                        cancel_id: cancel.cancel_id,
+                                        delegation_id: cancel.delegation_id,
+                                        environment_id: cancel.environment_id,
+                                        connection_generation: cancel.connection_generation,
+                                        ok,
+                                        outcome,
+                                        error: if ok { None } else { error.or_else(|| Some("query_failed".into())) },
+                                    };
+                                    let _ = ws
+                                        .send(WsMessage::Text(
+                                            serde_json::to_string(&ack).unwrap().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            Some(DELEGATION_SYNC_REQUEST_TYPE) => {
+                                let req: DelegationSyncRequest =
+                                    serde_json::from_value(val).unwrap();
+                                let done = DelegationSyncDone {
+                                    message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+                                    environment_id: req.environment_id,
+                                    connection_generation: req.connection_generation,
+                                    expected_system_account: req.expected_system_account,
+                                    delegations: req
+                                        .delegations
+                                        .into_iter()
+                                        .map(|c| DelegationSyncStatus {
+                                            delegation_id: c.delegation_id,
+                                            child_confirmed: c.child_confirmed,
+                                            sync_state: DelegationSyncState::NeedsVerification,
+                                            authoritative_state: None,
+                                            reason: Some(
+                                                DelegationVerificationReason::DaemonRestarted,
+                                            ),
+                                            supports_delegation: true,
+                                        })
+                                        .collect(),
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(
+                                        serde_json::to_string(&done).unwrap().into(),
+                                    ))
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        Self { state, tx, handle }
+    }
+
+    fn send_json<T: serde::Serialize>(&self, frame: &T) {
+        let text = serde_json::to_string(frame).unwrap();
+        self.tx.send(WsMessage::Text(text.into())).unwrap();
+    }
+
+    // Test helper taking flat delegation terminal frame fields.
+    #[allow(clippy::too_many_arguments)]
+    fn send_delegation_terminal(
+        &self,
+        delegation_id: &str,
+        child_request_id: &str,
+        child_session_id: &str,
+        env_id: &str,
+        generation: u64,
+        daemon_seq: u64,
+        state: DelegationTerminalState,
+    ) {
+        let frame = DelegationEventFrame {
+            message_type: DELEGATION_EVENT_TYPE.into(),
+            delegation_id: delegation_id.to_owned(),
+            child_request_id: child_request_id.to_owned(),
+            child_session_id: child_session_id.to_owned(),
+            environment_id: env_id.to_owned(),
+            connection_generation: generation,
+            daemon_seq,
+            event_id: format!("{child_request_id}:{daemon_seq}"),
+            event: DelegationEventData::Terminal {
+                state,
+                error_code: if state == DelegationTerminalState::Failed {
+                    Some("query_failed".into())
+                } else {
+                    None
+                },
+                summary: None,
+            },
+        };
+        self.send_json(&frame);
+    }
+
+    fn send_chat_terminal(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        env_id: &str,
+        daemon_seq: u64,
+        status: &str,
+    ) {
+        let frame = clowder_protocol::ChatEventFrame {
+            message_type: clowder_protocol::CHAT_EVENT_TYPE.into(),
+            request_id: request_id.to_owned(),
+            environment_id: env_id.to_owned(),
+            session_id: session_id.to_owned(),
+            event_id: Some(format!("{request_id}:{daemon_seq}")),
+            daemon_seq: Some(daemon_seq),
+            event: clowder_protocol::ChatEventData::Terminal {
+                status: status.to_owned(),
+                error: None,
+            },
+        };
+        self.send_json(&frame);
+    }
+}
+
+async fn login_browser(
+    server: &TestServer,
+    client: &reqwest::Client,
+    username: &str,
+    password: &str,
+) -> (String, String) {
+    let login_resp = client
+        .post(server.url("/api/auth/login"))
+        .header("Origin", server.origin())
+        .json(&json!({ "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), 200);
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body: Value = login_resp.json().await.unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_owned();
+    (cookie, csrf)
+}
+
+// Test helper taking flat HTTP delegation creation parameters.
+#[allow(clippy::too_many_arguments)]
+async fn http_create_delegation_running(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    parent_session_id: &str,
+    env_id: &str,
+    system_account: &str,
+    idem_key: &str,
+    task_text: &str,
+) -> Value {
+    let resp = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .header("Idempotency-Key", idem_key)
+        .json(&json!({
+            "parent_session_id": parent_session_id,
+            "target": target_body(env_id, system_account, "/work"),
+            "task_text": task_text,
+            "references": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202, "create delegation failed: {resp:?}");
+    resp.json().await.unwrap()
+}
+
+async fn http_takeover(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    delegation_id: &str,
+    expected_epoch: i64,
+) -> (reqwest::StatusCode, Value) {
+    let resp = client
+        .post(server.url(&format!("/api/delegations/{delegation_id}/takeover")))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .json(&json!({ "expected_controller_epoch": expected_epoch }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    (status, body)
+}
+
+// Test helper taking flat HTTP cancel request parameters.
+#[allow(clippy::too_many_arguments)]
+async fn http_cancel(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    delegation_id: &str,
+    idem_key: &str,
+    scope: &str,
+    expected_epoch: i64,
+) -> (reqwest::StatusCode, Value) {
+    let resp = client
+        .post(server.url(&format!("/api/delegations/{delegation_id}/cancel")))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .header("Idempotency-Key", idem_key)
+        .json(&json!({
+            "scope": scope,
+            "expected_controller_epoch": expected_epoch,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    (status, body)
+}
+
+// Test helper taking flat HTTP continuation turn parameters.
+#[allow(clippy::too_many_arguments)]
+async fn http_send_continuation_turn(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    child_session_id: &str,
+    request_id: &str,
+    generation: u64,
+    controller_epoch: i64,
+    text: &str,
+) -> (reqwest::StatusCode, Value) {
+    let resp = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .header("X-Controller-Epoch", controller_epoch.to_string())
+        .json(&json!({
+            "request_id": request_id,
+            "session_id": child_session_id,
+            "connection_generation": generation,
+            "text": text,
+            "references": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    (status, body)
+}
+
+async fn http_get_tree(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    delegation_id: &str,
+) -> Value {
+    let resp = client
+        .get(server.url(&format!("/api/delegations/{delegation_id}/tree")))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.json().await.unwrap()
+}
+
+fn db_query_i64(db: &Path, sql: &str, param: &str) -> i64 {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row(sql, params![param], |r| r.get(0)).unwrap()
+}
+
+fn db_query_str(db: &Path, sql: &str, param: &str) -> String {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row(sql, params![param], |r| r.get(0)).unwrap()
+}
+
+fn db_target_outcome_error(
+    db: &Path,
+    cancel_id: &str,
+    delegation_id: &str,
+) -> (String, Option<String>) {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT outcome, error_code FROM cancel_operation_targets WHERE cancel_id = ?1 AND delegation_id = ?2",
+        params![cancel_id, delegation_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn db_cancel_status(db: &Path, cancel_id: &str) -> String {
+    db_query_str(
+        db,
+        "SELECT status FROM cancel_operations WHERE cancel_id = ?1",
+        cancel_id,
+    )
+}
+
+fn db_delegation_state(db: &Path, delegation_id: &str) -> String {
+    db_query_str(
+        db,
+        "SELECT state FROM delegations WHERE id = ?1",
+        delegation_id,
+    )
+}
+
+fn db_seed_queued_supplement(
+    db: &Path,
+    queue_id: &str,
+    delegation_id: &str,
+    child_session_id: &str,
+    seq: i64,
+    state: &str,
+) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    let materialized_req = (state == "materialized").then(|| {
+        let req_id = format!("req_mat_{seq:02}_0123456789abcd");
+        let env_id: String = conn
+            .query_row(
+                "SELECT environment_id FROM chat_sessions WHERE id = ?1",
+                params![child_session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_requests (
+                request_id, session_id, account_id, environment_id, instance_id,
+                directory, canonical_directory, provider_id, model_id, variant,
+                text, references_json, state, attempt_id, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, 1, ?3, 'opencode-work', '/work', '/work',
+                'anthropic', 'claude-sonnet', '', 'mat', '[]', 'accepted',
+                ?4, 100, 100
+             )",
+            params![req_id, child_session_id, env_id, format!("att_{req_id}")],
+        )
+        .unwrap();
+        req_id
+    });
+    conn.execute(
+        "INSERT INTO queued_supplements (
+            queue_id, account_id, delegation_id, child_session_id, seq,
+            controller_kind, controller_id, controller_epoch, idempotency_key,
+            text, state, materialized_request_id, error_code, created_at, updated_at
+         ) VALUES (
+            ?1, 1, ?2, ?3, ?4,
+            'http_browser', 'account:1', 2, ?5,
+            'queued follow-up', ?6, ?7, NULL, 100, 100
+         )",
+        params![
+            queue_id,
+            delegation_id,
+            child_session_id,
+            seq,
+            format!("idem-{queue_id}"),
+            state,
+            materialized_req,
+        ],
+    )
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn db_seed_descendant_delegation(
+    db: &Path,
+    id: &str,
+    parent_delegation_id: &str,
+    parent_session_id: &str,
+    root_delegation_id: &str,
+    depth: i64,
+    env_id: &str,
+    system_account: &str,
+    generation: u64,
+    child_request_id: &str,
+    child_session_id: Option<&str>,
+    state: &str,
+    controller_kind: &str,
+    controller_id: &str,
+    controller_epoch: i64,
+    created_at: i64,
+) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
+    let reserved_sid = child_session_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("ses_res_{}", &id[id.len().saturating_sub(16)..]));
+    if let Some(csid) = child_session_id {
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_sessions
+                (id, account_id, environment_id, instance_id, directory, canonical_directory,
+                 provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+             VALUES (?1, 1, ?2, 'opencode-work', '/work', '/work', 'anthropic', 'claude-sonnet', '', ?3, ?3, NULL, NULL)",
+            params![csid, env_id, created_at],
+        )
+        .unwrap();
+    }
+    let confirmed_at = child_session_id.map(|_| created_at);
+    let is_terminal = matches!(state, "succeeded" | "failed" | "cancelled" | "incomplete");
+    let terminal_at = is_terminal.then_some(created_at);
+    let result_delivery_state = if is_terminal { "pending" } else { "none" };
+    let result_event_id = is_terminal.then(|| format!("{id}:result"));
+    let needs_ver = i64::from(state == "uncertain");
+    let uncertain_reason = (state == "uncertain").then_some("daemon_restarted");
+    conn.execute(
+        "INSERT INTO delegations (
+            id, account_id, parent_session_id, parent_delegation_id, root_delegation_id,
+            depth, caller_kind, caller_id, parent_environment_id, request_key, fingerprint,
+            target_environment_id, target_instance_id, target_system_account, target_directory,
+            target_canonical_directory, target_provider_id, target_model_id, target_variant,
+            task_text, references_json, child_request_id, reserved_child_session_id,
+            child_session_id, child_confirmed_at, target_connection_generation, state,
+            uncertain_reason, needs_verification, error_code, result_delivery_state,
+            result_event_id, result_summary_json, result_delivered_at, last_event_seq,
+            last_daemon_seq, controller_kind, controller_id, controller_epoch,
+            created_at, updated_at, terminal_at
+         ) VALUES (
+            ?1, 1, ?2, ?3, ?4,
+            ?5, 'parent_session', ?2, ?6, ?7, ?8,
+            ?6, 'opencode-work', ?9, '/work',
+            '/work', 'anthropic', 'claude-sonnet', '',
+            'descendant task', '[]', ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, ?17, NULL, ?23,
+            ?24, NULL, NULL, 0,
+            0, ?18, ?19, ?20,
+            ?21, ?21, ?22
+         )",
+        params![
+            id,
+            parent_session_id,
+            parent_delegation_id,
+            root_delegation_id,
+            depth,
+            env_id,
+            format!("rk-{id}"),
+            "a".repeat(64),
+            system_account,
+            child_request_id,
+            reserved_sid,
+            child_session_id,
+            confirmed_at,
+            i64::try_from(generation).unwrap(),
+            state,
+            uncertain_reason,
+            needs_ver,
+            controller_kind,
+            controller_id,
+            controller_epoch,
+            created_at,
+            terminal_at,
+            result_delivery_state,
+            result_event_id,
+        ],
+    )
+    .unwrap();
+}
+
+async fn wait_until<F>(mut predicate: F, label: &str)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if predicate() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+// #1: current_turn != child != tree
+#[tokio::test]
+async fn current_child_tree_cancel_scopes_differ() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s1", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c01_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // Depth-1 root D
+    let d_json = http_create_delegation_running(
+        &server, &client, &cookie, &csrf, parent_sid, &env_id, "alice", "rk-c01-d", "root D",
+    )
+    .await;
+    let d_id = d_json["delegation_id"].as_str().unwrap().to_owned();
+    let d_child_sid = d_json["child_session_id"].as_str().unwrap().to_owned();
+    let (ts, _) = http_takeover(&server, &client, &cookie, &csrf, &d_id, 1).await;
+    assert_eq!(ts, 200);
+
+    // Depth-2 child C and depth-3 grandchild G (un-taken-over under ParentSession)
+    let c_id = "dlg_c01_child_0123456789abcd";
+    let c_sid = "ses_c01_child_0123456789abcd";
+    let g_id = "dlg_c01_grand_0123456789abcd";
+    let g_sid = "ses_c01_grand_0123456789abcd";
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c_id,
+        &d_id,
+        &d_child_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c01_child_0123456789abc",
+        Some(c_sid),
+        "running",
+        "parent_session",
+        &d_child_sid,
+        1,
+        200,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        g_id,
+        c_id,
+        c_sid,
+        &d_id,
+        3,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c01_grand_0123456789abc",
+        Some(g_sid),
+        "running",
+        "parent_session",
+        c_sid,
+        1,
+        201,
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c01_d_0123456789abcdef01",
+        &d_id,
+        &d_child_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c01_c_0123456789abcdef01",
+        c_id,
+        c_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c01_g_0123456789abcdef01",
+        g_id,
+        g_sid,
+        1,
+        "queued",
+    );
+
+    // 1. Continuation turn on D -> current_turn sends ONLY chat_stop (0 delegation_cancel),
+    //    writes exclusive chat_events stop_requested, does NOT touch queued or C/G.
+    let cont_req = "req_c01_cont_0123456789abcde";
+    let (cs, _) = http_send_continuation_turn(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_child_sid,
+        cont_req,
+        ready.connection_generation.unwrap(),
+        2,
+        "cont 1",
+    )
+    .await;
+    assert_eq!(cs, 202);
+
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-c01-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    assert_eq!(b1["scope"], "current_turn");
+    assert_eq!(b1["target_turn_kind"], "continuation_turn");
+    assert_eq!(b1["terminates_delegation_on_interrupt"], false);
+    assert_eq!(b1["cancelled_supplements_count"], 0);
+    assert_eq!(b1["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        0
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c01_d_0123456789abcdef01"
+        ),
+        "queued"
+    );
+    let can_ct_id = b1["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1 AND kind = 'stop_requested'",
+            &format!("cancel:{can_ct_id}:stop_requested"),
+        ),
+        1
+    );
+
+    // Finish continuation turn so D is clear.
+    daemon.send_chat_terminal(&d_child_sid, cont_req, &env_id, 1, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_ct_id) == "confirmed",
+        "ct confirmed",
+    )
+    .await;
+
+    // 2. child cancel on C (after takeover of C -> epoch 2) affects ONLY C (not G), clears C's queued only, 0 chat_stop.
+    let (ts_c, _) = http_takeover(&server, &client, &cookie, &csrf, c_id, 1).await;
+    assert_eq!(ts_c, 200);
+    let (st2, b2) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        c_id,
+        "idem-c01-child",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    assert_eq!(b2["scope"], "child");
+    assert_eq!(b2["target_turn_kind"], Value::Null);
+    assert_eq!(b2["terminates_delegation_on_interrupt"], Value::Null);
+    assert_eq!(b2["cancelled_supplements_count"], 1);
+    assert_eq!(b2["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(b2["targets"][0]["delegation_id"], c_id);
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        1
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c01_c_0123456789abcdef01"
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c01_g_0123456789abcdef01"
+        ),
+        "queued"
+    );
+
+    // 3. tree cancel on D (reset C to un-taken-over or test D2 tree with 3 unfenced nodes) -> cancels all 3 nodes & clears all queued.
+    let d2_json = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c01-d2",
+        "root D2",
+    )
+    .await;
+    let d2_id = d2_json["delegation_id"].as_str().unwrap().to_owned();
+    let d2_sid = d2_json["child_session_id"].as_str().unwrap().to_owned();
+    let (ts2, _) = http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1).await;
+    assert_eq!(ts2, 200);
+    let c2_id = "dlg_c01_c2_0123456789abcdef0";
+    let c2_sid = "ses_c01_c2_0123456789abcdef0";
+    let g2_id = "dlg_c01_g2_0123456789abcdef0";
+    let g2_sid = "ses_c01_g2_0123456789abcdef0";
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c2_id,
+        &d2_id,
+        &d2_sid,
+        &d2_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c01_c2_0123456789abcdef",
+        Some(c2_sid),
+        "running",
+        "parent_session",
+        &d2_sid,
+        1,
+        210,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        g2_id,
+        c2_id,
+        c2_sid,
+        &d2_id,
+        3,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c01_g2_0123456789abcdef",
+        Some(g2_sid),
+        "running",
+        "parent_session",
+        c2_sid,
+        1,
+        211,
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c01_d2_0123456789abcdef0",
+        &d2_id,
+        &d2_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c01_c2_0123456789abcdef0",
+        c2_id,
+        c2_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c01_g2_0123456789abcdef0",
+        g2_id,
+        g2_sid,
+        1,
+        "queued",
+    );
+
+    let before_cancels = daemon
+        .state
+        .lock()
+        .unwrap()
+        .received_delegation_cancels
+        .len();
+    let (st3, b3) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c01-tree",
+        "tree",
+        2,
+    )
+    .await;
+    assert_eq!(st3, 202);
+    assert_eq!(b3["scope"], "tree");
+    assert_eq!(b3["cancelled_supplements_count"], 3);
+    assert_eq!(b3["targets"].as_array().unwrap().len(), 3);
+    let sent_tree: Vec<DelegationCancel> =
+        daemon.state.lock().unwrap().received_delegation_cancels[before_cancels..].to_vec();
+    assert_eq!(sent_tree.len(), 3);
+    assert!(
+        sent_tree
+            .iter()
+            .all(|f| f.scope == DelegationCancelScope::Tree
+                && f.cancel_id == b3["cancel_id"].as_str().unwrap())
+    );
+
+    daemon.handle.abort();
+}
+
+// #2: accepted != terminal and converges only on authoritative terminal
+#[tokio::test]
+async fn cancel_accepted_is_not_terminal_and_converges_only_on_authoritative_terminal() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s2", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c02_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // A. Premature delegation_cancel_ack(Cancelled) must NEVER forge terminal state!
+    daemon.state.lock().unwrap().cancel_outcome = DelegationCancelAckOutcome::Cancelled;
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c02-d1",
+        "task 1",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c02-1",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    assert_eq!(b1["status"], "accepted");
+    assert_eq!(b1["targets"][0]["outcome"], "cancelling");
+    assert_eq!(db_delegation_state(&fixture.db, &d1_id), "running");
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            &format!("{d1_id}:result")
+        ),
+        0
+    );
+
+    // Authoritative Terminal(Cancelled) converges D1 and projects <id>:result once.
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+    wait_until(
+        || db_cancel_status(&fixture.db, &can1) == "confirmed",
+        "d1 cancel confirmed",
+    )
+    .await;
+    assert_eq!(db_delegation_state(&fixture.db, &d1_id), "cancelled");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            &format!("{d1_id}:result")
+        ),
+        1
+    );
+
+    // B. Natural Terminal(Succeeded) arriving while cancelling keeps succeeded & sets target already_terminal.
+    daemon.state.lock().unwrap().cancel_outcome = DelegationCancelAckOutcome::Cancelling;
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c02-d2",
+        "task 2",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_creq = d2["child_request_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (st2, b2) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c02-2",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    let can2 = b2["cancel_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &d2_id,
+        &d2_creq,
+        &d2_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can2) == "confirmed",
+        "d2 cancel confirmed",
+    )
+    .await;
+    assert_eq!(db_delegation_state(&fixture.db, &d2_id), "succeeded");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can2, &d2_id),
+        ("already_terminal".into(), None)
+    );
+
+    // C. chat_stop_ack(Accepted) on initial turn leaves D3 running (202, 0 parent result) until Terminal.
+    let d3 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c02-d3",
+        "task 3",
+    )
+    .await;
+    let d3_id = d3["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d3_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (st3, b3) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d3_id,
+        "idem-c02-3",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st3, 202);
+    assert_eq!(b3["status"], "accepted");
+    assert_eq!(b3["targets"][0]["outcome"], "cancelling");
+    assert_eq!(db_delegation_state(&fixture.db, &d3_id), "running");
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            &format!("{d3_id}:result")
+        ),
+        0
+    );
+
+    daemon.handle.abort();
+}
+
+// #3: child cancels queued only; continuation current_turn leaves queued & allows future continuations
+#[tokio::test]
+async fn child_cancel_cancels_queued_supplements_but_not_future_continuations() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s3", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c03_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // D1: child cancel cancels ONLY `queued`, preserves `materialized`, `dispatching`, `uncertain`.
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c03-d1",
+        "d1",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c03_q1_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c03_q2_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        2,
+        "materialized",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c03_q3_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        3,
+        "dispatching",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c03_q4_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        4,
+        "uncertain",
+    );
+
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c03-child",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    assert_eq!(b1["cancelled_supplements_count"], 1);
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c03_q1_0123456789abcdef0"
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c03_q2_0123456789abcdef0"
+        ),
+        "materialized"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c03_q3_0123456789abcdef0"
+        ),
+        "dispatching"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c03_q4_0123456789abcdef0"
+        ),
+        "uncertain"
+    );
+
+    // D2: continuation current_turn leaves queued untouched, keeps D2 non-terminal, allows next continuation.
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c03-d2",
+        "d2",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c03_d2_0123456789abcdef0",
+        &d2_id,
+        &d2_csid,
+        1,
+        "queued",
+    );
+
+    let req1 = "req_c03_cont1_0123456789abcd";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d2_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 1"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st2, b2) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c03-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    assert_eq!(b2["target_turn_kind"], "continuation_turn");
+    assert_eq!(b2["terminates_delegation_on_interrupt"], false);
+    assert_eq!(b2["cancelled_supplements_count"], 0);
+    let can2 = b2["cancel_id"].as_str().unwrap().to_owned();
+    daemon.send_chat_terminal(&d2_csid, req1, &env_id, 1, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can2) == "confirmed",
+        "ct confirmed",
+    )
+    .await;
+    assert_eq!(db_delegation_state(&fixture.db, &d2_id), "running");
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c03_d2_0123456789abcdef0"
+        ),
+        "queued"
+    );
+
+    // Next continuation turn succeeds!
+    let req2 = "req_c03_cont2_0123456789abcd";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d2_csid,
+            req2,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 2"
+        )
+        .await
+        .0,
+        202
+    );
+
+    daemon.handle.abort();
+}
+
+// #4: tree cancel skips taken-over child subtree with epoch_fenced
+#[tokio::test]
+async fn tree_cancel_skips_taken_over_child_with_epoch_fenced() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s4", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c04_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d = http_create_delegation_running(
+        &server, &client, &cookie, &csrf, parent_sid, &env_id, "alice", "rk-c04-d", "root",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_sid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let c1_id = "dlg_c04_c1_0123456789abcdef0";
+    let c1_sid = "ses_c04_c1_0123456789abcdef0";
+    let c1_creq = "creq_c04_c1_0123456789abcdef";
+    let c2_id = "dlg_c04_c2_0123456789abcdef0";
+    let c2_sid = "ses_c04_c2_0123456789abcdef0";
+    let g2_id = "dlg_c04_g2_0123456789abcdef0";
+    let g2_sid = "ses_c04_g2_0123456789abcdef0";
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c1_id,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        c1_creq,
+        Some(c1_sid),
+        "running",
+        "parent_session",
+        &d_sid,
+        1,
+        200,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c2_id,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c04_c2_0123456789abcdef",
+        Some(c2_sid),
+        "running",
+        "http_browser",
+        "account:1",
+        2,
+        201,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        g2_id,
+        c2_id,
+        c2_sid,
+        &d_id,
+        3,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c04_g2_0123456789abcdef",
+        Some(g2_sid),
+        "running",
+        "parent_session",
+        c2_sid,
+        1,
+        202,
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c04_d_0123456789abcdef01",
+        &d_id,
+        &d_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c04_c1_0123456789abcdef0",
+        c1_id,
+        c1_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c04_c2_0123456789abcdef0",
+        c2_id,
+        c2_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c04_g2_0123456789abcdef0",
+        g2_id,
+        g2_sid,
+        1,
+        "queued",
+    );
+
+    let (st, body) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-c04-tree",
+        "tree",
+        2,
+    )
+    .await;
+    assert_eq!(st, 202);
+    assert_eq!(body["status"], "accepted");
+    assert_eq!(body["cancelled_supplements_count"], 2);
+    let can_id = body["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, &d_id),
+        ("cancelling".into(), None)
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, c1_id),
+        ("cancelling".into(), None)
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, c2_id),
+        ("epoch_fenced".into(), Some("epoch_fenced".into()))
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, g2_id),
+        ("epoch_fenced".into(), Some("epoch_fenced".into()))
+    );
+
+    // 0 frames, 0 delegation_events, 0 queued changes for C2 & G2.
+    let sent_ids: Vec<String> = daemon
+        .state
+        .lock()
+        .unwrap()
+        .received_delegation_cancels
+        .iter()
+        .map(|c| c.delegation_id.clone())
+        .collect();
+    assert_eq!(sent_ids.len(), 2);
+    assert!(sent_ids.contains(&d_id) && sent_ids.contains(&c1_id.to_owned()));
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+            c2_id
+        ),
+        0
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+            g2_id
+        ),
+        0
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c04_c2_0123456789abcdef0"
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c04_g2_0123456789abcdef0"
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c04_d_0123456789abcdef01"
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c04_c1_0123456789abcdef0"
+        ),
+        "cancelled"
+    );
+
+    // Converge D and C1 -> status becomes partially_confirmed!
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_sid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    daemon.send_delegation_terminal(
+        c1_id,
+        c1_creq,
+        c1_sid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_id) == "partially_confirmed",
+        "partially_confirmed",
+    )
+    .await;
+
+    daemon.handle.abort();
+}
+
+// #5: submitting cancel is immediate without wire frame (child/tree); current_turn -> 409
+#[tokio::test]
+async fn submitting_cancel_is_immediate_without_frame() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s5", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c05_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // Seed root delegation in submitting state under Browser epoch 2.
+    let sub_id = "dlg_c05_sub_0123456789abcdef";
+    let sub_creq = "creq_c05_sub_0123456789abcde";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO delegations (
+                id, account_id, parent_session_id, parent_delegation_id, root_delegation_id,
+                depth, caller_kind, caller_id, parent_environment_id, request_key, fingerprint,
+                target_environment_id, target_instance_id, target_system_account, target_directory,
+                target_canonical_directory, target_provider_id, target_model_id, target_variant,
+                task_text, references_json, child_request_id, reserved_child_session_id,
+                child_session_id, child_confirmed_at, target_connection_generation, state,
+                uncertain_reason, needs_verification, error_code, result_delivery_state,
+                result_event_id, result_summary_json, result_delivered_at, last_event_seq,
+                last_daemon_seq, controller_kind, controller_id, controller_epoch,
+                created_at, updated_at, terminal_at
+             ) VALUES (
+                ?1, 1, ?2, NULL, ?1,
+                1, 'http_browser', 'account:1', NULL, 'rk-c05-sub', ?3,
+                ?4, 'opencode-work', 'alice', '/work',
+                '/work', 'anthropic', 'claude-sonnet', '',
+                'submitting task', '[]', ?5, 'ses_c05_res_0123456789abcdef',
+                NULL, NULL, ?6, 'submitting',
+                NULL, 0, NULL, 'none',
+                NULL, NULL, NULL, 0,
+                0, 'http_browser', 'account:1', 2,
+                100, 100, NULL
+             )",
+            params![
+                sub_id,
+                parent_sid,
+                "a".repeat(64),
+                env_id,
+                sub_creq,
+                i64::try_from(ready.connection_generation.unwrap()).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    // 1. current_turn on submitting -> 409 invalid_state_transition (0 writes, 0 frames).
+    let (st_ct, b_ct) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        sub_id,
+        "idem-c05-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_ct, 409);
+    assert_eq!(b_ct["error"], "invalid_state_transition");
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM cancel_operations WHERE target_delegation_id = ?1",
+            sub_id
+        ),
+        0
+    );
+
+    // 2. child on submitting -> immediate 200 confirmed/cancelled, 0 frames, single parent result projection!
+    let (st_ch, b_ch) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        sub_id,
+        "idem-c05-ch",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_ch, 200);
+    assert_eq!(b_ch["status"], "confirmed");
+    assert_eq!(b_ch["targets"][0]["outcome"], "cancelled");
+    assert_eq!(db_delegation_state(&fixture.db, sub_id), "cancelled");
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        0
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            &format!("{sub_id}:result")
+        ),
+        1
+    );
+
+    // 3. Late submit_ack cannot resurrect cancelled delegation.
+    daemon.send_json(&DelegationSubmitAck {
+        message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+        delegation_id: sub_id.into(),
+        child_request_id: sub_creq.into(),
+        child_session_id: "ses_c05_res_0123456789abcdef".into(),
+        environment_id: env_id.clone(),
+        connection_generation: ready.connection_generation.unwrap(),
+        ok: true,
+        error: None,
+        interactions: vec![],
+        supports_interrupt: true,
+        supports_delegation: true,
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(db_delegation_state(&fixture.db, sub_id), "cancelled");
+
+    daemon.handle.abort();
+}
+
+// #6: offline / revoked / generation_mismatch / uncertain -> sealed unconfirmed; !supports_interrupt -> 422
+#[tokio::test]
+async fn offline_uncertain_cancel_is_unconfirmed() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s6", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut beh = CancelDaemonBehavior::new(&env_id, "alice");
+    beh.supports_interrupt = false;
+    let daemon = CancelFakeDaemon::spawn(ws, beh);
+
+    let parent_sid = "ses_c06_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // 1. Online with supports_interrupt = false -> current_turn fails closed 422 capability_unsupported!
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c06-d1",
+        "no interrupt",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (st_cap, b_cap) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c06-cap",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_cap, 422);
+    assert_eq!(b_cap["error"], "capability_unsupported");
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 0);
+
+    // 2. Generation mismatch -> sealed unconfirmed(generation_mismatch), 0 frames, target_turn_kind=null, replay identical.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET target_connection_generation = ?1 WHERE id = ?2",
+            params![
+                i64::try_from(ready.connection_generation.unwrap() + 5).unwrap(),
+                d1_id
+            ],
+        )
+        .unwrap();
+    }
+    let (st_gen, b_gen) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c06-gen",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_gen, 202);
+    assert_eq!(b_gen["status"], "unconfirmed");
+    assert_eq!(b_gen["targets"][0]["outcome"], "unconfirmed");
+    assert_eq!(b_gen["targets"][0]["error_code"], "generation_mismatch");
+    assert_eq!(b_gen["target_turn_kind"], Value::Null);
+    assert_eq!(b_gen["terminates_delegation_on_interrupt"], Value::Null);
+    let (st_gen_r, b_gen_r) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c06-gen",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_gen_r, 202);
+    assert_eq!(b_gen_r["idempotent_replay"], true);
+    assert_eq!(b_gen_r["target_turn_kind"], Value::Null);
+
+    // 3. Uncertain delegation -> sealed unconfirmed(delegation_uncertain), retains uncertain & needs_verification=1, 0 frames.
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c06-d2",
+        "uncertain",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c06_u_0123456789abcdef01",
+        &d2_id,
+        &d2_csid,
+        1,
+        "queued",
+    );
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'uncertain', uncertain_reason = 'daemon_restarted', needs_verification = 1 WHERE id = ?1",
+            params![d2_id],
+        )
+        .unwrap();
+    }
+    let (st_u, b_u) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c06-unc-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_u, 202);
+    assert_eq!(b_u["targets"][0]["error_code"], "delegation_uncertain");
+    assert_eq!(b_u["target_turn_kind"], Value::Null);
+    assert_eq!(db_delegation_state(&fixture.db, &d2_id), "uncertain");
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT needs_verification FROM delegations WHERE id = ?1",
+            &d2_id
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c06_u_0123456789abcdef01"
+        ),
+        "queued"
+    );
+    // child on uncertain clears queued while keeping uncertain!
+    let (st_uc, b_uc) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c06-unc-ch",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_uc, 202);
+    assert_eq!(b_uc["cancelled_supplements_count"], 1);
+    assert_eq!(db_delegation_state(&fixture.db, &d2_id), "uncertain");
+
+    // 4. Offline environment -> sealed unconfirmed(environment_offline).
+    let d3 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c06-d3",
+        "offline",
+    )
+    .await;
+    let d3_id = d3["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d3_id, 1)
+            .await
+            .0,
+        200
+    );
+    // Disconnect daemon and restore D3 to running to test offline preflight.
+    daemon.handle.abort();
+    wait_until(
+        || db_delegation_state(&fixture.db, &d3_id) == "uncertain",
+        "disconnect uncertain",
+    )
+    .await;
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'running', uncertain_reason = NULL, needs_verification = 0 WHERE id = ?1",
+            params![d3_id],
+        )
+        .unwrap();
+    }
+    let (st_off, b_off) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d3_id,
+        "idem-c06-off",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_off, 202);
+    assert_eq!(b_off["targets"][0]["outcome"], "unconfirmed");
+    assert_eq!(b_off["targets"][0]["error_code"], "environment_offline");
+
+    // 5. Revoked environment -> sealed unconfirmed(environment_revoked).
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = ?1",
+            params![env_id],
+        )
+        .unwrap();
+    }
+    let (st_rev, b_rev) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d3_id,
+        "idem-c06-rev",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_rev, 202);
+    assert_eq!(b_rev["targets"][0]["outcome"], "unconfirmed");
+    assert_eq!(b_rev["targets"][0]["error_code"], "environment_revoked");
+}
+
+// #7: late and duplicate cancel ACK no regression; only same-gen timeout cancel_unconfirmed upgrades
+#[tokio::test]
+async fn late_and_duplicate_cancel_ack_no_regression() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s7", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c07_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // 1. Live cancel -> cancelling -> duplicate / stale-gen / cross-env / post-terminal ACKs are strict no-op.
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c07-d1",
+        "late ack 1",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c07-1",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+    let events_before = db_query_i64(
+        &fixture.db,
+        "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'cancel_outcome'",
+        &d1_id,
+    );
+    // Inject duplicate, stale-gen, and cross-env ACKs on WSS -> all no-op.
+    for (ack_env, ack_gen, outcome, err) in [
+        (
+            env_id.as_str(),
+            ready.connection_generation.unwrap(),
+            DelegationCancelAckOutcome::Cancelling,
+            None,
+        ),
+        (
+            env_id.as_str(),
+            ready
+                .connection_generation
+                .unwrap()
+                .saturating_sub(1)
+                .max(1),
+            DelegationCancelAckOutcome::Rejected,
+            Some("query_failed"),
+        ),
+        (
+            "env_foreign_0123456789",
+            ready.connection_generation.unwrap(),
+            DelegationCancelAckOutcome::Rejected,
+            Some("query_failed"),
+        ),
+    ] {
+        if ack_gen == ready.connection_generation.unwrap()
+            && ack_env == env_id.as_str()
+            && outcome == DelegationCancelAckOutcome::Rejected
+        {
+            continue;
+        }
+        daemon.send_json(&DelegationCancelAck {
+            message_type: DELEGATION_CANCEL_ACK_TYPE.into(),
+            cancel_id: can1.clone(),
+            delegation_id: d1_id.clone(),
+            environment_id: ack_env.to_owned(),
+            connection_generation: ack_gen,
+            ok: err.is_none(),
+            outcome,
+            error: err.map(str::to_owned),
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("cancelling".into(), None)
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'cancel_outcome'",
+            &d1_id
+        ),
+        events_before
+    );
+
+    // Terminal arrives -> confirmed/cancelled; late Rejected ACK after terminal is strict no-op.
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can1) == "confirmed",
+        "can1 confirmed",
+    )
+    .await;
+    daemon.send_json(&DelegationCancelAck {
+        message_type: DELEGATION_CANCEL_ACK_TYPE.into(),
+        cancel_id: can1.clone(),
+        delegation_id: d1_id.clone(),
+        environment_id: env_id.clone(),
+        connection_generation: ready.connection_generation.unwrap(),
+        ok: false,
+        outcome: DelegationCancelAckOutcome::Rejected,
+        error: Some("query_failed".into()),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("cancelled".into(), None)
+    );
+
+    // 2. Same-generation timeout `unconfirmed(cancel_unconfirmed)` upgrades monotonically on late ACK & Terminal,
+    //    while sealed `unconfirmed(environment_offline)` NEVER upgrades!
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c07-d2",
+        "late ack 2",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_creq = d2["child_request_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let can_to = "can_c07_to_0123456789abcdef0";
+    let can_sealed = "can_c07_sl_0123456789abcdef0";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        for (cid, key, err_code) in [
+            (can_to, "idem-c07-to", "cancel_unconfirmed"),
+            (can_sealed, "idem-c07-sl", "environment_offline"),
+        ] {
+            conn.execute(
+                "INSERT INTO cancel_operations (cancel_id, account_id, root_delegation_id, target_delegation_id, scope, requested_by_controller_kind, requested_by_controller_id, expected_controller_epoch, idempotency_key, status, created_at, updated_at)
+                 VALUES (?1, 1, ?2, ?2, 'child', 'http_browser', 'account:1', 2, ?3, 'unconfirmed', 200, 200)",
+                params![cid, d2_id, key],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO cancel_operation_targets (cancel_id, delegation_id, outcome, error_code, updated_at)
+                 VALUES (?1, ?2, 'unconfirmed', ?3, 200)",
+                params![cid, d2_id, err_code],
+            ).unwrap();
+        }
+    }
+
+    // Send live WSS late Cancelling ACK for both: ONLY `can_to` upgrades to cancelling; `can_sealed` stays sealed!
+    for cid in [can_to, can_sealed] {
+        daemon.send_json(&DelegationCancelAck {
+            message_type: DELEGATION_CANCEL_ACK_TYPE.into(),
+            cancel_id: cid.to_owned(),
+            delegation_id: d2_id.clone(),
+            environment_id: env_id.clone(),
+            connection_generation: ready.connection_generation.unwrap(),
+            ok: true,
+            outcome: DelegationCancelAckOutcome::Cancelling,
+            error: None,
+        });
+    }
+    wait_until(
+        || db_target_outcome_error(&fixture.db, can_to, &d2_id).0 == "cancelling",
+        "timeout late ack upgrade",
+    )
+    .await;
+    assert_eq!(db_cancel_status(&fixture.db, can_to), "accepted");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, can_sealed, &d2_id),
+        ("unconfirmed".into(), Some("environment_offline".into()))
+    );
+
+    // Authoritative Terminal upgrades `can_to` to confirmed/cancelled, leaves `can_sealed` untouched!
+    daemon.send_delegation_terminal(
+        &d2_id,
+        &d2_creq,
+        &d2_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, can_to) == "confirmed",
+        "can_to terminal upgrade",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, can_to, &d2_id),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, can_sealed, &d2_id),
+        ("unconfirmed".into(), Some("environment_offline".into()))
+    );
+
+    daemon.handle.abort();
+}
+
+// #8: restart seals unsettled cancels and NEVER resends frames on reconnect; GET /tree matches replay
+#[tokio::test]
+async fn cancel_restart_never_resends_only_query_converges() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s8", "alice").await;
+    let (ws, _ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c08_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c08-d1",
+        "restart task",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c08-1",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("cancelling".into(), None)
+    );
+
+    // Hard stop server and abort old daemon connection.
+    daemon.handle.abort();
+    server.stop();
+
+    // Restart server on same SQLite DB -> startup recovery seals cancel op to unconfirmed(delegation_uncertain).
+    let server2 = fixture.start();
+    assert_eq!(db_delegation_state(&fixture.db, &d1_id), "uncertain");
+    assert_eq!(db_cancel_status(&fixture.db, &can1), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+
+    // Reconnect daemon -> assert 0 auto-resent delegation_cancel or chat_stop frames!
+    let (ws2, _ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let daemon2 = CancelFakeDaemon::spawn(ws2, CancelDaemonBehavior::new(&env_id, "alice"));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        daemon2
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        0
+    );
+    assert_eq!(daemon2.state.lock().unwrap().received_chat_stops.len(), 0);
+
+    // GET /tree and same-key idempotent replay agree 100%!
+    let (cookie2, csrf2) =
+        login_browser(&server2, &client, &fixture.username, &fixture.password).await;
+    let tree = http_get_tree(&server2, &client, &cookie2, &d1_id).await;
+    let tree_op = tree["tree"]["cancel_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["cancel_id"] == can1)
+        .unwrap();
+    assert_eq!(tree_op["status"], "unconfirmed");
+    assert_eq!(tree_op["targets"][0]["outcome"], "unconfirmed");
+
+    let (st_r, b_r) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c08-1",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_r, 202);
+    assert_eq!(b_r["idempotent_replay"], true);
+    assert_eq!(b_r["status"], "unconfirmed");
+    assert_eq!(b_r["targets"][0]["outcome"], "unconfirmed");
+    assert_eq!(b_r["targets"][0]["error_code"], "delegation_uncertain");
+    assert_eq!(
+        daemon2
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        0
+    );
+
+    daemon2.handle.abort();
+}
+
+// #9: full auth/CSRF/Bearer/scope/owner/validation/epoch/idempotency/terminal matrix
+#[tokio::test]
+async fn cancel_idempotency_key_fingerprint_and_controller_epoch() {
+    let fixture = Fixture::new();
+    // Create second account (account_id = 2) for cross-account 404 check.
+    {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        store.create_initial_account("bob", "hash", 50).ok();
+    }
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s9", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c09_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c09-d1",
+        "auth matrix",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let url = server.url(&format!("/api/delegations/{d1_id}/cancel"));
+
+    // 1. Anonymous -> 401 unauthenticated.
+    let r_anon = client
+        .post(&url)
+        .json(&json!({"scope":"child","expected_controller_epoch":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_anon.status(), 401);
+    assert_eq!(
+        r_anon.json::<Value>().await.unwrap()["error"],
+        "unauthenticated"
+    );
+
+    // Create Bearer tokens: (a) delegation only (missing control_stop), (b) control_stop only, (c) both!
+    let (_tid_del, tok_del) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "del-only",
+        json!(["delegation"]),
+    )
+    .await;
+    let (_tid_stop, tok_stop) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "stop-only",
+        json!(["control_stop"]),
+    )
+    .await;
+    let (_tid_both, tok_both) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "both",
+        json!(["delegation", "control_stop"]),
+    )
+    .await;
+
+    // 2. Cookie + Bearer conflict -> 401 bearer_cookie_conflict.
+    let r_conflict = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Authorization", format!("Bearer {tok_both}"))
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-c09-bc")
+        .json(&json!({"scope":"child","expected_controller_epoch":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_conflict.status(), 401);
+    assert_eq!(
+        r_conflict.json::<Value>().await.unwrap()["error"],
+        "bearer_cookie_conflict"
+    );
+
+    // 3. Browser cross-origin & missing CSRF (strictly BEFORE Idempotency-Key and JSON parsing!).
+    let r_xorig = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Origin", "https://evil.example")
+        .header("X-CSRF-Token", &csrf)
+        .body("not-even-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_xorig.status(), 403);
+    assert_eq!(
+        r_xorig.json::<Value>().await.unwrap()["error"],
+        "cross_origin"
+    );
+
+    let r_csrf = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .body("not-even-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_csrf.status(), 403);
+    assert_eq!(
+        r_csrf.json::<Value>().await.unwrap()["error"],
+        "invalid_csrf"
+    );
+
+    // 4. Query param -> 400 invalid_query; bad delegation id -> 400 invalid_delegation.
+    let r_q = client
+        .post(format!("{url}?foo=1"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-c09-q")
+        .json(&json!({"scope":"child","expected_controller_epoch":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_q.status(), 400);
+    assert_eq!(r_q.json::<Value>().await.unwrap()["error"], "invalid_query");
+
+    let r_bad_id = client
+        .post(server.url("/api/delegations/bad/cancel"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-c09-id")
+        .json(&json!({"scope":"child","expected_controller_epoch":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_id.status(), 400);
+    assert_eq!(
+        r_bad_id.json::<Value>().await.unwrap()["error"],
+        "invalid_delegation"
+    );
+
+    // 5. Missing/bad Idempotency-Key -> 400 invalid_idempotency_key.
+    let r_no_idem = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"scope":"child","expected_controller_epoch":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_idem.status(), 400);
+    assert_eq!(
+        r_no_idem.json::<Value>().await.unwrap()["error"],
+        "invalid_idempotency_key"
+    );
+
+    // 6. Unknown field, tree_node scope, epoch <= 0 -> 400 invalid_request; >4KiB -> 413 frame_too_large.
+    for bad_body in [
+        json!({"scope":"child","expected_controller_epoch":2,"extra":true}),
+        json!({"scope":"tree_node","expected_controller_epoch":2}),
+        json!({"scope":"child","expected_controller_epoch":0}),
+        json!({"scope":"child","expected_controller_epoch":2,"idempotency_key":"k"}),
+    ] {
+        let r = client
+            .post(&url)
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("Idempotency-Key", "idem-c09-bad")
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "bad body {bad_body}");
+        assert_eq!(r.json::<Value>().await.unwrap()["error"], "invalid_request");
+    }
+    let big_body = format!(
+        r#"{{"scope":"child","expected_controller_epoch":2,"pad":"{}"}}"#,
+        "x".repeat(4200)
+    );
+    let r_big = client
+        .post(&url)
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("Idempotency-Key", "idem-c09-big")
+        .header("Content-Type", "application/json")
+        .body(big_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big.status(), 413);
+    assert_eq!(
+        r_big.json::<Value>().await.unwrap()["error"],
+        "frame_too_large"
+    );
+
+    // 7. Bearer missing control_stop or missing delegation -> 403 forbidden.
+    for tok in [&tok_del, &tok_stop] {
+        let r = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {tok}"))
+            .header("Idempotency-Key", "idem-c09-scope")
+            .json(&json!({"scope":"child","expected_controller_epoch":2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"], "forbidden");
+    }
+
+    // 8. Missing/foreign delegation -> 404 not_found.
+    let (st_404, b_404) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "dlg_missing0123456789abcdef0",
+        "idem-c09-404",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_404, 404);
+    assert_eq!(b_404["error"], "not_found");
+
+    // 9. Stale epoch -> 409 stale_controller_epoch; Bearer with both scopes but wrong controller identity -> 409 stale_controller_epoch.
+    let (st_stale, b_stale) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-stale",
+        "child",
+        1,
+    )
+    .await;
+    assert_eq!(st_stale, 409);
+    assert_eq!(b_stale["error"], "stale_controller_epoch");
+
+    let r_wrong_ctrl = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {tok_both}"))
+        .header(
+            "Idempotency-Key",
+            format!("{}{}", "idem-c09-", "wrong-ctrl"),
+        )
+        .json(&json!({"scope":"child","expected_controller_epoch":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrong_ctrl.status(), 409);
+    assert_eq!(
+        r_wrong_ctrl.json::<Value>().await.unwrap()["error"],
+        "stale_controller_epoch"
+    );
+
+    // 10. Valid cancel + same-key replay + same-key scope conflict (409 idempotency_conflict) + stale-epoch beats replay!
+    let (st_ok, b_ok) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-ok",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_ok, 202);
+    assert_eq!(b_ok["idempotent_replay"], false);
+    let can_ok = b_ok["cancel_id"].as_str().unwrap().to_owned();
+
+    // Same key + different scope -> 409 idempotency_conflict (0 frames).
+    let cancels_before = daemon
+        .state
+        .lock()
+        .unwrap()
+        .received_delegation_cancels
+        .len();
+    let (st_ic, b_ic) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-ok",
+        "tree",
+        2,
+    )
+    .await;
+    assert_eq!(st_ic, 409);
+    assert_eq!(b_ic["error"], "idempotency_conflict");
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        cancels_before
+    );
+
+    // Same key + same fingerprint -> idempotent replay (0 frames), even while in-flight.
+    let (st_rep, b_rep) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-ok",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_rep, 202);
+    assert_eq!(b_rep["idempotent_replay"], true);
+    assert_eq!(b_rep["cancel_id"], can_ok);
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        cancels_before
+    );
+
+    // Move D1 to terminal: same-key replay STILL succeeds (200 confirmed), new key returns 409 already_terminal!
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_ok) == "confirmed",
+        "c09 terminal",
+    )
+    .await;
+
+    let (st_rep2, b_rep2) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-ok",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_rep2, 200);
+    assert_eq!(b_rep2["idempotent_replay"], true);
+    assert_eq!(b_rep2["status"], "confirmed");
+
+    let (st_term, b_term) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-new-after-term",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_term, 409);
+    assert_eq!(b_term["error"], "already_terminal");
+
+    // Stale epoch on terminal delegation MUST still return 409 stale_controller_epoch (epoch CAS before replay & terminal!).
+    let (st_stale_term, b_stale_term) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c09-ok",
+        "child",
+        1,
+    )
+    .await;
+    assert_eq!(st_stale_term, 409);
+    assert_eq!(b_stale_term["error"], "stale_controller_epoch");
+
+    // 11. Takeover a fresh delegation to Bearer (delegation + control_stop) -> Bearer cancel succeeds!
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c09-d2",
+        "bearer ok",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let r_to = client
+        .post(server.url(&format!("/api/delegations/{d2_id}/takeover")))
+        .header("Authorization", format!("Bearer {tok_both}"))
+        .json(&json!({"expected_controller_epoch": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_to.status(), 200);
+    let r_bc = client
+        .post(server.url(&format!("/api/delegations/{d2_id}/cancel")))
+        .header("Authorization", format!("Bearer {tok_both}"))
+        .header("Idempotency-Key", format!("{}{}", "idem-c09-", "bearer-ok"))
+        .json(&json!({"scope": "child", "expected_controller_epoch": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bc.status(), 202);
+    // Browser (old controller) replaying or cancelling with stale epoch -> 409 stale_controller_epoch.
+    let (st_old, b_old) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c09-browser-stale",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_old, 409);
+    assert_eq!(b_old["error"], "stale_controller_epoch");
+
+    daemon.handle.abort();
+}
+
+// #10: current_turn reuses chat_stop (0 delegation_cancel), covers all 5 StopOutcomes,
+//      and NotActive while running -> failed(invalid_state_transition) + monotonic no-recompute on late Terminal
+#[tokio::test]
+async fn current_turn_reuses_chat_stop_without_delegation_cancel_frame() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s10", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c10_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c10-d1",
+        "stop outcomes",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Exercise Unauthorized, Conflict, Failed, and NotActive while running (all fail & write exclusive stop_failed).
+    for (idx, (stop_out, exp_err, exp_stop_failed)) in [
+        (
+            clowder_protocol::StopOutcome::Unauthorized,
+            "binding_mismatch",
+            "unauthorized",
+        ),
+        (
+            clowder_protocol::StopOutcome::Conflict,
+            "invalid_state_transition",
+            "conflict",
+        ),
+        (
+            clowder_protocol::StopOutcome::Failed,
+            "query_failed",
+            "stop_failed",
+        ),
+        (
+            clowder_protocol::StopOutcome::NotActive,
+            "invalid_state_transition",
+            "not_active",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        daemon.state.lock().unwrap().chat_stop_outcome = stop_out;
+        let (st, body) = http_cancel(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_id,
+            &format!("idem-c10-{idx}"),
+            "current_turn",
+            2,
+        )
+        .await;
+        assert_eq!(st, 200, "outcome {stop_out:?}");
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["targets"][0]["outcome"], "failed");
+        assert_eq!(body["targets"][0]["error_code"], exp_err);
+        let cid = body["cancel_id"].as_str().unwrap();
+        let sf_payload = db_query_str(
+            &fixture.db,
+            "SELECT payload FROM chat_events WHERE event_id = ?1 AND kind = 'stop_failed'",
+            &format!("cancel:{cid}:stop_failed"),
+        );
+        let sf_json: Value = serde_json::from_str(&sf_payload).unwrap();
+        assert_eq!(sf_json["error"], exp_stop_failed);
+    }
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        0
+    );
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 4);
+
+    // Record the NotActive failed cancel_id, then retry with Accepted and let authoritative Terminal arrive:
+    // the prior NotActive failed cancel MUST stay `failed` (monotonic, NEVER recomputed!).
+    let not_active_can_id = db_query_str(
+        &fixture.db,
+        "SELECT cancel_id FROM cancel_operations WHERE target_delegation_id = ?1 AND idempotency_key = 'idem-c10-3'",
+        &d1_id,
+    );
+    daemon.state.lock().unwrap().chat_stop_outcome = clowder_protocol::StopOutcome::Accepted;
+    let (st_ok, b_ok) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c10-retry",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_ok, 202);
+    let can_ok = b_ok["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        daemon
+            .state
+            .lock()
+            .unwrap()
+            .received_delegation_cancels
+            .len(),
+        0
+    );
+
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_ok) == "confirmed",
+        "retry confirmed",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &not_active_can_id, &d1_id),
+        ("failed".into(), Some("invalid_state_transition".into()))
+    );
+    assert_eq!(db_cancel_status(&fixture.db, &not_active_can_id), "failed");
+
+    daemon.handle.abort();
+}
+
+// #11: ordinary non-delegation chat stop remains epoch-free (ADR-0018 zero regression)
+#[tokio::test]
+async fn ordinary_chat_stop_remains_epoch_free() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s11", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let ord_sid = "ses_c11_ord_0123456789abcdef";
+    seed_parent_session(&fixture.db, ord_sid, 1, &env_id, "opencode-work", "/work");
+
+    // Submit an ordinary chat turn (no X-Controller-Epoch).
+    let req_id = "req_c11_ord_0123456789abcdef";
+    let r_sub = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "request_id": req_id,
+            "session_id": ord_sid,
+            "connection_generation": ready.connection_generation.unwrap(),
+            "text": "ordinary chat",
+            "references": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sub.status(), 202);
+
+    // Stop WITHOUT X-Controller-Epoch -> 202 Accepted!
+    let r_stop = client
+        .post(server.url(&format!("/api/sessions/{ord_sid}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "connection_generation": ready.connection_generation.unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stop.status(), 202);
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+    assert_eq!(
+        daemon.state.lock().unwrap().received_chat_stops[0].request_id,
+        req_id
+    );
+
+    daemon.handle.abort();
+}
+
+// #12: 5-node tree partial success aggregation (partially_confirmed 202, confirmed 200, failed 200)
+#[tokio::test]
+async fn cancel_partial_success_aggregation() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s12", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c12_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // 5-node tree: Root D (running) + C1 (submitting -> cancelled) + C2 (fenced) + C3 (uncertain) + C4 (already_terminal).
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c12-d",
+        "5-node tree",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_sid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let c1 = "dlg_c12_c1_sub_0123456789abc";
+    let c2 = "dlg_c12_c2_fnc_0123456789abc";
+    let c3 = "dlg_c12_c3_unc_0123456789abc";
+    let c4 = "dlg_c12_c4_trm_0123456789abc";
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c1,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c12_c1_0123456789abcdef",
+        None,
+        "submitting",
+        "parent_session",
+        &d_sid,
+        1,
+        200,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c2,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c12_c2_0123456789abcdef",
+        Some("ses_c12_c2_0123456789abcdef0"),
+        "running",
+        "http_browser",
+        "account:1",
+        2,
+        201,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c3,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c12_c3_0123456789abcdef",
+        Some("ses_c12_c3_0123456789abcdef0"),
+        "uncertain",
+        "parent_session",
+        &d_sid,
+        1,
+        202,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c4,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c12_c4_0123456789abcdef",
+        Some("ses_c12_c4_0123456789abcdef0"),
+        "succeeded",
+        "parent_session",
+        &d_sid,
+        1,
+        203,
+    );
+
+    let (st, body) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-c12-tree",
+        "tree",
+        2,
+    )
+    .await;
+    assert_eq!(st, 202);
+    assert_eq!(body["status"], "partially_confirmed");
+    assert_eq!(body["targets"].as_array().unwrap().len(), 5);
+    let can_id = body["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, &d_id).0,
+        "cancelling"
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, c1).0,
+        "cancelled"
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, c2).0,
+        "epoch_fenced"
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, c3).0,
+        "unconfirmed"
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_id, c4).0,
+        "already_terminal"
+    );
+
+    let tree = http_get_tree(&server, &client, &cookie, &d_id).await;
+    assert_eq!(
+        tree["tree"]["cancel_operations"][0]["status"],
+        "partially_confirmed"
+    );
+
+    // Pure failed (200 OK) path: single child receiving Rejected.
+    daemon.state.lock().unwrap().cancel_outcome = DelegationCancelAckOutcome::Rejected;
+    daemon.state.lock().unwrap().cancel_error = Some("query_failed".into());
+    let d_fail = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c12-df",
+        "fail child",
+    )
+    .await;
+    let df_id = d_fail["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &df_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (st_f, b_f) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &df_id,
+        "idem-c12-fail",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_f, 200);
+    assert_eq!(b_f["status"], "failed");
+    assert_eq!(b_f["targets"][0]["outcome"], "failed");
+
+    daemon.handle.abort();
+}
+
+// #19: single unsettled current_turn, sequential turns, unowned terminal no-op, >=2 active requests fail-closed
+#[tokio::test]
+async fn current_turn_single_unsettled_operation_and_sequential_turns() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s19", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c19_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c19-d1",
+        "seq turns",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // (a) Turn 1 unsettled current_turn: different key -> 409; same key replays cleanly.
+    let req1 = "req_c19_t1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 1"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c19-k1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+
+    let (st_dup_key, b_dup_key) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c19-k2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_dup_key, 409);
+    assert_eq!(b_dup_key["error"], "invalid_state_transition");
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+
+    let (st_rep, b_rep) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c19-k1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_rep, 202);
+    assert_eq!(b_rep["idempotent_replay"], true);
+    assert_eq!(b_rep["cancel_id"], can1);
+
+    // (c) Terminal for an unrelated request_id does NOT mis-settle can1!
+    let other_req = "req_c19_oth_0123456789abcdef";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (request_id, session_id, account_id, environment_id, instance_id, directory, canonical_directory, provider_id, model_id, variant, text, references_json, state, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, 1, ?3, 'opencode-work', '/work', '/work', 'anthropic', 'claude-sonnet', '', 'oth', '[]', 'accepted', 'att_c19_oth', 100, 100)",
+            params![other_req, d1_csid, env_id],
+        ).unwrap();
+    }
+    daemon.send_chat_terminal(&d1_csid, other_req, &env_id, 1, "interrupted");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id).0,
+        "cancelling"
+    );
+
+    // (b) Exact Terminal for req1 settles can1 -> then turn 2 opens and new current_turn succeeds!
+    daemon.send_chat_terminal(&d1_csid, req1, &env_id, 2, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can1) == "confirmed",
+        "can1 settled",
+    )
+    .await;
+
+    let req2 = "req_c19_t2_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req2,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 2"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st2, b2) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c19-t2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    let can2 = b2["cancel_id"].as_str().unwrap().to_owned();
+    daemon.send_chat_terminal(&d1_csid, req2, &env_id, 3, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can2) == "confirmed",
+        "can2 settled",
+    )
+    .await;
+
+    // (d) >= 2 active accepted chat_requests fail closed with 409 invalid_state_transition (0 writes, 0 frames).
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        for (rid, att) in [
+            ("req_c19_amb1_0123456789abcde", "att_amb1"),
+            ("req_c19_amb2_0123456789abcde", "att_amb2"),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_requests (request_id, session_id, account_id, environment_id, instance_id, directory, canonical_directory, provider_id, model_id, variant, text, references_json, state, attempt_id, created_at, updated_at)
+                 VALUES (?1, ?2, 1, ?3, 'opencode-work', '/work', '/work', 'anthropic', 'claude-sonnet', '', 'amb', '[]', 'accepted', ?4, 150, 150)",
+                params![rid, d1_csid, env_id, att],
+            ).unwrap();
+        }
+    }
+    let stops_before = daemon.state.lock().unwrap().received_chat_stops.len();
+    let (st_amb, b_amb) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c19-amb",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_amb, 409);
+    assert_eq!(b_amb["error"], "invalid_state_transition");
+    assert_eq!(
+        daemon.state.lock().unwrap().received_chat_stops.len(),
+        stops_before
+    );
+
+    daemon.handle.abort();
+}
+
+// #20: current_turn restart seals unconfirmed(delegation_uncertain) + stop_failed; late Terminal never misattributes
+#[tokio::test]
+async fn current_turn_restart_unconfirmed_and_late_terminal_no_misattribution() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s20", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c20_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c20-d1",
+        "ct restart",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let req1 = "req_c20_r1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 1"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c20-1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+
+    // Hard restart -> sealed to unconfirmed(delegation_uncertain) + exclusive stop_failed("target_unavailable").
+    daemon.handle.abort();
+    server.stop();
+    let server2 = fixture.start();
+    assert_eq!(db_cancel_status(&fixture.db, &can1), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+    let sf_payload = db_query_str(
+        &fixture.db,
+        "SELECT payload FROM chat_events WHERE event_id = ?1 AND kind = 'stop_failed'",
+        &format!("cancel:{can1}:stop_failed"),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&sf_payload).unwrap()["error"],
+        "target_unavailable"
+    );
+
+    // Reconnect daemon (0 auto-resends), wait for sync round to settle, restore D1 to running on new generation, send late Terminal(req1) -> can1 stays sealed!
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let daemon2 = CancelFakeDaemon::spawn(ws2, CancelDaemonBehavior::new(&env_id, "alice"));
+    wait_until(
+        || {
+            db_query_i64(
+                &fixture.db,
+                "SELECT target_connection_generation FROM delegations WHERE id = ?1",
+                &d1_id,
+            ) == i64::try_from(ready2.connection_generation.unwrap()).unwrap()
+        },
+        "c20 sync round settled",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(daemon2.state.lock().unwrap().received_chat_stops.len(), 0);
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'running', uncertain_reason = NULL, needs_verification = 0, target_connection_generation = ?1 WHERE id = ?2",
+            params![i64::try_from(ready2.connection_generation.unwrap()).unwrap(), d1_id],
+        ).unwrap();
+    }
+    daemon2.send_chat_terminal(&d1_csid, req1, &env_id, 1, "interrupted");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(db_cancel_status(&fixture.db, &can1), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+
+    // New continuation req2 -> new current_turn can2 succeeds and settles only on req2's terminal!
+    let (cookie2, csrf2) =
+        login_browser(&server2, &client, &fixture.username, &fixture.password).await;
+    let req2 = "req_c20_r2_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server2,
+            &client,
+            &cookie2,
+            &csrf2,
+            &d1_csid,
+            req2,
+            ready2.connection_generation.unwrap(),
+            2,
+            "turn 2"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st2, b2) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c20-2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    let can2 = b2["cancel_id"].as_str().unwrap().to_owned();
+    daemon2.send_chat_terminal(&d1_csid, req2, &env_id, 2, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can2) == "confirmed",
+        "can2 settled",
+    )
+    .await;
+    assert_eq!(db_cancel_status(&fixture.db, &can1), "unconfirmed");
+
+    daemon2.handle.abort();
+}
+
+// #21: two concurrent current_turn keys serialize via IMMEDIATE -> exactly one 202 and one 409
+#[tokio::test]
+async fn current_turn_two_keys_concurrent() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s21", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c21_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c21-d1",
+        "concurrent ct",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let req1 = "req_c21_r1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 1"
+        )
+        .await
+        .0,
+        202
+    );
+
+    let ((st_a, body_a), (st_b, body_b)) = tokio::join!(
+        http_cancel(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_id,
+            "idem-c21-a",
+            "current_turn",
+            2
+        ),
+        http_cancel(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_id,
+            "idem-c21-b",
+            "current_turn",
+            2
+        ),
+    );
+    let mut statuses = [st_a.as_u16(), st_b.as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [202, 409], "bodies: {body_a:?} / {body_b:?}");
+    let err_body = if st_a == 409 { &body_a } else { &body_b };
+    assert_eq!(err_body["error"], "invalid_state_transition");
+
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM cancel_operations WHERE target_delegation_id = ?1",
+            &d1_id
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1 AND kind = 'stop_requested'",
+            &d1_csid
+        ),
+        1
+    );
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+
+    daemon.handle.abort();
+}
+
+// #22: initial delegation turn current_turn terminates delegation, clears queued on Terminal(Cancelled), rejects continuation
+#[tokio::test]
+async fn current_turn_initial_delegation_turn_terminates_clears_queued_and_rejects_continuation() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s22", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c22_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // A. Initial turn interrupted -> D.state=cancelled, queued->cancelled, parent result projected, continuation 409 already_terminal.
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c22-d1",
+        "initial turn cancel",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c22_d1_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        1,
+        "queued",
+    );
+
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c22-init",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    assert_eq!(b1["target_turn_kind"], "initial_delegation_turn");
+    assert_eq!(b1["terminates_delegation_on_interrupt"], true);
+    assert_eq!(b1["cancelled_supplements_count"], 0);
+    // Acceptance MUST NOT clear queued (accepted != terminal)!
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c22_d1_0123456789abcdef0"
+        ),
+        "queued"
+    );
+    assert_eq!(
+        daemon.state.lock().unwrap().received_chat_stops[0].request_id,
+        d1_creq
+    );
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+
+    // Authoritative delegation_event(Terminal(Cancelled)) terminates D1, clears queued, projects parent result!
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can1) == "confirmed",
+        "initial turn confirmed",
+    )
+    .await;
+    assert_eq!(db_delegation_state(&fixture.db, &d1_id), "cancelled");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c22_d1_0123456789abcdef0"
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            &format!("{d1_id}:result")
+        ),
+        1
+    );
+
+    // Subsequent continuation returns 409 already_terminal!
+    let (st_cont, b_cont) = http_send_continuation_turn(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_csid,
+        "req_c22_after_0123456789abcd",
+        ready.connection_generation.unwrap(),
+        2,
+        "too late",
+    )
+    .await;
+    assert_eq!(st_cont, 409);
+    assert_eq!(b_cont["error"], "already_terminal");
+
+    // B. Separate delegation where initial turn finishes naturally Succeeded -> queued stays `queued`!
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c22-d2",
+        "initial natural ok",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_creq = d2["child_request_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c22_d2_0123456789abcdef0",
+        &d2_id,
+        &d2_csid,
+        1,
+        "queued",
+    );
+    let (st2, b2) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c22-init2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    let can2 = b2["cancel_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &d2_id,
+        &d2_creq,
+        &d2_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can2) == "confirmed",
+        "d2 natural terminal",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can2, &d2_id),
+        ("already_terminal".into(), None)
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c22_d2_0123456789abcdef0"
+        ),
+        "queued"
+    );
+
+    // Restart preserves projection & idempotent replay hint!
+    daemon.handle.abort();
+    server.stop();
+    let server2 = fixture.start();
+    let (cookie2, csrf2) =
+        login_browser(&server2, &client, &fixture.username, &fixture.password).await;
+    let tree = http_get_tree(&server2, &client, &cookie2, &d1_id).await;
+    assert_eq!(tree["tree"]["state"], "cancelled");
+    assert_eq!(tree["tree"]["cancel_operations"][0]["status"], "confirmed");
+    let (st_r, b_r) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c22-init",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_r, 200);
+    assert_eq!(b_r["idempotent_replay"], true);
+    assert_eq!(b_r["target_turn_kind"], "initial_delegation_turn");
+    assert_eq!(b_r["terminates_delegation_on_interrupt"], true);
+}
+
+// #23: continuation turn current_turn keeps delegation non-terminal, preserves queued, allows next continuation, survives restart
+#[tokio::test]
+async fn current_turn_continuation_turn_keeps_delegation_non_terminal_and_allows_next_continuation()
+{
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s23", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c23_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c23-d1",
+        "cont turn cancel",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c23_d1_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        1,
+        "queued",
+    );
+
+    let req1 = "req_c23_t1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "cont 1"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c23-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    assert_eq!(b1["target_turn_kind"], "continuation_turn");
+    assert_eq!(b1["terminates_delegation_on_interrupt"], false);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+
+    daemon.send_chat_terminal(&d1_csid, req1, &env_id, 1, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can1) == "confirmed",
+        "c23 confirmed",
+    )
+    .await;
+    assert_eq!(db_delegation_state(&fixture.db, &d1_id), "running");
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "que_c23_d1_0123456789abcdef0"
+        ),
+        "queued"
+    );
+
+    let req2 = "req_c23_t2_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req2,
+            ready.connection_generation.unwrap(),
+            2,
+            "cont 2"
+        )
+        .await
+        .0,
+        202
+    );
+
+    // Restart preserves GET /tree and immutable replay hint!
+    daemon.handle.abort();
+    server.stop();
+    let server2 = fixture.start();
+    let (cookie2, csrf2) =
+        login_browser(&server2, &client, &fixture.username, &fixture.password).await;
+    let tree = http_get_tree(&server2, &client, &cookie2, &d1_id).await;
+    assert_eq!(tree["tree"]["cancel_operations"][0]["status"], "confirmed");
+    let (st_r, b_r) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c23-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_r, 200);
+    assert_eq!(b_r["idempotent_replay"], true);
+    assert_eq!(b_r["target_turn_kind"], "continuation_turn");
+    assert_eq!(b_r["terminates_delegation_on_interrupt"], false);
+}
+
+// #24: root taken over (epoch=2) is NEVER fenced; multi-sibling fenced branches prune ONLY own subtrees;
+//      all unfenced siblings continue; BFS root-first & unique target set verified
+#[tokio::test]
+async fn tree_cancel_root_taken_over_and_multi_sibling_fenced_pruning() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s24", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c24_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // Root D taken over to Browser epoch=2.
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c24-d",
+        "taken over root",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_sid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // 4 siblings under D:
+    // S1 (fenced -> G1), S2 (active unfenced), S3 (fenced -> G3), S4 (submitting unfenced)
+    let s1 = "dlg_c24_s1_fnc_0123456789abc";
+    let s1_sid = "ses_c24_s1_0123456789abcdef0";
+    let g1 = "dlg_c24_g1_fnc_0123456789abc";
+    let g1_sid = "ses_c24_g1_0123456789abcdef0";
+    let s2 = "dlg_c24_s2_act_0123456789abc";
+    let s2_sid = "ses_c24_s2_0123456789abcdef0";
+    let s3 = "dlg_c24_s3_fnc_0123456789abc";
+    let s3_sid = "ses_c24_s3_0123456789abcdef0";
+    let g3 = "dlg_c24_g3_fnc_0123456789abc";
+    let g3_sid = "ses_c24_g3_0123456789abcdef0";
+    let s4 = "dlg_c24_s4_sub_0123456789abc";
+
+    db_seed_descendant_delegation(
+        &fixture.db,
+        s1,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c24_s1_0123456789abcdef",
+        Some(s1_sid),
+        "running",
+        "http_browser",
+        "account:1",
+        2,
+        200,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        g1,
+        s1,
+        s1_sid,
+        &d_id,
+        3,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c24_g1_0123456789abcdef",
+        Some(g1_sid),
+        "running",
+        "parent_session",
+        s1_sid,
+        1,
+        201,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        s2,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c24_s2_0123456789abcdef",
+        Some(s2_sid),
+        "running",
+        "parent_session",
+        &d_sid,
+        1,
+        202,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        s3,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c24_s3_0123456789abcdef",
+        Some(s3_sid),
+        "running",
+        "http_token",
+        "token:tok_other",
+        2,
+        203,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        g3,
+        s3,
+        s3_sid,
+        &d_id,
+        3,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c24_g3_0123456789abcdef",
+        Some(g3_sid),
+        "running",
+        "parent_session",
+        s3_sid,
+        1,
+        204,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        s4,
+        &d_id,
+        &d_sid,
+        &d_id,
+        2,
+        &env_id,
+        "alice",
+        ready.connection_generation.unwrap(),
+        "creq_c24_s4_0123456789abcdef",
+        None,
+        "submitting",
+        "parent_session",
+        &d_sid,
+        1,
+        205,
+    );
+
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c24_d_0123456789abcdef01",
+        &d_id,
+        &d_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c24_s1_0123456789abcdef0",
+        s1,
+        s1_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c24_g1_0123456789abcdef0",
+        g1,
+        g1_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c24_s2_0123456789abcdef0",
+        s2,
+        s2_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c24_s3_0123456789abcdef0",
+        s3,
+        s3_sid,
+        1,
+        "queued",
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c24_g3_0123456789abcdef0",
+        g3,
+        g3_sid,
+        1,
+        "queued",
+    );
+
+    let (st, body) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-c24-tree",
+        "tree",
+        2,
+    )
+    .await;
+    assert_eq!(st, 202);
+    assert_eq!(body["status"], "partially_confirmed");
+    assert_eq!(body["cancelled_supplements_count"], 2); // D + S2 only!
+
+    let targets = body["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 7);
+    // Target set strictly deduplicated & sorted by delegation_id ASC in response!
+    let target_ids: Vec<&str> = targets
+        .iter()
+        .map(|t| t["delegation_id"].as_str().unwrap())
+        .collect();
+    let mut sorted_unique = target_ids.clone();
+    sorted_unique.sort();
+    sorted_unique.dedup();
+    assert_eq!(target_ids, sorted_unique);
+
+    let can_id = body["cancel_id"].as_str().unwrap();
+    // Root D (even at epoch=2!) is NEVER fenced!
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, can_id, &d_id),
+        ("cancelling".into(), None)
+    );
+    // Verify BFS insertion order in cancel_operation_targets (rowid 1 is root D!).
+    let first_inserted: String = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row(
+            "SELECT delegation_id FROM cancel_operation_targets WHERE cancel_id = ?1 ORDER BY rowid ASC LIMIT 1",
+            params![can_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_inserted, d_id);
+
+    // Unfenced siblings S2 & S4 proceeded normally!
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, can_id, s2),
+        ("cancelling".into(), None)
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, can_id, s4),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(db_delegation_state(&fixture.db, s4), "cancelled");
+
+    // Both fenced branches S1/G1 and S3/G3 pruned with 0 frames, 0 delegation_events, 0 queued changes!
+    for fenced_id in [s1, g1, s3, g3] {
+        assert_eq!(
+            db_target_outcome_error(&fixture.db, can_id, fenced_id),
+            ("epoch_fenced".into(), Some("epoch_fenced".into()))
+        );
+        assert_eq!(
+            db_query_i64(
+                &fixture.db,
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+                fenced_id
+            ),
+            0
+        );
+    }
+    for q_fenced in [
+        "que_c24_s1_0123456789abcdef0",
+        "que_c24_g1_0123456789abcdef0",
+        "que_c24_s3_0123456789abcdef0",
+        "que_c24_g3_0123456789abcdef0",
+    ] {
+        assert_eq!(
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                q_fenced
+            ),
+            "queued"
+        );
+    }
+    let dispatched: Vec<String> = daemon
+        .state
+        .lock()
+        .unwrap()
+        .received_delegation_cancels
+        .iter()
+        .map(|c| c.delegation_id.clone())
+        .collect();
+    assert_eq!(dispatched.len(), 2);
+    assert!(dispatched.contains(&d_id) && dispatched.contains(&s2.to_owned()));
+
+    daemon.handle.abort();
+}
+
+// #29 (v0.3 B1): ordinary chat_stop vs current_turn bidirectional ownership guard & immutable replay hint
+#[tokio::test]
+async fn current_turn_stop_marker_ownership_no_contamination() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s29", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c29_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c29-d1",
+        "b1 ownership",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Start continuation req1.
+    let req1 = "req_c29_r1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 1"
+        )
+        .await
+        .0,
+        202
+    );
+
+    // (a) Ordinary POST /api/sessions/{child}/stop writes stop_requested (event_id IS NULL) on req1 ->
+    //     subsequent current_turn MUST fail closed 409 invalid_state_transition (0 writes, 0 frames)!
+    let r_ord_stop = client
+        .post(server.url(&format!("/api/sessions/{d1_csid}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .json(&json!({ "connection_generation": ready.connection_generation.unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ord_stop.status(), 202);
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+
+    let (st_blocked, b_blocked) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c29-blocked",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_blocked, 409);
+    assert_eq!(b_blocked["error"], "invalid_state_transition");
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 1);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM cancel_operations WHERE target_delegation_id = ?1",
+            &d1_id
+        ),
+        0
+    );
+
+    // (b) Ordinary stop_chat fails (stop_failed) -> new current_turn (can1) succeeds with exclusive cancel:{can1}:stop_requested!
+    {
+        let store = Store::open_initialized(&fixture.db).unwrap();
+        let _ = store
+            .fail_chat_stop(&d1_csid, req1, 1, "stop_failed", 200)
+            .unwrap();
+    }
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c29-can1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    assert_eq!(b1["target_turn_kind"], "continuation_turn");
+    assert_eq!(b1["terminates_delegation_on_interrupt"], false);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(daemon.state.lock().unwrap().received_chat_stops.len(), 2);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1 AND kind = 'stop_requested'",
+            &format!("cancel:{can1}:stop_requested")
+        ),
+        1
+    );
+
+    // (c) Reverse direction: while can1 holds exclusive marker, ordinary stop_chat hits AlreadyPending
+    //     (202, 0 DB writes, 0 chat_stop frames, 0 stop_failed rows)!
+    let chat_ev_before = db_query_i64(
+        &fixture.db,
+        "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+        &d1_csid,
+    );
+    let stops_before = daemon.state.lock().unwrap().received_chat_stops.len();
+    let r_ord_dup = client
+        .post(server.url(&format!("/api/sessions/{d1_csid}/stop")))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .header("X-Controller-Epoch", "2")
+        .json(&json!({ "connection_generation": ready.connection_generation.unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ord_dup.status(), 202);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+            &d1_csid
+        ),
+        chat_ev_before
+    );
+    assert_eq!(
+        daemon.state.lock().unwrap().received_chat_stops.len(),
+        stops_before
+    );
+
+    // Settle req1, then open req2 and add more ordinary + current_turn markers on the same session!
+    daemon.send_chat_terminal(&d1_csid, req1, &env_id, 1, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can1) == "confirmed",
+        "can1 settled",
+    )
+    .await;
+
+    let req2 = "req_c29_r2_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req2,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 2"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st2, _) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c29-can2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+
+    // (d) Replay of can1 across multiple historical markers MUST still return identical hint (never drifts to null)!
+    let (st_rep, b_rep) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c29-can1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_rep, 200);
+    assert_eq!(b_rep["idempotent_replay"], true);
+    assert_eq!(b_rep["target_turn_kind"], "continuation_turn");
+    assert_eq!(b_rep["terminates_delegation_on_interrupt"], false);
+
+    daemon.handle.abort();
+}
+
+// #30 (v0.3 B1 + D5): cross-scope upgrade (current_turn -> child/tree), both terminal orders,
+//                     atomic unconfirmed(already_terminal) sealing, downgrade 409, initial+upgrade dual convergence
+#[tokio::test]
+async fn current_turn_child_tree_upgrade_settlement_no_dangling() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s30", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c30_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // Order 1: Continuation current_turn (can_ct) + child upgrade (can_up) ->
+    //          delegation_event(Terminal(Cancelled)) arrives BEFORE chat_event(Terminal)!
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c30-d1",
+        "upgrade order 1",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    db_seed_queued_supplement(
+        &fixture.db,
+        "que_c30_d1_0123456789abcdef0",
+        &d1_id,
+        &d1_csid,
+        1,
+        "queued",
+    );
+
+    let req1 = "req_c30_r1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "cont 1"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st_ct, b_ct) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c30-ct1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_ct, 202);
+    let can_ct = b_ct["cancel_id"].as_str().unwrap().to_owned();
+
+    // (a) Upgrade to child succeeds, clears queued, does NOT prematurely settle can_ct!
+    let (st_up, b_up) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c30-up1",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_up, 202);
+    assert_eq!(b_up["cancelled_supplements_count"], 1);
+    let can_up = b_up["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_ct, &d1_id).0,
+        "cancelling"
+    );
+
+    // (d) Downgrade guard: while child/tree is unsettled, new current_turn returns 409 invalid_state_transition!
+    let stops_before = daemon.state.lock().unwrap().received_chat_stops.len();
+    let (st_down, b_down) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c30-down",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st_down, 409);
+    assert_eq!(b_down["error"], "invalid_state_transition");
+    assert_eq!(
+        daemon.state.lock().unwrap().received_chat_stops.len(),
+        stops_before
+    );
+
+    // (b) delegation_event(Terminal(Cancelled)) arrives first ->
+    //     can_up = confirmed/cancelled, can_ct = atomically sealed unconfirmed(already_terminal) + stop_failed("not_active")!
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_up) == "confirmed",
+        "can_up confirmed",
+    )
+    .await;
+    assert_eq!(db_delegation_state(&fixture.db, &d1_id), "cancelled");
+    assert_eq!(db_cancel_status(&fixture.db, &can_ct), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_ct, &d1_id),
+        ("unconfirmed".into(), Some("already_terminal".into()))
+    );
+    let sf_payload = db_query_str(
+        &fixture.db,
+        "SELECT payload FROM chat_events WHERE event_id = ?1 AND kind = 'stop_failed'",
+        &format!("cancel:{can_ct}:stop_failed"),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&sf_payload).unwrap()["error"],
+        "not_active"
+    );
+
+    // Late chat_event(Terminal(interrupted)) on req1 is STRICT no-op on can_ct!
+    daemon.send_chat_terminal(&d1_csid, req1, &env_id, 1, "interrupted");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(db_cancel_status(&fixture.db, &can_ct), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_ct, &d1_id),
+        ("unconfirmed".into(), Some("already_terminal".into()))
+    );
+
+    // Subsequent continuation and new cancel both return 409 already_terminal!
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            "req_c30_late_0123456789abcde",
+            ready.connection_generation.unwrap(),
+            2,
+            "late"
+        )
+        .await
+        .0,
+        409
+    );
+    let (st_after, b_after) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c30-after",
+        "child",
+        2,
+    )
+    .await;
+    assert_eq!(st_after, 409);
+    assert_eq!(b_after["error"], "already_terminal");
+
+    // (c) Order 2 (reverse): chat_event(Terminal) arrives FIRST -> can_ct confirmed/cancelled;
+    //     then delegation_event(Terminal) arrives -> can_up confirmed/cancelled!
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c30-d2",
+        "upgrade order 2",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_creq = d2["child_request_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    let req2 = "req_c30_r2_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d2_csid,
+            req2,
+            ready.connection_generation.unwrap(),
+            2,
+            "cont 2"
+        )
+        .await
+        .0,
+        202
+    );
+
+    let can_ct2 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c30-ct2",
+        "current_turn",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let can_up2 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c30-up2",
+        "tree",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    daemon.send_chat_terminal(&d2_csid, req2, &env_id, 1, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_ct2) == "confirmed",
+        "can_ct2 confirmed first",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_ct2, &d2_id),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_up2, &d2_id).0,
+        "cancelling"
+    );
+
+    daemon.send_delegation_terminal(
+        &d2_id,
+        &d2_creq,
+        &d2_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_up2) == "confirmed",
+        "can_up2 confirmed second",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_up2, &d2_id),
+        ("cancelled".into(), None)
+    );
+
+    // (e) Initial delegation turn current_turn + child upgrade -> BOTH converge to confirmed/cancelled!
+    let d3 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c30-d3",
+        "initial + upgrade",
+    )
+    .await;
+    let d3_id = d3["delegation_id"].as_str().unwrap().to_owned();
+    let d3_creq = d3["child_request_id"].as_str().unwrap().to_owned();
+    let d3_csid = d3["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d3_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let can_ct3 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d3_id,
+        "idem-c30-ct3",
+        "current_turn",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let can_up3 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d3_id,
+        "idem-c30-up3",
+        "child",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.send_delegation_terminal(
+        &d3_id,
+        &d3_creq,
+        &d3_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || {
+            db_cancel_status(&fixture.db, &can_ct3) == "confirmed"
+                && db_cancel_status(&fixture.db, &can_up3) == "confirmed"
+        },
+        "initial + upgrade dual convergence",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_ct3, &d3_id),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_up3, &d3_id),
+        ("cancelled".into(), None)
+    );
+
+    daemon.handle.abort();
+}
+
+// #31 (v0.3 B1): restart/teardown with multiple markers on same session closes ONLY owned cancel_id marker,
+//                never touches ordinary marker, and recovery NEVER settles continuation from D.state
+#[tokio::test]
+async fn current_turn_restart_multiple_markers_only_owned_closed() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s31", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c31_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // Scenario A: Same child_session has req_a (ordinary stop_requested, event_id IS NULL)
+    //             AND req_b (current_turn can1, event_id = cancel:can1:stop_requested).
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c31-d1",
+        "multi marker restart",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let req_b = "req_c31_rb_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req_b,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn b"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st1, b1) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c31-can1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st1, 202);
+    let can1 = b1["cancel_id"].as_str().unwrap().to_owned();
+
+    // Seed an active ordinary chat_stop marker on req_a (event_id IS NULL) in the SAME session!
+    let req_a = "req_c31_ra_0123456789abcdef0";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (request_id, session_id, account_id, environment_id, instance_id, directory, canonical_directory, provider_id, model_id, variant, text, references_json, state, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, 1, ?3, 'opencode-work', '/work', '/work', 'anthropic', 'claude-sonnet', '', 'turn a', '[]', 'accepted', 'att_c31_ra', 90, 90)",
+            params![req_a, d1_csid, env_id],
+        ).unwrap();
+        let next_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_events WHERE session_id = ?1",
+                params![d1_csid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO chat_events (session_id, request_id, seq, daemon_seq, event_id, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'stop_requested', '{\"kind\":\"stop_requested\"}', 95)",
+            params![d1_csid, req_a, next_seq],
+        ).unwrap();
+    }
+
+    // Scenario B & C: D2 is already `cancelled` before crash while continuation can2 (req_c) has NO chat_event(Terminal);
+    //                 D3 is already `cancelled` before crash AND continuation can3 (req_d) HAS chat_event(Terminal(interrupted)).
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c31-d2",
+        "term no chat term",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    let req_c = "req_c31_rc_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d2_csid,
+            req_c,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn c"
+        )
+        .await
+        .0,
+        202
+    );
+    let can2 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-c31-can2",
+        "current_turn",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let d3 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c31-d3",
+        "term with chat term",
+    )
+    .await;
+    let d3_id = d3["delegation_id"].as_str().unwrap().to_owned();
+    let d3_csid = d3["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d3_id, 1)
+            .await
+            .0,
+        200
+    );
+    let req_d = "req_c31_rd_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d3_csid,
+            req_d,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn d"
+        )
+        .await
+        .0,
+        202
+    );
+    let can3 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d3_id,
+        "idem-c31-can3",
+        "current_turn",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Stop server, simulate crash states in SQLite for D2 (cancelled, no chat terminal) and D3 (cancelled + chat terminal interrupted).
+    daemon.handle.abort();
+    server.stop();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations
+             SET state = 'cancelled',
+                 terminal_at = 300,
+                 result_delivery_state = 'pending',
+                 result_event_id = id || ':result',
+                 uncertain_reason = NULL,
+                 needs_verification = 0
+             WHERE id IN (?1, ?2)",
+            params![d2_id, d3_id],
+        )
+        .unwrap();
+        let seq_d: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_events WHERE session_id = ?1",
+                params![d3_csid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO chat_events (session_id, request_id, seq, daemon_seq, event_id, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, 1, ?4, 'terminal', '{\"kind\":\"terminal\",\"status\":\"interrupted\"}', 301)",
+            params![d3_csid, req_d, seq_d, format!("{req_d}:1")],
+        ).unwrap();
+    }
+
+    // Restart server -> runs recover_delegations_on_startup!
+    let _server2 = fixture.start();
+
+    // Assert (a): ONLY req_b got cancel:can1:stop_failed("target_unavailable"); req_a's ordinary marker is 100% untouched!
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE request_id = ?1 AND kind = 'stop_failed'",
+            req_b,
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1 AND kind = 'stop_failed'",
+            &format!("cancel:{can1}:stop_failed"),
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE request_id = ?1 AND kind = 'stop_failed'",
+            req_a,
+        ),
+        0
+    );
+
+    // Assert (b): D2 cancelled without chat_event(Terminal) -> can2 sealed to unconfirmed(already_terminal) (NEVER forged cancelled!).
+    assert_eq!(db_cancel_status(&fixture.db, &can2), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can2, &d2_id),
+        ("unconfirmed".into(), Some("already_terminal".into()))
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1 AND kind = 'stop_failed'",
+            &format!("cancel:{can2}:stop_failed"),
+        ),
+        1
+    );
+
+    // Assert (c): D3 had chat_event(Terminal(interrupted)) on req_d -> can3 accurately settled to confirmed/cancelled!
+    assert_eq!(db_cancel_status(&fixture.db, &can3), "confirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can3, &d3_id),
+        ("cancelled".into(), None)
+    );
+
+    // Scenario D (teardown path: converge_delegations_generation): disconnect a live daemon when
+    // a session holds BOTH an ordinary stop_requested (req_td_a) and an owned current_turn marker (req_td_b).
+    let (cookie2, csrf2) =
+        login_browser(&_server2, &client, &fixture.username, &fixture.password).await;
+    let (ws_td, ready_td) = connect_daemon(&_server2, &fixture, &cred).await;
+    let daemon_td = CancelFakeDaemon::spawn(ws_td, CancelDaemonBehavior::new(&env_id, "alice"));
+    let d_td = http_create_delegation_running(
+        &_server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c31-td",
+        "teardown multi marker",
+    )
+    .await;
+    let d_td_id = d_td["delegation_id"].as_str().unwrap().to_owned();
+    let d_td_csid = d_td["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&_server2, &client, &cookie2, &csrf2, &d_td_id, 1)
+            .await
+            .0,
+        200
+    );
+    let req_td_b = "req_c31_tdb_0123456789abcdef";
+    assert_eq!(
+        http_send_continuation_turn(
+            &_server2,
+            &client,
+            &cookie2,
+            &csrf2,
+            &d_td_csid,
+            req_td_b,
+            ready_td.connection_generation.unwrap(),
+            2,
+            "td b"
+        )
+        .await
+        .0,
+        202
+    );
+    let can_td = http_cancel(
+        &_server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d_td_id,
+        "idem-c31-td",
+        "current_turn",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let req_td_a = "req_c31_tda_0123456789abcdef";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_requests (request_id, session_id, account_id, environment_id, instance_id, directory, canonical_directory, provider_id, model_id, variant, text, references_json, state, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, 1, ?3, 'opencode-work', '/work', '/work', 'anthropic', 'claude-sonnet', '', 'td a', '[]', 'accepted', 'att_c31_tda', 400, 400)",
+            params![req_td_a, d_td_csid, env_id],
+        ).unwrap();
+        let next_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_events WHERE session_id = ?1",
+                params![d_td_csid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO chat_events (session_id, request_id, seq, daemon_seq, event_id, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'stop_requested', '{\"kind\":\"stop_requested\"}', 405)",
+            params![d_td_csid, req_td_a, next_seq],
+        ).unwrap();
+    }
+    // Trigger connection teardown by dropping the daemon socket!
+    daemon_td.handle.abort();
+    wait_until(
+        || db_cancel_status(&fixture.db, &can_td) == "unconfirmed",
+        "teardown sealed can_td",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can_td, &d_td_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1 AND kind = 'stop_failed'",
+            &format!("cancel:{can_td}:stop_failed"),
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE request_id = ?1 AND kind = 'stop_failed'",
+            req_td_a,
+        ),
+        0
+    );
+}
+
+// #32 (v0.3 B1): closed can_1 + new can_2 coexist; late terminal for old req_1 neither upgrades can_1 nor contaminates can_2;
+//                only req_2 terminal settles can_2; both replays return immutable hints
+#[tokio::test]
+async fn current_turn_late_terminal_after_closed_and_new_operation() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-s32", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = CancelFakeDaemon::spawn(ws, CancelDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_c32_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-c32-d1",
+        "late terminal isolation",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Start req1 & cancel with can1 -> hard restart seals can1 to unconfirmed(delegation_uncertain) + stop_failed.
+    let req1 = "req_c32_r1_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d1_csid,
+            req1,
+            ready.connection_generation.unwrap(),
+            2,
+            "turn 1"
+        )
+        .await
+        .0,
+        202
+    );
+    let can1 = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-c32-can1",
+        "current_turn",
+        2,
+    )
+    .await
+    .1["cancel_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    daemon.handle.abort();
+    server.stop();
+    let server2 = fixture.start();
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+
+    // Reconnect daemon, restore D1 to running on new generation, start req2 (while req1 still has no terminal -> close req1 or keep only req2 active?
+    // Wait: if req1 has no terminal AND req2 is accepted, there would be 2 active chat_requests (>=2 fails closed!).
+    // Mark req1 failed/uncertain in chat_requests (just as server recover_on_startup / disconnect marks stale requests, or keep req1 state='uncertain' so only req2 is accepted!).
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let daemon2 = CancelFakeDaemon::spawn(ws2, CancelDaemonBehavior::new(&env_id, "alice"));
+    // Wait until server2's reconnect sync round completes (`delegation_sync_done` finishes).
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'running', uncertain_reason = NULL, needs_verification = 0, target_connection_generation = ?1 WHERE id = ?2",
+            params![i64::try_from(ready2.connection_generation.unwrap()).unwrap(), d1_id],
+        ).unwrap();
+        conn.execute(
+            "UPDATE chat_requests SET state = 'uncertain' WHERE request_id = ?1",
+            params![req1],
+        )
+        .unwrap();
+    }
+
+    let (cookie2, csrf2) =
+        login_browser(&server2, &client, &fixture.username, &fixture.password).await;
+    let req2 = "req_c32_r2_0123456789abcdef0";
+    assert_eq!(
+        http_send_continuation_turn(
+            &server2,
+            &client,
+            &cookie2,
+            &csrf2,
+            &d1_csid,
+            req2,
+            ready2.connection_generation.unwrap(),
+            2,
+            "turn 2"
+        )
+        .await
+        .0,
+        202
+    );
+    let (st2, b2) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c32-can2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(st2, 202);
+    let can2 = b2["cancel_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can2, &d1_id).0,
+        "cancelling"
+    );
+
+    // (a) Inject late chat_event(Terminal(interrupted)) for OLD req1:
+    //     MUST neither upgrade can1 NOR contaminate can2!
+    daemon2.send_chat_terminal(&d1_csid, req1, &env_id, 1, "interrupted");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(db_cancel_status(&fixture.db, &can1), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+    assert_eq!(db_cancel_status(&fixture.db, &can2), "accepted");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can2, &d1_id),
+        ("cancelling".into(), None)
+    );
+
+    // (b) Inject chat_event(Terminal(interrupted)) for req2 -> ONLY can2 settles to confirmed/cancelled!
+    daemon2.send_chat_terminal(&d1_csid, req2, &env_id, 2, "interrupted");
+    wait_until(
+        || db_cancel_status(&fixture.db, &can2) == "confirmed",
+        "can2 settled by req2",
+    )
+    .await;
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can2, &d1_id),
+        ("cancelled".into(), None)
+    );
+    assert_eq!(db_cancel_status(&fixture.db, &can1), "unconfirmed");
+    assert_eq!(
+        db_target_outcome_error(&fixture.db, &can1, &d1_id),
+        ("unconfirmed".into(), Some("delegation_uncertain".into()))
+    );
+
+    // (c) Idempotent replay of BOTH can1 and can2 returns exact immutable hints & authoritative states!
+    let (r1_st, r1_b) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c32-can1",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(r1_st, 202);
+    assert_eq!(r1_b["idempotent_replay"], true);
+    assert_eq!(r1_b["status"], "unconfirmed");
+    assert_eq!(r1_b["target_turn_kind"], "continuation_turn");
+    assert_eq!(r1_b["terminates_delegation_on_interrupt"], false);
+
+    let (r2_st, r2_b) = http_cancel(
+        &server2,
+        &client,
+        &cookie2,
+        &csrf2,
+        &d1_id,
+        "idem-c32-can2",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(r2_st, 200);
+    assert_eq!(r2_b["idempotent_replay"], true);
+    assert_eq!(r2_b["status"], "confirmed");
+    assert_eq!(r2_b["target_turn_kind"], "continuation_turn");
+    assert_eq!(r2_b["terminates_delegation_on_interrupt"], false);
+
+    daemon2.handle.abort();
 }

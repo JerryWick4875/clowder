@@ -241,6 +241,13 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         {
             return Some(Capability::Delegation);
         }
+        if method == "POST"
+            && rest
+                .strip_suffix("/cancel")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Delegation);
+        }
         if method == "GET" && !rest.is_empty() && !rest.contains('/') {
             return Some(Capability::Delegation);
         }
@@ -384,6 +391,11 @@ mod tests {
                 "/api/delegations/dlg_example/takeover",
                 Some(Capability::Delegation),
             ),
+            (
+                "POST",
+                "/api/delegations/dlg_example/cancel",
+                Some(Capability::Delegation),
+            ),
             ("OPTIONS", "/api/sessions", None),
             ("OPTIONS", "/api/sessions/ses_example/stop", None),
             (
@@ -398,6 +410,12 @@ mod tests {
             ("DELETE", "/api/delegations/dlg_example/takeover", None),
             ("POST", "/api/delegations//takeover", None),
             ("POST", "/api/delegations/dlg_example/takeover/extra", None),
+            ("OPTIONS", "/api/delegations/dlg_example/cancel", None),
+            ("GET", "/api/delegations/dlg_example/cancel", None),
+            ("PUT", "/api/delegations/dlg_example/cancel", None),
+            ("DELETE", "/api/delegations/dlg_example/cancel", None),
+            ("POST", "/api/delegations//cancel", None),
+            ("POST", "/api/delegations/dlg_example/cancel/extra", None),
             ("GET", "/api/delegations", None),
             (
                 "GET",

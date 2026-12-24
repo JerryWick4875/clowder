@@ -307,6 +307,10 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::delegation::takeover_delegation_http).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/api/delegations/{id}/cancel",
+            post(crate::delegation::cancel_delegation_http).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/delegations/{id}",
             get(crate::delegation::get_delegation_http),
         )
@@ -7183,6 +7187,14 @@ fn persist_daemon_chat_event_locked(
             for event in records {
                 broadcast_chat_record(state, account_id, event);
             }
+            if let ChatEventData::Terminal { ref status, .. } = frame.event {
+                let _ = state.store.converge_current_turn_cancels_on_chat_terminal(
+                    &frame.session_id,
+                    &frame.request_id,
+                    status,
+                    auth::now_unix_secs(),
+                );
+            }
             // Confirm only this event. A persisted maximum is a replay cursor,
             // never a destructive ACK watermark.
             Some(frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())))
@@ -7827,7 +7839,13 @@ async fn run_daemon_reader<St>(
                                 }
                                 DELEGATION_CANCEL_ACK_TYPE => {
                                     if let Ok(ack) = serde_json::from_str::<DelegationCancelAck>(text.as_str()) {
-                                        state.targets.complete_delegation_cancel(&delegation_cancel_pending, ack);
+                                        crate::delegation::handle_delegation_cancel_ack(
+                                            &state,
+                                            &environment_id,
+                                            generation,
+                                            &delegation_cancel_pending,
+                                            ack,
+                                        );
                                     } else {
                                         tracing::warn!(
                                             environment_id = %environment_id,
@@ -14268,5 +14286,689 @@ mod daemon_connection_tests {
         .expect("new controller reply must dispatch")
         .unwrap();
         assert!(inter_out2.payload.contains(&inter2.interaction_id));
+    }
+
+    async fn call_cancel_http_raw(
+        state: AppState,
+        context: AuthContext,
+        delegation_id: &str,
+        idem_key: &str,
+        scope: &str,
+        expected_epoch: i64,
+    ) -> Response {
+        let mut headers = match &context.method {
+            AuthMethod::Browser(_) => browser_mutation_headers(None),
+            AuthMethod::Bearer(_) => HeaderMap::new(),
+        };
+        headers.insert("idempotency-key", HeaderValue::from_str(idem_key).unwrap());
+        let body = axum::body::Body::from(
+            serde_json::to_vec(&json!({
+                "scope": scope,
+                "expected_controller_epoch": expected_epoch,
+            }))
+            .unwrap(),
+        );
+        crate::delegation::cancel_delegation_http(
+            State(state),
+            Extension(context),
+            AxumPath(delegation_id.to_owned()),
+            headers,
+            format!("https://test.local/api/delegations/{delegation_id}/cancel")
+                .parse()
+                .unwrap(),
+            body,
+        )
+        .await
+    }
+
+    async fn call_cancel_http(
+        state: AppState,
+        context: AuthContext,
+        delegation_id: &str,
+        idem_key: &str,
+        scope: &str,
+        expected_epoch: i64,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = call_cancel_http_raw(
+            state,
+            context,
+            delegation_id,
+            idem_key,
+            scope,
+            expected_epoch,
+        )
+        .await;
+        read_response_json(resp).await
+    }
+
+    #[tokio::test]
+    async fn handler_cancel_takeover_before_and_after_commit() {
+        use crate::db::test_control_sync::{
+            ControlHookResetGuard, HOOK_ENTER_TIMEOUT, HOOK_RELEASE_TIMEOUT, HookWaitOutcome,
+            WORKER_RECLAIM_TIMEOUT,
+        };
+
+        let mut fixture = connection_fixture();
+        fixture.targets.set_interrupt_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+        fixture.targets.set_delegation_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+        let dlg_id = "dlg_h17_root_0123456789abcde";
+        let parent_id = "ses_h17_parent_0123456789abc";
+        let child_id = "ses_h17_child_0123456789abcd";
+        let child_req = "creq_h17_child_0123456789abc";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            dlg_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-h17-p1",
+        );
+
+        // Takeover 1 -> 2 to HttpBrowser.
+        let (ts, tb) =
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 1).await;
+        assert_eq!(ts, StatusCode::OK);
+        assert_eq!(tb["controller_epoch"], 2);
+
+        // Seed queued supplement to verify zero mutation on takeover-before-commit.
+        fixture
+            .state
+            .store
+            .enqueue_delegation_supplement(
+                "que_h17_supp_0123456789abcde",
+                1,
+                dlg_id,
+                child_id,
+                clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+                "account:1",
+                2,
+                "idem-q-h17",
+                "queued item",
+                20,
+            )
+            .unwrap();
+
+        // Part A: takeover-before-commit (epoch 2 vs takeover 2 -> 3) => 409, 0 frames, 0 writes.
+        {
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let state = fixture.state.clone();
+            let handle = spawn_control(async move {
+                let _mark = mark;
+                call_cancel_http_raw(
+                    state,
+                    browser_context(),
+                    dlg_id,
+                    "idem-h17-before",
+                    "child",
+                    2,
+                )
+                .await
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts, tb) =
+                call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 2).await;
+            assert_eq!(ts, StatusCode::OK);
+            assert_eq!(tb["controller_epoch"], 3);
+            guard.release();
+            let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("cancel must finish")
+                .unwrap();
+            let (st, js) = read_response_json(resp).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(js["error"], "stale_controller_epoch");
+            assert!(
+                fixture
+                    .connection
+                    .delegation_cancel_outbound
+                    .try_recv()
+                    .is_err()
+            );
+            let op_count: i64 = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM cancel_operations", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(op_count, 0);
+            let q_state: String = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM queued_supplements WHERE queue_id = 'que_h17_supp_0123456789abcde'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(q_state, "queued");
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        // Part B: takeover-after-commit (committed at epoch 3, takeover 3 -> 4 to token A while
+        // Stage 3 awaits ACK -> converges cleanly, old controller replay & new cancel both 409).
+        let token_a = bearer_context_with_scopes(
+            &fixture,
+            "tok_h17_ctrl_a_0123456789abc",
+            "clw_token_h17_ctrl_a_000000000000000000000000000",
+            &[
+                crate::token::Capability::Delegation,
+                crate::token::Capability::ControlStop,
+            ],
+        );
+        let state_for_cancel = fixture.state.clone();
+        let cancel_task = tokio::spawn(async move {
+            call_cancel_http(
+                state_for_cancel,
+                browser_context(),
+                dlg_id,
+                "idem-h17-after",
+                "child",
+                3,
+            )
+            .await
+        });
+
+        let outbound = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.delegation_cancel_outbound.recv(),
+        )
+        .await
+        .expect("delegation_cancel must dispatch")
+        .unwrap();
+        let cancel_frame: clowder_protocol::DelegationCancel =
+            serde_json::from_str(&outbound.payload).unwrap();
+
+        // Takeover 3 -> 4 to Token A AFTER commit while cancel ACK is still in flight.
+        let (ts, tb) = call_takeover_http(fixture.state.clone(), token_a.clone(), dlg_id, 3).await;
+        assert_eq!(ts, StatusCode::OK);
+        assert_eq!(tb["controller_epoch"], 4);
+
+        // Daemon replies Cancelling ACK -> Stage 3 settles cleanly despite takeover!
+        let ack = clowder_protocol::DelegationCancelAck {
+            message_type: DELEGATION_CANCEL_ACK_TYPE.to_owned(),
+            cancel_id: cancel_frame.cancel_id.clone(),
+            delegation_id: dlg_id.to_owned(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            ok: true,
+            outcome: clowder_protocol::DelegationCancelAckOutcome::Cancelling,
+            error: None,
+        };
+        assert!(crate::delegation::handle_delegation_cancel_ack(
+            &fixture.state,
+            &fixture.environment_id,
+            fixture.generation,
+            &fixture.connection.delegation_cancel_pending,
+            ack,
+        ));
+        let (st, body) = cancel_task.await.unwrap();
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert_eq!(body["status"], "accepted");
+        assert_eq!(body["targets"][0]["outcome"], "cancelling");
+        assert_eq!(body["cancelled_supplements_count"], 1);
+
+        // Authoritative delegation_event(Terminal(Cancelled)) converges the committed cancel op!
+        let term = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.to_owned(),
+            delegation_id: dlg_id.to_owned(),
+            child_request_id: child_req.to_owned(),
+            child_session_id: child_id.to_owned(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            daemon_seq: 1,
+            event_id: format!("{child_req}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Cancelled,
+                error_code: None,
+                summary: None,
+            },
+        };
+        assert!(
+            crate::delegation::handle_delegation_event(
+                &fixture.state,
+                &fixture.environment_id,
+                fixture.generation,
+                term,
+            )
+            .is_some()
+        );
+        let detail = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(&cancel_frame.cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.status,
+            crate::delegation_db::CancelOperationStatus::Confirmed
+        );
+        assert_eq!(
+            detail.targets[0].outcome,
+            crate::delegation_db::CancelTargetOutcome::Cancelled
+        );
+
+        // Old controller (Browser, epoch 3) replay and new cancel both fail with 409 stale_controller_epoch.
+        let (replay_st, replay_js) = call_cancel_http(
+            fixture.state.clone(),
+            browser_context(),
+            dlg_id,
+            "idem-h17-after",
+            "child",
+            3,
+        )
+        .await;
+        assert_eq!(replay_st, StatusCode::CONFLICT);
+        assert_eq!(replay_js["error"], "stale_controller_epoch");
+
+        let (new_st, new_js) = call_cancel_http(
+            fixture.state.clone(),
+            browser_context(),
+            dlg_id,
+            "idem-h17-old-new",
+            "child",
+            3,
+        )
+        .await;
+        assert_eq!(new_st, StatusCode::CONFLICT);
+        assert_eq!(new_js["error"], "stale_controller_epoch");
+    }
+
+    #[tokio::test]
+    async fn handler_cancel_settlement_write_failure_returns_500_without_stale_state() {
+        let mut fixture = connection_fixture();
+        fixture.targets.set_delegation_capability(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            true,
+        );
+
+        // Part A: Single-target settlement write failure rolls back target tx and returns 500.
+        let dlg_single = "dlg_h28_single_0123456789abc";
+        let parent_single = "ses_h28_p1_0123456789abcdef0";
+        let child_single = "ses_h28_c1_0123456789abcdef0";
+        let creq_single = "creq_h28_c1_0123456789abcdef";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            dlg_single,
+            parent_single,
+            child_single,
+            creq_single,
+            "rk-h28-single",
+        );
+        let (ts, _) =
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_single, 1).await;
+        assert_eq!(ts, StatusCode::OK);
+
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_h28_single_outcome
+                 BEFORE INSERT ON delegation_events
+                 WHEN NEW.kind = 'cancel_outcome' AND NEW.delegation_id = '{dlg_single}'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_single_settlement_failure');
+                 END;"
+            ))
+            .unwrap();
+
+        let state_a = fixture.state.clone();
+        let task_a = tokio::spawn(async move {
+            call_cancel_http(
+                state_a,
+                browser_context(),
+                dlg_single,
+                "idem-h28-single",
+                "child",
+                2,
+            )
+            .await
+        });
+        let out_a = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.delegation_cancel_outbound.recv(),
+        )
+        .await
+        .expect("single cancel frame must dispatch")
+        .unwrap();
+        let frame_a: clowder_protocol::DelegationCancel =
+            serde_json::from_str(&out_a.payload).unwrap();
+        assert!(crate::delegation::handle_delegation_cancel_ack(
+            &fixture.state,
+            &fixture.environment_id,
+            fixture.generation,
+            &fixture.connection.delegation_cancel_pending,
+            clowder_protocol::DelegationCancelAck {
+                message_type: DELEGATION_CANCEL_ACK_TYPE.to_owned(),
+                cancel_id: frame_a.cancel_id.clone(),
+                delegation_id: dlg_single.to_owned(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: fixture.generation,
+                ok: true,
+                outcome: clowder_protocol::DelegationCancelAckOutcome::Cancelling,
+                error: None,
+            },
+        ));
+        let (st_a, body_a) = task_a.await.unwrap();
+        assert_eq!(st_a, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_a["error"], "internal_error");
+
+        // Verify target transaction rolled back completely: outcome is still `pending`, 0 cancel_outcome rows.
+        let detail_a = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(&frame_a.cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_a.status,
+            crate::delegation_db::CancelOperationStatus::Accepted
+        );
+        assert_eq!(
+            detail_a.targets[0].outcome,
+            crate::delegation_db::CancelTargetOutcome::Pending
+        );
+        let outcome_events_a: i64 = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'cancel_outcome'",
+                rusqlite::params![dlg_single],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome_events_a, 0);
+
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_h28_single_outcome;")
+            .unwrap();
+
+        // Part B: Multi-target tree where target 1 (root) commits and target 2 (child) fails
+        // settlement write -> target 1 stays committed, target 2 rolls back, HTTP returns 500,
+        // and same-key replay observes authoritative DB state (target1=cancelling, target2=pending).
+        let dlg_root = "dlg_h28_tree_r_0123456789abc";
+        let dlg_child = "dlg_h28_tree_c_0123456789abc";
+        let parent_tree = "ses_h28_tp_0123456789abcdef0";
+        let root_child_sid = "ses_h28_tr_0123456789abcdef0";
+        let leaf_child_sid = "ses_h28_tl_0123456789abcdef0";
+        let root_creq = "creq_h28_tr_0123456789abcdef";
+        let leaf_creq = "creq_h28_tl_0123456789abcdef";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            dlg_root,
+            parent_tree,
+            root_child_sid,
+            root_creq,
+            "rk-h28-tree-r",
+        );
+        // Create depth-2 child under root_child_sid (owned by ParentSession).
+        let leaf_new = crate::delegation_db::NewDelegation {
+            id: dlg_child,
+            account_id: 1,
+            parent_session_id: root_child_sid,
+            caller_kind: clowder_protocol::DelegationPrincipalKind::ParentSession,
+            caller_id: root_child_sid,
+            parent_environment_id: Some(&fixture.environment_id),
+            request_key: "rk-h28-tree-c",
+            fingerprint: &"b".repeat(64),
+            target_environment_id: &fixture.environment_id,
+            target_instance_id: "opencode-work",
+            target_system_account: "alice",
+            target_directory: "/tmp/work",
+            target_canonical_directory: "/tmp/work",
+            target_provider_id: "openai",
+            target_model_id: "gpt-5",
+            target_variant: "default",
+            task_text: "leaf task",
+            references_json: "[]",
+            child_request_id: leaf_creq,
+            reserved_child_session_id: leaf_child_sid,
+            target_connection_generation: fixture.generation,
+        };
+        assert!(matches!(
+            fixture
+                .state
+                .store
+                .create_delegation_with_controller(leaf_new, None, None, 12)
+                .unwrap(),
+            crate::delegation_db::StartDelegationResult::Created(_)
+        ));
+        fixture
+            .state
+            .store
+            .confirm_delegation_child_session(
+                dlg_child,
+                leaf_creq,
+                leaf_child_sid,
+                fixture.generation,
+                13,
+            )
+            .unwrap();
+        let (ts, _) =
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_root, 1).await;
+        assert_eq!(ts, StatusCode::OK);
+
+        // Fail ONLY the second target's `cancel_outcome` insert.
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_h28_tree_child_outcome
+                 BEFORE INSERT ON delegation_events
+                 WHEN NEW.kind = 'cancel_outcome' AND NEW.delegation_id = '{dlg_child}'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_child_settlement_failure');
+                 END;"
+            ))
+            .unwrap();
+
+        let state_b = fixture.state.clone();
+        let task_b = tokio::spawn(async move {
+            call_cancel_http(
+                state_b,
+                browser_context(),
+                dlg_root,
+                "idem-h28-tree",
+                "tree",
+                2,
+            )
+            .await
+        });
+
+        let mut tree_cancel_id = String::new();
+        for _ in 0..2 {
+            let out = tokio::time::timeout(
+                Duration::from_secs(2),
+                fixture.connection.delegation_cancel_outbound.recv(),
+            )
+            .await
+            .expect("tree cancel frame must dispatch")
+            .unwrap();
+            let frame: clowder_protocol::DelegationCancel =
+                serde_json::from_str(&out.payload).unwrap();
+            tree_cancel_id = frame.cancel_id.clone();
+            assert!(crate::delegation::handle_delegation_cancel_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                fixture.generation,
+                &fixture.connection.delegation_cancel_pending,
+                clowder_protocol::DelegationCancelAck {
+                    message_type: DELEGATION_CANCEL_ACK_TYPE.to_owned(),
+                    cancel_id: frame.cancel_id,
+                    delegation_id: frame.delegation_id,
+                    environment_id: fixture.environment_id.clone(),
+                    connection_generation: fixture.generation,
+                    ok: true,
+                    outcome: clowder_protocol::DelegationCancelAckOutcome::Cancelling,
+                    error: None,
+                },
+            ));
+        }
+        let (st_b, body_b) = task_b.await.unwrap();
+        assert_eq!(st_b, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_b["error"], "internal_error");
+
+        // Verify target 1 (root) stayed committed (`cancelling`) while target 2 (child) rolled back (`pending`).
+        let detail_b = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(&tree_cancel_id)
+            .unwrap()
+            .unwrap();
+        let root_target = detail_b
+            .targets
+            .iter()
+            .find(|t| t.delegation_id == dlg_root)
+            .unwrap();
+        let child_target = detail_b
+            .targets
+            .iter()
+            .find(|t| t.delegation_id == dlg_child)
+            .unwrap();
+        assert_eq!(
+            root_target.outcome,
+            crate::delegation_db::CancelTargetOutcome::Cancelling
+        );
+        assert_eq!(
+            child_target.outcome,
+            crate::delegation_db::CancelTargetOutcome::Pending
+        );
+        let child_outcome_events: i64 = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'cancel_outcome'",
+                rusqlite::params![dlg_child],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_outcome_events, 0);
+
+        // Same-key replay returns the real authoritative DB state (no writes, no frames).
+        let (replay_st, replay_body) = call_cancel_http(
+            fixture.state.clone(),
+            browser_context(),
+            dlg_root,
+            "idem-h28-tree",
+            "tree",
+            2,
+        )
+        .await;
+        assert_eq!(replay_st, StatusCode::ACCEPTED);
+        assert_eq!(replay_body["idempotent_replay"], true);
+        assert_eq!(replay_body["status"], "accepted");
+        let replay_targets = replay_body["targets"].as_array().unwrap();
+        let replay_root = replay_targets
+            .iter()
+            .find(|t| t["delegation_id"] == dlg_root)
+            .unwrap();
+        let replay_child = replay_targets
+            .iter()
+            .find(|t| t["delegation_id"] == dlg_child)
+            .unwrap();
+        assert_eq!(replay_root["outcome"], "cancelling");
+        assert_eq!(replay_child["outcome"], "pending");
+        assert!(
+            fixture
+                .connection
+                .delegation_cancel_outbound
+                .try_recv()
+                .is_err()
+        );
+
+        // Drop trigger and verify a full-success cancel re-reads authoritative settled DB state.
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_h28_tree_child_outcome;")
+            .unwrap();
+        let state_c = fixture.state.clone();
+        let task_c = tokio::spawn(async move {
+            call_cancel_http(
+                state_c,
+                browser_context(),
+                dlg_root,
+                "idem-h28-tree-ok",
+                "tree",
+                2,
+            )
+            .await
+        });
+        for _ in 0..2 {
+            let out = tokio::time::timeout(
+                Duration::from_secs(2),
+                fixture.connection.delegation_cancel_outbound.recv(),
+            )
+            .await
+            .expect("second tree cancel frame must dispatch")
+            .unwrap();
+            let frame: clowder_protocol::DelegationCancel =
+                serde_json::from_str(&out.payload).unwrap();
+            assert!(crate::delegation::handle_delegation_cancel_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                fixture.generation,
+                &fixture.connection.delegation_cancel_pending,
+                clowder_protocol::DelegationCancelAck {
+                    message_type: DELEGATION_CANCEL_ACK_TYPE.to_owned(),
+                    cancel_id: frame.cancel_id,
+                    delegation_id: frame.delegation_id,
+                    environment_id: fixture.environment_id.clone(),
+                    connection_generation: fixture.generation,
+                    ok: true,
+                    outcome: clowder_protocol::DelegationCancelAckOutcome::Cancelling,
+                    error: None,
+                },
+            ));
+        }
+        let (st_c, body_c) = task_c.await.unwrap();
+        assert_eq!(st_c, StatusCode::ACCEPTED);
+        assert_eq!(body_c["status"], "accepted");
+        for target in body_c["targets"].as_array().unwrap() {
+            assert_eq!(target["outcome"], "cancelling");
+        }
     }
 }

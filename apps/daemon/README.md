@@ -129,6 +129,11 @@ cargo test --locked -p clowder-daemon
 
 ## Adapter Seam 与进程生命周期
 
+### Delegation 取消传播（#114）
+
+- **两段式严格校验与有界并发**：第一段（`parse_delegation_inbound_text`）对 `delegation_cancel` 执行 `#[serde(deny_unknown_fields)]` 与协议校验，拒绝 `current_turn`、`tree_node`、未知字段及零代次并折叠为 `Ignore`（连接存活、0 ACK、0 副作用）。第二段使用 `MAX_IN_FLIGHT_CANCEL_TASKS = 32` 信号量非阻塞调度（满载立即回发 `Rejected("limit_exceeded")`），严格校验环境、执行账号、连接代次与 child 绑定，并在 `disconnect`/`shutdown` 时广播取消信号并中止未完成任务，断线后零重放。
+- **同/异 `cancel_id` 并发与 6 项不变量**：`ChatService.active_requests` 采用 `Arc<std::sync::Mutex<...>>`（无跨 `.await` 持锁）。`run_delegation_child_turn` 在适配器解析前早注册 `(child_session_id, child_request_id)`，与普通 `chat_stop` 共享同一冷启动 readiness 通道和 `stop_forwarded` 门控——无论相同 `cancel_id` 重放还是不同 `cancel_id` 并发取消（含混合 `chat_stop` 与 `delegation_cancel`），底层 `adapter.interrupt` 最多真实调用 1 次并按各自 `cancel_id` 回发 `Cancelling`（绝不抢跑伪造 `Cancelled`）。`ActiveRequestCleanupGuard::Drop` 在正常返回、适配器/开轮失败、取消、panic unwinding 与 runtime shutdown 路径均 100% 同步发布 `Some(None)` 并同步清除 key（零残留），`TurnStatus::Interrupted` 严格单次发射权威 `DelegationEventData::Terminal { state: Cancelled }`；普通非委派 `handle_stop` 行为零改动。
+
 `src/adapter.rs`（由 `src/lib.rs` 导出，详见 [ADR-0024](../../docs/adr/0024-daemon-adapter-seam-and-process-lifecycle.md)）为 `TargetRegistry` 与 `ChatService` 提供可替换的统一适配器接缝：
 
 - **工厂与适配器契约**：`AdapterRegistry` 按稳定工具 ID 维护 `AdapterFactory`（生产默认注册 `OpenCodeAdapterFactory`）。`TargetRegistry` 与 `ChatService` 只消费 `AdapterRegistry`、`AgentAdapter` 与 `AdapterTurn`，不再直接构造或持有 `OpenCodeAdapter`。
