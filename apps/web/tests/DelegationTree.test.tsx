@@ -1072,3 +1072,745 @@ test('树投影按 operation.scope 计算未决，current_turn 未决不锁 chil
   expect((within(cancel).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(false)
   expect(detail).toBeTruthy()
 })
+
+test('树投影按 operation.scope 完整区分 child 未决、tree 子树未决、accepted 无未决与 sealed partially_confirmed 解锁', async () => {
+  const user = userEvent.setup()
+  const snapshotMap = {
+    ses_child_root: { childSessionId: 'ses_child_root', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 },
+    ses_child_sub: { childSessionId: 'ses_child_sub', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 },
+  }
+
+  // Case 1: child scope pending locks child & current_turn, leaves tree unlocked.
+  let currentRoots = [
+    node(ROOT_ID, 1, {
+      controller_id: 'account:1',
+      controller_epoch: 7,
+      child_session_id: 'ses_child_root',
+      cancel_operations: [{
+        cancel_id: 'can-child', scope: 'child', status: 'accepted', expected_controller_epoch: 7,
+        error_code: null, created_at: 1, updated_at: 1, targets: [{ delegation_id: ROOT_ID, outcome: 'cancelling' }],
+      }],
+    }),
+  ]
+  const cancelPosts: Array<Record<string, unknown>> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      cancelPosts.push({ url, body: JSON.parse(String(init.body)), key: new Headers(init.headers).get('Idempotency-Key') })
+      return json(200, { cancel_id: 'can-new', status: 'confirmed', targets: [{ delegation_id: ROOT_ID, outcome: 'cancelled' }] })
+    }
+    return json(200, page(currentRoots))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshotMap}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  let cancel = screen.getByRole('region', { name: '取消控制' })
+  expect((within(cancel).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancel).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancel).getByRole('radio', { name: '整棵树' }) as HTMLInputElement).disabled).toBe(false)
+
+  // Case 2: descendant tree scope pending locks tree & current_turn on root, leaves child unlocked.
+  currentRoots = [
+    node(ROOT_ID, 1, {
+      controller_id: 'account:1',
+      controller_epoch: 7,
+      child_session_id: 'ses_child_root',
+      cancel_operations: [],
+      children: [
+        node(CHILD_ID, 2, {
+          parent_delegation_id: ROOT_ID,
+          controller_id: 'account:1',
+          controller_epoch: 7,
+          child_session_id: 'ses_child_sub',
+          cancel_operations: [{
+            cancel_id: 'can-subtree', scope: 'tree', status: 'accepted', expected_controller_epoch: 7,
+            error_code: null, created_at: 2, updated_at: 2, targets: [{ delegation_id: CHILD_ID, outcome: 'pending' }],
+          }],
+        }),
+      ],
+    }),
+  ]
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      refreshNonce={1}
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshotMap}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await waitFor(() => expect((within(screen.getByRole('region', { name: '取消控制' })).getByRole('radio', { name: '整棵树' }) as HTMLInputElement).disabled).toBe(true))
+  cancel = screen.getByRole('region', { name: '取消控制' })
+  expect((within(cancel).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancel).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(false)
+
+  // Case 3: accepted with NO pending/cancelling & sealed partially_confirmed unlock all scopes and allow explicit new key POST.
+  currentRoots = [
+    node(ROOT_ID, 1, {
+      controller_id: 'account:1',
+      controller_epoch: 7,
+      child_session_id: 'ses_child_root',
+      cancel_operations: [
+        {
+          cancel_id: 'can-acc-sealed', scope: 'tree', status: 'accepted', expected_controller_epoch: 7,
+          error_code: null, created_at: 3, updated_at: 3, targets: [{ delegation_id: ROOT_ID, outcome: 'epoch_fenced' }],
+        },
+        {
+          cancel_id: 'can-part-sealed', scope: 'child', status: 'partially_confirmed', expected_controller_epoch: 7,
+          error_code: null, created_at: 4, updated_at: 4, targets: [
+            { delegation_id: ROOT_ID, outcome: 'cancelled' },
+            { delegation_id: CHILD_ID, outcome: 'epoch_fenced' },
+          ],
+        },
+      ],
+    }),
+  ]
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      refreshNonce={2}
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshotMap}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await waitFor(() => expect((within(screen.getByRole('region', { name: '取消控制' })).getByRole('radio', { name: '整棵树' }) as HTMLInputElement).disabled).toBe(false))
+  cancel = screen.getByRole('region', { name: '取消控制' })
+  expect((within(cancel).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(false)
+  expect((within(cancel).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(false)
+  await user.click(within(cancel).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(cancelPosts).toHaveLength(1))
+  expect(cancelPosts[0]!.key).toBeTruthy()
+})
+
+test('树级真实取消集成：root/child/grandchild、POST 到共享 GET 收敛、保留 operation result 与切换委派清空、不触发 detail reload', async () => {
+  const user = userEvent.setup()
+  const onTakeoverRefresh = vi.fn()
+  let rootState = 'running'
+  let treeGets = 0
+  const postCalls: Array<{ url: string; body: Record<string, unknown>; epochHeader: string | null }> = []
+  let gateSecondGet: ReturnType<typeof deferred<Response>> | null = null
+
+  const buildRoots = () => [
+    node(ROOT_ID, 1, {
+      state: rootState,
+      controller_id: 'account:1',
+      controller_epoch: 7,
+      child_session_id: 'ses_root',
+      children: [
+        node(CHILD_ID, 2, {
+          parent_delegation_id: ROOT_ID,
+          controller_id: 'account:1',
+          controller_epoch: 7,
+          child_session_id: 'ses_child',
+          children: [
+            node(GRAND_ID, 3, {
+              parent_delegation_id: CHILD_ID,
+              controller_id: 'account:1',
+              controller_epoch: 7,
+              child_session_id: 'ses_grand',
+            }),
+          ],
+        }),
+      ],
+    }),
+  ]
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      postCalls.push({
+        url,
+        body: JSON.parse(String(init.body)) as Record<string, unknown>,
+        epochHeader: new Headers(init.headers).get('X-Controller-Epoch'),
+      })
+      return json(202, {
+        cancel_id: url.includes(GRAND_ID) ? 'can_grand' : 'can_root',
+        status: 'accepted',
+        targets: [{ delegation_id: url.includes(GRAND_ID) ? GRAND_ID : ROOT_ID, outcome: 'pending' }],
+      })
+    }
+    treeGets += 1
+    if (treeGets === 2 && gateSecondGet) return gateSecondGet.promise
+    return json(200, page(buildRoots()))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const snapshots = {
+    ses_root: { childSessionId: 'ses_root', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 },
+    ses_child: { childSessionId: 'ses_child', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 },
+    ses_grand: { childSessionId: 'ses_grand', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 },
+  }
+
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onTakeoverRefresh={onTakeoverRefresh}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  const tree = await screen.findByRole('tree', { name: '调用树' })
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+
+  // Gate the post-cancel shared GET to verify busy remains active until GET resolves.
+  gateSecondGet = deferred<Response>()
+  const cancelRoot = screen.getByRole('region', { name: '取消控制' })
+  await user.click(within(cancelRoot).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(postCalls).toHaveLength(1))
+  expect(postCalls[0]).toEqual({
+    url: `/api/delegations/${ROOT_ID}/cancel`,
+    body: { scope: 'tree', expected_controller_epoch: 7 },
+    epochHeader: '7',
+  })
+  expect(within(cancelRoot).getByText('can_root')).toBeTruthy()
+  expect((within(cancelRoot).getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(true)
+
+  // Resolve shared GET still returning running: operation result preserved, button re-enabled, ZERO detail reload!
+  await act(async () => {
+    gateSecondGet!.resolve(json(200, page(buildRoots())))
+    await gateSecondGet!.promise
+  })
+  await waitFor(() => expect((within(cancelRoot).getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(false))
+  expect(within(cancelRoot).getByText('can_root')).toBeTruthy()
+  expect(onTakeoverRefresh).not.toHaveBeenCalled()
+  expect(treeGets).toBe(2)
+
+  // Switch to grandchild -> old root operation result cleared; tree radio disabled for non-root; child cancel succeeds!
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(GRAND_ID) }))
+  const cancelGrand = screen.getByRole('region', { name: '取消控制' })
+  expect(within(cancelGrand).queryByText('can_root')).toBeNull()
+  expect((within(cancelGrand).getByRole('radio', { name: '整棵树' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancelGrand).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(false)
+  await user.click(within(cancelGrand).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(postCalls).toHaveLength(2))
+  expect(postCalls[1]).toEqual({
+    url: `/api/delegations/${GRAND_ID}/cancel`,
+    body: { scope: 'child', expected_controller_epoch: 7 },
+    epochHeader: '7',
+  })
+  expect(await within(cancelGrand).findByText('can_grand')).toBeTruthy()
+
+  // Switch back to root and converge authoritative projection to terminal 'cancelled'.
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  rootState = 'cancelled'
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      refreshNonce={1}
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onTakeoverRefresh={onTakeoverRefresh}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  expect(await within(screen.getByRole('region', { name: '取消控制' })).findByText('会话已结束，不能继续操作。')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: '取消控制' })).queryByRole('button', { name: /取消控制/ })).toBeNull()
+})
+
+test('树级身份门控：parent_session、http_token 与非法 http_browser 禁发 POST，接管为 http_browser/account:1 后解锁取消', async () => {
+  const user = userEvent.setup()
+  let takenOver = false
+  let cancelPosts = 0
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === `/api/delegations/${ROOT_ID}/takeover` && init?.method === 'POST') {
+      takenOver = true
+      return json(200, { delegation_id: ROOT_ID, controller_kind: 'http_browser', controller_id: 'account:1', controller_epoch: 4 })
+    }
+    if (url.endsWith('/cancel')) {
+      cancelPosts += 1
+      return json(200, { cancel_id: 'can_after_takeover', status: 'confirmed', targets: [{ delegation_id: ROOT_ID, outcome: 'cancelled' }] })
+    }
+    return json(200, page([
+      node(ROOT_ID, 1, {
+        controller_kind: takenOver ? 'http_browser' : 'parent_session',
+        controller_id: takenOver ? 'account:1' : 'clw_ses_a',
+        controller_epoch: takenOver ? 4 : 1,
+        child_session_id: 'ses_root',
+        children: [
+          node(CHILD_ID, 2, {
+            parent_delegation_id: ROOT_ID,
+            controller_kind: 'http_token',
+            controller_id: 'token:1',
+            controller_epoch: 2,
+            children: [
+              node(GRAND_ID, 3, {
+                parent_delegation_id: CHILD_ID,
+                controller_kind: 'http_browser',
+                controller_id: 'browser:alice',
+                controller_epoch: 2,
+              }),
+            ],
+          }),
+        ],
+      }),
+    ]))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const snapshots: Record<string, { childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = {}
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSnapshotUpdate={(u) => {
+        for (const s of u.snapshots) snapshots[s.childSessionId] = s
+      }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  const tree = await screen.findByRole('tree', { name: '调用树' })
+  // Check parent_session, http_token, and illegal http_browser -> all show 请先接管控制权 with 0 cancel controls.
+  for (const id of [ROOT_ID, CHILD_ID, GRAND_ID]) {
+    await user.click(within(tree).getByRole('treeitem', { name: new RegExp(id) }))
+    const cancel = screen.getByRole('region', { name: '取消控制' })
+    expect(within(cancel).getByText('请先接管控制权')).toBeTruthy()
+    expect(within(cancel).queryByRole('button', { name: /取消控制/ })).toBeNull()
+    expect(cancel.querySelectorAll('input')).toHaveLength(0)
+  }
+  expect(cancelPosts).toBe(0)
+
+  // Perform real takeover on ROOT_ID -> tree refreshes to http_browser/account:1 epoch 4, updating snapshot -> cancel unlocks!
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  await user.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(snapshots.ses_root?.controllerEpoch).toBe(4))
+  view.rerender(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ...snapshots }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  const cancelAfter = screen.getByRole('region', { name: '取消控制' })
+  const btn = within(cancelAfter).getByRole('button', { name: /取消控制/ }) as HTMLButtonElement
+  expect(btn.disabled).toBe(false)
+  await user.click(btn)
+  await waitFor(() => expect(cancelPosts).toBe(1))
+})
+
+test('树级 submitting 与 tombstone 门控：submitting 无快照可取消，tombstone 只阻断 running child/tree 不阻断 current_turn', async () => {
+  const user = userEvent.setup()
+  const postCalls: Array<{ url: string; body: Record<string, unknown>; epochHeader: string | null }> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      postCalls.push({
+        url,
+        body: JSON.parse(String(init.body)) as Record<string, unknown>,
+        epochHeader: new Headers(init.headers).get('X-Controller-Epoch'),
+      })
+      return json(200, { cancel_id: 'can_ok', status: 'confirmed', targets: [] })
+    }
+    return json(200, page([
+      node(ROOT_ID, 1, {
+        state: 'submitting',
+        child_session_id: null,
+        child_request_id: null,
+        controller_id: 'account:1',
+        controller_epoch: 5,
+        children: [
+          node(CHILD_ID, 2, {
+            parent_delegation_id: ROOT_ID,
+            state: 'running',
+            child_session_id: 'ses_tombstoned',
+            child_request_id: 'creq_1',
+            controller_id: 'account:1',
+            controller_epoch: 5,
+          }),
+        ],
+      }),
+    ]))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_tombstoned: { childSessionId: 'ses_tombstoned', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 5 } }}
+      tombstonedChildSessionIds={['ses_tombstoned']}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  const tree = await screen.findByRole('tree', { name: '调用树' })
+
+  // 1) submitting root: current_turn disabled, tree enabled without snapshot or X-Controller-Epoch header.
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const cancelRoot = screen.getByRole('region', { name: '取消控制' })
+  expect((within(cancelRoot).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancelRoot).getByRole('radio', { name: '整棵树' }) as HTMLInputElement).disabled).toBe(false)
+  await user.click(within(cancelRoot).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(postCalls).toHaveLength(1))
+  expect(postCalls[0]).toEqual({
+    url: `/api/delegations/${ROOT_ID}/cancel`,
+    body: { scope: 'tree', expected_controller_epoch: 5 },
+    epochHeader: null,
+  })
+
+  // 2) running child with tombstone: child radio disabled even after switching to current_turn; current_turn submits without header.
+  await user.click(within(tree).getByRole('treeitem', { name: new RegExp(CHILD_ID) }))
+  const cancelChild = screen.getByRole('region', { name: '取消控制' })
+  expect((within(cancelChild).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancelChild).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(false)
+  await user.click(within(cancelChild).getByRole('radio', { name: '当前轮次' }))
+  expect((within(cancelChild).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(true)
+  await user.click(within(cancelChild).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(postCalls).toHaveLength(2))
+  expect(postCalls[1]).toEqual({
+    url: `/api/delegations/${CHILD_ID}/cancel`,
+    body: { scope: 'current_turn', expected_controller_epoch: 5 },
+    epochHeader: null,
+  })
+})
+
+test('树级权威终态：初始 GET、409 already_terminal 等待最新 GET 隐藏入口与重开树 GET', async () => {
+  const user = userEvent.setup()
+  let state = 'running'
+  let gets = 0
+  const secondGetGate = deferred<Response>()
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      state = 'succeeded'
+      return json(409, { error: 'already_terminal' })
+    }
+    gets += 1
+    if (gets === 2) return secondGetGate.promise
+    return json(200, page([node(ROOT_ID, 1, { state, controller_id: 'account:1', controller_epoch: 7 })]))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const snapshots = {
+    ses_child_0123456789abcdef: { childSessionId: 'ses_child_0123456789abcdef', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 },
+  }
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const cancel = screen.getByRole('region', { name: '取消控制' })
+  await user.click(within(cancel).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(gets).toBe(2))
+  // While authoritative GET is in flight, button stays rendered (disabled) — POST alone never fabricates terminal.
+  expect(within(cancel).getByText('委派已结束，请以最新调用树为准。')).toBeTruthy()
+  expect((within(cancel).getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(true)
+
+  // Latest GET returns authoritative terminal 'succeeded' -> entry hidden!
+  await act(async () => {
+    secondGetGate.resolve(json(200, page([node(ROOT_ID, 1, { state: 'succeeded', controller_id: 'account:1', controller_epoch: 7 })])))
+    await secondGetGate.promise
+  })
+  expect(await within(screen.getByRole('region', { name: '取消控制' })).findByText('会话已结束，不能继续操作。')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: '取消控制' })).queryByRole('button', { name: /取消控制/ })).toBeNull()
+
+  // Reopen tree (unmount & remount) -> initial GET returns terminal and immediately hides controls.
+  view.unmount()
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={snapshots}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  expect(within(screen.getByRole('region', { name: '取消控制' })).getByText('会话已结束，不能继续操作。')).toBeTruthy()
+  expect(within(screen.getByRole('region', { name: '取消控制' })).queryByRole('button', { name: /取消控制/ })).toBeNull()
+  expect(gets).toBe(3)
+})
+
+test('树级 stale_controller_epoch：实际变化仅一次共享 GET 并失效旧 child 快照；未变化不写 tombstone 且 current_turn 不循环', async () => {
+  const user = userEvent.setup()
+
+  // Case A: Real controller epoch change (7 -> 8) -> EXACTLY 1 shared GET (no double GET!) + invalidateChildSessionIds includes child id.
+  let epochA = 7
+  let getsA = 0
+  let postsA = 0
+  const updatesA: Array<{ invalidateChildSessionIds?: string[]; reason?: string }> = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      postsA += 1
+      epochA = 8
+      return json(409, { error: 'stale_controller_epoch' })
+    }
+    getsA += 1
+    return json(200, page([node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: epochA, child_session_id: 'ses_stale_a' })]))
+  }))
+
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_stale_a: { childSessionId: 'ses_stale_a', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 } }}
+      onSnapshotUpdate={(u) => updatesA.push({ invalidateChildSessionIds: u.invalidateChildSessionIds, reason: u.reason })}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  await user.click(within(screen.getByRole('region', { name: '取消控制' })).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(getsA).toBe(2))
+  // Allow microtasks to settle and verify there is NO second GET triggered!
+  await act(async () => { await Promise.resolve() })
+  expect(getsA).toBe(2)
+  expect(postsA).toBe(1)
+  const lastUpdateA = updatesA.at(-1)!
+  expect(lastUpdateA.reason).toBe('stale_controller_epoch')
+  expect(lastUpdateA.invalidateChildSessionIds).toEqual(['ses_stale_a'])
+
+  // Case B: Unchanged identity/epoch after stale_controller_epoch on current_turn -> 1 shared GET, NO tombstone, blocks current_turn to prevent POST->GET->POST loop!
+  cleanup()
+  let getsB = 0
+  let postsB = 0
+  const updatesB: Array<{ invalidateChildSessionIds?: string[]; reason?: string }> = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      postsB += 1
+      return json(409, { error: 'stale_controller_epoch' })
+    }
+    getsB += 1
+    return json(200, page([node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: 7, child_session_id: 'ses_stale_b' })]))
+  }))
+
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_stale_b: { childSessionId: 'ses_stale_b', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 } }}
+      onSnapshotUpdate={(u) => updatesB.push({ invalidateChildSessionIds: u.invalidateChildSessionIds, reason: u.reason })}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const cancelB = screen.getByRole('region', { name: '取消控制' })
+  await user.click(within(cancelB).getByRole('radio', { name: '当前轮次' }))
+  await user.click(within(cancelB).getByRole('button', { name: /取消控制/ }))
+  expect(await within(cancelB).findByText('请先接管控制权')).toBeTruthy()
+  expect(getsB).toBe(2)
+  expect(postsB).toBe(1)
+  // Snapshot preserved, ZERO tombstone invalidations!
+  expect(updatesB.at(-1)!.invalidateChildSessionIds).toEqual([])
+  expect(updatesB.at(-1)!.reason).toBeUndefined()
+  // All scopes including current_turn disabled; clicking again cannot send another POST!
+  expect((within(cancelB).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancelB).getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(within(cancelB).getByRole('button', { name: /取消控制/ }))
+  expect(postsB).toBe(1)
+})
+
+test('树级 409 invalid_state_transition 仅观察一次且不写 tombstone，401 只回调会话失效不写 tombstone 不刷新', async () => {
+  const user = userEvent.setup()
+
+  // 1) 409 invalid_state_transition -> 1 observation GET, 0 retries, no tombstone.
+  let gets = 0
+  let posts = 0
+  const updates: Array<{ invalidateChildSessionIds?: string[]; reason?: string }> = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      posts += 1
+      return json(409, { error: 'invalid_state_transition' })
+    }
+    gets += 1
+    return json(200, page([node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: 7 })]))
+  }))
+
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_child_0123456789abcdef: { childSessionId: 'ses_child_0123456789abcdef', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 } }}
+      onSnapshotUpdate={(u) => updates.push({ invalidateChildSessionIds: u.invalidateChildSessionIds, reason: u.reason })}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const cancel = screen.getByRole('region', { name: '取消控制' })
+  await user.click(within(cancel).getByRole('radio', { name: '当前轮次' }))
+  await user.click(within(cancel).getByRole('button', { name: /取消控制/ }))
+  expect(await within(cancel).findByText('当前状态不允许此范围的取消。')).toBeTruthy()
+  expect(posts).toBe(1)
+  expect(gets).toBe(2)
+  expect(updates.every((u) => (u.invalidateChildSessionIds ?? []).length === 0)).toBe(true)
+
+  // 2) 401 -> calls onSessionExpired once, 0 extra tree GETs, 0 snapshot tombstone updates after initial load.
+  cleanup()
+  let gets401 = 0
+  const updates401: Array<{ invalidateChildSessionIds?: string[]; reason?: string }> = []
+  const onSessionExpired = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/cancel') && init?.method === 'POST') {
+      return json(401, { error: 'session_expired' })
+    }
+    gets401 += 1
+    return json(200, page([node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: 7 })]))
+  }))
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_child_0123456789abcdef: { childSessionId: 'ses_child_0123456789abcdef', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 } }}
+      onSnapshotUpdate={(u) => updates401.push({ invalidateChildSessionIds: u.invalidateChildSessionIds, reason: u.reason })}
+      onSessionExpired={onSessionExpired}
+    />,
+  )
+  await user.click(within(await screen.findByRole('tree', { name: '调用树' })).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  expect(updates401).toHaveLength(1)
+  await user.click(within(screen.getByRole('region', { name: '取消控制' })).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(onSessionExpired).toHaveBeenCalledTimes(1))
+  expect(gets401).toBe(1)
+  expect(updates401).toHaveLength(1)
+})
+
+test('树级分页刷新：取消第 2 页选中节点后刷新重置回第 1 页安全处理，不假设节点仍在首页', async () => {
+  const user = userEvent.setup()
+  const ROOT_PAGE2 = 'dlg_page2_0123456789abcdef'
+  let page1Gets = 0
+  let cancelPosts = 0
+
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === `/api/delegations/${ROOT_PAGE2}/cancel` && init?.method === 'POST') {
+      cancelPosts += 1
+      return json(200, { cancel_id: 'can_p2', status: 'confirmed', targets: [{ delegation_id: ROOT_PAGE2, outcome: 'cancelled' }] })
+    }
+    if (url.includes('cursor=c2')) {
+      return json(200, page([
+        node(ROOT_PAGE2, 1, { root_delegation_id: ROOT_PAGE2, controller_id: 'account:1', controller_epoch: 6, child_session_id: 'ses_p2' }),
+      ], { has_more: false, next_cursor: null }))
+    }
+    page1Gets += 1
+    return json(200, page([
+      node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: 6, child_session_id: 'ses_p1' }),
+    ], { has_more: true, next_cursor: 'c2' }))
+  }))
+
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{
+        ses_p1: { childSessionId: 'ses_p1', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 6 },
+        ses_p2: { childSessionId: 'ses_p2', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 6 },
+      }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+
+  await screen.findByRole('tree', { name: '调用树' })
+  await user.click(screen.getByRole('button', { name: '加载更多' }))
+  const page2Item = await screen.findByRole('treeitem', { name: new RegExp(ROOT_PAGE2) })
+  await user.click(page2Item)
+  await user.click(within(screen.getByRole('region', { name: '取消控制' })).getByRole('button', { name: /取消控制/ }))
+
+  await waitFor(() => expect(cancelPosts).toBe(1))
+  await waitFor(() => expect(page1Gets).toBe(2))
+  // Page 1 refresh does not contain page-2 node -> falls back safely to unselected prompt without crash.
+  expect(screen.getByText('从调用树选择一个节点查看只读详情。')).toBeTruthy()
+})
+
+test('树级 focus、visibility、reconnect、初始挂载、重开树与 BroadcastChannel 共用一次 refresh generation 防双 GET', async () => {
+  const listeners: Array<(event: MessageEvent<unknown>) => void> = []
+  class SharedFakeBroadcastChannel {
+    postMessage = vi.fn()
+    close = vi.fn()
+    addEventListener(_type: string, cb: (event: MessageEvent<unknown>) => void) {
+      listeners.push(cb)
+    }
+    removeEventListener() {}
+  }
+  vi.stubGlobal('BroadcastChannel', SharedFakeBroadcastChannel)
+
+  let treeGets = 0
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    treeGets += 1
+    return json(200, page([node(ROOT_ID, 1, { controller_id: 'account:1', controller_epoch: 7 })]))
+  }))
+
+  const view = render(
+    <DelegationTree
+      {...baseProps}
+      connection="reconnecting"
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await screen.findByRole('tree', { name: '调用树' })
+  expect(treeGets).toBe(1)
+
+  // Fire reconnect + focus + visibilitychange + remote BroadcastChannel in the same burst -> coalesces to EXACTLY 1 shared GET!
+  act(() => {
+    view.rerender(
+      <DelegationTree
+        {...baseProps}
+        connection="connected"
+        csrfToken="csrf"
+        environmentStatuses={{ env_laptop_alice: 'online' }}
+        onSessionExpired={vi.fn()}
+      />,
+    )
+    fireEvent.focus(window)
+    fireEvent(document, new Event('visibilitychange'))
+    for (const listener of listeners) {
+      listener(new MessageEvent('message', { data: { delegation_id: ROOT_ID, scope: 'tree', source: 'remote-tab', refresh: true } }))
+    }
+  })
+
+  await waitFor(() => expect(treeGets).toBe(2))
+  await act(async () => { await Promise.resolve() })
+  expect(treeGets).toBe(2)
+
+  // Reopen tree (unmount & mount) starts a clean single GET.
+  view.unmount()
+  render(
+    <DelegationTree
+      {...baseProps}
+      connection="connected"
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  await screen.findByRole('tree', { name: '调用树' })
+  expect(treeGets).toBe(3)
+})

@@ -761,7 +761,7 @@ export function DelegationTree({
   const refreshQueuedRef = useRef(false)
   const refreshWaitersRef = useRef<Array<() => void>>([])
   const [activeKey, setActiveKey] = useState<string | null>(null)
-  const staleControllerRefs = useRef(new Map<string, { childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>())
+  const staleControllerRefs = useRef(new Map<string, { childSessionId: string | null; controllerKind: string; controllerId: string; controllerEpoch: number }>())
   const [staleControllerVersion, setStaleControllerVersion] = useState(0)
 
   const epochRef = useRef(0)
@@ -771,6 +771,8 @@ export function DelegationTree({
   const loadMoreInFlightRef = useRef(false)
   const onSessionExpiredRef = useRef(onSessionExpired)
   onSessionExpiredRef.current = onSessionExpired
+  const onSnapshotUpdateRef = useRef(onSnapshotUpdate)
+  onSnapshotUpdateRef.current = onSnapshotUpdate
   const treeRef = useRef<HTMLUListElement>(null)
   const knownChildIdsRef = useRef<string[]>([])
   const rootsRef = useRef(roots)
@@ -781,34 +783,27 @@ export function DelegationTree({
       : `tree-${Math.random().toString(36).slice(2)}`,
   )
   const previousConnectionRef = useRef(connection)
-  const [connectionRefreshNonce, setConnectionRefreshNonce] = useState(0)
   useEffect(() => {
     setTakeoverUnavailable(false)
   }, [sessionId])
-  useEffect(() => {
-    const previous = previousConnectionRef.current
-    previousConnectionRef.current = connection
-    if (connection === 'connected' && previous !== 'connected') {
-      setConnectionRefreshNonce((value) => value + 1)
-    }
-  }, [connection])
   const reportProjection = useCallback((page: DelegationPage, invalidReason?: string) => {
-    if (!onSnapshotUpdate) return
     const snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = []
     const known: string[] = []
     const invalid: string[] = []
     const seenDelegations = new Set<string>()
     const staleInvalid: string[] = []
+    let staleChanged = false
     const walk = (nodes: DelegationNode[]) => {
       for (const node of nodes) {
         seenDelegations.add(node.delegation_id)
         const stale = staleControllerRefs.current.get(node.delegation_id)
         if (stale) {
           if (node.controller_kind !== stale.controllerKind || node.controller_id !== stale.controllerId || node.controller_epoch !== stale.controllerEpoch) {
-            staleInvalid.push(stale.childSessionId)
+            if (stale.childSessionId) staleInvalid.push(stale.childSessionId)
             staleControllerRefs.current.delete(node.delegation_id)
+            staleChanged = true
           } else {
-            setStaleControllerVersion((value) => value + 1)
+            staleChanged = true
           }
         }
         if (node.child_session_id) {
@@ -823,15 +818,18 @@ export function DelegationTree({
     walk(page.roots)
     for (const [delegationId, stale] of staleControllerRefs.current) {
       if (!seenDelegations.has(delegationId)) {
-        staleInvalid.push(stale.childSessionId)
+        if (stale.childSessionId) staleInvalid.push(stale.childSessionId)
         staleControllerRefs.current.delete(delegationId)
+        staleChanged = true
       }
     }
+    if (staleChanged) setStaleControllerVersion((value) => value + 1)
+    if (!onSnapshotUpdateRef.current) return
     const accumulated = Array.from(new Set([...knownChildIdsRef.current, ...known]))
     knownChildIdsRef.current = accumulated
     const invalidated = Array.from(new Set([...(invalidReason ? accumulated : invalid), ...staleInvalid]))
-    onSnapshotUpdate({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidated, reason: invalidReason ?? (staleInvalid.length > 0 ? 'stale_controller_epoch' : invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
-  }, [onSnapshotUpdate, sessionId])
+    onSnapshotUpdateRef.current({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidated, reason: invalidReason ?? (staleInvalid.length > 0 ? 'stale_controller_epoch' : invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
+  }, [sessionId])
 
   const refreshTree = useCallback((): Promise<void> => {
     const promise = new Promise<void>((resolve) => refreshWaitersRef.current.push(resolve))
@@ -843,6 +841,13 @@ export function DelegationTree({
     })
     return promise
   }, [])
+  useEffect(() => {
+    const previous = previousConnectionRef.current
+    previousConnectionRef.current = connection
+    if (connection === 'connected' && previous !== 'connected') {
+      void refreshTree()
+    }
+  }, [connection, refreshTree])
   const finishRefresh = useCallback(() => {
     const waiters = refreshWaitersRef.current.splice(0)
     waiters.forEach((resolve) => resolve())
@@ -866,7 +871,7 @@ export function DelegationTree({
         if (!index.has(value.delegation_id)) return
         const node = index.get(value.delegation_id)
         if (node?.child_session_id) {
-          onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: [node.child_session_id], invalidateChildSessionIds: [node.child_session_id], reason: 'broadcast' })
+          onSnapshotUpdateRef.current?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: [node.child_session_id], invalidateChildSessionIds: [node.child_session_id], reason: 'broadcast' })
         }
         refreshTree()
       })
@@ -876,7 +881,7 @@ export function DelegationTree({
       document.removeEventListener('visibilitychange', refresh)
       channel?.close()
     }
-  }, [onSnapshotUpdate, refreshTree, sessionId])
+  }, [refreshTree, sessionId])
 
   const clearLoaded = useCallback(() => {
     setRoots([])
@@ -930,7 +935,7 @@ export function DelegationTree({
           clearLoaded()
         }
         if (outcome.error.kind === 'expired') onSessionExpiredRef.current()
-        onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: knownChildIdsRef.current, invalidateChildSessionIds: knownChildIdsRef.current, reason: outcome.error.kind })
+        onSnapshotUpdateRef.current?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: knownChildIdsRef.current, invalidateChildSessionIds: knownChildIdsRef.current, reason: outcome.error.kind })
         finishRefresh()
         return
       }
@@ -951,7 +956,7 @@ export function DelegationTree({
       }
       if (epoch === epochRef.current) epochRef.current += 1
     }
-  }, [sessionId, loadNonce, clearLoaded, connectionRefreshNonce, refreshNonce, finishRefresh])
+  }, [sessionId, loadNonce, clearLoaded, refreshNonce, finishRefresh, reportProjection])
 
   const requestMore = useCallback(
     async (cursor: string): Promise<void> => {
@@ -1022,14 +1027,15 @@ export function DelegationTree({
   const tombstones = useMemo(() => new Set(tombstonedChildSessionIds), [tombstonedChildSessionIds])
   const staleBlocked = useMemo(() => {
     void staleControllerVersion
-    return new Set(Array.from(staleControllerRefs.current.values()).map((item) => item.childSessionId))
+    return new Set(Array.from(staleControllerRefs.current.values()).flatMap((item) => item.childSessionId ? [item.childSessionId] : []))
   }, [staleControllerVersion, tombstonedChildSessionIds])
   const unsettledScopes = useMemo(() => {
     const hasUnsettled = (node: DelegationNode, scope?: 'child' | 'tree'): boolean => node.cancel_operations.some((operation) => (scope === undefined || operation.scope === scope) && operation.targets.some((target) => target.outcome === 'pending' || target.outcome === 'cancelling'))
     const selectedUnsettled = selectedNode ? hasUnsettled(selectedNode, 'child') : false
     const walkTree = (node: DelegationNode): boolean => hasUnsettled(node, 'tree') || node.children.some(walkTree)
     const walkAny = (node: DelegationNode): boolean => hasUnsettled(node) || node.children.some(walkAny)
-    const allUnsettled = roots.some(walkAny)
+    const selectedRoot = selectedNode ? (roots.find((root) => root.delegation_id === selectedNode.root_delegation_id) ?? selectedNode) : null
+    const allUnsettled = selectedRoot ? walkAny(selectedRoot) : false
     const selectedTreeUnsettled = selectedNode ? walkTree(selectedNode) : false
     return { current_turn: allUnsettled, child: selectedUnsettled, tree: selectedTreeUnsettled }
   }, [roots, selectedNode])
@@ -1437,7 +1443,7 @@ export function DelegationTree({
                   onRefresh={() => refreshTree()}
                   onSessionExpired={onSessionExpired}
                   onControllerConflict={(event) => {
-                    if (event.reason === 'stale_controller_epoch' && selectedNode.child_session_id) {
+                    if (event.reason === 'stale_controller_epoch') {
                       staleControllerRefs.current.set(selectedNode.delegation_id, {
                         childSessionId: selectedNode.child_session_id,
                         controllerKind: selectedNode.controller_kind,
@@ -1449,9 +1455,7 @@ export function DelegationTree({
                     }
                     const invalidate = event.invalidateChildSessionIds?.length
                       ? event.invalidateChildSessionIds
-                      : event.reason === 'stale_controller_epoch'
-                        ? (event.child_session_id ? [event.child_session_id] : [])
-                        : (event.child_session_id ? [event.child_session_id] : selectedChildSessionIds)
+                      : (event.child_session_id ? [event.child_session_id] : selectedChildSessionIds)
                     onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: invalidate, invalidateChildSessionIds: invalidate, reason: event.reason })
                   }}
                   broadcastSource={broadcastSourceRef.current}

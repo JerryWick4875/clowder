@@ -2,7 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import { Chat, type ChatEventMessage } from '../src/Chat'
-import { DelegationCancel, type DelegationCancelNode } from '../src/DelegationCancel'
 import type { ChatTarget, TargetEnvironment } from '../src/TargetSelection'
 
 afterEach(() => {
@@ -197,22 +196,186 @@ test('会话列表可重新打开历史、显示工具终态但不在界面展�
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('interrupt'))).toBe(true)
 })
 
-test('独立取消请求只发送 body epoch，并在完整 snapshot 时附加可选 controller epoch header', async () => {
-  const node: DelegationCancelNode = {
-    delegation_id: 'dlg_chat_cancel', root_delegation_id: 'dlg_chat_cancel', child_session_id: 'child_chat',
-    child_request_id: 'request_chat', state: 'running', controller_kind: 'http_browser', controller_id: 'account:1',
-    controller_epoch: 9, parent_delegation_id: null,
-  }
-  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json(202, { cancel_id: 'cancel_chat', status: 'accepted', targets: [] }))
+test('Chat 真实接线调用树与取消控制：只发 body epoch 与完整 snapshot header，仅触发一次共享树 GET 不重拉详情', async () => {
+  const user = userEvent.setup()
+  const cancelCalls: Array<{ url: string; init?: RequestInit }> = []
+  let treeGets = 0
+  let detailGets = 0
+  let rootState = 'running'
+
+  const delegationRoot = () => ({
+    delegation_id: 'dlg_chat_cancel',
+    parent_session_id: 'clw_ses_a',
+    parent_delegation_id: null,
+    root_delegation_id: 'dlg_chat_cancel',
+    depth: 1,
+    caller_kind: 'http_browser',
+    state: rootState,
+    uncertain_reason: null,
+    needs_verification: false,
+    error_code: null,
+    result_delivery_state: 'none',
+    result_summary: null,
+    target_snapshot: {
+      environment_id: 'env_laptop_alice',
+      instance_id: 'opencode-work',
+      system_account: 'alice',
+      directory: '/work/project',
+      canonical_directory: '/work/project',
+      provider_id: 'litellm',
+      model_id: 'glm--glm-5.4',
+      variant: 'default',
+    },
+    child_session_id: 'child_chat',
+    child_request_id: 'request_chat',
+    controller_kind: 'http_browser',
+    controller_id: 'account:1',
+    controller_epoch: 9,
+    next_action: null,
+    created_at: 100,
+    updated_at: 110,
+    terminal_at: rootState === 'cancelled' ? 120 : null,
+    result_delivered_at: null,
+    queued_supplements: [],
+    cancel_operations: [],
+    children: [],
+  })
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') {
+      detailGets += 1
+      return json(200, detailA)
+    }
+    if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+      treeGets += 1
+      return json(200, {
+        session_id: 'clw_ses_a',
+        roots: [delegationRoot()],
+        has_more: false,
+        next_cursor: null,
+      })
+    }
+    if (url === '/api/delegations/dlg_chat_cancel/cancel' && init?.method === 'POST') {
+      cancelCalls.push({ url, init })
+      return json(202, {
+        cancel_id: 'cancel_chat',
+        status: 'accepted',
+        targets: [{ delegation_id: 'dlg_chat_cancel', outcome: 'pending' }],
+      })
+    }
+    throw new Error('unexpected request ' + url)
+  })
   vi.stubGlobal('fetch', fetchMock)
-  render(<DelegationCancel node={node} isRoot targetStatus="online" connection="connected" csrfToken="csrf-chat" unsettledScopes={{ current_turn: false, child: false, tree: false }} childSnapshot={{ childSessionId: 'child_chat', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 9 }} onRefresh={vi.fn()} onSessionExpired={vi.fn()} broadcastSource="chat-test" />)
-  fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
-  const [url, init] = fetchMock.mock.calls[0] ?? []
-  expect(url).toBe('/api/delegations/dlg_chat_cancel/cancel')
-  expect(new URL(String(url), 'https://clowder.test').search).toBe('')
-  expect(JSON.parse(String(init?.body))).toEqual({ scope: 'tree', expected_controller_epoch: 9 })
-  expect(new Headers(init?.headers).get('X-Controller-Epoch')).toBe('9')
+
+  render(<Chat {...props} csrfToken="csrf-chat" />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  const detailGetsBeforeCancel = detailGets
+
+  await user.click(screen.getByRole('button', { name: '调用树' }))
+  const panel = await screen.findByRole('complementary', { name: '调用树面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: /dlg_chat_cancel/ }))
+  expect(treeGets).toBe(1)
+
+  const cancelRegion = within(panel).getByRole('region', { name: '取消控制' })
+  await user.click(within(cancelRegion).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(cancelCalls).toHaveLength(1))
+  await waitFor(() => expect(treeGets).toBe(2))
+
+  const req = cancelCalls[0]!
+  expect(req.url).toBe('/api/delegations/dlg_chat_cancel/cancel')
+  expect(new URL(req.url, 'https://clowder.test').search).toBe('')
+  expect(req.init?.credentials).toBe('same-origin')
+  expect(JSON.parse(String(req.init?.body))).toEqual({ scope: 'tree', expected_controller_epoch: 9 })
+  const headers = new Headers(req.init?.headers)
+  expect(headers.get('X-CSRF-Token')).toBe('csrf-chat')
+  expect(headers.get('Idempotency-Key')).toBeTruthy()
+  expect(headers.get('X-Controller-Epoch')).toBe('9')
+
+  // Cancel must trigger shared tree GET only and NEVER reload session detail.
+  expect(detailGets).toBe(detailGetsBeforeCancel)
+  // Operation result stays visible while projection is still running.
+  expect(within(cancelRegion).getByText('cancel_chat')).toBeTruthy()
+  expect(within(cancelRegion).getByText('等待权威树确认')).toBeTruthy()
+})
+
+test('Chat 真实接线取消返回 401 只清理 snapshot 并回调会话失效，不写 tombstone 也不刷新树', async () => {
+  const user = userEvent.setup()
+  let treeGets = 0
+  const onSessionExpired = vi.fn()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+      treeGets += 1
+      return json(200, {
+        session_id: 'clw_ses_a',
+        roots: [
+          {
+            delegation_id: 'dlg_chat_401',
+            parent_session_id: 'clw_ses_a',
+            parent_delegation_id: null,
+            root_delegation_id: 'dlg_chat_401',
+            depth: 1,
+            caller_kind: 'http_browser',
+            state: 'running',
+            uncertain_reason: null,
+            needs_verification: false,
+            error_code: null,
+            result_delivery_state: 'none',
+            result_summary: null,
+            target_snapshot: {
+              environment_id: 'env_laptop_alice',
+              instance_id: 'opencode-work',
+              system_account: 'alice',
+              directory: '/work/project',
+              canonical_directory: '/work/project',
+              provider_id: 'litellm',
+              model_id: 'glm--glm-5.4',
+              variant: 'default',
+            },
+            child_session_id: 'child_chat_401',
+            child_request_id: 'request_chat_401',
+            controller_kind: 'http_browser',
+            controller_id: 'account:1',
+            controller_epoch: 3,
+            next_action: null,
+            created_at: 100,
+            updated_at: 110,
+            terminal_at: null,
+            result_delivered_at: null,
+            queued_supplements: [],
+            cancel_operations: [],
+            children: [],
+          },
+        ],
+        has_more: false,
+        next_cursor: null,
+      })
+    }
+    if (url === '/api/delegations/dlg_chat_401/cancel' && init?.method === 'POST') {
+      return json(401, { error: 'session_expired' })
+    }
+    throw new Error('unexpected request ' + url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  render(<Chat {...props} csrfToken="csrf-chat" onSessionExpired={onSessionExpired} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await user.click(screen.getByRole('button', { name: '调用树' }))
+  const panel = await screen.findByRole('complementary', { name: '调用树面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: /dlg_chat_401/ }))
+  expect(treeGets).toBe(1)
+
+  const cancelRegion = within(panel).getByRole('region', { name: '取消控制' })
+  await user.click(within(cancelRegion).getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(onSessionExpired).toHaveBeenCalledTimes(1))
+  expect(treeGets).toBe(1)
+  // After 401 cleared snapshots (without tombstone), child/tree reports missing snapshot rather than tombstone invalidated.
+  expect(within(cancelRegion).queryByText(/快照已失效/)).toBeNull()
 })
 
 test('中文输入法组词与 Shift+Enter 不发送，Enter 发送保留换行中文与目标绑定并清空草稿', async () => {
