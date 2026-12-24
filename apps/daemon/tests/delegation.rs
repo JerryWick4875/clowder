@@ -495,6 +495,7 @@ struct Harness {
     delegation_tx: mpsc::Sender<Message>,
     fake: Arc<Mutex<FakeState>>,
     delegation_rx: mpsc::Receiver<Message>,
+    chat_tx: mpsc::UnboundedSender<Message>,
     chat_rx: mpsc::UnboundedReceiver<Message>,
     account: String,
     server_gen: Option<u64>,
@@ -550,7 +551,7 @@ impl Harness {
                 .with_adapter_registry(registry),
         );
         let (chat_tx, chat_rx) = mpsc::unbounded_channel();
-        chat.attach_outbound_with_server_generation(chat_tx, server_gen);
+        chat.attach_outbound_with_server_generation(chat_tx.clone(), server_gen);
         chat.set_instance_adapter_capabilities(INSTANCE, caps);
         let (delegation_tx, delegation_rx) = mpsc::channel(delegation_capacity);
         let mut service =
@@ -568,6 +569,7 @@ impl Harness {
             delegation_tx,
             fake,
             delegation_rx,
+            chat_tx,
             chat_rx,
             account,
             server_gen,
@@ -3844,6 +3846,7 @@ struct ControlledBehavior {
     launch_fail: AtomicBool,
     open_gate: Option<Arc<tokio::sync::Notify>>,
     open_entered: Arc<tokio::sync::Notify>,
+    open_entered_seen: AtomicBool,
     open_fail: AtomicBool,
     open_panic: AtomicBool,
     interrupt_gate: Option<Arc<tokio::sync::Notify>>,
@@ -3860,6 +3863,7 @@ impl ControlledBehavior {
             launch_fail: AtomicBool::new(false),
             open_gate: None,
             open_entered: Arc::new(tokio::sync::Notify::new()),
+            open_entered_seen: AtomicBool::new(false),
             open_fail: AtomicBool::new(false),
             open_panic: AtomicBool::new(false),
             interrupt_gate: None,
@@ -3934,6 +3938,7 @@ impl AgentAdapter for ControlledAdapter {
         let fake = Arc::clone(&self.fake);
         let behavior = Arc::clone(&self.behavior);
         Box::pin(async move {
+            behavior.open_entered_seen.store(true, Ordering::SeqCst);
             behavior.open_entered.notify_waiters();
             if let Some(gate) = behavior.open_gate.as_ref() {
                 gate.notified().await;
@@ -4132,7 +4137,7 @@ async fn make_controlled_harness(
             .with_adapter_registry(registry),
     );
     let (chat_tx, chat_rx) = mpsc::unbounded_channel();
-    chat.attach_outbound_with_server_generation(chat_tx, Some(SERVER_GEN));
+    chat.attach_outbound_with_server_generation(chat_tx.clone(), Some(SERVER_GEN));
     chat.set_instance_adapter_capabilities(INSTANCE, caps);
     let (delegation_tx, delegation_rx) = mpsc::channel(4096);
     let service = Arc::new(DelegationService::new(
@@ -4149,10 +4154,44 @@ async fn make_controlled_harness(
         delegation_tx,
         fake,
         delegation_rx,
+        chat_tx,
         chat_rx,
         account,
         server_gen: Some(SERVER_GEN),
         def,
+    }
+}
+
+async fn wait_for_controlled_open_entered(behavior: &Arc<ControlledBehavior>) {
+    loop {
+        if behavior.open_entered_seen.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = behavior.open_entered.notified();
+        if behavior.open_entered_seen.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("timed out waiting for open_turn entry");
+    }
+}
+
+fn make_ordinary_submit(h: &Harness, request_id: &str, session_id: &str) -> ChatSubmit {
+    ChatSubmit {
+        message_type: "chat_submit".into(),
+        request_id: request_id.into(),
+        session_id: session_id.into(),
+        environment_id: ENVIRONMENT.into(),
+        instance_id: INSTANCE.into(),
+        directory: h.project.to_string_lossy().into_owned(),
+        expected_system_account: Some(h.account.clone()),
+        allow_create_session: true,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "default".into(),
+        text: "lock holder".into(),
+        references: Vec::new(),
     }
 }
 
@@ -4194,12 +4233,9 @@ async fn daemon_chat_stop_stops_initial_delegation_child_turn_including_cold_sta
     )
     .await;
 
-    let entered = behavior.open_entered.notified();
     let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "cold start child", vec![]);
     h.service.spawn_submit(submit_a);
-    tokio::time::timeout(Duration::from_secs(5), entered)
-        .await
-        .expect("must enter open_turn gate");
+    wait_for_controlled_open_entered(&behavior).await;
 
     // Fire ADR-0018 chat_stop DURING cold-start open_turn window!
     let chat_clone = Arc::clone(&h.chat);
@@ -4258,7 +4294,18 @@ async fn daemon_chat_stop_stops_initial_delegation_child_turn_including_cold_sta
 }
 
 #[tokio::test]
-async fn daemon_cancel_after_ack_before_child_turn_registration_is_cancelling_once() {
+async fn daemon_cancel_after_ack_and_status_before_child_turn_registration_for_child_and_tree() {
+    for scope in [
+        clowder_protocol::DelegationCancelScope::Child,
+        clowder_protocol::DelegationCancelScope::Tree,
+    ] {
+        daemon_cancel_before_child_turn_registration(scope).await;
+    }
+}
+
+async fn daemon_cancel_before_child_turn_registration(
+    scope: clowder_protocol::DelegationCancelScope,
+) {
     let open_gate = Arc::new(tokio::sync::Notify::new());
     let mut behavior = ControlledBehavior::new();
     behavior.open_gate = Some(Arc::clone(&open_gate));
@@ -4268,6 +4315,15 @@ async fn daemon_cancel_after_ack_before_child_turn_registration_is_cancelling_on
         Arc::clone(&behavior),
     )
     .await;
+
+    // A real ordinary turn owns the same native-session turn lock. Its
+    // open_turn is held behind the gate, so the delegation child cannot reach
+    // run_delegation_child_turn's active registration yet.
+    h.chat.spawn_submit(
+        make_ordinary_submit(&h, "req_lock_holder_0123456789abcdef", CSES_A),
+        h.chat_tx.clone(),
+    );
+    wait_for_controlled_open_entered(&behavior).await;
 
     h.service.spawn_submit(make_submit(
         &h,
@@ -4280,41 +4336,63 @@ async fn daemon_cancel_after_ack_before_child_turn_registration_is_cancelling_on
     let submit_ack = recv_json_frame(&mut h.delegation_rx, "submit ack").await;
     assert_eq!(submit_ack["ok"], true);
     assert_eq!(submit_ack["type"], DELEGATION_SUBMIT_ACK_TYPE);
+    let running = recv_type(&mut h.delegation_rx, "delegation_event").await;
+    assert_eq!(running["event"]["kind"], json!("status"));
+    assert_eq!(running["event"]["state"], json!("running"));
 
-    // The ACK is already observable while open_turn is deliberately blocked.
-    // Cancellation must use the pre-ACK active placeholder and wait for the
-    // same readiness transition instead of returning NotFound.
+    // The ACK and Status(running) are both observable while the child is still
+    // waiting for the native turn lock. A cancel must remain pending here. The
+    // old implementation had no placeholder until after this lock and emitted
+    // NotFound immediately.
     h.service.spawn_cancel(make_cancel_frame(
         &h,
         "can_pending_0123456789abcdef0",
         DLG_A,
         CREQ_A,
         CSES_A,
-        clowder_protocol::DelegationCancelScope::Child,
+        scope,
     ));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            recv_cancel_ack(&mut h.delegation_rx, "cancel must wait for lock release"),
+        )
+        .await
+        .is_err(),
+        "cancel must not return NotFound/NotActive before child lock acquisition"
+    );
+
+    // Release the lock holder, then let it finish so the cancelled child can
+    // adopt the placeholder, observe the cancellation gate, and clean up.
     open_gate.notify_waiters();
-    let cancel_ack = recv_cancel_ack(&mut h.delegation_rx, "pending child cancel").await;
+    let holder_tx = wait_for_turn_sender(&h.fake, 0).await;
+    let holder_native_sid = h.fake.lock().unwrap().opened_turns[0]
+        .native_session_id
+        .clone();
+    holder_tx
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: holder_native_sid,
+        }))
+        .unwrap();
+    let mut cancel_ack: Option<clowder_protocol::DelegationCancelAck> = None;
+    let mut terminal = None;
+    while cancel_ack.is_none() || terminal.is_none() {
+        let frame = recv_value(&mut h.delegation_rx).await;
+        if frame["type"] == json!(clowder_protocol::DELEGATION_CANCEL_ACK_TYPE) {
+            cancel_ack = Some(serde_json::from_value(frame).unwrap());
+        } else if frame["type"] == json!(clowder_protocol::DELEGATION_EVENT_TYPE)
+            && frame["event"]["kind"] == json!("terminal")
+        {
+            terminal = Some(event_frame(&frame));
+        }
+    }
+    let cancel_ack = cancel_ack.expect("cancel ack");
     assert!(cancel_ack.ok);
     assert_eq!(
         cancel_ack.outcome,
         clowder_protocol::DelegationCancelAckOutcome::Cancelling
     );
-    assert_ne!(
-        cancel_ack.outcome,
-        clowder_protocol::DelegationCancelAckOutcome::NotFound
-    );
-
-    let turn_tx = wait_for_turn_sender(&h.fake, 0).await;
-    let native_sid = h.fake.lock().unwrap().opened_turns[0]
-        .native_session_id
-        .clone();
-    turn_tx
-        .send(Ok(AdapterEvent::ExecutionInterrupted {
-            session_id: native_sid,
-            reason: "pending_cancel".into(),
-        }))
-        .unwrap();
-    let terminal = recv_terminal_event(&mut h.delegation_rx, DLG_A).await;
+    let terminal = terminal.expect("terminal event");
     assert!(matches!(
         terminal.event,
         DelegationEventData::Terminal {
@@ -4323,7 +4401,30 @@ async fn daemon_cancel_after_ack_before_child_turn_registration_is_cancelling_on
             ..
         }
     ));
-    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+    assert_eq!(h.fake.lock().unwrap().open_count, 1);
+
+    // A late duplicate is a no-op and cannot issue a second interrupt or a
+    // second terminal event. The same assertion covers child and tree scope.
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_pending_duplicate_0123456789ab",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        scope,
+    ));
+    let duplicate = recv_cancel_ack(&mut h.delegation_rx, "duplicate cancelled child").await;
+    assert_eq!(
+        duplicate.outcome,
+        clowder_protocol::DelegationCancelAckOutcome::Cancelled
+    );
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(100)).await);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, clowder_protocol::StopOutcome::NotActive);
     h.service.disconnect().await;
 }
 
@@ -4403,12 +4504,9 @@ async fn daemon_delegation_cancel_same_id_replay_and_different_id_concurrency() 
     let mut h2 =
         make_controlled_harness(ProcessLifecyclePolicy::LongLivedShared, Arc::clone(&b2)).await;
 
-    let entered2 = b2.open_entered.notified();
     let submit_b = make_submit(&h2, DLG_B, CREQ_B, CSES_B, "cap test child", vec![]);
     h2.service.spawn_submit(submit_b);
-    tokio::time::timeout(Duration::from_secs(5), entered2)
-        .await
-        .expect("child B must enter open_turn gate");
+    wait_for_controlled_open_entered(&b2).await;
 
     // Fill all 32 in-flight cancel permits (each blocks on child B's cold-start readiness watch).
     for i in 0..32usize {
@@ -4517,12 +4615,9 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
         let h =
             make_controlled_harness(ProcessLifecyclePolicy::LongLivedShared, Arc::clone(&b)).await;
 
-        let entered = b.open_entered.notified();
         h.service
             .spawn_submit(make_submit(&h, DLG_A, CREQ_A, CSES_A, "open fail", vec![]));
-        tokio::time::timeout(Duration::from_secs(5), entered)
-            .await
-            .expect("open_turn entered");
+        wait_for_controlled_open_entered(&b).await;
 
         let chat_c = Arc::clone(&h.chat);
         let acc_c = h.account.clone();
@@ -4554,12 +4649,9 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
         let h =
             make_controlled_harness(ProcessLifecyclePolicy::LongLivedShared, Arc::clone(&b)).await;
 
-        let entered = b.open_entered.notified();
         h.service
             .spawn_submit(make_submit(&h, DLG_A, CREQ_A, CSES_A, "open panic", vec![]));
-        tokio::time::timeout(Duration::from_secs(5), entered)
-            .await
-            .expect("open_turn entered for panic");
+        wait_for_controlled_open_entered(&b).await;
 
         let chat_c = Arc::clone(&h.chat);
         let acc_c = h.account.clone();
@@ -4602,7 +4694,6 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
                     Arc::clone(&b),
                 )
                 .await;
-                let entered = b.open_entered.notified();
                 h.service.spawn_submit(make_submit(
                     &h,
                     DLG_A,
@@ -4611,9 +4702,7 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
                     "runtime shutdown test",
                     vec![],
                 ));
-                tokio::time::timeout(Duration::from_secs(5), entered)
-                    .await
-                    .expect("open_turn entered inside dedicated runtime");
+                wait_for_controlled_open_entered(&b).await;
 
                 // Confirm key IS registered right before runtime shutdown (wrong session -> Unauthorized).
                 let cross = send_chat_stop_and_recv(
