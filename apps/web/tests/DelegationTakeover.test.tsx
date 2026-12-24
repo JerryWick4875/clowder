@@ -127,3 +127,187 @@ test('畸形 JSON、网络失败和迟到 Abort 响应不会重新启用旧 epoc
   await waitFor(() => expect(screen.getByText(/无法连接服务器/)).toBeTruthy())
   expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
 })
+
+
+test('401 调用 onSessionExpired 并退出 busy', async () => {
+  const fetchMock = vi.fn().mockResolvedValue(response(401, { error: 'unauthenticated' }))
+  vi.stubGlobal('fetch', fetchMock)
+  const expired = vi.fn()
+  render(
+    <DelegationTakeover
+      node={node}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onSessionExpired={expired}
+    />,
+  )
+  const button = screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement
+  fireEvent.click(button)
+  await waitFor(() => expect(expired).toHaveBeenCalledTimes(1))
+  expect(screen.getByText(/登录已失效/)).toBeTruthy()
+  expect(button.getAttribute('aria-busy')).toBe('false')
+  expect(button.disabled).toBe(true)
+})
+
+test('成功后权威节点 epoch 更新回到 ready，不再显示核对中', async () => {
+  const fetchMock = vi.fn().mockResolvedValue(
+    response(200, {
+      delegation_id: node.delegation_id,
+      controller_kind: 'http_browser',
+      controller_id: 'browser:test',
+      controller_epoch: 3,
+      previous_controller_kind: 'http_browser',
+      previous_controller_id: 'browser:other',
+      previous_epoch: 2,
+      changed: true,
+      event_seq: 4,
+      updated_at: 10,
+    }),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  const refresh = vi.fn()
+  const view = render(
+    <DelegationTakeover
+      node={node}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onRefresh={refresh}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(/接管已提交，正在核对控制权/)).toBeTruthy())
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+
+  view.rerender(
+    <DelegationTakeover
+      node={{ ...node, controller_epoch: 3 }}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onRefresh={refresh}
+    />,
+  )
+  await waitFor(() =>
+    expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(false),
+  )
+  expect(screen.queryByText(/接管已提交|正在核对|重新核实控制权/)).toBeNull()
+  expect(screen.queryByRole('button', { name: /仅重新核实控制权/ })).toBeNull()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('409 stale_controller_epoch 后权威 epoch 到达回到 ready', async () => {
+  const fetchMock = vi.fn().mockResolvedValue(response(409, { error: 'stale_controller_epoch' }))
+  vi.stubGlobal('fetch', fetchMock)
+  const refresh = vi.fn()
+  const view = render(
+    <DelegationTakeover
+      node={node}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onRefresh={refresh}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(/控制权已被其他客户端更新/)).toBeTruthy())
+  expect(refresh).toHaveBeenCalledTimes(1)
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+
+  view.rerender(
+    <DelegationTakeover
+      node={{ ...node, controller_epoch: 3 }}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onRefresh={refresh}
+    />,
+  )
+  await waitFor(() =>
+    expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(false),
+  )
+  expect(screen.queryByText(/控制权已被其他客户端更新/)).toBeNull()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('网络失败退出 busy，仅重新核实控制权只触发 GET 回调，权威 epoch 更新后回到 ready', async () => {
+  const fetchMock = vi.fn().mockRejectedValue(new Error('network'))
+  vi.stubGlobal('fetch', fetchMock)
+  const refresh = vi.fn()
+  const view = render(
+    <DelegationTakeover
+      node={node}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onRefresh={refresh}
+    />,
+  )
+  const takeoverButton = screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement
+  fireEvent.click(takeoverButton)
+  await waitFor(() => expect(screen.getByText(/无法连接服务器，控制权未核实/)).toBeTruthy())
+  expect(takeoverButton.getAttribute('aria-busy')).toBe('false')
+  expect(takeoverButton.disabled).toBe(true)
+  const retry = screen.getByRole('button', { name: /仅重新核实控制权/ })
+  fireEvent.click(retry)
+  expect(refresh).toHaveBeenCalledTimes(1)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(screen.getByText(/正在重新核实控制权/)).toBeTruthy()
+
+  view.rerender(
+    <DelegationTakeover
+      node={{ ...node, controller_epoch: 3 }}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+      onRefresh={refresh}
+    />,
+  )
+  await waitFor(() =>
+    expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(false),
+  )
+  expect(screen.queryByText(/无法连接服务器|正在重新核实/)).toBeNull()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('提交待核实后权威节点进入终态保留终态提示且不可点', async () => {
+  const fetchMock = vi.fn().mockResolvedValue(
+    response(200, {
+      delegation_id: node.delegation_id,
+      controller_kind: 'http_browser',
+      controller_id: 'browser:test',
+      controller_epoch: 3,
+      previous_controller_kind: 'http_browser',
+      previous_controller_id: 'browser:other',
+      previous_epoch: 2,
+      changed: true,
+      event_seq: 4,
+      updated_at: 10,
+    }),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  const view = render(
+    <DelegationTakeover
+      node={node}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(screen.getByText(/接管已提交/)).toBeTruthy())
+
+  view.rerender(
+    <DelegationTakeover
+      node={{ ...node, controller_epoch: 3, state: 'succeeded' }}
+      csrfToken="csrf"
+      connection="connected"
+      targetStatus="online"
+    />,
+  )
+  await waitFor(() => expect(screen.getByText(/会话已结束，不能继续操作/)).toBeTruthy())
+  expect((screen.getByRole('button', { name: /接管控制权/ }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.queryByRole('button', { name: /仅重新核实控制权/ })).toBeNull()
+  expect(screen.queryByText(/接管已提交/)).toBeNull()
+})

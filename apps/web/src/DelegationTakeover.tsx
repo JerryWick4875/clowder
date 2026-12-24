@@ -20,6 +20,8 @@ export interface DelegationTakeoverProps {
   connection: 'connecting' | 'connected' | 'reconnecting'
   targetStatus: TargetStatus
   unsupported?: boolean
+  pageDisabledBy404?: boolean
+  onUnavailable?: () => void
   onSessionExpired?: () => void
   onRefresh?: () => void
   onConflict?: (reason: string) => void
@@ -63,6 +65,8 @@ export function DelegationTakeover({
   connection,
   targetStatus,
   unsupported = false,
+  pageDisabledBy404 = false,
+  onUnavailable,
   onSessionExpired,
   onRefresh,
   onConflict,
@@ -74,24 +78,39 @@ export function DelegationTakeover({
   const mounted = React.useRef(true)
   const requestRef = React.useRef<AbortController | null>(null)
   const busyRef = React.useRef(false)
+  const submittedRef = React.useRef<{ epoch: number; state: string } | null>(null)
 
   React.useEffect(() => () => { mounted.current = false; requestRef.current?.abort() }, [])
 
+  React.useEffect(() => {
+    if (!submittedRef.current) return
+    if (phase !== 'submitted-unverified' && phase !== 'stale' && phase !== 'unverified') return
+    const submitted = submittedRef.current
+    if (node.controller_epoch === submitted.epoch && node.state === submitted.state) return
+    submittedRef.current = null
+    busyRef.current = false
+    setPhase('ready')
+    if (TERMINAL.has(node.state)) setMessage('会话已结束，不能继续操作。')
+    else setMessage('')
+  }, [node.controller_epoch, node.state, phase])
+
+  const pageDisabled = unsupported || disabledBy404 || pageDisabledBy404
   const eligible = !TERMINAL.has(node.state) && validEpoch(node.controller_epoch)
   let reason = ''
-  if (unsupported || disabledBy404) reason = '当前接管接口不可用或委派不存在。'
+  if (pageDisabled) reason = '当前接管接口不可用或委派不存在。'
   else if (!validEpoch(node.controller_epoch)) reason = '调用树中的控制权代次无效，请重新核对调用树。'
   else if (TERMINAL.has(node.state)) reason = '会话已结束，不能继续操作。'
-  else if (targetStatus === null || targetStatus === undefined) reason = '目标运行环境未在当前环境目录中确认，无法接管。'
   else if (targetStatus === 'offline') reason = '目标运行环境当前离线，恢复在线后才能从 Web 接管。'
   else if (targetStatus === 'revoked') reason = '目标运行环境已撤销，无法从 Web 接管。'
+  else if (targetStatus !== 'online') reason = '目标运行环境未在当前环境目录中确认，无法接管。'
   else if (connection !== 'connected') reason = '实时连接未就绪，暂时无法接管。'
 
-  const canTakeover = eligible && !unsupported && !disabledBy404 && targetStatus === 'online' && connection === 'connected' && phase === 'ready' && !busyRef.current
+  const canTakeover = eligible && !pageDisabled && targetStatus === 'online' && connection === 'connected' && phase === 'ready' && !busyRef.current
 
   async function takeover() {
     if (!canTakeover || busyRef.current) return
     busyRef.current = true
+    submittedRef.current = { epoch: node.controller_epoch, state: node.state }
     setPhase('submitting')
     setMessage('')
     const controller = new AbortController()
@@ -109,6 +128,7 @@ export function DelegationTakeover({
       if (response.status === 401) { setPhase('unverified'); setMessage('登录已失效，请重新登录。'); onSessionExpired?.(); return }
       if (response.status === 404) {
         setDisabledBy404(true)
+        onUnavailable?.()
         setPhase('stale')
         setMessage('当前接管接口不可用或委派不存在。')
         return
@@ -143,6 +163,7 @@ export function DelegationTakeover({
       onRefresh?.()
     } catch (error) {
       if (!mounted.current || (error instanceof Error && error.name === 'AbortError')) return
+      setPhase('unverified')
       setMessage('无法连接服务器，控制权未核实。')
     } finally {
       if (requestRef.current === controller) requestRef.current = null

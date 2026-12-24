@@ -3187,6 +3187,8 @@ export function Chat({
   const nextDetailIncremental = useRef(false)
   const activeSessionIdRef = useRef<string | null>(null)
   activeSessionIdRef.current = activeSessionId
+  const showDelegationsRef = useRef(showDelegations)
+  showDelegationsRef.current = showDelegations
   const draftsRef = useRef(drafts)
   draftsRef.current = drafts
   const detailRef = useRef<ChatDetail | null>(null)
@@ -3210,13 +3212,13 @@ export function Chat({
     store.knownChildren.add(sessionId)
     store.tombstones.set(sessionId, reason)
     for (const [sourceSessionId, children] of store.childrenByParent) {
-      if (children.has(sessionId) && activeSessionIdRef.current === sourceSessionId && showDelegations) {
+      if (children.has(sessionId) && activeSessionIdRef.current === sourceSessionId && showDelegationsRef.current) {
         setDelegationRefreshNonce((value) => value + 1)
         break
       }
     }
     setEpochStoreVersion((value) => value + 1)
-  }, [showDelegations])
+  }, [])
 
   const handleDelegationSnapshot = useCallback((update: {
     sourceSessionId: string
@@ -3243,6 +3245,14 @@ export function Chat({
     }
     setEpochStoreVersion((value) => value + 1)
   }, [])
+
+  const expireSession = useCallback(() => {
+    if (epochStore.current.snapshots.size > 0) {
+      epochStore.current.snapshots.clear()
+      setEpochStoreVersion((value) => value + 1)
+    }
+    onSessionExpired()
+  }, [onSessionExpired])
 
   function controllerHeader(sessionId: string): { blocked: boolean; epoch?: number } {
     const store = epochStore.current
@@ -3571,7 +3581,7 @@ export function Chat({
           )
           if (epoch !== detailEpoch.current) return { kind: 'failed' }
           if (response.status === 401) {
-            onSessionExpired()
+            expireSession()
             return { kind: 'expired' }
           }
           if (response.status === 404) return { kind: 'unsupported' }
@@ -3594,7 +3604,7 @@ export function Chat({
         return { kind: 'failed' }
       }
     },
-    [onSessionExpired],
+    [expireSession],
   )
 
   const loadOlderPages = useCallback(
@@ -3616,7 +3626,7 @@ export function Chat({
           )
           if (epoch !== detailEpoch.current) return
           if (response.status === 401) {
-            onSessionExpired()
+            expireSession()
             return
           }
           if (!response.ok) {
@@ -3663,7 +3673,7 @@ export function Chat({
         if (epoch === detailEpoch.current) setHistoryLoading(false)
       }
     },
-    [onSessionExpired],
+    [expireSession],
   )
 
   const loadSessionDetail = useCallback(
@@ -3711,7 +3721,7 @@ export function Chat({
         })
         if (epoch !== detailEpoch.current) return
         if (response.status === 401) {
-          onSessionExpired()
+          expireSession()
           return
         }
         if (!response.ok) {
@@ -3838,7 +3848,7 @@ export function Chat({
         if (epoch === detailEpoch.current) setDetailLoading(false)
       }
     },
-    [onSessionExpired, confirmSubmission, fetchIncrementalEvents, loadOlderPages],
+    [expireSession, confirmSubmission, fetchIncrementalEvents, loadOlderPages],
   )
 
   const startNewSession = useCallback(() => {
@@ -3868,7 +3878,7 @@ export function Chat({
         const response = await fetch('/api/sessions', { credentials: 'same-origin' })
         if (cancelled) return
         if (response.status === 401) {
-          onSessionExpired()
+          expireSession()
           return
         }
         if (!response.ok) {
@@ -3907,7 +3917,7 @@ export function Chat({
     return () => {
       cancelled = true
     }
-  }, [hasEnvironments, reloadSessions, onSessionExpired, startNewSession])
+  }, [hasEnvironments, reloadSessions, expireSession, startNewSession])
 
   // Register every queued WSS event in order; a render batch can contain more
   // than one delta/tool/terminal frame and none may be dropped. Only the active
@@ -4361,7 +4371,7 @@ export function Chat({
         body: JSON.stringify(body),
       })
       if (response.status === 401) {
-        onSessionExpired()
+        expireSession()
         return
       }
       if (response.ok) {
@@ -4706,7 +4716,7 @@ export function Chat({
           ...current,
           [key]: { ...current[key], busy: false, pending: undefined },
         }))
-        onSessionExpired()
+        expireSession()
         return
       }
       if (response.ok) {
@@ -4802,7 +4812,7 @@ export function Chat({
       )
       if (response.status === 401) {
         clearBusy()
-        onSessionExpired()
+        expireSession()
         return
       }
       if (response.ok) {
@@ -5742,11 +5752,7 @@ export function Chat({
           refreshNonce={delegationRefreshNonce}
           onSnapshotUpdate={handleDelegationSnapshot}
           onTakeoverRefresh={() => setDetailReload((value) => value + 1)}
-          onSessionExpired={() => {
-            epochStore.current.snapshots.clear()
-            setEpochStoreVersion((value) => value + 1)
-            onSessionExpired()
-          }}
+          onSessionExpired={expireSession}
         />
       )}
     </section>

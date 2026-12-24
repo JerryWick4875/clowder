@@ -741,6 +741,7 @@ export function DelegationTree({
   refreshNonce = 0,
 }: DelegationTreeProps) {
   const [roots, setRoots] = useState<DelegationNode[]>([])
+  const [takeoverUnavailable, setTakeoverUnavailable] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<LoadError | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -770,6 +771,9 @@ export function DelegationTree({
   )
   const previousConnectionRef = useRef(connection)
   const [connectionRefreshNonce, setConnectionRefreshNonce] = useState(0)
+  useEffect(() => {
+    setTakeoverUnavailable(false)
+  }, [sessionId])
   useEffect(() => {
     const previous = previousConnectionRef.current
     previousConnectionRef.current = connection
@@ -1326,11 +1330,14 @@ export function DelegationTree({
               </section>
               {csrfToken && (
                 <DelegationTakeover
+                  key={selectedNode.delegation_id}
                   node={selectedNode}
                   childSessionId={selectedNode.child_session_id}
                   csrfToken={csrfToken}
                   connection={connection}
                   targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id]}
+                  pageDisabledBy404={takeoverUnavailable}
+                  onUnavailable={() => setTakeoverUnavailable(true)}
                   onSessionExpired={onSessionExpired}
                   broadcastSource={broadcastSourceRef.current}
                   onRefresh={() => { refreshTree(); onTakeoverRefresh?.() }}

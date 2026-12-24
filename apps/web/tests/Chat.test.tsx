@@ -9,7 +9,6 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-
 function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
     status,
@@ -3717,13 +3716,14 @@ test('会话视图挂载调用树只读面板：默认不请求，打开后加�
   const rootB = 'dlg_root_b_0123456789abcd'
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      expect((init.headers as Record<string, string> | undefined)?.['X-Controller-Epoch']).toBe('2')
+      expect((JSON.parse(String(init.body)) as { session_id?: string }).session_id).toBe('clw_ses_b')
+      return json(202, { session: sessionB, request: { request_id: 'req_child_send', session_id: 'clw_ses_b', text: 'child send', state: 'accepted' } })
+    }
     if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
     if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
     if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
-    if (url === '/api/sessions' && init?.method === 'POST') {
-      expect(init.headers && (init.headers as Record<string, string>)['X-Controller-Epoch']).toBe('2')
-      return json(202, { session: sessionB, request: { request_id: 'req_child_send', session_id: 'clw_ses_b', text: 'child send', state: 'accepted' } })
-    }
     if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
       expect(init?.method).toBe('GET')
       return json(200, delegationPage('clw_ses_a', rootA))
@@ -3815,4 +3815,528 @@ test('会话视图挂载调用树只读面板：默认不请求，打开后加�
     }
   }
   expect(onSessionExpired).not.toHaveBeenCalled()
+})
+
+const CHAT_ROOT = 'dlg_root_parent_0123456789ab'
+const CHAT_DETAIL_REQUEST_ID = 'req_child_stop_000001'
+
+function chatDelegationNode(
+  parentSessionId: string,
+  delegationId: string,
+  childSessionId: string,
+  controllerEpoch = 2,
+) {
+  return {
+    delegation_id: delegationId,
+    parent_session_id: parentSessionId,
+    parent_delegation_id: null,
+    root_delegation_id: delegationId,
+    depth: 1,
+    caller_kind: 'http_browser',
+    state: 'running',
+    uncertain_reason: null,
+    needs_verification: false,
+    error_code: null,
+    result_delivery_state: 'none',
+    result_summary: null,
+    target_snapshot: {
+      environment_id: 'env_laptop_alice',
+      instance_id: 'opencode-work',
+      system_account: 'alice',
+      directory: '/work/project',
+      canonical_directory: '/work/project',
+      provider_id: 'litellm',
+      model_id: 'glm--glm-5.4',
+      variant: 'default',
+    },
+    child_session_id: childSessionId,
+    child_request_id: 'creq_child_0123456789abcdef',
+    controller_kind: 'http_browser',
+    controller_id: 'browser:alice',
+    controller_epoch: controllerEpoch,
+    next_action: null,
+    created_at: 100,
+    updated_at: 110,
+    terminal_at: null,
+    result_delivered_at: null,
+    queued_supplements: [],
+    cancel_operations: [],
+    children: [],
+  }
+}
+
+function chatDelegationPage(
+  sessionId: string,
+  delegationId: string,
+  childSessionId: string,
+  controllerEpoch = 2,
+) {
+  return {
+    session_id: sessionId,
+    roots: [chatDelegationNode(sessionId, delegationId, childSessionId, controllerEpoch)],
+    has_more: false,
+    next_cursor: null,
+  }
+}
+
+function chatRuntimeChildDetail() {
+  return {
+    session: sessionB,
+    requests: [
+      {
+        request_id: CHAT_DETAIL_REQUEST_ID,
+        session_id: sessionB.id,
+        text: '子会话乙运行中',
+        state: 'accepted',
+        error: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ],
+    events: [],
+    interactions: [
+      {
+        interaction_id: 'question:frm_child_1',
+        request_id: CHAT_DETAIL_REQUEST_ID,
+        environment_id: 'env_laptop_alice',
+        connection_generation: 7,
+        kind: 'question',
+        item_id: 'frm_child_1',
+        state: 'pending',
+        spec: {
+          kind: 'question',
+          form_id: 'frm_child_1',
+          title: '继续吗',
+          description: null,
+          cancellable: false,
+          unsupported: false,
+          fields: [],
+        },
+        decision: null,
+        answer_summary: null,
+        outcome: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ],
+    pending_interaction_count: 1,
+    target_capabilities: { interactions: ['permission', 'question'], supports_interrupt: true },
+    active_request_id: CHAT_DETAIL_REQUEST_ID,
+    stop_pending: false,
+  }
+}
+
+async function openParentTreeSnapshot(
+  user: ReturnType<typeof userEvent.setup>,
+  rootId = CHAT_ROOT,
+) {
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '调用树' }))
+  const panel = await screen.findByRole('complementary', { name: '调用树面板' })
+  expect(await within(panel).findByRole('treeitem', { name: new RegExp(rootId) })).toBeTruthy()
+  return panel
+}
+
+test('stop 与 reply 命中 child 快照时真实携带 X-Controller-Epoch 并成功提交', async () => {
+  const user = userEvent.setup()
+  const stopCalls: Array<{ headers: Record<string, string>; body: unknown }> = []
+  const replyCalls: Array<{ headers: Record<string, string>; body: unknown }> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, chatRuntimeChildDetail())
+    if (url === `/api/sessions/clw_ses_a/delegations?limit=20`) {
+      return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+    }
+    if (url === '/api/sessions/clw_ses_b/stop' && method === 'POST') {
+      stopCalls.push({
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: JSON.parse(String(init?.body)) as unknown,
+      })
+      return json(202, { state: 'stop_requested', request_id: CHAT_DETAIL_REQUEST_ID })
+    }
+    if (url.includes('/api/sessions/clw_ses_b/interactions/') && method === 'POST') {
+      replyCalls.push({
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: JSON.parse(String(init?.body)) as unknown,
+      })
+      return json(200, { state: 'applied' })
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await openParentTreeSnapshot(user)
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('子会话乙运行中')).toBeTruthy()
+
+  await user.click(screen.getByRole('button', { name: '停止' }))
+  await waitFor(() => expect(stopCalls).toHaveLength(1))
+  expect(stopCalls[0]?.headers['X-Controller-Epoch']).toBe('2')
+  expect(stopCalls[0]?.body).toEqual({ connection_generation: 7 })
+
+  await user.click(screen.getByRole('button', { name: '提交回答' }))
+  await waitFor(() => expect(replyCalls).toHaveLength(1))
+  expect(replyCalls[0]?.headers['X-Controller-Epoch']).toBe('2')
+  expect(replyCalls[0]?.headers['Content-Type']).toBe('application/json')
+  expect(stopCalls).toHaveLength(1)
+})
+
+test('已知 child 带 header send 收到 409 stale 后 tombstone fail-closed 并保留草稿历史', async () => {
+  const user = userEvent.setup()
+  const sendPosts: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = []
+  let stopPosts = 0
+  let replyPosts = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'POST') {
+      sendPosts.push({
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+      })
+      return json(409, { error: 'stale_controller_epoch' })
+    }
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, chatRuntimeChildDetail())
+    if (url === `/api/sessions/clw_ses_a/delegations?limit=20`) {
+      return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+    }
+    if (url === '/api/sessions/clw_ses_b/stop' && method === 'POST') {
+      stopPosts += 1
+      return json(202, { state: 'stop_requested', request_id: CHAT_DETAIL_REQUEST_ID })
+    }
+    if (url.includes('/api/sessions/clw_ses_b/interactions/') && method === 'POST') {
+      replyPosts += 1
+      return json(200, { state: 'applied' })
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await openParentTreeSnapshot(user)
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('子会话乙运行中')).toBeTruthy()
+
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '待发送草稿')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(screen.getByText(/控制权已被其他客户端更新/)).toBeTruthy())
+  expect(sendPosts).toHaveLength(1)
+  const firstBody = sendPosts[0]!.body
+  expect(sendPosts[0]!.headers['X-Controller-Epoch']).toBe('2')
+  expect(firstBody.session_id).toBe('clw_ses_b')
+  expect(firstBody.text).toBe('待发送草稿')
+  expect(firstBody.request_id).toEqual(expect.any(String))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '待发送草稿')
+  expect(screen.getByText('子会话乙运行中')).toBeTruthy()
+  expect(screen.queryByText(/提交结果不确定/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '继续提交' })).toBeNull()
+
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+    ).toBe(true),
+  )
+  expect(sendPosts).toHaveLength(1)
+  expect(sendPosts[0]!.body.request_id).toBe(firstBody.request_id)
+
+  await user.click(screen.getByRole('button', { name: '停止' }))
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+    ).toBe(true),
+  )
+  expect(stopPosts).toBe(0)
+
+  const card = screen.getByRole('button', { name: '提交回答' }).closest('article') as HTMLElement
+  await user.click(within(card).getByRole('button', { name: '提交回答' }))
+  await waitFor(() =>
+    expect(within(card).getByRole('alert').textContent).toContain('请重新打开父会话核对调用树'),
+  )
+  expect(replyPosts).toBe(0)
+})
+
+test.each([
+  ['already_terminal', /会话已结束，不能继续操作/],
+  ['binding_mismatch', /控制权或目标绑定已变化，请重新核对调用树/],
+] as const)('已知 child 的 409/%s 使用固定分类、保留历史草稿并 tombstone', async (code, expected) => {
+  const user = userEvent.setup()
+  let posts = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'POST') {
+      posts += 1
+      return json(409, { error: code })
+    }
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, chatRuntimeChildDetail())
+    if (url === `/api/sessions/clw_ses_a/delegations?limit=20`) {
+      return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await openParentTreeSnapshot(user)
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('子会话乙运行中')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '分类草稿')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(screen.getByText(expected)).toBeTruthy())
+  expect(screen.getByText('子会话乙运行中')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '分类草稿')
+  expect(screen.queryByText(/提交结果不确定/)).toBeNull()
+  expect(posts).toBe(1)
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+    ).toBe(true),
+  )
+  expect(posts).toBe(1)
+})
+
+test.each(['stop', 'reply'] as const)('独立 fresh 上下文：child 旧 epoch 2 %s 收到 409 stale 后 fail-closed 且不自动重试', async (mode) => {
+  const user = userEvent.setup()
+  let stopPosts = 0
+  let replyPosts = 0
+  let stopHeader: string | null = null
+  let replyHeader: string | null = null
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, chatRuntimeChildDetail())
+    if (url === `/api/sessions/clw_ses_a/delegations?limit=20`) {
+      return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+    }
+    if (url === '/api/sessions/clw_ses_b/stop' && method === 'POST') {
+      stopPosts += 1
+      stopHeader = ((init?.headers ?? {}) as Record<string, string>)['X-Controller-Epoch'] ?? null
+      return json(409, { error: 'stale_controller_epoch' })
+    }
+    if (url.includes('/api/sessions/clw_ses_b/interactions/') && method === 'POST') {
+      replyPosts += 1
+      replyHeader = ((init?.headers ?? {}) as Record<string, string>)['X-Controller-Epoch'] ?? null
+      return json(409, { error: 'stale_controller_epoch' })
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await openParentTreeSnapshot(user)
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('子会话乙运行中')).toBeTruthy()
+
+  if (mode === 'stop') {
+    await user.click(screen.getByRole('button', { name: '停止' }))
+    await waitFor(() => expect(stopPosts).toBe(1))
+    await waitFor(() => expect(screen.getByText(/控制权已被其他客户端更新/)).toBeTruthy())
+    expect(stopHeader).toBe('2')
+    expect(stopPosts).toBe(1)
+    expect(screen.queryByText(/结果不确定|结果待确认/)).toBeNull()
+    const card = screen.getByRole('button', { name: '提交回答' }).closest('article') as HTMLElement
+    await user.click(within(card).getByRole('button', { name: '提交回答' }))
+    await waitFor(() =>
+      expect(within(card).getByRole('alert').textContent).toContain('请重新打开父会话核对调用树'),
+    )
+    expect(replyPosts).toBe(0)
+  } else {
+    const card = screen.getByRole('button', { name: '提交回答' }).closest('article') as HTMLElement
+    await user.click(within(card).getByRole('button', { name: '提交回答' }))
+    await waitFor(() => expect(replyPosts).toBe(1))
+    await waitFor(() =>
+      expect(within(card).getByRole('alert').textContent).toContain('控制权已被其他客户端更新'),
+    )
+    expect(replyHeader).toBe('2')
+    expect(replyPosts).toBe(1)
+    expect(screen.queryByText(/结果不确定|结果待确认/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: '停止' }))
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+      ).toBe(true),
+    )
+    expect(stopPosts).toBe(0)
+  }
+})
+
+test.each(['parent-active-panel-open', 'child-active', 'parent-panel-closed'] as const)(
+  'B7 确定性 409 仅当 source parent 为当前 active 且面板打开时 /delegations GET 恰好 +1（%s）',
+  async (scenario) => {
+    const user = userEvent.setup()
+    let delegationsCalls = 0
+    let resolveSend!: (value: Response) => void
+    const sendPending = new Promise<Response>((resolve) => {
+      resolveSend = resolve
+    })
+    let sendCount = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url === '/api/sessions' && method === 'POST') {
+        sendCount += 1
+        expect(((init?.headers ?? {}) as Record<string, string>)['X-Controller-Epoch']).toBe('2')
+        return sendPending
+      }
+      if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+      if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+      if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+      if (url === '/api/sessions/clw_ses_a/delegations?limit=20') {
+        delegationsCalls += 1
+        return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+      }
+      throw new Error(`unexpected request ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<Chat {...props} />)
+    await openParentTreeSnapshot(user)
+    expect(delegationsCalls).toBe(1)
+    await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+    expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+    await user.type(screen.getByRole('textbox', { name: '消息' }), 'B7 草稿')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(sendCount).toBe(1))
+
+    if (scenario === 'parent-active-panel-open') {
+      await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+      expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+      await user.click(screen.getByRole('button', { name: '调用树' }))
+      const panel = await screen.findByRole('complementary', { name: '调用树面板' })
+      await within(panel).findByRole('treeitem', { name: new RegExp(CHAT_ROOT) })
+      expect(delegationsCalls).toBe(2)
+      await act(async () => {
+        resolveSend(json(409, { error: 'stale_controller_epoch' }))
+      })
+      await waitFor(() => expect(delegationsCalls).toBe(3))
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(delegationsCalls).toBe(3)
+    } else if (scenario === 'child-active') {
+      await act(async () => {
+        resolveSend(json(409, { error: 'stale_controller_epoch' }))
+      })
+      await waitFor(() => expect(screen.getByText(/控制权已被其他客户端更新/)).toBeTruthy())
+      expect(delegationsCalls).toBe(1)
+    } else {
+      await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+      expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+      await act(async () => {
+        resolveSend(json(409, { error: 'stale_controller_epoch' }))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+      expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+      await user.type(screen.getByRole('textbox', { name: '消息' }), '再次发送')
+      await user.click(screen.getByRole('button', { name: '发送' }))
+      await waitFor(() =>
+        expect(
+          screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+        ).toBe(true),
+      )
+      expect(delegationsCalls).toBe(1)
+      expect(sendCount).toBe(1)
+    }
+  },
+)
+
+test('tree takeover 401 调用 onSessionExpired 并清空 Chat 快照，后续 child 写入 fail-closed', async () => {
+  const user = userEvent.setup()
+  const expired = vi.fn()
+  let sendPosts = 0
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'POST') {
+      sendPosts += 1
+      return json(202, { session: sessionB, request: { request_id: 'req_blocked', session_id: 'clw_ses_b', text: 'x', state: 'accepted' } })
+    }
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === `/api/sessions/clw_ses_a/delegations?limit=20`) {
+      return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+    }
+    if (url.includes(`/api/delegations/${CHAT_ROOT}/takeover`) && method === 'POST') {
+      return json(401, { error: 'unauthenticated' })
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} onSessionExpired={expired} />)
+  const panel = await openParentTreeSnapshot(user)
+  await user.click(within(panel).getByRole('treeitem', { name: new RegExp(CHAT_ROOT) }))
+  await user.click(within(panel).getByRole('button', { name: /接管控制权/ }))
+  await waitFor(() => expect(expired).toHaveBeenCalledTimes(1))
+  expect(await within(panel).findByText(/登录已失效/)).toBeTruthy()
+
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(await screen.findByText('乙的中文回答')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '401 后发送')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('请重新打开父会话核对调用树')),
+    ).toBe(true),
+  )
+  expect(sendPosts).toBe(0)
+})
+
+test('Bot recent_session 命中 child 快照时携带 X-Controller-Epoch，正文保留 choice/session_id', async () => {
+  const user = userEvent.setup()
+  const posts: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    if (url === '/api/sessions' && method === 'POST') {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      posts.push({ headers: (init?.headers ?? {}) as Record<string, string>, body })
+      return json(202, {
+        session: sessionB,
+        request: { request_id: String(body.request_id), session_id: 'clw_ses_b', text: String(body.text), state: 'accepted' },
+      })
+    }
+    if (url === '/api/sessions' && method === 'GET') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
+    if (url === `/api/sessions/clw_ses_a/delegations?limit=20`) {
+      return json(200, chatDelegationPage('clw_ses_a', CHAT_ROOT, 'clw_ses_b', 2))
+    }
+    throw new Error(`unexpected request ${url}`)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(
+    <Chat
+      {...props}
+      target={null}
+      botEntry={{
+        mode: 'ready',
+        selection: { botId: 'bot_ops', choice: 'recent_session', sessionId: 'clw_ses_b' },
+      }}
+      onBotEntryChange={vi.fn()}
+    />,
+  )
+  await openParentTreeSnapshot(user)
+  await user.click(screen.getByRole('button', { name: /新会话/ }))
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '继续乙会话')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.headers['X-Controller-Epoch']).toBe('2')
+  expect(posts[0]?.body).toMatchObject({
+    bot_id: 'bot_ops',
+    choice: 'recent_session',
+    session_id: 'clw_ses_b',
+    text: '继续乙会话',
+  })
 })
