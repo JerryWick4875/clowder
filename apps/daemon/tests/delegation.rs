@@ -3454,11 +3454,9 @@ async fn recv_json_frame(rx: &mut mpsc::Receiver<Message>, label: &str) -> Value
     serde_json::from_str(&text).unwrap()
 }
 
-async fn recv_cancel_ack(
-    rx: &mut mpsc::Receiver<Message>,
-    label: &str,
-) -> clowder_protocol::DelegationCancelAck {
+async fn recv_cancel_ack(rx: &mut mpsc::Receiver<Message>, label: &str) -> CancelAckCapture {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut frames = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let msg = tokio::time::timeout(remaining, rx.recv())
@@ -3467,13 +3465,70 @@ async fn recv_cancel_ack(
             .unwrap_or_else(|| panic!("channel closed waiting for cancel ack ({label})"));
         let Message::Text(text) = msg else { continue };
         let val: Value = serde_json::from_str(&text).unwrap();
+        frames.push(val.clone());
         if val["type"] == clowder_protocol::DELEGATION_CANCEL_ACK_TYPE {
             let ack: clowder_protocol::DelegationCancelAck = serde_json::from_value(val).unwrap();
             assert!(
                 clowder_protocol::validate_delegation_cancel_ack(&ack),
                 "emitted ack must satisfy protocol validator: {ack:?}"
             );
-            return ack;
+            return CancelAckCapture { ack, frames };
+        }
+    }
+}
+
+struct CancelAckCapture {
+    ack: clowder_protocol::DelegationCancelAck,
+    frames: Vec<Value>,
+}
+
+impl std::ops::Deref for CancelAckCapture {
+    type Target = clowder_protocol::DelegationCancelAck;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ack
+    }
+}
+
+async fn collect_frames_for(rx: &mut mpsc::Receiver<Message>, duration: Duration) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut frames = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return frames;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(Message::Text(text))) => frames.push(serde_json::from_str(&text).unwrap()),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return frames,
+        }
+    }
+}
+
+fn terminal_frames(frames: &[Value], delegation_id: &str) -> Vec<DelegationEventFrame> {
+    frames
+        .iter()
+        .filter(|frame| {
+            frame["type"] == clowder_protocol::DELEGATION_EVENT_TYPE
+                && frame["delegation_id"] == delegation_id
+                && frame["event"]["kind"] == "terminal"
+        })
+        .map(event_frame)
+        .collect()
+}
+
+fn assert_no_failed_terminals(frames: &[Value], delegation_id: &str, phase: &str) {
+    for terminal in terminal_frames(frames, delegation_id) {
+        if let DelegationEventData::Terminal {
+            state: DelegationTerminalState::Failed,
+            error_code,
+            ..
+        } = terminal.event
+        {
+            panic!(
+                "{phase} emitted failed terminal for {delegation_id}, error_code={error_code:?}"
+            );
         }
     }
 }
@@ -4246,7 +4301,7 @@ async fn daemon_chat_stop_stops_initial_delegation_child_turn_including_cold_sta
 
     // Give handle_stop a moment to register on the shared readiness watch channel, then release open_turn.
     tokio::time::sleep(Duration::from_millis(30)).await;
-    open_gate.notify_waiters();
+    open_gate.notify_one();
 
     let stop_ack = tokio::time::timeout(Duration::from_secs(5), stop_task)
         .await
@@ -4352,19 +4407,18 @@ async fn daemon_cancel_before_child_turn_registration(
         CSES_A,
         scope,
     ));
+    let pending_frames = collect_frames_for(&mut h.delegation_rx, Duration::from_millis(100)).await;
+    assert_no_failed_terminals(&pending_frames, DLG_A, "pending lock window");
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            recv_cancel_ack(&mut h.delegation_rx, "cancel must wait for lock release"),
-        )
-        .await
-        .is_err(),
-        "cancel must not return NotFound/NotActive before child lock acquisition"
+        pending_frames
+            .iter()
+            .all(|frame| { frame["type"] != clowder_protocol::DELEGATION_CANCEL_ACK_TYPE }),
+        "cancel must not return NotFound/NotActive before child lock acquisition, frames={pending_frames:?}"
     );
 
     // Release the lock holder, then let it finish so the cancelled child can
     // adopt the placeholder, observe the cancellation gate, and clean up.
-    open_gate.notify_waiters();
+    open_gate.notify_one();
     let holder_tx = wait_for_turn_sender(&h.fake, 0).await;
     let holder_native_sid = h.fake.lock().unwrap().opened_turns[0]
         .native_session_id
@@ -4374,10 +4428,12 @@ async fn daemon_cancel_before_child_turn_registration(
             session_id: holder_native_sid,
         }))
         .unwrap();
+    let mut release_frames = Vec::new();
     let mut cancel_ack: Option<clowder_protocol::DelegationCancelAck> = None;
     let mut terminal = None;
     while cancel_ack.is_none() || terminal.is_none() {
         let frame = recv_value(&mut h.delegation_rx).await;
+        release_frames.push(frame.clone());
         if frame["type"] == json!(clowder_protocol::DELEGATION_CANCEL_ACK_TYPE) {
             cancel_ack = Some(serde_json::from_value(frame).unwrap());
         } else if frame["type"] == json!(clowder_protocol::DELEGATION_EVENT_TYPE)
@@ -4386,6 +4442,12 @@ async fn daemon_cancel_before_child_turn_registration(
             terminal = Some(event_frame(&frame));
         }
     }
+    assert_no_failed_terminals(&release_frames, DLG_A, "lock release window");
+    assert_eq!(
+        terminal_frames(&release_frames, DLG_A).len(),
+        1,
+        "lock release must emit exactly one terminal event, frames={release_frames:?}"
+    );
     let cancel_ack = cancel_ack.expect("cancel ack");
     assert!(cancel_ack.ok);
     assert_eq!(
@@ -4415,12 +4477,27 @@ async fn daemon_cancel_before_child_turn_registration(
         scope,
     ));
     let duplicate = recv_cancel_ack(&mut h.delegation_rx, "duplicate cancelled child").await;
+    assert_no_failed_terminals(&duplicate.frames, DLG_A, "duplicate cancel ACK wait");
+    assert_eq!(
+        terminal_frames(&duplicate.frames, DLG_A).len(),
+        0,
+        "duplicate cancel ACK wait must not consume a second terminal event"
+    );
     assert_eq!(
         duplicate.outcome,
         clowder_protocol::DelegationCancelAckOutcome::Cancelled
     );
     assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
-    assert!(no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(100)).await);
+    let late_frames = collect_frames_for(&mut h.delegation_rx, Duration::from_millis(100)).await;
+    assert_no_failed_terminals(&late_frames, DLG_A, "late duplicate window");
+    assert_eq!(terminal_frames(&late_frames, DLG_A).len(), 0);
+    assert_eq!(
+        terminal_frames(&release_frames, DLG_A).len()
+            + terminal_frames(&duplicate.frames, DLG_A).len()
+            + terminal_frames(&late_frames, DLG_A).len(),
+        1,
+        "full cancellation flow must emit exactly one Terminal(Cancelled)"
+    );
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
@@ -4541,7 +4618,7 @@ async fn daemon_delegation_cancel_same_id_replay_and_different_id_concurrency() 
     // Disconnect cancels all 32 blocked cancel tasks cleanly without emitting ACKs.
     h2.service.disconnect().await;
     assert!(!h2.service.is_connected());
-    open_gate2.notify_waiters();
+    open_gate2.notify_one();
     tokio::time::sleep(Duration::from_millis(50)).await;
     while let Ok(Message::Text(text)) = h2.delegation_rx.try_recv() {
         let val: Value = serde_json::from_str(&text).unwrap();
@@ -4626,7 +4703,7 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
                 async move { send_chat_stop_and_recv(&chat_c, CSES_A, CREQ_A, &acc_c).await },
             );
         tokio::time::sleep(Duration::from_millis(30)).await;
-        open_gate.notify_waiters();
+        open_gate.notify_one();
 
         let waiter_ack = tokio::time::timeout(Duration::from_secs(5), stop_waiter)
             .await
@@ -4660,7 +4737,7 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
                 async move { send_chat_stop_and_recv(&chat_c, CSES_A, CREQ_A, &acc_c).await },
             );
         tokio::time::sleep(Duration::from_millis(30)).await;
-        open_gate.notify_waiters();
+        open_gate.notify_one();
 
         let waiter_ack = tokio::time::timeout(Duration::from_secs(5), stop_waiter)
             .await
