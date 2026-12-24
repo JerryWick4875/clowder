@@ -4108,6 +4108,31 @@ async fn reply_chat_interaction(
             &interaction.state,
         );
     }
+    // A permission reject message is only valid when the effective session
+    // capability explicitly supports it. Refuse before claiming the
+    // interaction so an unsupported capability never consumes or permanently
+    // settles the pending upstream approval.
+    if kind == InteractionKind::Permission
+        && decision == InteractionDecision::Reject
+        && reply.message.is_some()
+        && state
+            .targets
+            .capability_projection(
+                &interaction.environment_id,
+                interaction.connection_generation,
+                &instance_id,
+                Some(&session_id),
+            )
+            .supports_permission_reject_message
+            .state
+            != clowder_protocol::CapabilityState::Supported
+    {
+        return interaction_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported",
+            &interaction.state,
+        );
+    }
     let claimed = match state.targets.with_generation_current(
         &interaction.environment_id,
         interaction.connection_generation,

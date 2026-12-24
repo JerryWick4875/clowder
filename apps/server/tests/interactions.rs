@@ -131,7 +131,45 @@ async fn current_generation(setup: &Setup) -> u64 {
     panic!("environment did not become online")
 }
 
+fn interaction_capabilities_projection(
+    generation: u64,
+    capabilities: &[&str],
+    reject_message_supported: bool,
+) -> Value {
+    let entry = |supported: bool| {
+        if supported {
+            json!({"state": "supported", "source": "probe"})
+        } else {
+            json!({"state": "unsupported", "source": "probe"})
+        }
+    };
+    json!({
+        "tool": "opencode",
+        "instance_id": "opencode-work",
+        "connection_generation": generation,
+        "interactions": {
+            "permission": entry(capabilities.contains(&"permission")),
+            "question": entry(capabilities.contains(&"question")),
+        },
+        "supports_interrupt": entry(false),
+        "supports_history_replay": {"state": "supported", "source": "adapter_projection"},
+        "supports_permission_reject_message": entry(reject_message_supported),
+        "supports_steer": {"state": "unsupported", "source": "adapter_projection"},
+        "supports_tool_injection": {"state": "supported", "source": "probe"},
+        "supports_config_options": {"state": "unsupported", "source": "adapter_projection"},
+        "config_options": [],
+    })
+}
+
 async fn setup(capabilities: &[&str]) -> Setup {
+    setup_inner(capabilities, None).await
+}
+
+async fn setup_with_capabilities(capabilities: &[&str], reject_message_supported: bool) -> Setup {
+    setup_inner(capabilities, Some(reject_message_supported)).await
+}
+
+async fn setup_inner(capabilities: &[&str], reject_message_supported: Option<bool>) -> Setup {
     let fixture = Fixture::new();
     let server = fixture.start();
     let client = fixture.client();
@@ -177,22 +215,26 @@ async fn setup(capabilities: &[&str]) -> Setup {
         }
     });
     let target = next_daemon_type(&mut setup.daemon, "target_request").await;
-    send_daemon(
-        &mut setup.daemon,
-        json!({
-            "type":"target_response",
-            "request_id":target["request_id"],
-            "environment_id":setup.env_id,
-            "action":"check_directory",
-            "ok":true,
-            "instance_id":"opencode-work",
-            "directory":"/tmp/chat-work",
-            "canonical_directory":"/tmp/chat-work",
-            "models":[],
-            "interactions":capabilities,
-        }),
-    )
-    .await;
+    let mut target_response = json!({
+        "type":"target_response",
+        "request_id":target["request_id"],
+        "environment_id":setup.env_id,
+        "action":"check_directory",
+        "ok":true,
+        "instance_id":"opencode-work",
+        "directory":"/tmp/chat-work",
+        "canonical_directory":"/tmp/chat-work",
+        "models":[],
+        "interactions":capabilities,
+    });
+    if let Some(reject_message_supported) = reject_message_supported {
+        target_response["capabilities"] = interaction_capabilities_projection(
+            setup.generation,
+            capabilities,
+            reject_message_supported,
+        );
+    }
+    send_daemon(&mut setup.daemon, target_response).await;
     assert_eq!(pending.await.unwrap().status(), 200);
 
     let post = tokio::spawn({
@@ -270,6 +312,61 @@ async fn create_additional_session(setup: &mut Setup, request_id: &'static str) 
     send_daemon(
         &mut setup.daemon,
         json!({"type":"chat_ack","request_id":request_id,"environment_id":setup.env_id,"session_id":session_id,"ok":true}),
+    )
+    .await;
+    assert_eq!(post.await.unwrap().status(), 202);
+    session_id
+}
+
+async fn create_additional_session_with_capabilities(
+    setup: &mut Setup,
+    request_id: &'static str,
+    capabilities: &[&str],
+    projection: Value,
+) -> String {
+    let post = tokio::spawn({
+        let client = setup.client.clone();
+        let url = setup.server.url("/api/sessions");
+        let origin = setup.server.origin();
+        let cookie = setup.cookie.clone();
+        let csrf = setup.csrf.clone();
+        let env_id = setup.env_id.clone();
+        let generation = setup.generation;
+        async move {
+            client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&json!({
+                    "request_id":request_id,
+                    "environment_id":env_id,
+                    "instance_id":"opencode-work",
+                    "directory":"/tmp/chat-work",
+                    "canonical_directory":"/tmp/chat-work",
+                    "connection_generation":generation,
+                    "model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"},
+                    "text":"带会话能力收窄的交互测试"
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+    let session_id = submit["session_id"].as_str().unwrap().to_owned();
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type":"chat_ack",
+            "request_id":request_id,
+            "environment_id":setup.env_id,
+            "session_id":session_id,
+            "ok":true,
+            "interactions":capabilities,
+            "supports_interrupt":false,
+            "capabilities":projection,
+        }),
     )
     .await;
     assert_eq!(post.await.unwrap().status(), 202);
@@ -668,7 +765,7 @@ async fn server_failed_directory_validation_does_not_cache_interaction_capabilit
 #[tokio::test]
 async fn server_interaction_rejects_expired_duplicate_cross_session_cross_account_and_wrong_environment()
  {
-    let mut setup = setup(&["permission", "question"]).await;
+    let mut setup = setup_with_capabilities(&["permission", "question"], true).await;
     send_event(&mut setup, permission_event("per_rules")).await;
     wait_interaction_state(&setup, "permission:per_rules", "pending").await;
 
@@ -975,6 +1072,260 @@ async fn server_interaction_reply_rejects_auth_csrf_always_and_forged_authority_
         "permission:per_negative"
     );
     assert_eq!(snapshot["interactions"][0]["state"], "pending");
+}
+
+#[tokio::test]
+async fn server_permission_reject_message_is_rejected_before_claim_when_unsupported() {
+    let mut setup = setup_with_capabilities(&["permission"], false).await;
+    send_event(&mut setup, permission_event("per_reject_msg_reject")).await;
+    wait_interaction_state(&setup, "permission:per_reject_msg_reject", "pending").await;
+
+    let before = detail(&setup).await;
+    let denied = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_reject",
+        json!({"decision":"reject","message":"private reject note"}),
+    )
+    .await;
+    assert_eq!(denied.status(), 422);
+    let denied_body: Value = denied.json().await.unwrap();
+    assert_eq!(denied_body["error"], json!("unsupported"));
+    assert_eq!(denied_body["state"], json!("pending"));
+    assert!(
+        timeout(
+            Duration::from_millis(150),
+            next_daemon_type(&mut setup.daemon, "chat_interaction_reply")
+        )
+        .await
+        .is_err(),
+        "an unsupported reject message must not be dispatched to the Daemon"
+    );
+    let after = detail(&setup).await;
+    assert_eq!(
+        after["latest_seq"], before["latest_seq"],
+        "a capability refusal must not append claim or settlement events"
+    );
+    let stored = after["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_reject_msg_reject"))
+        .unwrap();
+    assert_eq!(stored["state"], json!("pending"));
+    assert!(stored["decision"].is_null());
+    assert!(stored["outcome"].is_null());
+    assert!(!after.to_string().contains("private reject note"));
+    assert!(!setup.server.logs().contains("private reject note"));
+
+    let accepted = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_reject",
+        json!({"decision":"reject"}),
+    )
+    .await;
+    assert_eq!(accepted.status(), 202);
+    let outbound = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+    assert_eq!(
+        outbound["interaction_id"],
+        json!("permission:per_reject_msg_reject")
+    );
+    assert_eq!(outbound["decision"], json!("reject"));
+    assert!(outbound.get("message").is_none());
+    let ack = interaction_ack(
+        &setup,
+        "permission:per_reject_msg_reject",
+        "reject",
+        "applied",
+    );
+    send_daemon(&mut setup.daemon, ack).await;
+    let settled =
+        wait_interaction_state(&setup, "permission:per_reject_msg_reject", "applied").await;
+    let stored = settled["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_reject_msg_reject"))
+        .unwrap();
+    assert_eq!(stored["decision"], json!("reject"));
+    assert_eq!(stored["outcome"], json!("applied"));
+
+    send_event(&mut setup, permission_event("per_reject_msg_once")).await;
+    wait_interaction_state(&setup, "permission:per_reject_msg_once", "pending").await;
+    let denied = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_once",
+        json!({"decision":"reject","message":"another private note"}),
+    )
+    .await;
+    assert_eq!(denied.status(), 422);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"],
+        json!("unsupported")
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(150),
+            next_daemon_type(&mut setup.daemon, "chat_interaction_reply")
+        )
+        .await
+        .is_err()
+    );
+    let pending = wait_interaction_state(&setup, "permission:per_reject_msg_once", "pending").await;
+    let stored = pending["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_reject_msg_once"))
+        .unwrap();
+    assert_eq!(stored["state"], json!("pending"));
+    assert!(stored["outcome"].is_null());
+
+    let accepted = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_once",
+        json!({"decision":"once"}),
+    )
+    .await;
+    assert_eq!(accepted.status(), 202);
+    let outbound = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+    assert_eq!(
+        outbound["interaction_id"],
+        json!("permission:per_reject_msg_once")
+    );
+    assert_eq!(outbound["decision"], json!("once"));
+    let ack = interaction_ack(&setup, "permission:per_reject_msg_once", "once", "applied");
+    send_daemon(&mut setup.daemon, ack).await;
+    let settled = wait_interaction_state(&setup, "permission:per_reject_msg_once", "applied").await;
+    let stored = settled["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_reject_msg_once"))
+        .unwrap();
+    assert_eq!(stored["decision"], json!("once"));
+    assert_eq!(stored["outcome"], json!("applied"));
+}
+
+#[tokio::test]
+async fn server_permission_reject_message_is_forwarded_when_capability_supported() {
+    let mut setup = setup_with_capabilities(&["permission"], true).await;
+    send_event(&mut setup, permission_event("per_reject_msg_supported")).await;
+    wait_interaction_state(&setup, "permission:per_reject_msg_supported", "pending").await;
+    let accepted = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_supported",
+        json!({"decision":"reject","message":"private supported note"}),
+    )
+    .await;
+    assert_eq!(accepted.status(), 202);
+    assert_eq!(
+        accepted.json::<Value>().await.unwrap()["state"],
+        json!("claimed")
+    );
+    let outbound = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+    assert_eq!(
+        outbound["interaction_id"],
+        json!("permission:per_reject_msg_supported")
+    );
+    assert_eq!(outbound["decision"], json!("reject"));
+    assert_eq!(outbound["message"], json!("private supported note"));
+    let ack = interaction_ack(
+        &setup,
+        "permission:per_reject_msg_supported",
+        "reject",
+        "applied",
+    );
+    send_daemon(&mut setup.daemon, ack).await;
+    let settled =
+        wait_interaction_state(&setup, "permission:per_reject_msg_supported", "applied").await;
+    let stored = settled["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_reject_msg_supported"))
+        .unwrap();
+    assert_eq!(stored["decision"], json!("reject"));
+    assert_eq!(stored["outcome"], json!("applied"));
+    assert!(!settled.to_string().contains("private supported note"));
+    assert!(!setup.server.logs().contains("private supported note"));
+}
+
+#[tokio::test]
+async fn server_session_narrowed_reject_message_capability_still_rejects_before_claim() {
+    let mut setup = setup_with_capabilities(&["permission"], true).await;
+    let narrowed_projection =
+        interaction_capabilities_projection(setup.generation, &["permission"], false);
+    let narrowed_session = create_additional_session_with_capabilities(
+        &mut setup,
+        "req_reject_msg_narrowed",
+        &["permission"],
+        narrowed_projection,
+    )
+    .await;
+    setup.session_id = narrowed_session;
+    setup.request_id = "req_reject_msg_narrowed".into();
+    send_event(&mut setup, permission_event("per_reject_msg_narrowed")).await;
+    wait_interaction_state(&setup, "permission:per_reject_msg_narrowed", "pending").await;
+    let denied = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_narrowed",
+        json!({"decision":"reject","message":"session narrowed note"}),
+    )
+    .await;
+    assert_eq!(denied.status(), 422);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["error"], json!("unsupported"));
+    assert_eq!(body["state"], json!("pending"));
+    assert!(
+        timeout(
+            Duration::from_millis(150),
+            next_daemon_type(&mut setup.daemon, "chat_interaction_reply")
+        )
+        .await
+        .is_err()
+    );
+    let pending =
+        wait_interaction_state(&setup, "permission:per_reject_msg_narrowed", "pending").await;
+    let stored = pending["interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["interaction_id"] == json!("permission:per_reject_msg_narrowed"))
+        .unwrap();
+    assert_eq!(stored["state"], json!("pending"));
+    assert!(stored["outcome"].is_null());
+
+    let accepted = reply(
+        &setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:per_reject_msg_narrowed",
+        json!({"decision":"once"}),
+    )
+    .await;
+    assert_eq!(accepted.status(), 202);
+    let outbound = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+    assert_eq!(outbound["decision"], json!("once"));
+    let ack = interaction_ack(
+        &setup,
+        "permission:per_reject_msg_narrowed",
+        "once",
+        "applied",
+    );
+    send_daemon(&mut setup.daemon, ack).await;
+    wait_interaction_state(&setup, "permission:per_reject_msg_narrowed", "applied").await;
 }
 
 #[tokio::test]
