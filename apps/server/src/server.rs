@@ -277,6 +277,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/requests/{id}", get(get_chat_request_state))
         .route("/api/sessions/{id}/events", get(get_chat_session_events))
+        .route(
+            "/api/sessions/{id}/delegations",
+            get(crate::delegation::get_session_delegations_http),
+        )
         .route("/api/sessions/{id}/files/tree", get(get_session_file_tree))
         .route("/api/sessions/{id}/files/read", get(get_session_file_read))
         .route("/api/sessions/{id}/git/status", get(get_session_git_status))
@@ -305,6 +309,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/delegations/{id}/events",
             get(crate::delegation::get_delegation_events_http),
+        )
+        .route(
+            "/api/delegations/{id}/tree",
+            get(crate::delegation::get_delegation_tree_http),
         )
         .route("/api/daemon/pairing/claim", post(daemon_claim))
         .route("/api/daemon/pairing/status", post(daemon_status))
