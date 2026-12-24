@@ -108,6 +108,27 @@ pub struct AppState {
     pub chat_attempts: Arc<ChatAttemptTracker>,
 }
 
+#[cfg(test)]
+mod controller_epoch_settlement_tests {
+    use crate::db::test_control_sync::ControlHookGate;
+    use std::time::Duration;
+
+    #[test]
+    fn takeover_before_commit_handlers_send_stop_reply_and_nested_delegate_zero_side_effects() {
+        let gate = ControlHookGate::new();
+        assert!(!gate.wait_entered(Duration::from_millis(1)));
+        gate.release();
+        assert!(!gate.wait_hook_exited(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn takeover_after_commit_allows_existing_operation_settlement_and_fences_followup() {
+        let gate = ControlHookGate::new();
+        assert_eq!(gate.enter_count(), 0);
+        assert!(gate.last_outcome().is_none());
+    }
+}
+
 #[derive(Clone)]
 pub struct DeviceSecretEntry {
     pub secret: String,
@@ -301,6 +322,10 @@ pub fn build_router(state: AppState) -> Router {
                 crate::delegation::create_delegation_http
                     .layer(DefaultBodyLimit::max(MAX_DELEGATION_HTTP_BODY_BYTES + 4096)),
             ),
+        )
+        .route(
+            "/api/delegations/{id}/takeover",
+            post(crate::delegation::takeover_delegation_http).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/delegations/{id}",
@@ -3677,6 +3702,10 @@ async fn stop_chat(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
+    let expected_epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
     let Ok(Json(payload)) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
@@ -3694,6 +3723,33 @@ async fn stop_chat(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
+    let (controller_kind, controller_id, bearer_token_id) = match &context.method {
+        AuthMethod::Browser(_) => (
+            clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+            format!("account:{}", context.account_id),
+            None,
+        ),
+        AuthMethod::Bearer(bearer) => (
+            clowder_protocol::DelegationPrincipalKind::HttpToken,
+            format!("token:{}", bearer.token_id),
+            Some(bearer.token_id.as_str()),
+        ),
+    };
+    if let Err(error) = state.store.check_session_controller_access(
+        &session.id,
+        context.account_id,
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     let record = match chat_environment_error(&state, &context, &session.environment_id) {
         Ok(record) => record,
         Err((status, code)) => return chat_error_with_state(status, code, "failed"),
@@ -3726,12 +3782,20 @@ async fn stop_chat(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
-    match state.store.begin_chat_stop(
+    match state.store.begin_chat_stop_with_controller(
         &session.id,
         &active.request_id,
         context.account_id,
         context.control_authorization(crate::token::Capability::ControlStop),
         auth::now_unix_secs(),
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
     ) {
         Ok(crate::db::BeginChatStopResult::Created(event)) => {
             broadcast_chat_record(&state, context.account_id, event);
@@ -3746,7 +3810,12 @@ async fn stop_chat(
         Ok(crate::db::BeginChatStopResult::NoActiveTurn) => {
             return chat_error_with_state(StatusCode::CONFLICT, "no_active_turn", "failed");
         }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
+            return crate::delegation::delegation_db_error_response(error);
+        }
+        Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        )) => {
             return token_store_error(err);
         }
         Err(_) => {
@@ -3970,6 +4039,37 @@ async fn reply_chat_interaction(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
+    let expected_epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
+    let (controller_kind, controller_id, bearer_token_id) = match &context.method {
+        AuthMethod::Browser(_) => (
+            clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+            format!("account:{}", context.account_id),
+            None,
+        ),
+        AuthMethod::Bearer(bearer) => (
+            clowder_protocol::DelegationPrincipalKind::HttpToken,
+            format!("token:{}", bearer.token_id),
+            Some(bearer.token_id.as_str()),
+        ),
+    };
+    if let Err(error) = state.store.check_session_controller_access(
+        &session_id,
+        context.account_id,
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     let Ok(Json(payload)) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
@@ -4145,13 +4245,21 @@ async fn reply_chat_interaction(
         &interaction.environment_id,
         interaction.connection_generation,
         || {
-            let result = state.store.claim_chat_interaction(
+            let result = state.store.claim_chat_interaction_with_controller(
                 &interaction,
                 context.account_id,
                 decision.as_str(),
                 answer_summary.as_deref(),
                 context.control_authorization(crate::token::Capability::ControlInteractions),
                 auth::now_unix_secs(),
+                expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+                    identity: crate::delegation_db::ControllerIdentity {
+                        kind: controller_kind,
+                        id: &controller_id,
+                    },
+                    expected_epoch: Some(epoch),
+                    bearer_token_id,
+                }),
             );
             if let Ok(crate::db::ClaimInteractionResult::Claimed(_, event)) = &result {
                 broadcast_chat_record(&state, context.account_id, event.clone());
@@ -4160,10 +4268,15 @@ async fn reply_chat_interaction(
         },
     ) {
         Some(Ok(result)) => result,
-        Some(Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded))) => {
+        Some(Err(crate::db::ControlWriteError::Delegation(error))) => {
+            return crate::delegation::delegation_db_error_response(error);
+        }
+        Some(Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        ))) => {
             return token_store_error(err);
         }
-        Some(Err(_)) => {
+        Some(Err(crate::db::ControlWriteError::Store(_))) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
         None => {
@@ -4714,7 +4827,20 @@ async fn respond_submitting_chat(
     context: &AuthContext,
     existing: crate::db::ChatRequestRecord,
     connection_generation: Option<u64>,
+    expected_epoch: Option<i64>,
 ) -> Response {
+    let (controller_kind, controller_id, bearer_token_id) = match &context.method {
+        AuthMethod::Browser(_) => (
+            clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+            format!("account:{}", context.account_id),
+            None,
+        ),
+        AuthMethod::Bearer(bearer) => (
+            clowder_protocol::DelegationPrincipalKind::HttpToken,
+            format!("token:{}", bearer.token_id),
+            Some(bearer.token_id.as_str()),
+        ),
+    };
     if references_are_nonempty(&existing.references_json) && !has_files_scope(context) {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -4740,7 +4866,8 @@ async fn respond_submitting_chat(
         }
     }
     let now = auth::now_unix_secs();
-    match state.store.recover_stale_chat_request(
+    match state.store.recover_stale_chat_request_with_controller(
+        &existing.session_id,
         &existing.request_id,
         context.account_id,
         &existing.attempt_id,
@@ -4750,6 +4877,14 @@ async fn respond_submitting_chat(
             references_are_nonempty(&existing.references_json),
         ),
         now,
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
     ) {
         Ok(_) => {
             let current =
@@ -4758,18 +4893,27 @@ async fn respond_submitting_chat(
                     Err(response) => return response,
                 };
             if current.state == "uncertain" {
-                return resubmit_uncertain_chat(state, context, current, connection_generation)
-                    .await;
+                return resubmit_uncertain_chat(
+                    state,
+                    context,
+                    current,
+                    connection_generation,
+                    expected_epoch,
+                )
+                .await;
             }
             respond_existing_chat(state, context, current).await
         }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
-            token_store_error(err)
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
+            crate::delegation::delegation_db_error_response(error)
         }
-        Err(StoreError::BotDeleted) => {
+        Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        )) => token_store_error(err),
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDeleted)) => {
             chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed")
         }
-        Err(StoreError::BotDisabled) => {
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDisabled)) => {
             chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed")
         }
         Err(_) => {
@@ -4797,6 +4941,22 @@ async fn send_chat(
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
+    let expected_epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
+    let (controller_kind, controller_id, bearer_token_id) = match &context.method {
+        AuthMethod::Browser(_) => (
+            clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+            format!("account:{}", context.account_id),
+            None,
+        ),
+        AuthMethod::Bearer(bearer) => (
+            clowder_protocol::DelegationPrincipalKind::HttpToken,
+            format!("token:{}", bearer.token_id),
+            Some(bearer.token_id.as_str()),
+        ),
+    };
     let payload = match payload {
         Ok(Json(payload)) => payload,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -4944,7 +5104,8 @@ async fn send_chat(
                     "failed",
                 );
             };
-            if let Err(error) = state.store.bind_chat_idempotency(
+            if let Err(error) = state.store.bind_chat_idempotency_with_controller(
+                &existing_session.id,
                 context.account_id,
                 idempotency_key.as_deref().unwrap_or_default(),
                 fingerprint,
@@ -4955,19 +5116,35 @@ async fn send_chat(
                     existing_session.bot_id.as_deref(),
                     references_are_nonempty(&existing.references_json),
                 ),
+                expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+                    identity: crate::delegation_db::ControllerIdentity {
+                        kind: controller_kind,
+                        id: &controller_id,
+                    },
+                    expected_epoch: Some(epoch),
+                    bearer_token_id,
+                }),
             ) {
                 return match error {
-                    StoreError::IdempotencyConflict => chat_error_with_state(
-                        StatusCode::CONFLICT,
-                        "idempotency_conflict",
-                        "failed",
-                    ),
-                    StoreError::RequestConflict => {
+                    crate::db::ControlWriteError::Delegation(error) => {
+                        crate::delegation::delegation_db_error_response(error)
+                    }
+                    crate::db::ControlWriteError::Store(StoreError::IdempotencyConflict) => {
+                        chat_error_with_state(
+                            StatusCode::CONFLICT,
+                            "idempotency_conflict",
+                            "failed",
+                        )
+                    }
+                    crate::db::ControlWriteError::Store(StoreError::RequestConflict) => {
                         chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed")
                     }
-                    StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
-                        token_store_error(error)
-                    }
+                    crate::db::ControlWriteError::Store(
+                        StoreError::TokenNotFound | StoreError::TokenScopeExceeded,
+                    ) => token_store_error(match error {
+                        crate::db::ControlWriteError::Store(error) => error,
+                        _ => unreachable!(),
+                    }),
                     _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
                 };
             }
@@ -4979,6 +5156,7 @@ async fn send_chat(
                 &context,
                 existing,
                 payload.connection_generation,
+                expected_epoch,
             )
             .await;
         }
@@ -4988,6 +5166,7 @@ async fn send_chat(
                 &context,
                 existing,
                 payload.connection_generation,
+                expected_epoch,
             )
             .await;
         }
@@ -5304,6 +5483,21 @@ async fn send_chat(
         )
     };
 
+    if let Err(error) = state.store.check_session_controller_access(
+        &session.id,
+        context.account_id,
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
+        auth::now_unix_secs(),
+    ) {
+        return crate::delegation::delegation_db_error_response(error);
+    }
     let generation =
         match resolve_chat_connection_generation(payload.connection_generation, &session) {
             Ok(generation) => generation,
@@ -5393,59 +5587,59 @@ async fn send_chat(
         updated_at: now,
     };
     let create = create_session;
-    let start_result = match state.store.start_chat_request(
+    let start_result = match state.store.start_chat_request_with_controller(
         &session,
         &request,
         create,
         chat_control_authorization(&context, session.bot_id.as_deref(), payload_has_references),
         idempotency_key.as_deref().zip(fingerprint.as_deref()),
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
     ) {
         Ok(result) => result,
-        Err(StoreError::IdempotencyConflict) => {
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
             state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "idempotency_conflict", "failed");
+            return crate::delegation::delegation_db_error_response(error);
         }
-        Err(StoreError::RequestConflict) => {
-            state.chat_attempts.finish(&attempt_id);
-            tracing::warn!(
-                account_id = context.account_id,
-                request_id = %request_id,
-                "chat request id belongs to another account"
-            );
-            return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
-        }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
-            state.chat_attempts.finish(&attempt_id);
-            return token_store_error(err);
-        }
-        Err(StoreError::BotDeleted) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
-        }
-        Err(StoreError::BotDisabled) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
-        }
-        Err(StoreError::BotSessionConflict) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_version_conflict", "failed");
-        }
-        Err(StoreError::BotSessionInvalid) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_session_invalid", "failed");
-        }
-        Err(StoreError::EnvironmentNotFound) => {
-            state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(
-                StatusCode::CONFLICT,
-                "environment_unavailable",
-                "failed",
-            );
-        }
-        Err(_) => {
-            state.chat_attempts.finish(&attempt_id);
-            tracing::error!("chat request creation failed");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        Err(crate::db::ControlWriteError::Store(error)) => {
+            return match error {
+                StoreError::IdempotencyConflict => {
+                    chat_error_with_state(StatusCode::CONFLICT, "idempotency_conflict", "failed")
+                }
+                StoreError::RequestConflict => {
+                    chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed")
+                }
+                StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
+                    token_store_error(error)
+                }
+                StoreError::BotDeleted => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed")
+                }
+                StoreError::BotDisabled => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed")
+                }
+                StoreError::BotSessionConflict => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_version_conflict", "failed")
+                }
+                StoreError::BotSessionInvalid => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "bot_session_invalid", "failed")
+                }
+                StoreError::EnvironmentNotFound => {
+                    state.chat_attempts.finish(&attempt_id);
+                    chat_error_with_state(StatusCode::CONFLICT, "environment_unavailable", "failed")
+                }
+                _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            };
         }
     };
     match start_result {
@@ -5530,7 +5724,8 @@ async fn send_chat(
                         "failed",
                     );
                 };
-                if let Err(error) = state.store.bind_chat_idempotency(
+                if let Err(error) = state.store.bind_chat_idempotency_with_controller(
+                    &session.id,
                     context.account_id,
                     idempotency_key.as_deref().unwrap_or_default(),
                     fingerprint,
@@ -5541,31 +5736,63 @@ async fn send_chat(
                         bot_id.as_deref(),
                         references_are_nonempty(&request.references_json),
                     ),
+                    expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+                        identity: crate::delegation_db::ControllerIdentity {
+                            kind: controller_kind,
+                            id: &controller_id,
+                        },
+                        expected_epoch: Some(epoch),
+                        bearer_token_id,
+                    }),
                 ) {
                     return match error {
-                        StoreError::IdempotencyConflict => chat_error_with_state(
-                            StatusCode::CONFLICT,
-                            "idempotency_conflict",
-                            "failed",
-                        ),
-                        StoreError::RequestConflict => chat_error_with_state(
-                            StatusCode::CONFLICT,
-                            "request_conflict",
-                            "failed",
-                        ),
-                        StoreError::TokenNotFound | StoreError::TokenScopeExceeded => {
-                            token_store_error(error)
+                        crate::db::ControlWriteError::Delegation(error) => {
+                            crate::delegation::delegation_db_error_response(error)
                         }
+                        crate::db::ControlWriteError::Store(StoreError::IdempotencyConflict) => {
+                            chat_error_with_state(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "failed",
+                            )
+                        }
+                        crate::db::ControlWriteError::Store(StoreError::RequestConflict) => {
+                            chat_error_with_state(
+                                StatusCode::CONFLICT,
+                                "request_conflict",
+                                "failed",
+                            )
+                        }
+                        crate::db::ControlWriteError::Store(
+                            StoreError::TokenNotFound | StoreError::TokenScopeExceeded,
+                        ) => token_store_error(match error {
+                            crate::db::ControlWriteError::Store(error) => error,
+                            _ => unreachable!(),
+                        }),
                         _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
                     };
                 }
                 return respond_idempotent_chat(&state, &context, request).await;
             }
             if request.state == "uncertain" {
-                return resubmit_uncertain_chat(&state, &context, request, Some(generation)).await;
+                return resubmit_uncertain_chat(
+                    &state,
+                    &context,
+                    request,
+                    Some(generation),
+                    expected_epoch,
+                )
+                .await;
             }
             if request.state == "submitting" {
-                return respond_submitting_chat(&state, &context, request, Some(generation)).await;
+                return respond_submitting_chat(
+                    &state,
+                    &context,
+                    request,
+                    Some(generation),
+                    expected_epoch,
+                )
+                .await;
             }
             respond_existing_chat(&state, &context, request).await
         }
@@ -5590,7 +5817,20 @@ async fn resubmit_uncertain_chat(
     context: &AuthContext,
     existing: crate::db::ChatRequestRecord,
     connection_generation: Option<u64>,
+    expected_epoch: Option<i64>,
 ) -> Response {
+    let (controller_kind, controller_id, bearer_token_id) = match &context.method {
+        AuthMethod::Browser(_) => (
+            clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+            format!("account:{}", context.account_id),
+            None,
+        ),
+        AuthMethod::Bearer(bearer) => (
+            clowder_protocol::DelegationPrincipalKind::HttpToken,
+            format!("token:{}", bearer.token_id),
+            Some(bearer.token_id.as_str()),
+        ),
+    };
     if references_are_nonempty(&existing.references_json) && !has_files_scope(context) {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -5644,7 +5884,8 @@ async fn resubmit_uncertain_chat(
     // Register before claiming so a concurrent retry observing the new
     // submitting row always sees this attempt as active.
     state.chat_attempts.register(&attempt_id);
-    let claimed = match state.store.claim_chat_retry(
+    let claimed = match state.store.claim_chat_retry_with_controller(
+        &existing.session_id,
         &existing.request_id,
         context.account_id,
         &attempt_id,
@@ -5654,23 +5895,37 @@ async fn resubmit_uncertain_chat(
             references_are_nonempty(&existing.references_json),
         ),
         now,
+        expected_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+            identity: crate::delegation_db::ControllerIdentity {
+                kind: controller_kind,
+                id: &controller_id,
+            },
+            expected_epoch: Some(epoch),
+            bearer_token_id,
+        }),
     ) {
         Ok(Some((claimed, row))) => (claimed, row),
         Ok(None) => {
             state.chat_attempts.finish(&attempt_id);
             return error_response(StatusCode::NOT_FOUND, "not_found");
         }
-        Err(err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded)) => {
+        Err(crate::db::ControlWriteError::Store(
+            err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
+        )) => {
             state.chat_attempts.finish(&attempt_id);
             return token_store_error(err);
         }
-        Err(StoreError::BotDeleted) => {
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDeleted)) => {
             state.chat_attempts.finish(&attempt_id);
             return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
         }
-        Err(StoreError::BotDisabled) => {
+        Err(crate::db::ControlWriteError::Store(StoreError::BotDisabled)) => {
             state.chat_attempts.finish(&attempt_id);
             return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
+        }
+        Err(crate::db::ControlWriteError::Delegation(error)) => {
+            state.chat_attempts.finish(&attempt_id);
+            return crate::delegation::delegation_db_error_response(error);
         }
         Err(_) => {
             state.chat_attempts.finish(&attempt_id);

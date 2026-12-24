@@ -109,6 +109,14 @@ cargo run --locked -p clowder-server -- serve --help
 
 ### 委派契约与 API（S5-1a，#100）
 
+#### Controller epoch 接管（#112）
+
+`POST /api/delegations/{id}/takeover` 接收严格的 JSON `{ "expected_controller_epoch": <正整数> }`，请求体上限为 4 KiB，未知字段、查询参数和非规范整数均返回 `400 invalid_request`。登录浏览器仍先执行同源 Origin 与 CSRF 校验，Bearer 需要 `delegation` scope。成功响应返回新旧控制者和 epoch，以及 `controller_changed` 事件序号。终态优先返回 `409 already_terminal`，epoch 竞争失败返回 `409 stale_controller_epoch`，跨账号按 `404 not_found` 处理。
+
+委派子会话的 `POST /api/sessions`、`/stop`、`/reply` 和嵌套 `POST /api/delegations` 写入需要 `X-Controller-Epoch`。该请求头在 CSRF/Origin 之后、正文解析、幂等检查和目标探测之前严格解析。普通非委派会话不要求该请求头。五个写端点不启用 CORS，`OPTIONS` 不会获得放行响应。旧控制者后续新写入统一返回 `409 stale_controller_epoch`，已提交操作仍允许 Daemon 结算。
+
+协议冻结下的 legacy WSS 嵌套委派只在外层委派仍为 `parent_session`、epoch 为 `1` 且 controller id 等于父会话 id 时放行。接管后 fail-closed。`LegacyPublicCompat` 只服务受信的旧 Store 调用，不构成 HTTP/WSS 安全边界。
+
 详见 [ADR-0006](../../docs/adr/0006-delegation-interfaces.md)。Server 启用 `delegation` capability scope，提供 3 个 owner-scoped HTTP 端点，并与已认证 Daemon WSS 共享委派调度、配额（最大深度 3、单父会话活跃并发 4、累计 16）、R1 规范化幂等指纹与 `supports_delegation` fail-closed 能力门控：
 
 - `POST /api/delegations`：支持登录浏览器（Cookie + 同源 Origin + CSRF）与外部 Bearer（需要有效 `delegation` + `write_sessions` scope，非空 `references` 额外需要 `files` scope）。请求体上限 `81,920 B`（超限返回 `413 frame_too_large`），`task_text` 上限 `6,000 B`，拒绝未知字段与正文内 `request_key`，必填 `Idempotency-Key` 请求头。按 `(account_id, caller_kind, caller_id, parent_session_id, request_key)` 执行幂等命中（先按持久化引用实时复核 Bearer `files` scope，再校验不含代次的 11 字段 R1 指纹，冲突返回 `409 idempotency_conflict`）。空引用允许父环境离线并仅对目标环境执行 `target_connection_generation` 代次门控与在线校验；非空引用额外在线校验父会话文件/Git 绑定与摘要。收到目标 `delegation_submit_ack(ok=true)` 后，在同一 `IMMEDIATE` 事务原子创建 `chat_sessions`（仅写入既有 7 个目标列）并回填 `child_session_id`。

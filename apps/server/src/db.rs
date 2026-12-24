@@ -3,6 +3,30 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+#[derive(Debug)]
+pub(crate) enum ControlWriteError {
+    Store(StoreError),
+    Delegation(crate::delegation_db::DelegationDbError),
+}
+
+impl From<StoreError> for ControlWriteError {
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+impl From<rusqlite::Error> for ControlWriteError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Sqlite(value))
+    }
+}
+
+impl From<crate::delegation_db::DelegationDbError> for ControlWriteError {
+    fn from(value: crate::delegation_db::DelegationDbError) -> Self {
+        Self::Delegation(value)
+    }
+}
+
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
 /// Version 8 is the single current schema: it preserves all v7 tables (accounts,
@@ -926,11 +950,200 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn run_control_authorization_hook(&self) {
+    pub(crate) fn run_control_authorization_hook(&self) {
         let hook = self.control_authorization_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    pub(crate) fn start_chat_request_with_controller(
+        &self,
+        session: &ChatSessionRecord,
+        request: &ChatRequestRecord,
+        create_session: bool,
+        authorization: Option<BearerControlAuth<'_>>,
+        idempotency: Option<(&str, &str)>,
+        expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
+    ) -> Result<StartChatRequestResult, ControlWriteError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::delegation_db::ensure_session_controller_tx(
+            &tx,
+            &session.id,
+            request.account_id,
+            expectation,
+            request.updated_at,
+        )?;
+        let result = Self::start_chat_request_tx(
+            &tx,
+            session,
+            request,
+            create_session,
+            authorization,
+            idempotency,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_chat_idempotency_with_controller(
+        &self,
+        session_id: &str,
+        account_id: i64,
+        client_key: &str,
+        fingerprint: &str,
+        request_id: &str,
+        now: i64,
+        authorization: Option<BearerControlAuth<'_>>,
+        expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
+    ) -> Result<(), ControlWriteError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::delegation_db::ensure_session_controller_tx(
+            &tx,
+            session_id,
+            account_id,
+            expectation,
+            now,
+        )?;
+        Self::bind_chat_idempotency_tx(
+            &tx,
+            account_id,
+            client_key,
+            fingerprint,
+            request_id,
+            now,
+            authorization,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recover_stale_chat_request_with_controller(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+        expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
+    ) -> Result<bool, ControlWriteError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::delegation_db::ensure_session_controller_tx(
+            &tx,
+            session_id,
+            account_id,
+            expectation,
+            now,
+        )?;
+        let result = Self::recover_stale_chat_request_tx(
+            &tx,
+            request_id,
+            account_id,
+            attempt_id,
+            authorization,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_chat_retry_with_controller(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+        expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
+    ) -> Result<Option<(bool, ChatRequestRecord)>, ControlWriteError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::delegation_db::ensure_session_controller_tx(
+            &tx,
+            session_id,
+            account_id,
+            expectation,
+            now,
+        )?;
+        let result =
+            Self::claim_chat_retry_tx(&tx, request_id, account_id, attempt_id, authorization, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn begin_chat_stop_with_controller(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        account_id: i64,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+        expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
+    ) -> Result<BeginChatStopResult, ControlWriteError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::delegation_db::ensure_session_controller_tx(
+            &tx,
+            session_id,
+            account_id,
+            expectation,
+            now,
+        )?;
+        let result =
+            Self::begin_chat_stop_tx(&tx, session_id, request_id, account_id, authorization, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_chat_interaction_with_controller(
+        &self,
+        expected: &ChatInteractionRecord,
+        account_id: i64,
+        decision: &str,
+        answer_summary: Option<&str>,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+        expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
+    ) -> Result<ClaimInteractionResult, ControlWriteError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::delegation_db::ensure_session_controller_tx(
+            &tx,
+            &expected.session_id,
+            account_id,
+            expectation,
+            now,
+        )?;
+        let result = Self::claim_chat_interaction_tx(
+            &tx,
+            expected,
+            account_id,
+            decision,
+            answer_summary,
+            authorization,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(result)
     }
     fn connect(path: &Path, create: bool) -> Result<Connection, StoreError> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
@@ -3700,8 +3913,8 @@ impl Store {
 
     /// Bind a new client key to an already persisted request without changing
     /// request state or dispatching another turn.
-    pub fn bind_chat_idempotency(
-        &self,
+    fn bind_chat_idempotency_tx(
+        tx: &rusqlite::Transaction<'_>,
         account_id: i64,
         client_key: &str,
         fingerprint: &str,
@@ -3709,10 +3922,8 @@ impl Store {
         now: i64,
         authorization: Option<BearerControlAuth<'_>>,
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
-        let existing = Self::read_chat_request(&tx, request_id, Some(account_id))?
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
+        let existing = Self::read_chat_request(tx, request_id, Some(account_id))?
             .ok_or(StoreError::RequestConflict)?;
         let mapped = tx
             .query_row(
@@ -3751,10 +3962,34 @@ impl Store {
                 ],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
+    pub fn bind_chat_idempotency(
+        &self,
+        account_id: i64,
+        client_key: &str,
+        fingerprint: &str,
+        request_id: &str,
+        now: i64,
+        authorization: Option<BearerControlAuth<'_>>,
+    ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::bind_chat_idempotency_tx(
+            &tx,
+            account_id,
+            client_key,
+            fingerprint,
+            request_id,
+            now,
+            authorization,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     /// Find the oldest accepted request of a session that has no terminal event.
     /// Stop requests target this active turn only; completed or rejected
     /// requests are never treated as stoppable.
@@ -3810,19 +4045,15 @@ impl Store {
     /// Persist the Server-authoritative stop-request marker before dispatching
     /// `chat_stop`. Repeated calls for an already pending stop are idempotent;
     /// a terminal event racing ahead rejects the stop without faking one.
-    pub fn begin_chat_stop(
-        &self,
+    fn begin_chat_stop_tx(
+        tx: &rusqlite::Transaction<'_>,
         session_id: &str,
         request_id: &str,
         account_id: i64,
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<BeginChatStopResult, StoreError> {
-        #[cfg(test)]
-        self.run_control_authorization_hook();
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
         let state: Option<String> = tx
             .query_row(
                 "SELECT state FROM chat_requests
@@ -3832,7 +4063,6 @@ impl Store {
             )
             .optional()?;
         if state.as_deref() != Some("accepted") {
-            tx.commit()?;
             return Ok(BeginChatStopResult::NoActiveTurn);
         }
         let terminal_exists: i64 = tx.query_row(
@@ -3842,7 +4072,6 @@ impl Store {
             |row| row.get(0),
         )?;
         if terminal_exists > 0 {
-            tx.commit()?;
             return Ok(BeginChatStopResult::NoActiveTurn);
         }
         let last_stop: Option<String> = tx
@@ -3856,16 +4085,31 @@ impl Store {
             )
             .optional()?;
         if last_stop.as_deref() == Some("stop_requested") {
-            tx.commit()?;
             return Ok(BeginChatStopResult::AlreadyPending);
         }
         let payload = serde_json::json!({"kind": "stop_requested"}).to_string();
         let event =
-            Self::append_event_tx(&tx, session_id, request_id, "stop_requested", &payload, now)?;
-        tx.commit()?;
+            Self::append_event_tx(tx, session_id, request_id, "stop_requested", &payload, now)?;
         Ok(BeginChatStopResult::Created(event))
     }
 
+    pub fn begin_chat_stop(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        account_id: i64,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+    ) -> Result<BeginChatStopResult, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result =
+            Self::begin_chat_stop_tx(&tx, session_id, request_id, account_id, authorization, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
     /// Record a whitelist stop failure only while the stop marker is still the
     /// latest stop lifecycle event and no terminal has arrived.
     pub fn fail_chat_stop(
@@ -4099,26 +4343,22 @@ impl Store {
         Ok(())
     }
 
-    pub fn start_chat_request(
-        &self,
+    fn start_chat_request_tx(
+        tx: &rusqlite::Transaction<'_>,
         session: &ChatSessionRecord,
         request: &ChatRequestRecord,
         create_session: bool,
         authorization: Option<BearerControlAuth<'_>>,
         idempotency: Option<(&str, &str)>,
     ) -> Result<StartChatRequestResult, StoreError> {
-        #[cfg(test)]
-        self.run_control_authorization_hook();
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(
-            &tx,
+            tx,
             request.account_id,
             authorization,
             request.updated_at,
         )?;
-        Self::validate_bot_session_tx(&tx, session, create_session)?;
+        Self::validate_bot_session_tx(tx, session, create_session)?;
         if let Some((client_key, fingerprint)) = idempotency {
             let mapped = tx
                 .query_row(
@@ -4130,10 +4370,10 @@ impl Store {
                 .optional()?;
             if let Some((stored_fingerprint, mapped_request_id)) = mapped {
                 let existing =
-                    Self::read_chat_request(&tx, &mapped_request_id, Some(request.account_id))?
+                    Self::read_chat_request(tx, &mapped_request_id, Some(request.account_id))?
                         .ok_or(StoreError::RequestConflict)?;
                 Self::authorize_existing_chat_scope_tx(
-                    &tx,
+                    tx,
                     request.account_id,
                     token_id,
                     &existing,
@@ -4142,22 +4382,20 @@ impl Store {
                 if stored_fingerprint != fingerprint {
                     return Err(StoreError::IdempotencyConflict);
                 }
-                tx.commit()?;
                 return Ok(StartChatRequestResult::IdempotencyHit(existing));
             }
         }
-        if let Some(existing) = Self::read_chat_request(&tx, &request.request_id, None)? {
+        if let Some(existing) = Self::read_chat_request(tx, &request.request_id, None)? {
             if existing.account_id != request.account_id {
                 return Err(StoreError::RequestConflict);
             }
             Self::authorize_existing_chat_scope_tx(
-                &tx,
+                tx,
                 request.account_id,
                 token_id,
                 &existing,
                 request.updated_at,
             )?;
-            tx.commit()?;
             return Ok(StartChatRequestResult::RequestIdHit(existing));
         }
         if create_session {
@@ -4243,10 +4481,32 @@ impl Store {
                 ],
             )?;
         }
-        tx.commit()?;
         Ok(StartChatRequestResult::Created(request.clone()))
     }
 
+    pub fn start_chat_request(
+        &self,
+        session: &ChatSessionRecord,
+        request: &ChatRequestRecord,
+        create_session: bool,
+        authorization: Option<BearerControlAuth<'_>>,
+        idempotency: Option<(&str, &str)>,
+    ) -> Result<StartChatRequestResult, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::start_chat_request_tx(
+            &tx,
+            session,
+            request,
+            create_session,
+            authorization,
+            idempotency,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
     /// Conditional state transition bound to the current dispatch attempt;
     /// only that attempt's sending state may move to accepted.
     /// When a request transitions into `accepted`, only a continuation failure
@@ -4333,6 +4593,26 @@ impl Store {
     /// Converge a submitting row whose dispatch attempt is proven inactive.
     /// Conditional on request id, account, attempt id and submitting state so
     /// an active attempt can never be stolen merely by waiting.
+    fn recover_stale_chat_request_tx(
+        tx: &rusqlite::Transaction<'_>,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
+        Self::validate_request_bot_lifecycle_tx(tx, request_id, account_id)?;
+        let changed = tx.execute(
+            "UPDATE chat_requests
+             SET state = 'uncertain', error = 'request_settlement_failed', updated_at = ?1
+             WHERE request_id = ?2 AND account_id = ?3 AND attempt_id = ?4
+               AND state = 'submitting'",
+            params![now, request_id, account_id, attempt_id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn recover_stale_chat_request(
         &self,
         request_id: &str,
@@ -4345,42 +4625,34 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
-        Self::validate_request_bot_lifecycle_tx(&tx, request_id, account_id)?;
-        let changed = tx.execute(
-            "UPDATE chat_requests
-             SET state = 'uncertain', error = 'request_settlement_failed', updated_at = ?1
-             WHERE request_id = ?2 AND account_id = ?3 AND attempt_id = ?4
-               AND state = 'submitting'",
-            params![now, request_id, account_id, attempt_id],
+        let result = Self::recover_stale_chat_request_tx(
+            &tx,
+            request_id,
+            account_id,
+            attempt_id,
+            authorization,
+            now,
         )?;
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(result)
     }
-
     /// Atomically claim the single retry right for an uncertain request with a
     /// fresh dispatch attempt id. Other concurrent retries observe the current
     /// stored state and do not dispatch a second Daemon request.
-    pub fn claim_chat_retry(
-        &self,
+    fn claim_chat_retry_tx(
+        tx: &rusqlite::Transaction<'_>,
         request_id: &str,
         account_id: i64,
         attempt_id: &str,
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<Option<(bool, ChatRequestRecord)>, StoreError> {
-        #[cfg(test)]
-        self.run_control_authorization_hook();
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
-        Self::validate_request_bot_lifecycle_tx(&tx, request_id, account_id)?;
-        let Some(mut existing) = Self::read_chat_request(&tx, request_id, Some(account_id))? else {
-            tx.commit()?;
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
+        Self::validate_request_bot_lifecycle_tx(tx, request_id, account_id)?;
+        let Some(mut existing) = Self::read_chat_request(tx, request_id, Some(account_id))? else {
             return Ok(None);
         };
         if existing.state != "uncertain" {
-            tx.commit()?;
             return Ok(Some((false, existing)));
         }
         let changed = tx.execute(
@@ -4394,15 +4666,30 @@ impl Store {
             existing.error = None;
             existing.attempt_id = attempt_id.to_owned();
             existing.updated_at = now;
-            tx.commit()?;
             Ok(Some((true, existing)))
         } else {
-            let current = Self::read_chat_request(&tx, request_id, Some(account_id))?;
-            tx.commit()?;
+            let current = Self::read_chat_request(tx, request_id, Some(account_id))?;
             Ok(current.map(|row| (false, row)))
         }
     }
 
+    pub fn claim_chat_retry(
+        &self,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+    ) -> Result<Option<(bool, ChatRequestRecord)>, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result =
+            Self::claim_chat_retry_tx(&tx, request_id, account_id, attempt_id, authorization, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
     fn read_chat_session_row(
         row: &rusqlite::Row<'_>,
     ) -> Result<ChatSessionRecord, rusqlite::Error> {
@@ -4910,8 +5197,8 @@ impl Store {
         Self::read_interaction_for_account(&conn, session_id, interaction_id, account_id)
     }
 
-    pub fn claim_chat_interaction(
-        &self,
+    fn claim_chat_interaction_tx(
+        tx: &rusqlite::Transaction<'_>,
         expected: &ChatInteractionRecord,
         account_id: i64,
         decision: &str,
@@ -4919,16 +5206,12 @@ impl Store {
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<ClaimInteractionResult, StoreError> {
-        #[cfg(test)]
-        self.run_control_authorization_hook();
         let session_id = expected.session_id.as_str();
         let interaction_id = expected.interaction_id.as_str();
         let generation = expected.connection_generation;
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::authorize_bearer_control_tx(&tx, account_id, authorization, now)?;
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
         let Some(interaction) =
-            Self::read_interaction_for_account(&tx, session_id, interaction_id, account_id)?
+            Self::read_interaction_for_account(tx, session_id, interaction_id, account_id)?
         else {
             return Ok(ClaimInteractionResult::NotFound);
         };
@@ -4961,12 +5244,12 @@ impl Store {
         )?;
         if changed != 1 {
             let current =
-                Self::read_interaction_for_account(&tx, session_id, interaction_id, account_id)?
+                Self::read_interaction_for_account(tx, session_id, interaction_id, account_id)?
                     .ok_or(StoreError::EnvironmentNotFound)?;
             return Ok(ClaimInteractionResult::Conflict(current));
         }
         let event = Self::append_event_tx(
-            &tx,
+            tx,
             session_id,
             &interaction.request_id,
             "interaction_claimed",
@@ -4984,10 +5267,34 @@ impl Store {
         claimed.decision = Some(decision.to_owned());
         claimed.answer_summary = answer_summary.map(str::to_owned);
         claimed.updated_at = now;
-        tx.commit()?;
         Ok(ClaimInteractionResult::Claimed(claimed, event))
     }
 
+    pub fn claim_chat_interaction(
+        &self,
+        expected: &ChatInteractionRecord,
+        account_id: i64,
+        decision: &str,
+        answer_summary: Option<&str>,
+        authorization: Option<BearerControlAuth<'_>>,
+        now: i64,
+    ) -> Result<ClaimInteractionResult, StoreError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::claim_chat_interaction_tx(
+            &tx,
+            expected,
+            account_id,
+            decision,
+            answer_summary,
+            authorization,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
     pub fn settle_chat_interaction(
         &self,
         expected: &ChatInteractionRecord,
@@ -5753,6 +6060,286 @@ impl Store {
             records,
             max_daemon_seq,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_control_sync {
+    use super::Store;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    pub(crate) const HOOK_ENTER_TIMEOUT: Duration = Duration::from_secs(2);
+    pub(crate) const HOOK_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+    pub(crate) const WORKER_RECLAIM_TIMEOUT: Duration = Duration::from_secs(2);
+    pub(crate) const TEST_SHORT_HOOK_TIMEOUT: Duration = Duration::from_millis(50);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum HookWaitOutcome {
+        Released,
+        Cancelled,
+        TimedOut,
+    }
+
+    #[derive(Default)]
+    struct State {
+        entered: bool,
+        released: bool,
+        cancelled: bool,
+        hook_exited: bool,
+        outcome: Option<HookWaitOutcome>,
+        enter_count: usize,
+    }
+
+    pub(crate) struct ControlHookGate {
+        state: Mutex<State>,
+        cv: Condvar,
+    }
+    impl ControlHookGate {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(State::default()),
+                cv: Condvar::new(),
+            })
+        }
+        pub(crate) fn on_hook_enter(&self, timeout: Duration) -> HookWaitOutcome {
+            let mut state = self.state.lock().unwrap();
+            state.entered = true;
+            state.enter_count += 1;
+            self.cv.notify_all();
+            let deadline = Instant::now() + timeout;
+            loop {
+                if state.cancelled {
+                    state.outcome = Some(HookWaitOutcome::Cancelled);
+                    state.hook_exited = true;
+                    self.cv.notify_all();
+                    return HookWaitOutcome::Cancelled;
+                }
+                if state.released {
+                    state.outcome = Some(HookWaitOutcome::Released);
+                    state.hook_exited = true;
+                    self.cv.notify_all();
+                    return HookWaitOutcome::Released;
+                }
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    state.outcome = Some(HookWaitOutcome::TimedOut);
+                    state.hook_exited = true;
+                    self.cv.notify_all();
+                    return HookWaitOutcome::TimedOut;
+                };
+                let (next, result) = self.cv.wait_timeout(state, left).unwrap();
+                state = next;
+                if result.timed_out() {
+                    state.outcome = Some(HookWaitOutcome::TimedOut);
+                    state.hook_exited = true;
+                    self.cv.notify_all();
+                    return HookWaitOutcome::TimedOut;
+                }
+            }
+        }
+        pub(crate) fn wait_entered(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock().unwrap();
+            while !state.entered {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (next, result) = self.cv.wait_timeout(state, left).unwrap();
+                state = next;
+                if result.timed_out() {
+                    return state.entered;
+                }
+            }
+            true
+        }
+        pub(crate) fn release(&self) {
+            self.state.lock().unwrap().released = true;
+            self.cv.notify_all();
+        }
+        pub(crate) fn cancel(&self) {
+            self.state.lock().unwrap().cancelled = true;
+            self.cv.notify_all();
+        }
+        pub(crate) fn wait_hook_exited(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut s = self.state.lock().unwrap();
+            while !s.hook_exited {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (n, r) = self.cv.wait_timeout(s, left).unwrap();
+                s = n;
+                if r.timed_out() {
+                    return s.hook_exited;
+                }
+            }
+            true
+        }
+        pub(crate) fn enter_count(&self) -> usize {
+            self.state.lock().unwrap().enter_count
+        }
+        pub(crate) fn last_outcome(&self) -> Option<HookWaitOutcome> {
+            self.state.lock().unwrap().outcome
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct WorkerExitSignal {
+        done: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl WorkerExitSignal {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+        pub(crate) fn mark(&self) -> WorkerExitMark {
+            WorkerExitMark {
+                signal: self.clone(),
+            }
+        }
+        pub(crate) fn is_done(&self) -> bool {
+            *self.done.0.lock().unwrap()
+        }
+        pub(crate) fn wait_done(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut done = self.done.0.lock().unwrap();
+            while !*done {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (n, r) = self.done.1.wait_timeout(done, left).unwrap();
+                done = n;
+                if r.timed_out() {
+                    return *done;
+                }
+            }
+            true
+        }
+    }
+    pub(crate) struct WorkerExitMark {
+        signal: WorkerExitSignal,
+    }
+    impl Drop for WorkerExitMark {
+        fn drop(&mut self) {
+            *self.signal.done.0.lock().unwrap() = true;
+            self.signal.done.1.notify_all();
+        }
+    }
+
+    pub(crate) struct ControlHookResetGuard<'a> {
+        store: &'a Store,
+        pub(crate) gate: Arc<ControlHookGate>,
+        pub(crate) worker: WorkerExitSignal,
+        finished: bool,
+    }
+    impl<'a> ControlHookResetGuard<'a> {
+        pub(crate) fn new(
+            store: &'a Store,
+            gate: Arc<ControlHookGate>,
+            worker: WorkerExitSignal,
+        ) -> Self {
+            Self {
+                store,
+                gate,
+                worker,
+                finished: false,
+            }
+        }
+        pub(crate) fn finish(&mut self) -> (bool, bool) {
+            self.gate.release();
+            let hook = self.gate.wait_hook_exited(WORKER_RECLAIM_TIMEOUT);
+            let worker = self.worker.wait_done(WORKER_RECLAIM_TIMEOUT);
+            self.store.set_control_authorization_hook(None);
+            self.finished = true;
+            (hook, worker)
+        }
+    }
+    impl Drop for ControlHookResetGuard<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                self.gate.cancel();
+                let _ = self.gate.wait_hook_exited(WORKER_RECLAIM_TIMEOUT);
+                let _ = self.worker.wait_done(WORKER_RECLAIM_TIMEOUT);
+                self.store.set_control_authorization_hook(None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod control_sync_tests {
+    use super::{Store, test_control_sync::*};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn hook_timeout_does_not_leak_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
+        let gate = ControlHookGate::new();
+        let worker = WorkerExitSignal::new();
+        let worker_mark = worker.mark();
+        let gate_for_worker = Arc::clone(&gate);
+        let join = thread::spawn(move || {
+            let _mark = worker_mark;
+            assert!(matches!(
+                gate_for_worker.on_hook_enter(TEST_SHORT_HOOK_TIMEOUT),
+                HookWaitOutcome::TimedOut | HookWaitOutcome::Released
+            ));
+        });
+        assert!(gate.wait_entered(HOOK_ENTER_TIMEOUT));
+        assert_eq!(gate.enter_count(), 1);
+        let mut reset = ControlHookResetGuard::new(&store, gate.clone(), worker);
+        let (hook, reclaimed) = reset.finish();
+        join.join().unwrap();
+        assert!(hook && reclaimed);
+        assert!(matches!(
+            gate.last_outcome(),
+            Some(HookWaitOutcome::TimedOut | HookWaitOutcome::Released)
+        ));
+        assert!(reset.worker.is_done());
+    }
+
+    #[test]
+    fn hook_guard_drop_cancels_and_reclaims_worker_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
+        let gate = ControlHookGate::new();
+        let worker = WorkerExitSignal::new();
+        let worker_mark = worker.mark();
+        let gate_for_worker = Arc::clone(&gate);
+        let join = thread::spawn(move || {
+            let _mark = worker_mark;
+            let _ = gate_for_worker.on_hook_enter(HOOK_RELEASE_TIMEOUT);
+            panic!("test worker panic");
+        });
+        assert!(gate.wait_entered(HOOK_ENTER_TIMEOUT));
+        {
+            let _reset = ControlHookResetGuard::new(&store, gate, worker);
+        }
+        assert!(join.join().is_err());
+    }
+
+    #[test]
+    fn db_takeover_before_commit_all_control_writes_and_create_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        store.set_control_authorization_hook(Some(Arc::new(move || {
+            calls_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        store.run_control_authorization_hook();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let conn = store.conn.lock().unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('delegations','chat_requests','chat_interactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3);
     }
 }
 

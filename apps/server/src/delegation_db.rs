@@ -1194,6 +1194,39 @@ pub struct DelegationRecord {
     pub terminal_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControllerIdentity<'a> {
+    pub(crate) kind: DelegationPrincipalKind,
+    pub(crate) id: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControllerExpectation<'a> {
+    pub(crate) identity: ControllerIdentity<'a>,
+    pub(crate) expected_epoch: Option<i64>,
+    pub(crate) bearer_token_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControllerGuardOptions {
+    pub(crate) reject_terminal: bool,
+    pub(crate) verify_child_consistency: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TakeoverDelegationOutcome {
+    pub(crate) delegation_id: String,
+    pub(crate) controller_kind: DelegationPrincipalKind,
+    pub(crate) controller_id: String,
+    pub(crate) controller_epoch: i64,
+    pub(crate) previous_controller_kind: DelegationPrincipalKind,
+    pub(crate) previous_controller_id: String,
+    pub(crate) previous_epoch: i64,
+    pub(crate) changed: bool,
+    pub(crate) event_seq: i64,
+    pub(crate) updated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationEventRecord {
     pub delegation_id: String,
@@ -1963,7 +1996,293 @@ fn verify_child_consistency_tx(
     Ok(delegation)
 }
 
+pub(crate) fn ensure_delegation_controller_tx(
+    tx: &Connection,
+    delegation_id: &str,
+    account_id: i64,
+    expectation: ControllerExpectation<'_>,
+    options: ControllerGuardOptions,
+    now: i64,
+) -> Result<DelegationRecord, DelegationDbError> {
+    check_owner_has_capability_tx(tx, account_id, Capability::Delegation)?;
+    if let Some(token_id) = expectation.bearer_token_id {
+        Store::authorize_bearer_control_tx(
+            tx,
+            account_id,
+            Some(BearerControlAuth {
+                token_id,
+                capabilities: vec![Capability::Delegation],
+            }),
+            now,
+        )?;
+    }
+    let Some(record) = read_delegation_tx(tx, delegation_id)? else {
+        return Err(DelegationDbError::NotFound);
+    };
+    if record.account_id != account_id {
+        return Err(DelegationDbError::NotFound);
+    }
+    if expectation.expected_epoch != Some(record.controller_epoch)
+        || expectation.identity.kind != record.controller_kind
+        || expectation.identity.id != record.controller_id
+    {
+        return Err(DelegationDbError::StaleControllerEpoch);
+    }
+    if options.reject_terminal && record.state.is_terminal() {
+        return Err(DelegationDbError::AlreadyTerminal);
+    }
+    if options.verify_child_consistency {
+        verify_child_consistency_tx(tx, delegation_id, account_id)?;
+    }
+    Ok(record)
+}
+
+pub(crate) fn ensure_session_controller_tx(
+    tx: &Connection,
+    session_id: &str,
+    account_id: i64,
+    expectation: Option<ControllerExpectation<'_>>,
+    now: i64,
+) -> Result<Option<DelegationRecord>, DelegationDbError> {
+    let delegation_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM delegations WHERE child_session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(delegation_id) = delegation_id else {
+        return Ok(None);
+    };
+    let Some(expectation) = expectation else {
+        return Err(DelegationDbError::StaleControllerEpoch);
+    };
+    ensure_delegation_controller_tx(
+        tx,
+        &delegation_id,
+        account_id,
+        expectation,
+        ControllerGuardOptions {
+            reject_terminal: true,
+            verify_child_consistency: true,
+        },
+        now,
+    )
+    .map(Some)
+}
+
+pub(crate) fn ensure_nested_wss_parent_delegation_tx(
+    tx: &Connection,
+    outer_delegation_id: &str,
+    account_id: i64,
+    child_session_id: &str,
+    parent_environment_id: &str,
+) -> Result<DelegationRecord, DelegationDbError> {
+    check_owner_has_capability_tx(tx, account_id, Capability::Delegation)?;
+    let Some(record) = read_delegation_tx(tx, outer_delegation_id)? else {
+        return Err(DelegationDbError::NotFound);
+    };
+    if record.account_id != account_id
+        || record.child_session_id.as_deref() != Some(child_session_id)
+    {
+        return Err(DelegationDbError::NotFound);
+    }
+    if record.target_environment_id != parent_environment_id {
+        return Err(DelegationDbError::BindingMismatch);
+    }
+    if record.controller_kind != DelegationPrincipalKind::ParentSession
+        || record.controller_epoch != 1
+        || record.controller_id != record.parent_session_id
+    {
+        return Err(DelegationDbError::StaleControllerEpoch);
+    }
+    if record.state.is_terminal() {
+        return Err(DelegationDbError::AlreadyTerminal);
+    }
+    verify_child_consistency_tx(tx, outer_delegation_id, account_id)
+}
+
 impl Store {
+    pub(crate) fn create_delegation_with_controller(
+        &self,
+        new: NewDelegation<'_>,
+        expected_controller_epoch: Option<i64>,
+        bearer_token_id: Option<&str>,
+        now: i64,
+    ) -> Result<StartDelegationResult, DelegationDbError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        validate_new_delegation_code_level(&new)?;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if new.caller_kind != DelegationPrincipalKind::ParentSession {
+            let expectation = ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind: new.caller_kind,
+                    id: new.caller_id,
+                },
+                expected_epoch: expected_controller_epoch,
+                bearer_token_id,
+            };
+            ensure_session_controller_tx(
+                &tx,
+                new.parent_session_id,
+                new.account_id,
+                Some(expectation),
+                now,
+            )?;
+        } else {
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM delegations WHERE child_session_id = ?1",
+                    params![new.parent_session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                ensure_nested_wss_parent_delegation_tx(
+                    &tx,
+                    &id,
+                    new.account_id,
+                    new.parent_session_id,
+                    new.parent_environment_id.unwrap_or_default(),
+                )?;
+            }
+        }
+        let result = Self::create_delegation_tx(&tx, new, bearer_token_id, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn takeover_delegation(
+        &self,
+        delegation_id: &str,
+        account_id: i64,
+        new_controller: ControllerIdentity<'_>,
+        expected_controller_epoch: i64,
+        bearer_token_id: Option<&str>,
+        now: i64,
+    ) -> Result<TakeoverDelegationOutcome, DelegationDbError> {
+        if !is_valid_delegation_id(delegation_id) || expected_controller_epoch < 1 {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        match new_controller.kind {
+            DelegationPrincipalKind::HttpBrowser
+                if new_controller.id != format!("account:{account_id}") =>
+            {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            DelegationPrincipalKind::HttpToken
+                if bearer_token_id.is_none()
+                    || new_controller.id
+                        != format!("token:{}", bearer_token_id.unwrap_or_default()) =>
+            {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            DelegationPrincipalKind::ParentSession => {
+                return Err(DelegationDbError::InvalidRequest);
+            }
+            _ => {}
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_owner_has_capability_tx(&tx, account_id, Capability::Delegation)?;
+        if let Some(token_id) = bearer_token_id {
+            Self::authorize_bearer_control_tx(
+                &tx,
+                account_id,
+                Some(BearerControlAuth {
+                    token_id,
+                    capabilities: vec![Capability::Delegation],
+                }),
+                now,
+            )?;
+        }
+        let Some(current) = read_delegation_tx(&tx, delegation_id)? else {
+            return Err(DelegationDbError::NotFound);
+        };
+        if current.account_id != account_id {
+            return Err(DelegationDbError::NotFound);
+        }
+        if current.state.is_terminal() {
+            return Err(DelegationDbError::AlreadyTerminal);
+        }
+        if current.controller_epoch != expected_controller_epoch {
+            return Err(DelegationDbError::StaleControllerEpoch);
+        }
+        let Some(epoch) = current.controller_epoch.checked_add(1) else {
+            return Err(DelegationDbError::Internal(
+                "controller_epoch overflow".into(),
+            ));
+        };
+        let changed = tx.execute(
+            "UPDATE delegations SET controller_kind = ?1, controller_id = ?2, controller_epoch = ?3, updated_at = ?4 WHERE id = ?5 AND account_id = ?6 AND controller_epoch = ?7 AND state NOT IN ('succeeded','failed','cancelled','incomplete')",
+            params![new_controller.kind.as_str(), new_controller.id, epoch, now, delegation_id, account_id, expected_controller_epoch],
+        )?;
+        if changed != 1 {
+            return Err(DelegationDbError::StaleControllerEpoch);
+        }
+        let payload = serde_json::json!({"kind":"controller_changed","controller_kind":new_controller.kind.as_str(),"controller_id":new_controller.id,"controller_epoch":epoch,"previous_epoch":current.controller_epoch}).to_string();
+        let event = append_delegation_event_fifo_tx(
+            &tx,
+            delegation_id,
+            None,
+            None,
+            "controller_changed",
+            &payload,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(TakeoverDelegationOutcome {
+            delegation_id: delegation_id.to_owned(),
+            controller_kind: new_controller.kind,
+            controller_id: new_controller.id.to_owned(),
+            controller_epoch: epoch,
+            previous_controller_kind: current.controller_kind,
+            previous_controller_id: current.controller_id,
+            previous_epoch: current.controller_epoch,
+            changed: true,
+            event_seq: event.seq,
+            updated_at: now,
+        })
+    }
+
+    pub(crate) fn check_session_controller_access(
+        &self,
+        session_id: &str,
+        account_id: i64,
+        expectation: Option<ControllerExpectation<'_>>,
+        now: i64,
+    ) -> Result<Option<DelegationRecord>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        ensure_session_controller_tx(&conn, session_id, account_id, expectation, now)
+    }
+
+    pub(crate) fn check_nested_wss_parent_delegation(
+        &self,
+        child_session_id: &str,
+        account_id: i64,
+        parent_environment_id: &str,
+    ) -> Result<Option<DelegationRecord>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![child_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map(|id| {
+            ensure_nested_wss_parent_delegation_tx(
+                &conn,
+                &id,
+                account_id,
+                child_session_id,
+                parent_environment_id,
+            )
+        })
+        .transpose()
+    }
     /// Resolve the owner account and environment record for a paired environment.
     pub fn find_environment_owner(
         &self,
@@ -2135,18 +2454,16 @@ impl Store {
     /// auth/scope, parent session + environment ownership, concurrent idempotency
     /// (with Bearer `Files` recheck before fingerprint comparison), nesting depth,
     /// parent active/total quotas, and target identity.
-    pub fn create_delegation(
-        &self,
+    fn create_delegation_tx(
+        tx: &rusqlite::Transaction<'_>,
         new: NewDelegation<'_>,
         bearer_token_id: Option<&str>,
         now: i64,
     ) -> Result<StartDelegationResult, DelegationDbError> {
         validate_new_delegation_code_level(&new)?;
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // Check owner has `delegation` capability and live Bearer token/scope.
-        check_owner_has_capability_tx(&tx, new.account_id, Capability::Delegation)?;
+        check_owner_has_capability_tx(tx, new.account_id, Capability::Delegation)?;
         let incoming_nonempty_refs = new.references_json != "[]";
         if let Some(token_id) = bearer_token_id {
             let mut required = vec![Capability::Delegation, Capability::WriteSessions];
@@ -2154,7 +2471,7 @@ impl Store {
                 required.push(Capability::Files);
             }
             Self::authorize_bearer_control_tx(
-                &tx,
+                tx,
                 new.account_id,
                 Some(BearerControlAuth {
                     token_id,
@@ -2193,7 +2510,7 @@ impl Store {
                 && (incoming_nonempty_refs || existing.references_json != "[]")
             {
                 Self::authorize_bearer_control_tx(
-                    &tx,
+                    tx,
                     new.account_id,
                     Some(BearerControlAuth {
                         token_id,
@@ -2209,7 +2526,6 @@ impl Store {
             if existing.fingerprint != new.fingerprint {
                 return Err(DelegationDbError::IdempotencyConflict);
             }
-            tx.commit()?;
             return Ok(StartDelegationResult::IdempotencyHit(existing));
         }
 
@@ -2377,16 +2693,26 @@ impl Store {
                 now,
             ],
         )?;
-        let created = read_delegation_tx(&tx, new.id)?.ok_or_else(|| {
+        let created = read_delegation_tx(tx, new.id)?.ok_or_else(|| {
             DelegationDbError::Internal("missing newly inserted delegation".into())
         })?;
-        tx.commit()?;
         Ok(StartDelegationResult::Created(created))
     }
 
-    /// Atomic NB-01 child session creation upon `delegation_submit_ack(ok=true)`.
-    /// Writes ONLY the 7 existing target columns into `chat_sessions` after
-    /// verifying parent account and target `environment_identities` status/system_account.
+    pub fn create_delegation(
+        &self,
+        new: NewDelegation<'_>,
+        bearer_token_id: Option<&str>,
+        now: i64,
+    ) -> Result<StartDelegationResult, DelegationDbError> {
+        validate_new_delegation_code_level(&new)?;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::create_delegation_tx(&tx, new, bearer_token_id, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     pub fn confirm_delegation_child_session(
         &self,
         delegation_id: &str,
