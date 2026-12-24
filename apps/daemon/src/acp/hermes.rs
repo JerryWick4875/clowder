@@ -381,6 +381,98 @@ fn random_placeholder_token() -> Result<String, AdapterError> {
     ))
 }
 
+fn is_placeholder_token(value: &str) -> bool {
+    value
+        .strip_prefix(HERMES_PLACEHOLDER_PREFIX)
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn parse_loopback_broker_port(value: &str) -> Option<u16> {
+    let rest = value.strip_prefix("http://127.0.0.1:")?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+#[derive(Default)]
+struct ExistingIsolatedConfig {
+    placeholder: Option<String>,
+    broker_port: Option<u16>,
+}
+
+/// Recover the harmless placeholder and loopback broker port already bound to
+/// this isolated `HERMES_HOME` so a restarted daemon keeps the Hermes session
+/// credential and endpoint binding stable. Streams the isolated config and
+/// only accepts the exact random placeholder shape; anything else (including
+/// a non-placeholder secret) is discarded and replaced with a fresh
+/// placeholder.
+fn existing_isolated_config(config_path: &Path) -> ExistingIsolatedConfig {
+    let Some(meta) = std::fs::symlink_metadata(config_path).ok() else {
+        return ExistingIsolatedConfig::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_HERMES_CONFIG_BYTES {
+        return ExistingIsolatedConfig::default();
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(config_path)
+    else {
+        return ExistingIsolatedConfig::default();
+    };
+    let reader = BufReader::new(file);
+    let mut placeholder = None;
+    let mut broker_port = None;
+    let mut in_model = false;
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            return ExistingIsolatedConfig::default();
+        };
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed_start.len();
+        if indent == 0 {
+            in_model = trimmed_start == "model:";
+            continue;
+        }
+        if !in_model {
+            continue;
+        }
+        if let Some(rest) = trimmed_start.strip_prefix("api_key:") {
+            let raw = rest.split('#').next().unwrap_or("").trim();
+            let value = raw.trim_matches('"').trim_matches('\'').trim();
+            if is_placeholder_token(value) {
+                placeholder = Some(value.to_owned());
+            } else {
+                placeholder = None;
+            }
+        } else if let Some(rest) = trimmed_start.strip_prefix("base_url:") {
+            let raw = rest.split('#').next().unwrap_or("").trim();
+            let value = raw.trim_matches('"').trim_matches('\'').trim();
+            broker_port = parse_loopback_broker_port(value);
+        }
+    }
+    if placeholder.is_none() {
+        return ExistingIsolatedConfig::default();
+    }
+    ExistingIsolatedConfig {
+        placeholder,
+        broker_port,
+    }
+}
+
+/// Reuse the isolated home's placeholder token when it already can hold a
+/// Hermes session; a brand-new home still gets fresh randomness.
+fn resolve_placeholder_token(existing: &ExistingIsolatedConfig) -> Result<String, AdapterError> {
+    existing
+        .placeholder
+        .clone()
+        .map_or_else(random_placeholder_token, Ok)
+}
+
 fn session_directory(
     root: &Path,
     def: &InstanceDef,
@@ -3744,7 +3836,9 @@ pub async fn launch_hermes_with(
     let question_mode =
         QuestionMode::resolve(clarify_explicit, options.resolved_elicitation_form());
 
-    let placeholder = random_placeholder_token()?;
+    let existing_config = existing_isolated_config(&layout.hermes_home.join("config.yaml"));
+    let placeholder = resolve_placeholder_token(&existing_config)?;
+    let preferred_broker_port = existing_config.broker_port;
     let mut broker: Option<HermesBroker> = None;
     let base_url = if let Some(endpoint) = declared_broker {
         endpoint
@@ -3757,7 +3851,13 @@ pub async fn launch_hermes_with(
             .filter(|value| !value.trim().is_empty());
         match (upstream, credential) {
             (Some(upstream), Some(credential)) => {
-                let started = HermesBroker::start(&upstream, &credential, &placeholder).await?;
+                let started = HermesBroker::start_with_preferred_port(
+                    &upstream,
+                    &credential,
+                    &placeholder,
+                    preferred_broker_port,
+                )
+                .await?;
                 let base = started.base_url().to_owned();
                 broker = Some(started);
                 base
@@ -3950,10 +4050,12 @@ struct BrokerUpstream {
     client: reqwest::Client,
 }
 
-/// Per-session loopback credential broker. Binds `127.0.0.1:0` only, requires
-/// the per-session random placeholder token before forwarding anything to the
-/// upstream, holds the real credential in memory, replaces the client
-/// `Authorization` header upstream, and closes its listener on stop/drop.
+/// Per-session loopback credential broker. Binds `127.0.0.1` only (a fresh
+/// port for a new session, or the isolated home's previously bound loopback
+/// port for a resumed one), requires the session's placeholder token before
+/// forwarding anything to the upstream, holds the real credential in memory,
+/// replaces the client `Authorization` header upstream, and closes its listener
+/// on stop/drop.
 pub struct HermesBroker {
     base_url: String,
     records: Arc<StdMutex<Vec<BrokerRecord>>>,
@@ -4083,6 +4185,18 @@ impl HermesBroker {
         api_key: &str,
         placeholder: &str,
     ) -> Result<Self, AdapterError> {
+        Self::start_with_preferred_port(upstream_base, api_key, placeholder, None).await
+    }
+
+    /// Start the loopback broker, preferring the isolated home's previously
+    /// bound loopback port so a resumed Hermes session keeps its endpoint
+    /// binding. The fallback stays a fresh loopback port.
+    pub async fn start_with_preferred_port(
+        upstream_base: &str,
+        api_key: &str,
+        placeholder: &str,
+        preferred_port: Option<u16>,
+    ) -> Result<Self, AdapterError> {
         if api_key.is_empty() || api_key.trim().len() != api_key.len() {
             return Err(AdapterError::LoginUnavailable(
                 "hermes broker credential is unavailable".into(),
@@ -4123,9 +4237,17 @@ impl HermesBroker {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| AdapterError::StartFailed("hermes broker client is unavailable".into()))?;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
-            AdapterError::StartFailed("hermes broker could not bind loopback".into())
-        })?;
+        let listener = match preferred_port {
+            Some(port) => match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => listener,
+                Err(_) => TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
+                    AdapterError::StartFailed("hermes broker could not bind loopback".into())
+                })?,
+            },
+            None => TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
+                AdapterError::StartFailed("hermes broker could not bind loopback".into())
+            })?,
+        };
         let port = listener
             .local_addr()
             .map_err(|_| AdapterError::StartFailed("hermes broker has no address".into()))?
