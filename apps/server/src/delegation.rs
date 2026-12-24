@@ -2,8 +2,8 @@
 //! dual-branch validation (Branch A WSS / Branch B HTTP), R1–R4 reference
 //! verification & projection, and fail-closed capability gating (S5 #100).
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -13,22 +13,23 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use clowder_protocol::{
-    CHAT_STOP_TYPE, ChatReference, ChatStop, DEFAULT_SYNC_WAIT_TIMEOUT_SECS,
-    DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENTS_DEFAULT_LIMIT, DELEGATION_EVENTS_MAX_LIMIT,
-    DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE, DelegationCall,
-    DelegationCallAction, DelegationCancel, DelegationCancelAck, DelegationCancelScope,
-    DelegationChatReferenceWire, DelegationEventAck, DelegationEventFrame,
-    DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
+    CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, ChatReference, ChatStop, ChatSubmit,
+    DEFAULT_SYNC_WAIT_TIMEOUT_SECS, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENTS_DEFAULT_LIMIT,
+    DELEGATION_EVENTS_MAX_LIMIT, DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_TYPE,
+    DELEGATION_SYNC_REQUEST_TYPE, DelegationCall, DelegationCallAction, DelegationCancel,
+    DelegationCancelAck, DelegationCancelScope, DelegationChatReferenceWire, DelegationEventAck,
+    DelegationEventFrame, DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
     DelegationResultDeliveryState, DelegationResultSummary, DelegationState, DelegationSubmit,
     DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone, DelegationSyncRequest,
     DelegationSyncState, DelegationTargetSpec, DelegationTargetStatus, DelegationTargetSummary,
     FileSessionBinding, MAX_DELEGATION_DIRECTORY_BYTES, MAX_DELEGATION_HTTP_BODY_BYTES,
     MAX_DELEGATION_LIST_TARGETS, MAX_DELEGATION_RESULT_FRAME_BYTES, MAX_DELEGATION_SYNC_CURSORS,
-    MAX_DELEGATION_TASK_TEXT_BYTES, MAX_SYNC_WAIT_TIMEOUT_SECS, canonical_delegation_references,
-    compact_delegation_result_error, compute_delegation_fingerprint, is_valid_delegation_id,
-    is_valid_delegation_task_text, is_valid_request_key, parse_chat_references_json,
-    validate_delegation_call, validate_delegation_cancel_ack, validate_delegation_event_frame,
-    validate_delegation_result, validate_delegation_sync_done, validate_delegation_target_spec,
+    MAX_DELEGATION_TASK_TEXT_BYTES, MAX_QUEUED_SUPPLEMENT_TEXT_BYTES, MAX_SYNC_WAIT_TIMEOUT_SECS,
+    canonical_delegation_references, compact_delegation_result_error,
+    compute_delegation_fingerprint, is_valid_delegation_id, is_valid_delegation_task_text,
+    is_valid_request_key, parse_chat_references_json, validate_delegation_call,
+    validate_delegation_cancel_ack, validate_delegation_event_frame, validate_delegation_result,
+    validate_delegation_sync_done, validate_delegation_target_spec,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,19 +37,21 @@ use tokio::sync::mpsc;
 
 use crate::auth;
 use crate::chat_references::{ReferenceVerifyError, verify_new_references};
-use crate::db::{BearerControlAuth, DirectoryRecord};
+use crate::db::{BearerControlAuth, DirectoryRecord, Store};
 use crate::delegation_db::{
     AppendDelegationEventResult, BeginCancelError, BeginCancelParams, BeginCancelResult,
     CancelDispatchItem, CancelLiveSnapshot, CancelOperationDetail, CancelOperationStatus,
     CancelTargetSettlementInput, CancelTransportFailure, ControllerExpectation, ControllerIdentity,
     CurrentTurnKind, DelegationCancelOperationRecord, DelegationDbError, DelegationEventCursor,
     DelegationEventsQueryResult, DelegationQueuedSupplementRecord, DelegationReadNode,
-    DelegationRecord, NewDelegation, StartDelegationResult,
+    DelegationRecord, EnqueueSupplementError, EnqueueSupplementParams, NewDelegation,
+    StartDelegationResult, map_chat_ack_error_to_delegation_code,
 };
 use crate::server::{
-    AppState, AuthContext, AuthMethod, ChatReferenceHttp, DaemonSocketControl,
-    broadcast_chat_record, error_response, has_files_scope, require_browser_mutation,
-    valid_canonical_directory, validate_instance_list, validate_model_catalog,
+    AppState, AuthContext, AuthMethod, ChatAttemptTracker, ChatReferenceHttp, DaemonSocketControl,
+    broadcast_chat_record, classify_chat_error, error_response, has_files_scope,
+    require_browser_mutation, valid_canonical_directory, validate_instance_list,
+    validate_model_catalog,
 };
 use crate::targets::{TargetError, classify_target_error};
 use crate::token::Capability;
@@ -213,6 +216,601 @@ pub(crate) struct TakeoverPayload {
 
 const MAX_TAKEOVER_HTTP_BODY_BYTES: usize = 4096;
 const MAX_CANCEL_HTTP_BODY_BYTES: usize = 4096;
+const MAX_QUEUE_SUPPLEMENT_HTTP_BODY_BYTES: usize = 16_384;
+const MAX_IN_FLIGHT_SUPPLEMENT_MATERIALIZATIONS: usize = 32;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnqueueSupplementHttpRequest {
+    text: String,
+    expected_controller_epoch: i64,
+}
+
+async fn read_bounded_http_body(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: usize,
+) -> Result<axum::body::Bytes, Response> {
+    if let Some(cl) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u128>().ok())
+        && cl > max_bytes as u128
+    {
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "frame_too_large",
+        ));
+    }
+    axum::body::to_bytes(body, max_bytes)
+        .await
+        .map_err(|_| error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large"))
+}
+
+/// `POST /api/delegations/{id}/supplements` (S5 #116).
+/// Frozen validation order:
+/// 1. Auth / Cookie-Bearer conflict (enforced by `api_guard`)
+/// 2. Browser CSRF / same-origin (`require_browser_mutation`)
+/// 3. Empty query (`400 invalid_query`)
+/// 4. `{id}` format (`400 invalid_delegation`)
+/// 5. Bearer scope (`Delegation + WriteSessions`) & owner `Delegation` capability (`403 forbidden`)
+/// 6. Bounded body size (`16,384 B` limit -> `413 frame_too_large`)
+/// 7. Required `Idempotency-Key` (`400 invalid_idempotency_key`)
+/// 8. Strict JSON & domain validation (`400 invalid_request` / `422 limit_exceeded`)
+/// 9. Single IMMEDIATE tx: capability -> owner (404) -> epoch CAS (409) -> idempotency -> state/NB-01/quota
+pub(crate) async fn enqueue_delegation_supplement_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(delegation_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    // 2. Browser CSRF & same-origin.
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    // 3. Query must be empty.
+    if uri.query().is_some() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
+    }
+    // 4. `{id}` format.
+    if !is_valid_delegation_id(&delegation_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_delegation");
+    }
+    // 5. Bearer scope/capability & owner capability pre-check BEFORE reading body.
+    if let AuthMethod::Bearer(bearer) = &context.method
+        && (!bearer.effective_scope.contains(&Capability::Delegation)
+            || !bearer.effective_scope.contains(&Capability::WriteSessions))
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match state
+        .store
+        .account_has_capability(context.account_id, Capability::Delegation)
+    {
+        Ok(true) => {}
+        Ok(false) => return error_response(StatusCode::FORBIDDEN, "forbidden"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+    // 6. Unified 16 KiB body size limit -> 413 frame_too_large.
+    let bytes =
+        match read_bounded_http_body(&headers, body, MAX_QUEUE_SUPPLEMENT_HTTP_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+    // 7. Required Idempotency-Key.
+    let idempotency_key = match parse_required_idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    // 8. Strict JSON & domain validation.
+    let payload: EnqueueSupplementHttpRequest = match serde_json::from_slice(&bytes) {
+        Ok(payload) => payload,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_request"),
+    };
+    if payload.expected_controller_epoch < 1 {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if payload.text.len() > MAX_QUEUED_SUPPLEMENT_TEXT_BYTES {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "limit_exceeded");
+    }
+    if !is_valid_delegation_task_text(&payload.text) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+
+    // 9. Atomic IMMEDIATE tx.
+    let (kind, controller_id, token_id) = controller_from_auth_context(&context);
+    let queue_id = format!("qsup_{}", &auth::generate_token()[..24]);
+    let now = auth::now_unix_secs();
+    match state.store.enqueue_delegation_supplement_with_controller(
+        EnqueueSupplementParams {
+            queue_id: &queue_id,
+            account_id: context.account_id,
+            delegation_id: &delegation_id,
+            expectation: ControllerExpectation {
+                identity: ControllerIdentity {
+                    kind,
+                    id: &controller_id,
+                },
+                expected_epoch: Some(payload.expected_controller_epoch),
+                bearer_token_id: token_id,
+            },
+            expected_controller_epoch: payload.expected_controller_epoch,
+            idempotency_key: &idempotency_key,
+            text: &payload.text,
+        },
+        now,
+    ) {
+        Ok(outcome) => {
+            if !outcome.idempotent_replay {
+                let _ = state.delegation_updates.send(outcome.delegation_id.clone());
+            }
+            let status = if matches!(
+                outcome.record.state.as_str(),
+                "queued" | "dispatching" | "uncertain"
+            ) {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(json!({
+                    "delegation_id": outcome.delegation_id,
+                    "child_session_id": outcome.child_session_id,
+                    "queue_id": outcome.record.queue_id,
+                    "seq": outcome.record.seq,
+                    "state": outcome.record.state,
+                    "text": outcome.record.text,
+                    "controller_epoch": outcome.record.controller_epoch,
+                    "error_code": outcome.record.error_code,
+                    "materialized_request_id": outcome.record.materialized_request_id,
+                    "idempotent_replay": outcome.idempotent_replay,
+                    "created_at": outcome.record.created_at,
+                    "updated_at": outcome.record.updated_at,
+                })),
+            )
+                .into_response()
+        }
+        Err(EnqueueSupplementError::DelegationUncertain) => {
+            error_response(StatusCode::CONFLICT, "delegation_uncertain")
+        }
+        Err(EnqueueSupplementError::Db(err)) => delegation_db_error_response(err),
+    }
+}
+
+#[cfg(not(test))]
+fn materialize_semaphore(_store: &Arc<Store>) -> Arc<tokio::sync::Semaphore> {
+    static MATERIALIZE_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    Arc::clone(MATERIALIZE_SEMAPHORE.get_or_init(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            MAX_IN_FLIGHT_SUPPLEMENT_MATERIALIZATIONS,
+        ))
+    }))
+}
+
+#[cfg(test)]
+type TestMaterializeSemaphoreMap = HashMap<usize, (Weak<Store>, Arc<tokio::sync::Semaphore>)>;
+
+#[cfg(test)]
+fn materialize_semaphore(store: &Arc<Store>) -> Arc<tokio::sync::Semaphore> {
+    static TEST_MATERIALIZE_SEMAPHORES: OnceLock<Mutex<TestMaterializeSemaphoreMap>> =
+        OnceLock::new();
+    let map = TEST_MATERIALIZE_SEMAPHORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, (weak, _)| weak.strong_count() > 0);
+    let key = Arc::as_ptr(store) as usize;
+    if let Some((weak, sem)) = guard.get(&key)
+        && weak
+            .upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, store))
+    {
+        return Arc::clone(sem);
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_IN_FLIGHT_SUPPLEMENT_MATERIALIZATIONS,
+    ));
+    guard.insert(key, (Arc::downgrade(store), Arc::clone(&sem)));
+    sem
+}
+
+fn materialize_in_flight_table() -> &'static Mutex<HashMap<(usize, String), bool>> {
+    static MATERIALIZE_IN_FLIGHT: OnceLock<Mutex<HashMap<(usize, String), bool>>> = OnceLock::new();
+    MATERIALIZE_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct MaterializeInFlightGuard {
+    // Strong Arc<Store> prevents allocation address reuse while the key is live in
+    // MATERIALIZE_IN_FLIGHT; Drop removes the key BEFORE Rust drops `_store`.
+    _store: Arc<Store>,
+    delegation_id: String,
+}
+
+impl MaterializeInFlightGuard {
+    fn key(&self) -> (usize, String) {
+        (
+            Arc::as_ptr(&self._store) as usize,
+            self.delegation_id.clone(),
+        )
+    }
+
+    fn take_rerun_requested(&self) -> bool {
+        let mut guard = materialize_in_flight_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rerun) = guard.get_mut(&self.key()) {
+            let requested = *rerun;
+            *rerun = false;
+            requested
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for MaterializeInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = materialize_in_flight_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.key());
+    }
+}
+
+fn acquire_materialize_slot(
+    store: &Arc<Store>,
+    delegation_id: &str,
+) -> Option<MaterializeInFlightGuard> {
+    let key = (Arc::as_ptr(store) as usize, delegation_id.to_owned());
+    let mut guard = materialize_in_flight_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(rerun) = guard.get_mut(&key) {
+        *rerun = true;
+        return None;
+    }
+    guard.insert(key, false);
+    Some(MaterializeInFlightGuard {
+        _store: Arc::clone(store),
+        delegation_id: delegation_id.to_owned(),
+    })
+}
+
+type PendingRecoveryMap = HashMap<(usize, String), Weak<Store>>;
+
+fn pending_recovery_table() -> &'static Mutex<PendingRecoveryMap> {
+    static PENDING_RECOVERY_MATERIALIZATIONS: OnceLock<Mutex<PendingRecoveryMap>> = OnceLock::new();
+    PENDING_RECOVERY_MATERIALIZATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn record_pending_recovery_materialization(store: &Arc<Store>, delegation_id: &str) {
+    let mut guard = pending_recovery_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    guard.insert(
+        (Arc::as_ptr(store) as usize, delegation_id.to_owned()),
+        Arc::downgrade(store),
+    );
+}
+
+pub(crate) fn take_pending_recovery_materialization(
+    store: &Arc<Store>,
+    delegation_id: &str,
+) -> bool {
+    let mut guard = pending_recovery_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let key = (Arc::as_ptr(store) as usize, delegation_id.to_owned());
+    match guard.get(&key) {
+        Some(weak)
+            if weak
+                .upgrade()
+                .is_some_and(|existing| Arc::ptr_eq(&existing, store)) =>
+        {
+            guard.remove(&key);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(crate) struct SupplementDispatchGuard {
+    pub(crate) store: Arc<Store>,
+    pub(crate) attempts: Arc<ChatAttemptTracker>,
+    pub(crate) queue_id: String,
+    pub(crate) request_id: String,
+    pub(crate) account_id: i64,
+    pub(crate) attempt_id: String,
+    pub(crate) armed: bool,
+}
+
+impl SupplementDispatchGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+        self.attempts.finish(&self.attempt_id);
+    }
+}
+
+impl Drop for SupplementDispatchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let now = auth::now_unix_secs();
+        let mut settled = false;
+        for _ in 0..2 {
+            if self
+                .store
+                .settle_dispatching_supplement_uncertain(
+                    &self.queue_id,
+                    &self.request_id,
+                    self.account_id,
+                    &self.attempt_id,
+                    "target_unavailable",
+                    "delegation_uncertain",
+                    now,
+                )
+                .is_ok()
+            {
+                settled = true;
+                break;
+            }
+        }
+        if !settled {
+            tracing::error!(
+                queue_id = %self.queue_id,
+                "failed to settle aborted supplement dispatch to uncertain"
+            );
+        }
+        self.attempts.finish(&self.attempt_id);
+    }
+}
+
+fn map_target_error_to_supplement_uncertain(error: TargetError) -> (&'static str, &'static str) {
+    match error {
+        TargetError::Timeout => ("target_timeout", "delegation_uncertain"),
+        TargetError::GenerationMismatch => ("target_generation_mismatch", "generation_mismatch"),
+        TargetError::Unavailable => ("target_unavailable", "delegation_uncertain"),
+        TargetError::ConcurrencyLimit => ("rate_limited", "delegation_uncertain"),
+        TargetError::Mismatch => ("target_mismatch", "binding_mismatch"),
+        TargetError::InvalidResponse => ("query_failed", "delegation_uncertain"),
+    }
+}
+
+async fn materialize_next_queued_supplement(state: AppState, delegation_id: String) {
+    let Some(in_flight_guard) = acquire_materialize_slot(&state.store, &delegation_id) else {
+        return;
+    };
+
+    loop {
+        let Ok(permit) = materialize_semaphore(&state.store).acquire_owned().await else {
+            break;
+        };
+        let attempt_id = format!("att_{}", &auth::generate_token()[..24]);
+        let now = auth::now_unix_secs();
+
+        // Lock order: generation_gate -> SQLite IMMEDIATE tx (zero .await inside).
+        let claimed = state.targets.with_generation_gate(|| {
+            let Some(delegation) = state.store.find_delegation_by_id_internal(&delegation_id)?
+            else {
+                return Ok(None);
+            };
+            let Some(live_generation) = state
+                .presence
+                .current_generation(&delegation.target_environment_id)
+            else {
+                return Ok(None);
+            };
+            state.store.claim_next_queued_supplement(
+                &delegation_id,
+                live_generation,
+                &attempt_id,
+                now,
+            )
+        });
+
+        let Ok(Some(claimed)) = claimed else {
+            drop(permit);
+            if !in_flight_guard.take_rerun_requested() {
+                break;
+            }
+            continue;
+        };
+
+        state.chat_attempts.register(&claimed.attempt_id);
+        let mut guard = SupplementDispatchGuard {
+            store: Arc::clone(&state.store),
+            attempts: Arc::clone(&state.chat_attempts),
+            queue_id: claimed.queue_id.clone(),
+            request_id: claimed.materialized_request_id.clone(),
+            account_id: claimed.delegation.account_id,
+            attempt_id: claimed.attempt_id.clone(),
+            armed: true,
+        };
+
+        let submit = ChatSubmit {
+            message_type: CHAT_SUBMIT_TYPE.to_owned(),
+            request_id: claimed.materialized_request_id.clone(),
+            session_id: claimed.child_session_id.clone(),
+            environment_id: claimed.delegation.target_environment_id.clone(),
+            instance_id: claimed.delegation.target_instance_id.clone(),
+            directory: claimed.delegation.target_canonical_directory.clone(),
+            expected_system_account: None,
+            allow_create_session: false,
+            provider_id: claimed.delegation.target_provider_id.clone(),
+            model_id: claimed.delegation.target_model_id.clone(),
+            variant: claimed.delegation.target_variant.clone(),
+            text: claimed.text.clone(),
+            references: Vec::new(),
+        };
+
+        let result = state
+            .targets
+            .submit_chat(
+                &claimed.delegation.target_environment_id,
+                claimed.live_generation,
+                &claimed.delegation.target_system_account,
+                submit,
+            )
+            .await;
+        let settle_now = auth::now_unix_secs();
+
+        let settled = match result {
+            Ok((_generation, ack)) if ack.ok => {
+                if ack.session_id == claimed.child_session_id {
+                    state.store.settle_dispatching_supplement_materialized(
+                        &claimed.queue_id,
+                        &claimed.materialized_request_id,
+                        &claimed.delegation.id,
+                        claimed.delegation.account_id,
+                        &claimed.attempt_id,
+                        settle_now,
+                    )
+                } else {
+                    state.store.settle_dispatching_supplement_uncertain(
+                        &claimed.queue_id,
+                        &claimed.materialized_request_id,
+                        claimed.delegation.account_id,
+                        &claimed.attempt_id,
+                        "target_mismatch",
+                        "binding_mismatch",
+                        settle_now,
+                    )
+                }
+            }
+            Ok((_generation, ack)) => {
+                let chat_code = classify_chat_error(ack.error.as_deref());
+                if matches!(chat_code, "request_in_progress" | "request_unverified") {
+                    state.store.settle_dispatching_supplement_uncertain(
+                        &claimed.queue_id,
+                        &claimed.materialized_request_id,
+                        claimed.delegation.account_id,
+                        &claimed.attempt_id,
+                        chat_code,
+                        "delegation_uncertain",
+                        settle_now,
+                    )
+                } else {
+                    let dlg_code = map_chat_ack_error_to_delegation_code(chat_code);
+                    let res = state.store.settle_dispatching_supplement_failed(
+                        &claimed.queue_id,
+                        &claimed.materialized_request_id,
+                        claimed.delegation.account_id,
+                        &claimed.attempt_id,
+                        chat_code,
+                        dlg_code,
+                        settle_now,
+                    );
+                    if matches!(res, Ok(true))
+                        && matches!(
+                            chat_code,
+                            "session_mapping_missing" | "session_binding_changed"
+                        )
+                    {
+                        let _ = state.store.mark_session_continuation_unavailable(
+                            &claimed.child_session_id,
+                            chat_code,
+                            settle_now,
+                        );
+                    }
+                    res
+                }
+            }
+            Err(target_err) => {
+                let (chat_code, dlg_code) = map_target_error_to_supplement_uncertain(target_err);
+                state.store.settle_dispatching_supplement_uncertain(
+                    &claimed.queue_id,
+                    &claimed.materialized_request_id,
+                    claimed.delegation.account_id,
+                    &claimed.attempt_id,
+                    chat_code,
+                    dlg_code,
+                    settle_now,
+                )
+            }
+        };
+
+        if settled.is_ok() {
+            guard.disarm();
+        }
+        let _ = state.delegation_updates.send(claimed.delegation.id.clone());
+        drop(permit);
+
+        if !in_flight_guard.take_rerun_requested() {
+            break;
+        }
+    }
+}
+
+pub(crate) fn spawn_supplement_materialization(state: AppState, delegation_id: String) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(materialize_next_queued_supplement(state, delegation_id));
+    }
+}
+
+/// Unified parent result delivery convergence (T1): projects result into parent
+/// session and, if this call transitioned `result_delivery_state` into `Delivered`
+/// on a `Succeeded` delegation with a claimable queued supplement, schedules
+/// next-round materialization strictly after the DB transaction has committed.
+pub(crate) fn converge_delegation_result_delivery(
+    state: &AppState,
+    delegation_id: &str,
+    now: i64,
+) -> Option<DelegationRecord> {
+    let projected = state
+        .store
+        .project_delegation_result_to_parent_with_transition(delegation_id, now)
+        .ok()
+        .flatten()?;
+    if let Some(chat_event) = projected.chat_event {
+        broadcast_chat_record(state, projected.delegation.account_id, chat_event);
+    }
+    if projected.transitioned_to_delivered && projected.has_claimable_queued_supplement {
+        spawn_supplement_materialization(state.clone(), projected.delegation.id.clone());
+    }
+    Some(projected.delegation)
+}
+
+/// Schedule follow-up materializations for delegations whose parent result
+/// delivery converged to `Delivered` during startup recovery (T4).
+/// If the target is already online on the exact matching generation, spawns
+/// immediately outside any lock; otherwise records into pending table so a valid
+/// `chat_sync_done(Synced)` releases it once after generation reconciliation.
+pub(crate) fn schedule_recovered_delivery_materializations(
+    state: &AppState,
+    delegation_ids: Vec<String>,
+) {
+    for delegation_id in delegation_ids {
+        if !state
+            .store
+            .delegation_has_claimable_queued_supplement(&delegation_id)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let ready_now = state.targets.with_generation_gate(|| {
+            let Ok(Some(delegation)) = state.store.find_delegation_by_id_internal(&delegation_id)
+            else {
+                return false;
+            };
+            let Some(live_generation) = state
+                .presence
+                .current_generation(&delegation.target_environment_id)
+            else {
+                return false;
+            };
+            delegation.target_connection_generation == live_generation
+        });
+        if ready_now {
+            spawn_supplement_materialization(state.clone(), delegation_id);
+        } else {
+            record_pending_recovery_materialization(&state.store, &delegation_id);
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2622,13 +3220,8 @@ pub(crate) fn handle_delegation_event(
             for (account_id, chat_event) in chat_events {
                 broadcast_chat_record(state, account_id, chat_event);
             }
-            if became_terminal
-                && let Ok(Some((delivered, chat_event))) = state
-                    .store
-                    .project_delegation_result_to_parent(&delegation.id, now)
-                && let Some(chat_event) = chat_event
-            {
-                broadcast_chat_record(state, delivered.account_id, chat_event);
+            if became_terminal {
+                let _ = converge_delegation_result_delivery(state, &delegation.id, now);
             }
             let _ = state.delegation_updates.send(delegation.id);
             Some(DelegationEventAck {

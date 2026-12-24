@@ -311,6 +311,13 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::delegation::cancel_delegation_http).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/api/delegations/{id}/supplements",
+            post(
+                crate::delegation::enqueue_delegation_supplement_http
+                    .layer(DefaultBodyLimit::disable()),
+            ),
+        )
+        .route(
             "/api/delegations/{id}",
             get(crate::delegation::get_delegation_http),
         )
@@ -6899,7 +6906,7 @@ fn valid_chat_directory(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn classify_chat_error(raw: Option<&str>) -> &'static str {
+pub(crate) fn classify_chat_error(raw: Option<&str>) -> &'static str {
     match raw {
         Some("invalid_directory") => "invalid_directory",
         Some("instance_not_found") => "instance_not_found",
@@ -7096,13 +7103,18 @@ fn chat_event_kind(event: &ChatEventData) -> &'static str {
     }
 }
 
+struct PersistedChatEventOutcome {
+    ack: Option<(u64, Option<String>)>,
+    supplement_followup: Option<crate::delegation_db::SupplementConvergenceOutcome>,
+}
+
 fn persist_daemon_chat_event_locked(
     state: &AppState,
     connection_environment_id: &str,
     generation: u64,
     frame: &ChatEventFrame,
     verified_request_id: Option<&str>,
-) -> Option<Option<(u64, Option<String>)>> {
+) -> Option<PersistedChatEventOutcome> {
     let target = match state
         .store
         .chat_event_target(&frame.session_id, &frame.request_id)
@@ -7137,6 +7149,10 @@ fn persist_daemon_chat_event_locked(
     }
     let interaction = new_chat_interaction(frame, generation);
     let expire_interactions = matches!(frame.event, ChatEventData::Terminal { .. });
+    let is_succeeded_terminal = matches!(
+        &frame.event,
+        ChatEventData::Terminal { status, .. } if status == "succeeded"
+    );
     let payload = match serde_json::to_string(&frame.event) {
         Ok(payload) => payload,
         Err(_) => return None,
@@ -7148,6 +7164,7 @@ fn persist_daemon_chat_event_locked(
         },
         None => None,
     };
+    let now = auth::now_unix_secs();
     let new_event = crate::db::NewChatEvent {
         session_id: frame.session_id.clone(),
         request_id: frame.request_id.clone(),
@@ -7157,7 +7174,7 @@ fn persist_daemon_chat_event_locked(
         payload,
         interaction,
         expire_interactions,
-        now: auth::now_unix_secs(),
+        now,
     };
     let outcome = match verified_request_id {
         Some(request_id) => state
@@ -7192,16 +7209,63 @@ fn persist_daemon_chat_event_locked(
                     &frame.session_id,
                     &frame.request_id,
                     status,
-                    auth::now_unix_secs(),
+                    now,
                 );
+            }
+            let supplement_followup = state
+                .store
+                .converge_uncertain_supplement_on_chat_event(
+                    connection_environment_id,
+                    &frame.session_id,
+                    &frame.request_id,
+                    false,
+                    is_succeeded_terminal,
+                    now,
+                )
+                .ok()
+                .flatten();
+            if let Some(ref conv) = supplement_followup
+                && conv.converged_to_materialized
+            {
+                let _ = state.delegation_updates.send(conv.delegation_id.clone());
             }
             // Confirm only this event. A persisted maximum is a replay cursor,
             // never a destructive ACK watermark.
-            Some(frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())))
+            Some(PersistedChatEventOutcome {
+                ack: frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())),
+                supplement_followup,
+            })
         }
         AppendChatEventResult::Duplicate { max_daemon_seq: _ } => {
+            // Strictly-bound Duplicate terminal convergence closes the crash window
+            // where `chat_events` committed before `queued_supplements` converged.
+            let supplement_followup = if is_succeeded_terminal {
+                let conv = state
+                    .store
+                    .converge_uncertain_supplement_on_chat_event(
+                        connection_environment_id,
+                        &frame.session_id,
+                        &frame.request_id,
+                        true,
+                        true,
+                        now,
+                    )
+                    .ok()
+                    .flatten();
+                if let Some(ref c) = conv
+                    && c.converged_to_materialized
+                {
+                    let _ = state.delegation_updates.send(c.delegation_id.clone());
+                }
+                conv
+            } else {
+                None
+            };
             // Idempotent replay confirms only the replayed event itself.
-            Some(frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())))
+            Some(PersistedChatEventOutcome {
+                ack: frame.daemon_seq.map(|seq| (seq, frame.event_id.clone())),
+                supplement_followup,
+            })
         }
     }
 }
@@ -7285,7 +7349,26 @@ fn handle_chat_event(
                 )
             });
     match accepted {
-        Some(Some(ack)) => ack,
+        Some(Some(persisted)) => {
+            // T2: spawn strictly AFTER DB transaction committed & generation_gate released.
+            if let Some(followup) = persisted.supplement_followup
+                && followup.should_schedule_followup
+            {
+                if followup.target_connection_generation == generation && !followup.recovery_blocked
+                {
+                    crate::delegation::spawn_supplement_materialization(
+                        state.clone(),
+                        followup.delegation_id,
+                    );
+                } else {
+                    crate::delegation::record_pending_recovery_materialization(
+                        &state.store,
+                        &followup.delegation_id,
+                    );
+                }
+            }
+            persisted.ack
+        }
         Some(None) => None,
         None => {
             tracing::warn!(
@@ -7316,12 +7399,16 @@ fn handle_chat_sync_batch(
         return Vec::new();
     }
     let verified_request_id = batch.verified_request_id.clone();
-    let Some(acks) =
+    let Some((acks, followups)) =
         state
             .targets
             .with_generation_current(connection_environment_id, generation, || {
                 let mut ack_by_session: Vec<(String, u64, Option<String>)> = Vec::new();
                 let mut failed_sessions: HashSet<String> = HashSet::new();
+                let mut followup_by_delegation: HashMap<
+                    String,
+                    crate::delegation_db::SupplementConvergenceOutcome,
+                > = HashMap::new();
                 for item in batch.events {
                     if failed_sessions.contains(&item.session_id) {
                         continue;
@@ -7346,15 +7433,25 @@ fn handle_chat_sync_batch(
                         &frame,
                         verified_request_id.as_deref(),
                     ) {
-                        Some(Some((seq, event_id))) => {
-                            ack_by_session.push((item.session_id, seq, event_id));
+                        Some(persisted) => {
+                            if let Some((seq, event_id)) = persisted.ack {
+                                ack_by_session.push((item.session_id, seq, event_id));
+                                if let Some(followup) = persisted.supplement_followup
+                                    && followup.should_schedule_followup
+                                {
+                                    followup_by_delegation
+                                        .insert(followup.delegation_id.clone(), followup);
+                                }
+                            } else {
+                                failed_sessions.insert(item.session_id);
+                            }
                         }
-                        _ => {
+                        None => {
                             failed_sessions.insert(item.session_id);
                         }
                     }
                 }
-                ack_by_session
+                (ack_by_session, followup_by_delegation)
             })
     else {
         tracing::warn!(
@@ -7363,6 +7460,20 @@ fn handle_chat_sync_batch(
         );
         return Vec::new();
     };
+    // T3: spawn or defer strictly AFTER all sync DB transactions committed & generation_gate released.
+    for (_, followup) in followups {
+        if followup.target_connection_generation == generation && !followup.recovery_blocked {
+            crate::delegation::spawn_supplement_materialization(
+                state.clone(),
+                followup.delegation_id,
+            );
+        } else {
+            crate::delegation::record_pending_recovery_materialization(
+                &state.store,
+                &followup.delegation_id,
+            );
+        }
+    }
     acks
 }
 
@@ -7385,11 +7496,12 @@ fn handle_chat_sync_done(
         return;
     }
     let now = auth::now_unix_secs();
-    let Some(capabilities_updates) =
+    let Some((capabilities_updates, reconciled_delegations)) =
         state
             .targets
             .with_generation_current(connection_environment_id, generation, || {
                 let mut updates: Vec<SyncCapabilityUpdate> = Vec::new();
+                let mut reconciled_delegations: Vec<String> = Vec::new();
                 for status in done.sessions {
                     let needs_verification =
                         matches!(status.state, ChatSyncSessionState::NeedsVerification)
@@ -7408,17 +7520,7 @@ fn handle_chat_sync_done(
                         now,
                     ) {
                         Ok(Some(applied)) => {
-                            // Every capability update is scoped to
-                            // `status.session_id`:
-                            // - `NeedsVerification` fails closed for that
-                            //   session only and never pollutes the instance or
-                            //   other sessions;
-                            // - a capabilities-carrying `Synced` status stores
-                            //   the session-effective compat view + narrowing
-                            //   projection at the session layer (a malformed
-                            //   projection fails closed for that session);
-                            // - a legacy `Synced` status without `capabilities`
-                            //   refreshes the instance-level compat record.
+                            let mut valid_synced = false;
                             let update = match status.state {
                                 ChatSyncSessionState::NeedsVerification => {
                                     SyncCapabilityUpdate::Session {
@@ -7435,6 +7537,7 @@ fn handle_chat_sync_done(
                                             &applied.instance_id,
                                             generation,
                                         ) {
+                                            valid_synced = true;
                                             SessionCapabilityUpdate::Scoped {
                                                 interactions: status.interactions.clone(),
                                                 supports_interrupt: status.supports_interrupt,
@@ -7453,13 +7556,29 @@ fn handle_chat_sync_done(
                                             update,
                                         }
                                     }
-                                    None => SyncCapabilityUpdate::LegacyInstanceCompat {
-                                        instance_id: applied.instance_id.clone(),
-                                        interactions: status.interactions.clone(),
-                                        supports_interrupt: status.supports_interrupt,
-                                    },
+                                    None => {
+                                        valid_synced = true;
+                                        SyncCapabilityUpdate::LegacyInstanceCompat {
+                                            instance_id: applied.instance_id.clone(),
+                                            interactions: status.interactions.clone(),
+                                            supports_interrupt: status.supports_interrupt,
+                                        }
+                                    }
                                 },
                             };
+                            if valid_synced
+                                && let Ok(Some(delegation_id)) = state
+                                    .store
+                                    .reconcile_succeeded_delegation_generation_on_chat_sync(
+                                        connection_environment_id,
+                                        connection_system_account,
+                                        generation,
+                                        &status.session_id,
+                                        now,
+                                    )
+                            {
+                                reconciled_delegations.push(delegation_id);
+                            }
                             updates.push(update);
                             for event in applied.events {
                                 broadcast_chat_record(state, applied.account_id, event);
@@ -7479,7 +7598,7 @@ fn handle_chat_sync_done(
                         }
                     }
                 }
-                updates
+                (updates, reconciled_delegations)
             })
     else {
         tracing::warn!(
@@ -7516,6 +7635,17 @@ fn handle_chat_sync_done(
                     update,
                 );
             }
+        }
+    }
+    // T3/T4 cross-generation release: strictly after generation_gate released &
+    // capabilities applied, pop any pending delegation once and spawn materialization.
+    let mut seen_reconciled = HashSet::new();
+    for delegation_id in reconciled_delegations {
+        if !seen_reconciled.insert(delegation_id.clone()) {
+            continue;
+        }
+        if crate::delegation::take_pending_recovery_materialization(&state.store, &delegation_id) {
+            crate::delegation::spawn_supplement_materialization(state.clone(), delegation_id);
         }
     }
 }
@@ -9067,9 +9197,11 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     let recovery = store
         .recover_on_startup(auth::now_unix_secs())
         .map_err(|err| CliError::runtime(format!("启动恢复数据库状态失败：{err}")))?;
-    let delegation_recovery = store
-        .recover_delegations_on_startup(auth::now_unix_secs())
+    let delegation_recovery_outcome = store
+        .recover_delegations_on_startup_with_followup(auth::now_unix_secs())
         .map_err(|err| CliError::runtime(format!("启动恢复委派状态失败：{err}")))?;
+    let delegation_recovery = delegation_recovery_outcome.report;
+    let recovered_followup_ids = delegation_recovery_outcome.delivered_with_queued_supplements;
     if recovery.converged_requests > 0
         || recovery.converged_interactions > 0
         || delegation_recovery.converged_submitting > 0
@@ -9170,6 +9302,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         delegation_updates,
         chat_attempts: Arc::new(ChatAttemptTracker::default()),
     };
+    crate::delegation::schedule_recovered_delivery_materializations(&state, recovered_followup_ids);
     let app = build_router(state);
     let handle = Handle::new();
     let shutdown_handle = handle.clone();
@@ -14448,6 +14581,8 @@ mod daemon_connection_tests {
                 })
                 .unwrap();
             assert_eq!(op_count, 0);
+            // Under #116, winning takeover(2 -> 3) proactively marks the epoch-2 queued
+            // supplement `epoch_invalidated` (never `cancelled` by the fenced cancel).
             let q_state: String = fixture
                 .state
                 .store
@@ -14460,7 +14595,7 @@ mod daemon_connection_tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(q_state, "queued");
+            assert_eq!(q_state, "epoch_invalidated");
             assert_eq!(gate.enter_count(), 1);
             assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
             assert_eq!(guard.finish(), (true, true));
@@ -14468,6 +14603,23 @@ mod daemon_connection_tests {
 
         // Part B: takeover-after-commit (committed at epoch 3, takeover 3 -> 4 to token A while
         // Stage 3 awaits ACK -> converges cleanly, old controller replay & new cancel both 409).
+        // Seed a fresh epoch-3 supplement so Part B verifies `cancelled_supplements_count == 1`.
+        fixture
+            .state
+            .store
+            .enqueue_delegation_supplement(
+                "que_h17_e3_0123456789abcdef0",
+                1,
+                dlg_id,
+                child_id,
+                clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+                "account:1",
+                3,
+                "idem-q-h17-e3",
+                "epoch 3 queued item",
+                25,
+            )
+            .unwrap();
         let token_a = bearer_context_with_scopes(
             &fixture,
             "tok_h17_ctrl_a_0123456789abc",
@@ -14970,5 +15122,385 @@ mod daemon_connection_tests {
         for target in body_c["targets"].as_array().unwrap() {
             assert_eq!(target["outcome"], "cancelling");
         }
+    }
+
+    async fn call_enqueue_supplement_http_raw(
+        state: AppState,
+        context: AuthContext,
+        delegation_id: &str,
+        idem_key: &str,
+        text: &str,
+        expected_epoch: i64,
+    ) -> Response {
+        let mut headers = match &context.method {
+            AuthMethod::Browser(_) => browser_mutation_headers(None),
+            AuthMethod::Bearer(_) => HeaderMap::new(),
+        };
+        headers.insert("idempotency-key", HeaderValue::from_str(idem_key).unwrap());
+        let body = serde_json::json!({
+            "text": text,
+            "expected_controller_epoch": expected_epoch,
+        })
+        .to_string();
+        crate::delegation::enqueue_delegation_supplement_http(
+            State(state),
+            Extension(context),
+            AxumPath(delegation_id.to_owned()),
+            headers,
+            format!("https://test.local/api/delegations/{delegation_id}/supplements")
+                .parse()
+                .unwrap(),
+            axum::body::Body::from(body),
+        )
+        .await
+    }
+
+    async fn call_enqueue_supplement_http(
+        state: AppState,
+        context: AuthContext,
+        delegation_id: &str,
+        idem_key: &str,
+        text: &str,
+        expected_epoch: i64,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = call_enqueue_supplement_http_raw(
+            state,
+            context,
+            delegation_id,
+            idem_key,
+            text,
+            expected_epoch,
+        )
+        .await;
+        read_response_json(resp).await
+    }
+
+    /// #116 Group #13 (HTTP handler): takeover-before-commit deterministic race on
+    /// `enqueue_delegation_supplement_http` returns `409 stale_controller_epoch`
+    /// with 0 rows and 0 events while takeover invalidates existing epoch-2 queued items.
+    #[tokio::test]
+    async fn queue_takeover_before_commit_deterministic_race() {
+        use crate::db::test_control_sync::{
+            ControlHookResetGuard, HOOK_ENTER_TIMEOUT, HOOK_RELEASE_TIMEOUT, HookWaitOutcome,
+            WORKER_RECLAIM_TIMEOUT,
+        };
+
+        let fixture = connection_fixture();
+        let dlg_id = "dlg_q13_h_0123456789abcdef01";
+        let parent_id = "ses_q13_hp_0123456789abcdef0";
+        let child_id = "ses_q13_hc_0123456789abcdef0";
+        let child_req = "creq_q13_h_0123456789abcdef0";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            dlg_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-q13-h1",
+        );
+
+        let (ts, tb) =
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 1).await;
+        assert_eq!(ts, StatusCode::OK);
+        assert_eq!(tb["controller_epoch"], 2);
+
+        let (s1, b1) = call_enqueue_supplement_http(
+            fixture.state.clone(),
+            browser_context(),
+            dlg_id,
+            "idem-q13-h-1",
+            "epoch 2 item",
+            2,
+        )
+        .await;
+        assert_eq!(s1, StatusCode::ACCEPTED);
+        let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+
+        {
+            let mut guard =
+                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let state = fixture.state.clone();
+            let handle = spawn_control(async move {
+                let _mark = mark;
+                call_enqueue_supplement_http_raw(
+                    state,
+                    browser_context(),
+                    dlg_id,
+                    "idem-q13-h-race",
+                    "stale raced item",
+                    2,
+                )
+                .await
+            });
+            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            let (ts2, tb2) =
+                call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 2).await;
+            assert_eq!(ts2, StatusCode::OK);
+            assert_eq!(tb2["controller_epoch"], 3);
+            guard.release();
+            let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
+                .await
+                .expect("enqueue must finish")
+                .unwrap();
+            let (st, js) = read_response_json(resp).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(js["error"], "stale_controller_epoch");
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        let total_q: i64 = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM queued_supplements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_q, 1);
+        let q1_state: String = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                rusqlite::params![q1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q1_state, "epoch_invalidated");
+    }
+
+    /// #116 Group #23 (Server handler): Duplicate `chat_sync_batch` terminal after
+    /// crash converges q1 once, spawns q2 once (cross-generation waits for
+    /// `chat_sync_done(Synced)`), repeat Duplicate/sync_done is 0-frame, and two
+    /// distinct `Store` instances sharing the same `delegation_id` never collide.
+    #[tokio::test]
+    async fn queue_sync_duplicate_terminal_after_crash_converges_head_and_materializes_next_once() {
+        let mut fixture_a = connection_fixture();
+        let mut fixture_b = connection_fixture();
+        let shared_dlg_id = "dlg_q23_shared_0123456789abc";
+        let parent_id = "ses_q23_par_0123456789abcdef";
+        let child_id = "ses_q23_chd_0123456789abcdef";
+        let child_req = "creq_q23_0123456789abcdef012";
+
+        for fixture in [&fixture_a, &fixture_b] {
+            seed_delegation_child_on_fixture(
+                fixture,
+                shared_dlg_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-q23-shared",
+            );
+            // Clear the helper's synthetic in-flight chat_request so initial turn is represented
+            // purely by the delegation lifecycle.
+            fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM chat_requests WHERE session_id = ?1",
+                    rusqlite::params![child_id],
+                )
+                .unwrap();
+            let (ts, _) =
+                call_takeover_http(fixture.state.clone(), browser_context(), shared_dlg_id, 1)
+                    .await;
+            assert_eq!(ts, StatusCode::OK);
+            for (idx, text) in [(1, "q1"), (2, "q2"), (3, "q3")] {
+                let (st, _) = call_enqueue_supplement_http(
+                    fixture.state.clone(),
+                    browser_context(),
+                    shared_dlg_id,
+                    &format!("idem-q23-{idx}"),
+                    text,
+                    2,
+                )
+                .await;
+                assert_eq!(st, StatusCode::ACCEPTED);
+            }
+            // Complete initial turn Succeeded + Delivered.
+            let frame = clowder_protocol::DelegationEventFrame {
+                message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+                delegation_id: shared_dlg_id.into(),
+                child_request_id: child_req.into(),
+                child_session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: fixture.generation,
+                daemon_seq: 1,
+                event_id: format!("{child_req}:1"),
+                event: clowder_protocol::DelegationEventData::Terminal {
+                    state: clowder_protocol::DelegationTerminalState::Succeeded,
+                    error_code: None,
+                    summary: None,
+                },
+            };
+            let _ = fixture
+                .state
+                .store
+                .append_daemon_delegation_event_with_chat_events(&frame, 20)
+                .unwrap();
+            let _ = fixture
+                .state
+                .store
+                .project_delegation_result_to_parent(shared_dlg_id, 21)
+                .unwrap();
+        }
+
+        // On Store A: claim q1 -> commit Terminal(succeeded) to chat_events -> crash before convergence -> restart -> uncertain.
+        let claimed_a1 = fixture_a
+            .state
+            .store
+            .claim_next_queued_supplement(
+                shared_dlg_id,
+                fixture_a.generation,
+                "att_q23_a1_0123456789abcdef",
+                22,
+            )
+            .unwrap()
+            .unwrap();
+        let req_a1 = claimed_a1.materialized_request_id.clone();
+        fixture_a
+            .state
+            .store
+            .append_chat_event(crate::db::NewChatEvent {
+                session_id: child_id.into(),
+                request_id: req_a1.clone(),
+                daemon_seq: Some(1),
+                event_id: Some(format!("{req_a1}:1")),
+                kind: "terminal".into(),
+                payload: serde_json::to_string(&ChatEventData::Terminal {
+                    status: "succeeded".into(),
+                    error: None,
+                })
+                .unwrap(),
+                interaction: None,
+                expire_interactions: true,
+                now: 23,
+            })
+            .unwrap();
+        let rec = fixture_a
+            .state
+            .store
+            .recover_delegations_on_startup_with_followup(24)
+            .unwrap();
+        assert_eq!(rec.report.converged_dispatching_supplements, 1);
+
+        // Record pending on Store B for the SAME delegation_id to verify cross-Store isolation.
+        crate::delegation::record_pending_recovery_materialization(
+            &fixture_b.state.store,
+            shared_dlg_id,
+        );
+
+        // Replay Duplicate terminal via `handle_chat_sync_batch` on Store A!
+        let batch = ChatSyncBatch {
+            message_type: CHAT_SYNC_BATCH_TYPE.into(),
+            environment_id: fixture_a.environment_id.clone(),
+            connection_generation: fixture_a.generation,
+            expected_system_account: "alice".into(),
+            verified_request_id: None,
+            events: vec![clowder_protocol::ChatSyncEvent {
+                session_id: child_id.into(),
+                request_id: req_a1.clone(),
+                event_id: format!("{req_a1}:1"),
+                daemon_seq: 1,
+                event: ChatEventData::Terminal {
+                    status: "succeeded".into(),
+                    error: None,
+                },
+            }],
+        };
+        let acks = handle_chat_sync_batch(
+            &fixture_a.state,
+            &fixture_a.environment_id,
+            "alice",
+            fixture_a.generation,
+            batch.clone(),
+        );
+        assert_eq!(acks.len(), 1);
+
+        // Store A dispatches q2 ONCE (never resends q1)!
+        let outbound_a2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture_a.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q2 chat_submit must dispatch on Store A")
+        .unwrap();
+        let sub_a2: clowder_protocol::ChatSubmit =
+            serde_json::from_str(&outbound_a2.payload).unwrap();
+        assert_ne!(sub_a2.request_id, req_a1, "must never resend q1");
+        assert_eq!(sub_a2.text, "q2");
+        assert!(!sub_a2.allow_create_session);
+
+        // ACK q2 so Store A settles cleanly.
+        assert!(fixture_a.targets.complete_chat(
+            &fixture_a.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: sub_a2.request_id.clone(),
+                session_id: child_id.into(),
+                environment_id: fixture_a.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Repeat Duplicate batch + sync_done + concurrent T1/T2/T3 signals produce ZERO extra frames!
+        let _ = handle_chat_sync_batch(
+            &fixture_a.state,
+            &fixture_a.environment_id,
+            "alice",
+            fixture_a.generation,
+            batch,
+        );
+        handle_chat_sync_done(
+            &fixture_a.state,
+            &fixture_a.environment_id,
+            "alice",
+            fixture_a.generation,
+            ChatSyncDone {
+                message_type: CHAT_SYNC_DONE_TYPE.into(),
+                environment_id: fixture_a.environment_id.clone(),
+                connection_generation: fixture_a.generation,
+                expected_system_account: "alice".into(),
+                sessions: vec![clowder_protocol::ChatSyncSessionStatus {
+                    session_id: child_id.into(),
+                    state: ChatSyncSessionState::Synced,
+                    reason: None,
+                    unverified_request_id: None,
+                    active_interactions: vec![],
+                    interactions: vec![],
+                    supports_interrupt: true,
+                    capabilities: None,
+                }],
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            fixture_a.connection.chat_outbound.try_recv().is_err(),
+            "repeat Duplicate and sync_done must emit 0 extra frames"
+        );
+        assert!(
+            fixture_b.connection.chat_outbound.try_recv().is_err(),
+            "Store A activity must not trigger Store B"
+        );
+        // Store B's own pending entry is untouched and still available for Store B!
+        assert!(crate::delegation::take_pending_recovery_materialization(
+            &fixture_b.state.store,
+            shared_dlg_id
+        ));
     }
 }

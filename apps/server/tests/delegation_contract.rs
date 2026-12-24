@@ -17615,13 +17615,26 @@ async fn current_turn_initial_delegation_turn_terminates_clears_queued_and_rejec
         db_target_outcome_error(&fixture.db, &can2, &d2_id),
         ("already_terminal".into(), None)
     );
+    // Under #116 T1, natural `Succeeded` preserves the queued supplement (never
+    // `cancelled`) and automatically materializes `seq = 1` for the next round.
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                "que_c22_d2_0123456789abcdef0",
+            ) == "materialized"
+        },
+        "d2 natural succeeded materializes queued supplement without cancelling",
+    )
+    .await;
     assert_eq!(
         db_query_str(
             &fixture.db,
-            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "SELECT materialized_request_id FROM queued_supplements WHERE queue_id = ?1",
             "que_c22_d2_0123456789abcdef0"
         ),
-        "queued"
+        "req_que_c22_d2_0123456789abcdef0"
     );
 
     // Restart preserves projection & idempotent replay hint!
@@ -19326,5 +19339,4534 @@ async fn current_turn_late_terminal_after_closed_and_new_operation() {
     assert_eq!(r2_b["target_turn_kind"], "continuation_turn");
     assert_eq!(r2_b["terminates_delegation_on_interrupt"], false);
 
+    daemon2.handle.abort();
+}
+
+// ============================================================================
+// #116 (S5-3D) Persistent Next-Round Supplement Queue Integration Contract Tests
+// (All 18 Server integration groups matching v0.3 §6.1: #1-#12, #14, #15, #18-#20, #23)
+// ============================================================================
+
+struct QueueDaemonBehavior {
+    env_id: String,
+    system_account: String,
+    instance_id: String,
+    canonical_directory: String,
+    supports_interrupt: bool,
+    supports_delegation: bool,
+    chat_submit_hold: bool,
+    chat_submit_reject_error: Option<String>,
+    chat_submit_bad_session: bool,
+    auto_complete_chat_sync: bool,
+    received_chat_submits: Vec<clowder_protocol::ChatSubmit>,
+    received_chat_event_acks: Vec<clowder_protocol::ChatEventAck>,
+    received_delegation_cancels: Vec<DelegationCancel>,
+}
+
+impl QueueDaemonBehavior {
+    fn new(env_id: &str, system_account: &str) -> Self {
+        Self {
+            env_id: env_id.to_owned(),
+            system_account: system_account.to_owned(),
+            instance_id: "opencode-work".to_owned(),
+            canonical_directory: "/work".to_owned(),
+            supports_interrupt: true,
+            supports_delegation: true,
+            chat_submit_hold: false,
+            chat_submit_reject_error: None,
+            chat_submit_bad_session: false,
+            auto_complete_chat_sync: false,
+            received_chat_submits: Vec::new(),
+            received_chat_event_acks: Vec::new(),
+            received_delegation_cancels: Vec::new(),
+        }
+    }
+}
+
+struct QueueFakeDaemon {
+    state: Arc<std::sync::Mutex<QueueDaemonBehavior>>,
+    tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl QueueFakeDaemon {
+    fn spawn(mut ws: DaemonWs, behavior: QueueDaemonBehavior) -> Self {
+        let state = Arc::new(std::sync::Mutex::new(behavior));
+        let st = Arc::clone(&state);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(out_msg) = rx.recv() => {
+                        if ws.send(out_msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = ws.next() => {
+                        let Some(Ok(msg)) = incoming else {
+                            break;
+                        };
+                        let Ok(text) = msg.into_text() else {
+                            continue;
+                        };
+                        if text.trim() == "ping" {
+                            let _ = ws
+                                .send(WsMessage::Text(json!({"type": "pong"}).to_string().into()))
+                                .await;
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str) {
+                            Some("target_request") => {
+                                let req: TargetRequest = serde_json::from_value(val).unwrap();
+                                let (env_id, sys_acc, inst_id, dir, sup_int, sup_del) = {
+                                    let g = st.lock().unwrap();
+                                    (
+                                        g.env_id.clone(),
+                                        g.system_account.clone(),
+                                        g.instance_id.clone(),
+                                        g.canonical_directory.clone(),
+                                        g.supports_interrupt,
+                                        g.supports_delegation,
+                                    )
+                                };
+                                let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
+                                    TargetResponse {
+                                        message_type: TARGET_RESPONSE_TYPE.into(),
+                                        request_id: req.request_id,
+                                        environment_id: env_id,
+                                        action: req.action,
+                                        ok: true,
+                                        instances: vec![TargetInstanceView {
+                                            id: inst_id,
+                                            tool: "opencode".into(),
+                                            tool_label: "OpenCode".into(),
+                                            system_account: sys_acc,
+                                            status: "available".into(),
+                                            supports_delegation: sup_del,
+                                        }],
+                                        instance_id: None,
+                                        directory: None,
+                                        canonical_directory: None,
+                                        models: Vec::new(),
+                                        interactions: Vec::new(),
+                                        supports_interrupt: sup_int,
+                                        supports_delegation: sup_del,
+                                        capabilities: None,
+                                        error: None,
+                                    }
+                                } else {
+                                    TargetResponse {
+                                        message_type: TARGET_RESPONSE_TYPE.into(),
+                                        request_id: req.request_id,
+                                        environment_id: env_id,
+                                        action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                                        ok: true,
+                                        instances: Vec::new(),
+                                        instance_id: req.instance_id,
+                                        directory: req.directory,
+                                        canonical_directory: Some(dir),
+                                        models: Vec::new(),
+                                        interactions: vec!["permission".into()],
+                                        supports_interrupt: sup_int,
+                                        supports_delegation: sup_del,
+                                        capabilities: None,
+                                        error: None,
+                                    }
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&resp).unwrap().into()))
+                                    .await;
+                            }
+                            Some(DELEGATION_SUBMIT_TYPE) => {
+                                let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
+                                let (env_id, sup_int, sup_del) = {
+                                    let g = st.lock().unwrap();
+                                    (g.env_id.clone(), g.supports_interrupt, g.supports_delegation)
+                                };
+                                let ack = DelegationSubmitAck {
+                                    message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
+                                    delegation_id: submit.delegation_id,
+                                    child_request_id: submit.child_request_id,
+                                    child_session_id: submit.child_session_id,
+                                    environment_id: env_id,
+                                    connection_generation: submit.connection_generation,
+                                    ok: true,
+                                    error: None,
+                                    interactions: vec!["permission".into()],
+                                    supports_interrupt: sup_int,
+                                    supports_delegation: sup_del,
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                                    .await;
+                            }
+                            Some(CHAT_SUBMIT_TYPE) => {
+                                let submit: clowder_protocol::ChatSubmit =
+                                    serde_json::from_value(val).unwrap();
+                                let (env_id, sup_int, hold, reject_err, bad_session) = {
+                                    let mut g = st.lock().unwrap();
+                                    g.received_chat_submits.push(submit.clone());
+                                    (
+                                        g.env_id.clone(),
+                                        g.supports_interrupt,
+                                        g.chat_submit_hold,
+                                        g.chat_submit_reject_error.clone(),
+                                        g.chat_submit_bad_session,
+                                    )
+                                };
+                                if !hold {
+                                    let ack = if let Some(err) = reject_err {
+                                        ChatAck {
+                                            message_type: CHAT_ACK_TYPE.into(),
+                                            request_id: submit.request_id,
+                                            session_id: submit.session_id,
+                                            environment_id: env_id,
+                                            ok: false,
+                                            error: Some(err),
+                                            interactions: vec![],
+                                            supports_interrupt: false,
+                                            capabilities: None,
+                                        }
+                                    } else {
+                                        ChatAck {
+                                            message_type: CHAT_ACK_TYPE.into(),
+                                            request_id: submit.request_id,
+                                            session_id: if bad_session {
+                                                "ses_wrong_0123456789abcdef01".into()
+                                            } else {
+                                                submit.session_id
+                                            },
+                                            environment_id: env_id,
+                                            ok: true,
+                                            error: None,
+                                            interactions: vec!["permission".into()],
+                                            supports_interrupt: sup_int,
+                                            capabilities: None,
+                                        }
+                                    };
+                                    let _ = ws
+                                        .send(WsMessage::Text(
+                                            serde_json::to_string(&ack).unwrap().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            Some(CHAT_STOP_TYPE) => {
+                                let stop: clowder_protocol::ChatStop =
+                                    serde_json::from_value(val).unwrap();
+                                let ack = clowder_protocol::ChatStopAck {
+                                    message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.into(),
+                                    request_id: stop.request_id,
+                                    session_id: stop.session_id,
+                                    environment_id: stop.environment_id,
+                                    connection_generation: stop.connection_generation,
+                                    expected_system_account: stop.expected_system_account,
+                                    ok: true,
+                                    outcome: clowder_protocol::StopOutcome::Accepted,
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                                    .await;
+                            }
+                            Some(DELEGATION_CANCEL_TYPE) => {
+                                let cancel: DelegationCancel =
+                                    serde_json::from_value(val).unwrap();
+                                st.lock().unwrap().received_delegation_cancels.push(cancel.clone());
+                                let ack = DelegationCancelAck {
+                                    message_type: DELEGATION_CANCEL_ACK_TYPE.into(),
+                                    cancel_id: cancel.cancel_id,
+                                    delegation_id: cancel.delegation_id,
+                                    environment_id: cancel.environment_id,
+                                    connection_generation: cancel.connection_generation,
+                                    ok: true,
+                                    outcome: DelegationCancelAckOutcome::Cancelling,
+                                    error: None,
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                                    .await;
+                            }
+                            Some(clowder_protocol::CHAT_EVENT_ACK_TYPE) => {
+                                if let Ok(ack) = serde_json::from_value::<clowder_protocol::ChatEventAck>(val) {
+                                    st.lock().unwrap().received_chat_event_acks.push(ack);
+                                }
+                            }
+                            Some(clowder_protocol::CHAT_SYNC_REQUEST_TYPE) => {
+                                let auto = st.lock().unwrap().auto_complete_chat_sync;
+                                if auto {
+                                    let req: clowder_protocol::ChatSyncRequest =
+                                        serde_json::from_value(val).unwrap();
+                                    let done = clowder_protocol::ChatSyncDone {
+                                        message_type: clowder_protocol::CHAT_SYNC_DONE_TYPE.into(),
+                                        environment_id: req.environment_id,
+                                        connection_generation: req.connection_generation,
+                                        expected_system_account: req.expected_system_account,
+                                        sessions: req
+                                            .sessions
+                                            .into_iter()
+                                            .map(|c| clowder_protocol::ChatSyncSessionStatus {
+                                                session_id: c.session_id,
+                                                state: clowder_protocol::ChatSyncSessionState::Synced,
+                                                reason: None,
+                                                unverified_request_id: None,
+                                                active_interactions: vec![],
+                                                interactions: vec!["permission".into()],
+                                                supports_interrupt: true,
+                                                capabilities: None,
+                                            })
+                                            .collect(),
+                                    };
+                                    let _ = ws
+                                        .send(WsMessage::Text(
+                                            serde_json::to_string(&done).unwrap().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            Some(DELEGATION_SYNC_REQUEST_TYPE) => {
+                                let req: DelegationSyncRequest =
+                                    serde_json::from_value(val).unwrap();
+                                let done = DelegationSyncDone {
+                                    message_type: DELEGATION_SYNC_DONE_TYPE.into(),
+                                    environment_id: req.environment_id,
+                                    connection_generation: req.connection_generation,
+                                    expected_system_account: req.expected_system_account,
+                                    delegations: req
+                                        .delegations
+                                        .into_iter()
+                                        .map(|c| DelegationSyncStatus {
+                                            delegation_id: c.delegation_id,
+                                            child_confirmed: c.child_confirmed,
+                                            sync_state: DelegationSyncState::NeedsVerification,
+                                            authoritative_state: None,
+                                            reason: Some(
+                                                DelegationVerificationReason::DaemonRestarted,
+                                            ),
+                                            supports_delegation: true,
+                                        })
+                                        .collect(),
+                                };
+                                let _ = ws
+                                    .send(WsMessage::Text(
+                                        serde_json::to_string(&done).unwrap().into(),
+                                    ))
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        Self { state, tx, handle }
+    }
+
+    fn send_json<T: serde::Serialize>(&self, frame: &T) {
+        let text = serde_json::to_string(frame).unwrap();
+        self.tx.send(WsMessage::Text(text.into())).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_delegation_terminal(
+        &self,
+        delegation_id: &str,
+        child_request_id: &str,
+        child_session_id: &str,
+        env_id: &str,
+        generation: u64,
+        daemon_seq: u64,
+        state: DelegationTerminalState,
+    ) {
+        let frame = DelegationEventFrame {
+            message_type: DELEGATION_EVENT_TYPE.into(),
+            delegation_id: delegation_id.to_owned(),
+            child_request_id: child_request_id.to_owned(),
+            child_session_id: child_session_id.to_owned(),
+            environment_id: env_id.to_owned(),
+            connection_generation: generation,
+            daemon_seq,
+            event_id: format!("{child_request_id}:{daemon_seq}"),
+            event: DelegationEventData::Terminal {
+                state,
+                error_code: match state {
+                    DelegationTerminalState::Failed => Some("query_failed".into()),
+                    DelegationTerminalState::Incomplete => Some("delegation_uncertain".into()),
+                    _ => None,
+                },
+                summary: None,
+            },
+        };
+        self.send_json(&frame);
+    }
+
+    fn send_chat_delta(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        env_id: &str,
+        daemon_seq: u64,
+        text: &str,
+    ) {
+        let frame = clowder_protocol::ChatEventFrame {
+            message_type: clowder_protocol::CHAT_EVENT_TYPE.into(),
+            request_id: request_id.to_owned(),
+            environment_id: env_id.to_owned(),
+            session_id: session_id.to_owned(),
+            event_id: Some(format!("{request_id}:{daemon_seq}")),
+            daemon_seq: Some(daemon_seq),
+            event: clowder_protocol::ChatEventData::Delta {
+                message_id: format!("msg_{daemon_seq}"),
+                delta: text.to_owned(),
+            },
+        };
+        self.send_json(&frame);
+    }
+
+    fn send_chat_terminal(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        env_id: &str,
+        daemon_seq: u64,
+        status: &str,
+    ) {
+        let frame = clowder_protocol::ChatEventFrame {
+            message_type: clowder_protocol::CHAT_EVENT_TYPE.into(),
+            request_id: request_id.to_owned(),
+            environment_id: env_id.to_owned(),
+            session_id: session_id.to_owned(),
+            event_id: Some(format!("{request_id}:{daemon_seq}")),
+            daemon_seq: Some(daemon_seq),
+            event: clowder_protocol::ChatEventData::Terminal {
+                status: status.to_owned(),
+                error: None,
+            },
+        };
+        self.send_json(&frame);
+    }
+
+    fn send_chat_ack(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        env_id: &str,
+        ok: bool,
+        error: Option<&str>,
+    ) {
+        let ack = ChatAck {
+            message_type: CHAT_ACK_TYPE.into(),
+            request_id: request_id.to_owned(),
+            session_id: session_id.to_owned(),
+            environment_id: env_id.to_owned(),
+            ok,
+            error: error.map(str::to_owned),
+            interactions: if ok {
+                vec!["permission".into()]
+            } else {
+                vec![]
+            },
+            supports_interrupt: ok,
+            capabilities: None,
+        };
+        self.send_json(&ack);
+    }
+
+    fn send_chat_sync_batch(
+        &self,
+        env_id: &str,
+        generation: u64,
+        system_account: &str,
+        events: Vec<clowder_protocol::ChatSyncEvent>,
+    ) {
+        let batch = clowder_protocol::ChatSyncBatch {
+            message_type: clowder_protocol::CHAT_SYNC_BATCH_TYPE.into(),
+            environment_id: env_id.to_owned(),
+            connection_generation: generation,
+            expected_system_account: system_account.to_owned(),
+            verified_request_id: None,
+            events,
+        };
+        self.send_json(&batch);
+    }
+
+    fn send_chat_sync_done(
+        &self,
+        env_id: &str,
+        generation: u64,
+        system_account: &str,
+        sessions: Vec<clowder_protocol::ChatSyncSessionStatus>,
+    ) {
+        let done = clowder_protocol::ChatSyncDone {
+            message_type: clowder_protocol::CHAT_SYNC_DONE_TYPE.into(),
+            environment_id: env_id.to_owned(),
+            connection_generation: generation,
+            expected_system_account: system_account.to_owned(),
+            sessions,
+        };
+        self.send_json(&done);
+    }
+
+    fn chat_submits(&self) -> Vec<clowder_protocol::ChatSubmit> {
+        self.state.lock().unwrap().received_chat_submits.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn http_enqueue_supplement(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    csrf: &str,
+    delegation_id: &str,
+    idem_key: &str,
+    text: &str,
+    expected_epoch: i64,
+) -> (reqwest::StatusCode, Value) {
+    let resp = client
+        .post(server.url(&format!("/api/delegations/{delegation_id}/supplements")))
+        .header("Cookie", cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", csrf)
+        .header("Idempotency-Key", idem_key)
+        .json(&json!({
+            "text": text,
+            "expected_controller_epoch": expected_epoch,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    (status, body)
+}
+
+async fn http_enqueue_supplement_bearer(
+    server: &TestServer,
+    client: &reqwest::Client,
+    bearer_secret: &str,
+    delegation_id: &str,
+    idem_key: &str,
+    text: &str,
+    expected_epoch: i64,
+) -> (reqwest::StatusCode, Value) {
+    let resp = client
+        .post(server.url(&format!("/api/delegations/{delegation_id}/supplements")))
+        .header("Authorization", format!("Bearer {bearer_secret}"))
+        .header("Idempotency-Key", idem_key)
+        .json(&json!({
+            "text": text,
+            "expected_controller_epoch": expected_epoch,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    (status, body)
+}
+
+// #1: FIFO next-round only, zero in-turn materialization
+#[tokio::test]
+async fn queue_fifo_next_round_only_no_in_turn() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q1", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q01_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q01-d1",
+        "initial turn",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Enqueue q1 (running), transition to waiting, enqueue q2 & q3.
+    let (s1, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q01-1",
+        "step 1",
+        2,
+    )
+    .await;
+    assert_eq!(s1, 202);
+    assert_eq!(b1["seq"], 1);
+    assert_eq!(b1["state"], "queued");
+    assert_eq!(b1["idempotent_replay"], false);
+    assert_eq!(b1["delegation_id"], d_id);
+    assert_eq!(b1["child_session_id"], d_csid);
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'waiting' WHERE id = ?1",
+            params![d_id],
+        )
+        .unwrap();
+    }
+    let (s2, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q01-2",
+        "step 2",
+        2,
+    )
+    .await;
+    let (s3, b3) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q01-3",
+        "step 3",
+        2,
+    )
+    .await;
+    assert_eq!(s2, 202);
+    assert_eq!(b2["seq"], 2);
+    assert_eq!(s3, 202);
+    assert_eq!(b3["seq"], 3);
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+    let q3_id = b3["queue_id"].as_str().unwrap().to_owned();
+
+    // While initial turn is still running/waiting: ZERO chat_requests, ZERO chat_submit, ZERO supplement_materialized!
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon.chat_submits().len(), 0);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_requests WHERE session_id = ?1",
+            &d_csid
+        ),
+        0
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        0
+    );
+
+    // Complete initial turn Succeeded -> T1 materializes ONLY q1 (`allow_create_session = false`).
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(|| daemon.chat_submits().len() == 1, "q1 materialized").await;
+    let sub1 = &daemon.chat_submits()[0];
+    assert_eq!(sub1.request_id, format!("req_{q1_id}"));
+    assert_eq!(sub1.session_id, d_csid);
+    assert_eq!(sub1.text, "step 1");
+    assert!(!sub1.allow_create_session);
+    assert!(sub1.references.is_empty());
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 settled materialized",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q3_id
+        ),
+        "queued"
+    );
+
+    // q1 Delta MUST NOT materialize q2 (no in-turn)!
+    daemon.send_chat_delta(&d_csid, &sub1.request_id, &env_id, 1, "working on step 1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon.chat_submits().len(), 1);
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+
+    // q1 Terminal(succeeded) -> T2 materializes ONLY q2!
+    daemon.send_chat_terminal(&d_csid, &sub1.request_id, &env_id, 2, "succeeded");
+    wait_until(|| daemon.chat_submits().len() == 2, "q2 materialized").await;
+    let sub2 = &daemon.chat_submits()[1];
+    assert_eq!(sub2.request_id, format!("req_{q2_id}"));
+    assert_eq!(sub2.text, "step 2");
+    assert!(!sub2.allow_create_session);
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q2_id,
+            ) == "materialized"
+        },
+        "q2 settled materialized",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q3_id
+        ),
+        "queued"
+    );
+
+    // q2 Terminal(succeeded) -> T2 materializes q3!
+    daemon.send_chat_terminal(&d_csid, &sub2.request_id, &env_id, 3, "succeeded");
+    wait_until(|| daemon.chat_submits().len() == 3, "q3 materialized").await;
+    let sub3 = &daemon.chat_submits()[2];
+    assert_eq!(sub3.request_id, format!("req_{q3_id}"));
+    assert_eq!(sub3.text, "step 3");
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q3_id,
+            ) == "materialized"
+        },
+        "q3 settled materialized",
+    )
+    .await;
+    daemon.send_chat_terminal(&d_csid, &sub3.request_id, &env_id, 4, "succeeded");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(daemon.chat_submits().len(), 3);
+    daemon.handle.abort();
+}
+
+// #2: Idempotency truth table (replay across active/full/terminal, conflict, stale epoch priority, 16-item quota, monotonic seq)
+#[tokio::test]
+async fn queue_idempotency_key_fingerprint_and_limit() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q2", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q02_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q02-d1",
+        "quota test",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Fill active queue to exact cap (16 items).
+    let mut first_qid = String::new();
+    for i in 1..=16 {
+        let (st, body) = http_enqueue_supplement(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d_id,
+            &format!("idem-q02-{i}"),
+            &format!("task {i}"),
+            2,
+        )
+        .await;
+        assert_eq!(st, 202, "item {i} failed: {body}");
+        assert_eq!(body["seq"], i);
+        assert_eq!(body["idempotent_replay"], false);
+        if i == 1 {
+            first_qid = body["queue_id"].as_str().unwrap().to_owned();
+        }
+    }
+
+    // 17th distinct key -> 429 limit_exceeded!
+    let (st17, b17) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-17",
+        "overflow",
+        2,
+    )
+    .await;
+    assert_eq!(st17, 429);
+    assert_eq!(b17["error"], "limit_exceeded");
+
+    // Same key + same fingerprint while FULL -> 202 idempotent_replay = true (0 new writes/events)!
+    let ev_before = db_query_i64(
+        &fixture.db,
+        "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_queued'",
+        &d_id,
+    );
+    let (st_rep, b_rep) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-1",
+        "task 1",
+        2,
+    )
+    .await;
+    assert_eq!(st_rep, 202);
+    assert_eq!(b_rep["idempotent_replay"], true);
+    assert_eq!(b_rep["queue_id"], first_qid);
+    assert_eq!(b_rep["seq"], 1);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_queued'",
+            &d_id
+        ),
+        ev_before
+    );
+
+    // Same key + changed text -> 409 idempotency_conflict!
+    let (st_cf, b_cf) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-1",
+        "mutated text",
+        2,
+    )
+    .await;
+    assert_eq!(st_cf, 409);
+    assert_eq!(b_cf["error"], "idempotency_conflict");
+
+    // Takeover 2 -> 3 invalidates all 16 old-epoch queued rows -> quota immediately freed, next seq = 17 (monotonic, never reuses 1..16)!
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 2)
+            .await
+            .0,
+        200
+    );
+    // Stale controller (epoch 2) replaying old key MUST get 409 stale_controller_epoch BEFORE idempotency!
+    let (st_stale_rep, b_stale_rep) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-1",
+        "task 1",
+        2,
+    )
+    .await;
+    assert_eq!(st_stale_rep, 409);
+    assert_eq!(b_stale_rep["error"], "stale_controller_epoch");
+
+    let (st_e3, b_e3) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-e3-17",
+        "epoch 3 item",
+        3,
+    )
+    .await;
+    assert_eq!(st_e3, 202);
+    assert_eq!(b_e3["seq"], 17);
+    let q17_id = b_e3["queue_id"].as_str().unwrap().to_owned();
+
+    // Complete initial turn Succeeded -> q17 materializes; now D is terminal `succeeded`:
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q17_id,
+            ) == "materialized"
+        },
+        "q17 materialized",
+    )
+    .await;
+
+    // D1 Option A truth table on terminal delegation:
+    // (a) Current controller replaying existing key with same 4-col fingerprint -> 200 OK, idempotent_replay = true!
+    let (st_term_rep, b_term_rep) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-e3-17",
+        "epoch 3 item",
+        3,
+    )
+    .await;
+    assert_eq!(st_term_rep, 200);
+    assert_eq!(b_term_rep["idempotent_replay"], true);
+    assert_eq!(b_term_rep["state"], "materialized");
+    assert_eq!(
+        b_term_rep["materialized_request_id"],
+        format!("req_{q17_id}")
+    );
+    // (b) Current controller replaying existing key with mutated text on terminal -> 409 idempotency_conflict!
+    let (st_term_cf, b_term_cf) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-e3-17",
+        "different",
+        3,
+    )
+    .await;
+    assert_eq!(st_term_cf, 409);
+    assert_eq!(b_term_cf["error"], "idempotency_conflict");
+    // (c) Current controller NEW key on terminal succeeded -> 409 already_terminal!
+    let (st_term_new, b_term_new) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-after-succeeded",
+        "new after terminal",
+        3,
+    )
+    .await;
+    assert_eq!(st_term_new, 409);
+    assert_eq!(b_term_new["error"], "already_terminal");
+    // (d) Old epoch on terminal -> 409 stale_controller_epoch (epoch CAS strictly before terminal)!
+    let (st_term_old, b_term_old) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q02-old-after-term",
+        "old epoch",
+        2,
+    )
+    .await;
+    assert_eq!(st_term_old, 409);
+    assert_eq!(b_term_old["error"], "stale_controller_epoch");
+
+    daemon.handle.abort();
+}
+
+// #3: Controller epoch guard, proactive takeover invalidation, and G1 defensive invalidation
+#[tokio::test]
+async fn queue_epoch_guard_and_old_epoch_invalidation() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q3", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q03_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q03-d1",
+        "epoch guard",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+
+    // Before takeover (still ParentSession epoch 1): Browser enqueue MUST return 409 stale_controller_epoch!
+    let (s0, b0) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q03-0",
+        "before takeover",
+        1,
+    )
+    .await;
+    assert_eq!(s0, 409);
+    assert_eq!(b0["error"], "stale_controller_epoch");
+
+    // Controller A (Browser) takes over 1 -> 2 and enqueues q1, q2.
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (s1, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q03-1",
+        "a1",
+        2,
+    )
+    .await;
+    let (s2, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q03-2",
+        "a2",
+        2,
+    )
+    .await;
+    assert_eq!(s1, 202);
+    assert_eq!(s2, 202);
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+
+    // Controller B (Bearer token with delegation + write_sessions) takes over 2 -> 3.
+    let (_tok_id, tok_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "ctrl-b",
+        json!(["delegation", "write_sessions", "read_targets"]),
+    )
+    .await;
+    let tk_resp = client
+        .post(server.url(&format!("/api/delegations/{d_id}/takeover")))
+        .header("Authorization", format!("Bearer {tok_secret}"))
+        .json(&json!({"expected_controller_epoch": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk_resp.status(), 200);
+
+    // q1 & q2 proactively transitioned to `epoch_invalidated` immediately (visible in #110 tree)!
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "epoch_invalidated"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "epoch_invalidated"
+    );
+    let tree = http_get_tree(&server, &client, &cookie, &d_id).await;
+    let qs = tree["tree"]["queued_supplements"].as_array().unwrap();
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[0]["state"], "epoch_invalidated");
+    assert_eq!(qs[1]["state"], "epoch_invalidated");
+
+    // Controller A (old controller) cannot enqueue new key OR replay old key (even if guessing epoch 3)!
+    assert_eq!(
+        http_enqueue_supplement(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d_id,
+            "idem-q03-1",
+            "a1",
+            2
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        http_enqueue_supplement(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &d_id,
+            "idem-q03-a-guess",
+            "a3",
+            3
+        )
+        .await
+        .0,
+        409
+    );
+
+    // Inject a rogue old-epoch `queued` row directly into DB to verify G1 defensive invalidation too!
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO queued_supplements (
+                queue_id, account_id, delegation_id, child_session_id, seq,
+                controller_kind, controller_id, controller_epoch, idempotency_key,
+                text, state, materialized_request_id, error_code, created_at, updated_at
+             ) VALUES (
+                'qsup_q03_rogue_0123456789abc', 1, ?1, ?2, 3,
+                'http_browser', 'account:1', 2, 'idem-q03-rogue',
+                'must never run', 'queued', NULL, NULL, 100, 100
+             )",
+            params![d_id, d_csid],
+        )
+        .unwrap();
+    }
+
+    // Controller B enqueues q4 (seq=4, epoch=3).
+    let (s4, b4) = http_enqueue_supplement_bearer(
+        &server,
+        &client,
+        &tok_secret,
+        &d_id,
+        "idem-q03-b1",
+        "b valid item",
+        3,
+    )
+    .await;
+    assert_eq!(s4, 202);
+    assert_eq!(b4["seq"], 4);
+    let q4_id = b4["queue_id"].as_str().unwrap().to_owned();
+
+    // Initial turn completes Succeeded -> rogue epoch-2 row invalidated by G1, ONLY q4 materializes!
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(|| daemon.chat_submits().len() == 1, "q4 materialized").await;
+    assert_eq!(daemon.chat_submits()[0].request_id, format!("req_{q4_id}"));
+    assert_eq!(daemon.chat_submits()[0].text, "b valid item");
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "qsup_q03_rogue_0123456789abc"
+        ),
+        "epoch_invalidated"
+    );
+
+    daemon.handle.abort();
+}
+
+// #4: #114 child/tree cancel clears non-fenced queued, blocks enqueue during pending cancel, preserves fenced child queue
+#[tokio::test]
+async fn queue_cancel_child_tree_clears_queued_and_blocks_materialization() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q4", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q04_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let root = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q04-root",
+        "root task",
+    )
+    .await;
+    let root_id = root["delegation_id"].as_str().unwrap().to_owned();
+    let root_creq = root["child_request_id"].as_str().unwrap().to_owned();
+    let root_csid = root["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &root_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Seed two children under root: C1 (not taken over -> cancelled by tree) and C2 (taken over -> epoch_fenced, preserved!).
+    let c1_id = "dlg_q04_c1_0123456789abcdef0";
+    let c1_csid = "ses_q04_c1_0123456789abcdef0";
+    let c1_creq = "creq_q04_c1_0123456789abcdef";
+    let c2_id = "dlg_q04_c2_0123456789abcdef0";
+    let c2_csid = "ses_q04_c2_0123456789abcdef0";
+    let c2_creq = "creq_q04_c2_0123456789abcdef";
+    let conn_gen = ready.connection_generation.unwrap();
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c1_id,
+        &root_id,
+        &root_csid,
+        &root_id,
+        2,
+        &env_id,
+        "alice",
+        conn_gen,
+        c1_creq,
+        Some(c1_csid),
+        "running",
+        "parent_session",
+        &root_csid,
+        1,
+        101,
+    );
+    db_seed_descendant_delegation(
+        &fixture.db,
+        c2_id,
+        &root_id,
+        &root_csid,
+        &root_id,
+        2,
+        &env_id,
+        "alice",
+        conn_gen,
+        c2_creq,
+        Some(c2_csid),
+        "running",
+        "http_browser",
+        "account:1",
+        2,
+        102,
+    );
+
+    let (sr, br) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &root_id,
+        "idem-q04-root",
+        "root q1",
+        2,
+    )
+    .await;
+    assert_eq!(sr, 202);
+    let q_root = br["queue_id"].as_str().unwrap().to_owned();
+    db_seed_queued_supplement(
+        &fixture.db,
+        "qsup_q04_c1_0123456789abcdef",
+        c1_id,
+        c1_csid,
+        1,
+        "queued",
+    );
+    let (sc2, bc2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        c2_id,
+        "idem-q04-c2",
+        "c2 preserved q1",
+        2,
+    )
+    .await;
+    assert_eq!(sc2, 202);
+    let q_c2 = bc2["queue_id"].as_str().unwrap().to_owned();
+
+    // Tree cancel on root -> cancels root & C1 queued supplements, skips epoch-fenced C2!
+    let (stc, bc) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &root_id,
+        "idem-q04-tree",
+        "tree",
+        2,
+    )
+    .await;
+    assert_eq!(stc, 202);
+    assert_eq!(bc["cancelled_supplements_count"], 2);
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q_root
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "qsup_q04_c1_0123456789abcdef"
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q_c2
+        ),
+        "queued"
+    );
+
+    // New enqueue on root while tree cancel is still pending -> 409 invalid_state_transition!
+    let (sp, bp) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &root_id,
+        "idem-q04-during-cancel",
+        "blocked",
+        2,
+    )
+    .await;
+    assert_eq!(sp, 409);
+    assert_eq!(bp["error"], "invalid_state_transition");
+
+    // Root terminates Cancelled -> 0 chat_submit on root; enqueue now returns 409 already_terminal.
+    daemon.send_delegation_terminal(
+        &root_id,
+        &root_creq,
+        &root_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_delegation_state(&fixture.db, &root_id) == "cancelled",
+        "root cancelled",
+    )
+    .await;
+    let (sa, ba) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &root_id,
+        "idem-q04-after-cancel",
+        "too late",
+        2,
+    )
+    .await;
+    assert_eq!(sa, 409);
+    assert_eq!(ba["error"], "already_terminal");
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &root_id
+        ),
+        0
+    );
+
+    // Epoch-fenced C2 completes Succeeded -> its preserved queue item materializes normally!
+    daemon.send_delegation_terminal(
+        c2_id,
+        c2_creq,
+        c2_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || daemon.chat_submits().len() == 1,
+        "fenced C2 supplement materialized",
+    )
+    .await;
+    assert_eq!(daemon.chat_submits()[0].request_id, format!("req_{q_c2}"));
+    assert_eq!(daemon.chat_submits()[0].session_id, c2_csid);
+    daemon.handle.abort();
+}
+
+// #5: Initial turn current_turn cancel -> Terminal(Cancelled) clears residual queued & blocks followup
+#[tokio::test]
+async fn queue_initial_turn_terminal_cancels_residual_and_blocks_followup() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q5", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q05_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q05-d1",
+        "initial cancel",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (s1, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q05-1",
+        "q1",
+        2,
+    )
+    .await;
+    let (s2, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q05-2",
+        "q2",
+        2,
+    )
+    .await;
+    assert_eq!(s1, 202);
+    assert_eq!(s2, 202);
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+
+    // Initiate #114 initial-turn current_turn cancel: acceptance MUST leave q1/q2 `queued`.
+    let (sc, _) = http_cancel(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q05-ct",
+        "current_turn",
+        2,
+    )
+    .await;
+    assert_eq!(sc, 202);
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+
+    // Authoritative Terminal(Cancelled) terminates D and clears q1/q2 to `cancelled` in the same tx!
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Cancelled,
+    );
+    wait_until(
+        || db_delegation_state(&fixture.db, &d_id) == "cancelled",
+        "d cancelled",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "cancelled"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "cancelled"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon.chat_submits().len(), 0);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        0
+    );
+    let (sa, ba) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q05-3",
+        "after cancel",
+        2,
+    )
+    .await;
+    assert_eq!(sa, 409);
+    assert_eq!(ba["error"], "already_terminal");
+    daemon.handle.abort();
+}
+
+// #6: dispatching -> restart -> uncertain blocks FIFO head strictly (zero auto-resend, q2 never overtakes)
+#[tokio::test]
+async fn queue_dispatching_restart_becomes_uncertain_blocks_fifo_head() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q6", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut beh = QueueDaemonBehavior::new(&env_id, "alice");
+    beh.chat_submit_hold = true; // Hold ChatAck so q1 stays `dispatching` at restart!
+    let daemon = QueueFakeDaemon::spawn(ws, beh);
+
+    let parent_sid = "ses_q06_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q06-d1",
+        "restart head block",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (s1, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q06-1",
+        "q1 dispatching",
+        2,
+    )
+    .await;
+    let (s2, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q06-2",
+        "q2 must stay blocked",
+        2,
+    )
+    .await;
+    assert_eq!(s1, 202);
+    assert_eq!(s2, 202);
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+
+    // Complete initial turn -> q1 dispatched & held in `dispatching`.
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(|| daemon.chat_submits().len() == 1, "q1 sent while held").await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "dispatching"
+    );
+
+    // Simulate hard server restart while q1 is `dispatching` (force DB state to dispatching right before start
+    // in case graceful stop ran Drop guard first).
+    daemon.handle.abort();
+    server.stop();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("UPDATE queued_supplements SET state = 'dispatching', error_code = NULL WHERE queue_id = ?1", params![q1_id]).unwrap();
+        conn.execute(
+            "UPDATE chat_requests SET state = 'submitting', error = NULL WHERE request_id = ?1",
+            params![format!("req_{q1_id}")],
+        )
+        .unwrap();
+    }
+
+    let server2 = fixture.start();
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "uncertain"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT error_code FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "delegation_uncertain"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM chat_requests WHERE request_id = ?1",
+            &format!("req_{q1_id}")
+        ),
+        "uncertain"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+
+    // Reconnect Daemon WITHOUT reporting q1 events (Daemon never executed q1) + chat_sync_done(Synced):
+    // q1 MUST stay uncertain, 0 auto-resend, q2 MUST NOT overtake!
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let daemon2 = QueueFakeDaemon::spawn(ws2, QueueDaemonBehavior::new(&env_id, "alice"));
+    daemon2.send_chat_sync_done(
+        &env_id,
+        ready2.connection_generation.unwrap(),
+        "alice",
+        vec![clowder_protocol::ChatSyncSessionStatus {
+            session_id: d_csid.clone(),
+            state: clowder_protocol::ChatSyncSessionState::Synced,
+            reason: None,
+            unverified_request_id: None,
+            active_interactions: vec![],
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            capabilities: None,
+        }],
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        daemon2.chat_submits().len(),
+        0,
+        "zero auto-resend and zero q2 overtake"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "uncertain"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_requests WHERE request_id = ?1",
+            &format!("req_{q2_id}")
+        ),
+        0
+    );
+
+    daemon2.handle.abort();
+}
+
+// #7: Restart never auto-resends (a) uncertain head, (b) already-materialized q1, (c) quiet queued item on already-delivered delegation
+#[tokio::test]
+async fn queue_no_auto_resend_after_restart_and_exactly_one_materialized_request() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q7", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q07_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // (b) D1: q1 already materialized before restart -> after restart + reconnect, 0 resend, 1 chat_request, 1 supplement_materialized.
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q07-d1",
+        "already mat",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (s1, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-q07-1",
+        "already materialized",
+        2,
+    )
+    .await;
+    assert_eq!(s1, 202);
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 materialized",
+    )
+    .await;
+
+    // (c) D2: already Succeeded + Delivered BEFORE restart with a quiet queued row (e.g. target was offline) -> empty sync MUST NOT auto-dispatch!
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q07-d2",
+        "quiet queued",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_creq = d2["child_request_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    daemon.send_delegation_terminal(
+        &d2_id,
+        &d2_creq,
+        &d2_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT result_delivery_state FROM delegations WHERE id = ?1",
+                &d2_id,
+            ) == "delivered"
+        },
+        "d2 delivered",
+    )
+    .await;
+    db_seed_queued_supplement(
+        &fixture.db,
+        "qsup_q07_quiet_0123456789abc",
+        &d2_id,
+        &d2_csid,
+        1,
+        "queued",
+    );
+
+    // Restart server & reconnect daemon with empty sync_done(Synced).
+    daemon.handle.abort();
+    server.stop();
+    let server2 = fixture.start();
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let daemon2 = QueueFakeDaemon::spawn(ws2, QueueDaemonBehavior::new(&env_id, "alice"));
+    daemon2.send_chat_sync_done(
+        &env_id,
+        ready2.connection_generation.unwrap(),
+        "alice",
+        vec![
+            clowder_protocol::ChatSyncSessionStatus {
+                session_id: d1_csid.clone(),
+                state: clowder_protocol::ChatSyncSessionState::Synced,
+                reason: None,
+                unverified_request_id: None,
+                active_interactions: vec![],
+                interactions: vec!["permission".into()],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+            clowder_protocol::ChatSyncSessionStatus {
+                session_id: d2_csid.clone(),
+                state: clowder_protocol::ChatSyncSessionState::Synced,
+                reason: None,
+                unverified_request_id: None,
+                active_interactions: vec![],
+                interactions: vec!["permission".into()],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        daemon2.chat_submits().len(),
+        0,
+        "restart + empty sync must never resend or silently dispatch"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_requests WHERE session_id = ?1",
+            &d1_csid
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d1_id
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            "qsup_q07_quiet_0123456789abc"
+        ),
+        "queued"
+    );
+    daemon2.handle.abort();
+}
+
+// #8: Predecessor failed / incomplete / interrupted / needs_verification blocks materialization
+#[tokio::test]
+async fn queue_predecessor_cancel_failed_interrupted_blocks_materialization() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q8", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+    let conn_gen = ready.connection_generation.unwrap();
+
+    let parent_sid = "ses_q08_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // (a) Initial turn Failed -> queued preserved & 0 chat_submit.
+    let da = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q08-a",
+        "fail init",
+    )
+    .await;
+    let da_id = da["delegation_id"].as_str().unwrap().to_owned();
+    let da_creq = da["child_request_id"].as_str().unwrap().to_owned();
+    let da_csid = da["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &da_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_qa) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &da_id,
+        "idem-q08-a",
+        "after fail",
+        2,
+    )
+    .await;
+    let qa_id = b_qa["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &da_id,
+        &da_creq,
+        &da_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Failed,
+    );
+    wait_until(
+        || db_delegation_state(&fixture.db, &da_id) == "failed",
+        "da failed",
+    )
+    .await;
+
+    // (b) Initial turn Incomplete -> queued preserved & 0 chat_submit.
+    let db_dlg = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q08-b",
+        "incomplete init",
+    )
+    .await;
+    let db_id = db_dlg["delegation_id"].as_str().unwrap().to_owned();
+    let db_creq = db_dlg["child_request_id"].as_str().unwrap().to_owned();
+    let db_csid = db_dlg["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &db_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_qb) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &db_id,
+        "idem-q08-b",
+        "after incomplete",
+        2,
+    )
+    .await;
+    let qb_id = b_qb["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &db_id,
+        &db_creq,
+        &db_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Incomplete,
+    );
+    wait_until(
+        || db_delegation_state(&fixture.db, &db_id) == "incomplete",
+        "db incomplete",
+    )
+    .await;
+
+    // (c) q1 continuation turn Terminal(failed) -> q2 remains queued & blocked!
+    let dc = http_create_delegation_running(
+        &server, &client, &cookie, &csrf, parent_sid, &env_id, "alice", "rk-q08-c", "q1 fail",
+    )
+    .await;
+    let dc_id = dc["delegation_id"].as_str().unwrap().to_owned();
+    let dc_creq = dc["child_request_id"].as_str().unwrap().to_owned();
+    let dc_csid = dc["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &dc_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_qc1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &dc_id,
+        "idem-q08-c1",
+        "c1",
+        2,
+    )
+    .await;
+    let (_, b_qc2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &dc_id,
+        "idem-q08-c2",
+        "c2",
+        2,
+    )
+    .await;
+    let qc1_id = b_qc1["queue_id"].as_str().unwrap().to_owned();
+    let qc2_id = b_qc2["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &dc_id,
+        &dc_creq,
+        &dc_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &qc1_id,
+            ) == "materialized"
+        },
+        "qc1 mat",
+    )
+    .await;
+    daemon.send_chat_terminal(&dc_csid, &format!("req_{qc1_id}"), &env_id, 1, "failed");
+
+    // (d) q1 continuation turn Terminal(interrupted) -> q2 remains queued & blocked!
+    let dd = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q08-d",
+        "q1 interrupted",
+    )
+    .await;
+    let dd_id = dd["delegation_id"].as_str().unwrap().to_owned();
+    let dd_creq = dd["child_request_id"].as_str().unwrap().to_owned();
+    let dd_csid = dd["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &dd_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_qd1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &dd_id,
+        "idem-q08-d1",
+        "d1",
+        2,
+    )
+    .await;
+    let (_, b_qd2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &dd_id,
+        "idem-q08-d2",
+        "d2",
+        2,
+    )
+    .await;
+    let qd1_id = b_qd1["queue_id"].as_str().unwrap().to_owned();
+    let qd2_id = b_qd2["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &dd_id,
+        &dd_creq,
+        &dd_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &qd1_id,
+            ) == "materialized"
+        },
+        "qd1 mat",
+    )
+    .await;
+    daemon.send_chat_terminal(
+        &dd_csid,
+        &format!("req_{qd1_id}"),
+        &env_id,
+        1,
+        "interrupted",
+    );
+
+    // (e) chat_session_recovery.needs_verification = 1 blocks materialization even when initial turn succeeds!
+    let de = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q08-e",
+        "recovery blocked",
+    )
+    .await;
+    let de_id = de["delegation_id"].as_str().unwrap().to_owned();
+    let de_creq = de["child_request_id"].as_str().unwrap().to_owned();
+    let de_csid = de["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &de_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_qe1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &de_id,
+        "idem-q08-e1",
+        "e1",
+        2,
+    )
+    .await;
+    let qe1_id = b_qe1["queue_id"].as_str().unwrap().to_owned();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_session_recovery (session_id, needs_verification, verification_reason, continuation_unavailable_reason, updated_at)
+             VALUES (?1, 1, 'daemon_restarted', NULL, 200)",
+            params![de_csid],
+        )
+        .unwrap();
+    }
+    daemon.send_delegation_terminal(
+        &de_id,
+        &de_creq,
+        &de_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Only qc1 and qd1 were ever submitted (total 2)! None of qa, qb, qc2, qd2, qe1 materialized!
+    let submits = daemon.chat_submits();
+    assert_eq!(submits.len(), 2, "unexpected submits: {submits:?}");
+    for qid in [&qa_id, &qb_id, &qc2_id, &qd2_id, &qe1_id] {
+        assert_eq!(
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                qid
+            ),
+            "queued"
+        );
+    }
+    daemon.handle.abort();
+}
+
+// #9: supplement_queued & supplement_materialized exact §5.7 payloads, once-only, parent projection untouched
+#[tokio::test]
+async fn queue_materialized_event_once_and_parent_projection() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q9", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+    let conn_gen = ready.connection_generation.unwrap();
+
+    let parent_sid = "ses_q09_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q09-d1",
+        "events",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (s1, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q09-1",
+        "verify events",
+        2,
+    )
+    .await;
+    assert_eq!(s1, 202);
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 mat",
+    )
+    .await;
+
+    // Emit Delta + Terminal + duplicate Terminal on child session.
+    let req1 = format!("req_{q1_id}");
+    daemon.send_chat_delta(&d_csid, &req1, &env_id, 1, "child reply");
+    daemon.send_chat_terminal(&d_csid, &req1, &env_id, 2, "succeeded");
+    daemon.send_chat_terminal(&d_csid, &req1, &env_id, 2, "succeeded");
+    wait_until(
+        || {
+            db_query_i64(
+                &fixture.db,
+                "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1 AND kind = 'terminal'",
+                &d_csid,
+            ) == 1
+        },
+        "child terminal persisted",
+    )
+    .await;
+
+    // Verify exact §5.7 event payloads & counts via GET /api/delegations/{id}/events.
+    let ev_resp = client
+        .get(server.url(&format!("/api/delegations/{d_id}/events")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), 200);
+    let ev_json: Value = ev_resp.json().await.unwrap();
+    let events = ev_json["events"].as_array().unwrap();
+    let queued_evs: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "supplement_queued")
+        .collect();
+    let mat_evs: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "supplement_materialized")
+        .collect();
+    assert_eq!(queued_evs.len(), 1);
+    assert_eq!(mat_evs.len(), 1);
+    assert_eq!(
+        queued_evs[0]["payload"],
+        json!({"kind": "supplement_queued", "queue_id": q1_id, "seq": 1, "controller_epoch": 2})
+    );
+    assert_eq!(
+        mat_evs[0]["payload"],
+        json!({"kind": "supplement_materialized", "queue_id": q1_id, "seq": 1, "materialized_request_id": req1})
+    );
+
+    // Parent session has strictly 1 `{d_id}:result` event (never duplicated or overwritten by supplement turns).
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE event_id = ?1",
+            &format!("{d_id}:result")
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+            parent_sid
+        ),
+        1
+    );
+    daemon.handle.abort();
+}
+
+// #10: Ordinary chat zero queue side-effects + D3 Server seam (supports_steer != supported, reject in_turn/steer)
+#[tokio::test]
+async fn queue_ordinary_chat_no_queue_in_turn_claim() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q10", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+    let conn_gen = ready.connection_generation.unwrap();
+
+    // Ordinary non-delegation chat session works normally with zero queued_supplements rows.
+    let ord_sid = "ses_q10_ord_0123456789abcdef";
+    seed_parent_session(&fixture.db, ord_sid, 1, &env_id, "opencode-work", "/work");
+    let send_resp = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "request_id": "req_q10_ord_0123456789abcdef",
+            "session_id": ord_sid,
+            "connection_generation": conn_gen,
+            "text": "ordinary turn",
+            "references": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), 202);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM queued_supplements WHERE child_session_id = ?1",
+            ord_sid
+        ),
+        0
+    );
+
+    // D3 Server seam 1: GET /api/sessions/{id} never claims `supports_steer == "supported"`.
+    let detail_resp = client
+        .get(server.url(&format!("/api/sessions/{ord_sid}")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), 200);
+    let detail: Value = detail_resp.json().await.unwrap();
+    let steer_state = detail
+        .pointer("/target_capabilities/capabilities/supports_steer/state")
+        .or_else(|| detail.pointer("/capabilities/supports_steer/state"))
+        .and_then(Value::as_str);
+    assert_ne!(
+        steer_state,
+        Some("supported"),
+        "server must never claim supports_steer=supported"
+    );
+
+    // D3 Server seam 2: `in_turn` and `steer` fields are strictly rejected with 400 invalid_request.
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        ord_sid,
+        &env_id,
+        "alice",
+        "rk-q10-d1",
+        "no steer",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    for bad_body in [
+        json!({"text": "hi", "expected_controller_epoch": 2, "in_turn": true}),
+        json!({"text": "hi", "expected_controller_epoch": 2, "steer": true}),
+    ] {
+        let resp = client
+            .post(server.url(&format!("/api/delegations/{d_id}/supplements")))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("Idempotency-Key", "idem-q10-bad-field")
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "invalid_request");
+    }
+    daemon.handle.abort();
+}
+
+// #11: Auth, CSRF, Bearer dual scopes, owner 403>404 isolation, frozen validation priority, exact 16KiB/1MiB/chunked 413, UTF-8/escape & redaction
+#[tokio::test]
+async fn queue_auth_csrf_bearer_scopes_owner_isolation_and_strict_body() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie_a, csrf_a) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) =
+        pair_daemon(&server, &client, &cookie_a, &csrf_a, "dev-q11", "alice").await;
+    let (ws, _ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q11_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q11-d1",
+        "auth matrix",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie_a, &csrf_a, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // Create second account B.
+    let acc_b_id = 2i64;
+    {
+        let hash_b = clowder_server::auth::hash_password("bob-pass-12345").unwrap();
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, username, password_hash, capabilities, created_at)
+             VALUES (?1, 'bob', ?2, ?3, 100)",
+            params![
+                acc_b_id,
+                hash_b,
+                serde_json::to_string(&["read_targets", "write_sessions", "delegation"]).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+    let (cookie_b, csrf_b) = login_browser(&server, &client, "bob", "bob-pass-12345").await;
+    let url = server.url(&format!("/api/delegations/{d_id}/supplements"));
+
+    // 1. Account B WITH delegation capability -> 404 not_found (owner isolation).
+    let (sb_404, bb_404) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie_b,
+        &csrf_b,
+        &d_id,
+        "idem-q11-b1",
+        "cross owner",
+        2,
+    )
+    .await;
+    assert_eq!(sb_404, 404);
+    assert_eq!(bb_404["error"], "not_found");
+
+    // 2. Account B WITHOUT delegation capability -> 403 forbidden STRICTLY BEFORE 404 (and even with 1 MiB body!).
+    set_owner_capabilities(&fixture.db, acc_b_id, &["read_targets"]);
+    let big_1mib = vec![b'a'; 1_048_576];
+    let resp_b_403 = client
+        .post(&url)
+        .header("Cookie", &cookie_b)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_b)
+        .header("Idempotency-Key", format!("idem-q11-b-{}", "nocap"))
+        .body(big_1mib.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b_403.status(), 403);
+    assert_eq!(
+        resp_b_403.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+
+    // 3. Anonymous -> 401; Cookie + Bearer -> 401 bearer_cookie_conflict.
+    let anon = client.post(&url).send().await.unwrap();
+    assert_eq!(anon.status(), 401);
+    assert_eq!(
+        anon.json::<Value>().await.unwrap()["error"],
+        "unauthenticated"
+    );
+
+    let (tok_both_id, tok_both) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "both",
+        json!(["delegation", "write_sessions"]),
+    )
+    .await;
+    let (_tok_del_id, tok_del_only) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "del-only",
+        json!(["delegation"]),
+    )
+    .await;
+    let (_tok_ws_id, tok_ws_only) = create_token(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        "ws-only",
+        json!(["write_sessions"]),
+    )
+    .await;
+
+    let conflict = client
+        .post(&url)
+        .header("Cookie", &cookie_a)
+        .header("Authorization", format!("Bearer {tok_both}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 401);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["error"],
+        "bearer_cookie_conflict"
+    );
+
+    // 4. Frozen priority combinations (BLOCKER 2 v0.3):
+    //    Real HTTP/1.1 TLS `Transfer-Encoding: chunked` helper (no Content-Length header).
+    let send_chunked_post = |path: String,
+                             headers_extra: Vec<(String, String)>,
+                             chunk_count: usize,
+                             chunk_size: usize,
+                             fill: u8| {
+        let addr = server.addr;
+        let tls_cfg = rustls_client_config(&fixture.ca.ca_der);
+        async move {
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Write};
+                let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                let conn = rustls::ClientConnection::new(tls_cfg, server_name).unwrap();
+                let tcp = std::net::TcpStream::connect(addr).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut req_head = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+                    addr
+                );
+                for (k, v) in headers_extra {
+                    req_head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                req_head.push_str("\r\n");
+                let _ = tls.write_all(req_head.as_bytes());
+                let chunk_hdr = format!("{chunk_size:x}\r\n");
+                let chunk_data = vec![fill; chunk_size];
+                for _ in 0..chunk_count {
+                    let _ = tls.sock.set_nonblocking(true);
+                    let mut peek = [0u8; 1];
+                    let server_replied = matches!(tls.sock.peek(&mut peek), Ok(n) if n > 0);
+                    let _ = tls.sock.set_nonblocking(false);
+                    if server_replied {
+                        break;
+                    }
+                    if tls.write_all(chunk_hdr.as_bytes()).is_err()
+                        || tls.write_all(&chunk_data).is_err()
+                        || tls.write_all(b"\r\n").is_err()
+                        || tls.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = tls.sock.set_nonblocking(true);
+                let mut peek = [0u8; 1];
+                let server_replied = matches!(tls.sock.peek(&mut peek), Ok(n) if n > 0);
+                let _ = tls.sock.set_nonblocking(false);
+                if !server_replied {
+                    let _ = tls.write_all(b"0\r\n\r\n");
+                    let _ = tls.flush();
+                }
+                let mut raw = Vec::new();
+                let _ = tls.read_to_end(&mut raw);
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let status_line = text.lines().next().unwrap_or("");
+                let status: u16 = status_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let body_str = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                // Handle either plain or chunked response body.
+                let json_start = body_str.find('{').unwrap_or(0);
+                let json_end = body_str.rfind('}').map(|i| i + 1).unwrap_or(body_str.len());
+                let body: Value = serde_json::from_str(&body_str[json_start..json_end])
+                    .unwrap_or_else(|e| panic!("invalid JSON in response ({status}): {body_str:?} err={e}"));
+                (status, body)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let sup_path = format!("/api/delegations/{d_id}/supplements");
+
+    //    (a) Cross-origin + chunked oversized body -> 403 cross_origin!
+    let (cross_st, cross_body) = send_chunked_post(
+        sup_path.clone(),
+        vec![
+            ("Cookie".into(), cookie_a.clone()),
+            ("Origin".into(), "https://evil.example".into()),
+            ("X-CSRF-Token".into(), csrf_a.clone()),
+        ],
+        20,
+        2048,
+        b'x',
+    )
+    .await;
+    assert_eq!(cross_st, 403);
+    assert_eq!(cross_body["error"], "cross_origin");
+
+    //    (b) Wrong CSRF + chunked oversized body -> 403 invalid_csrf!
+    let (bad_csrf_st, bad_csrf_body) = send_chunked_post(
+        sup_path.clone(),
+        vec![
+            ("Cookie".into(), cookie_a.clone()),
+            ("Origin".into(), server.origin()),
+            ("X-CSRF-Token".into(), "wrong-csrf".into()),
+        ],
+        20,
+        2048,
+        b'x',
+    )
+    .await;
+    assert_eq!(bad_csrf_st, 403);
+    assert_eq!(bad_csrf_body["error"], "invalid_csrf");
+
+    //    (c) Invalid query + 16,385 B body -> 400 invalid_query!
+    let query_big = client
+        .post(server.url(&format!("/api/delegations/{d_id}/supplements?extra=1")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .body(vec![b'x'; 16_385])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_big.status(), 400);
+    assert_eq!(
+        query_big.json::<Value>().await.unwrap()["error"],
+        "invalid_query"
+    );
+
+    //    (d) Invalid `{id}` + 1 MiB body -> 400 invalid_delegation!
+    let bad_id_big = client
+        .post(server.url("/api/delegations/bad/supplements"))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .body(big_1mib.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id_big.status(), 400);
+    assert_eq!(
+        bad_id_big.json::<Value>().await.unwrap()["error"],
+        "invalid_delegation"
+    );
+
+    //    (e) Bearer missing write_sessions + 1 MiB body -> 403 forbidden!
+    let del_only_big = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {tok_del_only}"))
+        .body(big_1mib.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_only_big.status(), 403);
+    assert_eq!(
+        del_only_big.json::<Value>().await.unwrap()["error"],
+        "forbidden"
+    );
+
+    let ws_only = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {tok_ws_only}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_only.status(), 403);
+    assert_eq!(ws_only.json::<Value>().await.unwrap()["error"], "forbidden");
+
+    // 5. OPTIONS / non-POST: zero Access-Control-Allow-* headers; anon 401, Bearer 403, Browser 405.
+    for (method, auth_hdr, cookie_hdr, expected_status) in [
+        (reqwest::Method::OPTIONS, None, None, 401),
+        (reqwest::Method::OPTIONS, Some(tok_both.as_str()), None, 403),
+        (reqwest::Method::OPTIONS, None, Some(cookie_a.as_str()), 405),
+        (reqwest::Method::GET, None, Some(cookie_a.as_str()), 405),
+        (reqwest::Method::DELETE, Some(tok_both.as_str()), None, 403),
+    ] {
+        let mut req = client.request(method, &url);
+        if let Some(tok) = auth_hdr {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        if let Some(ck) = cookie_hdr {
+            req = req.header("Cookie", ck);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), expected_status);
+        for (name, _) in resp.headers() {
+            assert!(
+                !name.as_str().starts_with("access-control-allow-"),
+                "unexpected CORS header {name}"
+            );
+        }
+    }
+
+    // 6. Body size boundaries (BLOCKER 4 v0.2):
+    //    (a) Exact 16,384 B valid JSON -> 202 Accepted!
+    let prefix = r#"{"text":"ok-exact-16384","expected_controller_epoch":2}"#;
+    let pad = " ".repeat(16_384 - prefix.len());
+    let exact_16384 = format!("{prefix}{pad}");
+    assert_eq!(exact_16384.len(), 16_384);
+    let r_16384 = client
+        .post(&url)
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .header("Idempotency-Key", "idem-q11-16384")
+        .header("Content-Type", "application/json")
+        .body(exact_16384)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_16384.status(), 202);
+    let ok_text = r_16384.text().await.unwrap();
+    assert!(
+        !ok_text.contains("idem-q11-16384"),
+        "must redact idempotency_key"
+    );
+    assert!(
+        !ok_text.contains("controller_id"),
+        "must redact controller_id"
+    );
+
+    //    (b) 16,385 B, 17,409 B, 1 MiB (Content-Length) and 1 MiB (chunked) -> unified 413 {"error":"frame_too_large"}!
+    for (label, size) in [
+        ("16385", 16_385usize),
+        ("17409", 17_409usize),
+        ("1MiB", 1_048_576usize),
+    ] {
+        let resp = client
+            .post(&url)
+            .header("Cookie", &cookie_a)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf_a)
+            .header("Idempotency-Key", format!("idem-q11-{label}"))
+            .body(vec![b' '; size])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 413, "{label} must return 413");
+        let raw = resp.text().await.unwrap();
+        let parsed: Value = serde_json::from_str(&raw).expect("413 must be clean JSON");
+        assert_eq!(
+            parsed,
+            json!({"error": "frame_too_large"}),
+            "{label} raw={raw}"
+        );
+    }
+    let (chunked_st, chunked_body) = send_chunked_post(
+        sup_path.clone(),
+        vec![
+            ("Cookie".into(), cookie_a.clone()),
+            ("Origin".into(), server.origin()),
+            ("X-CSRF-Token".into(), csrf_a.clone()),
+            ("Idempotency-Key".into(), "idem-q11-chunked-1mib".into()),
+        ],
+        256,
+        4096,
+        b'z',
+    )
+    .await;
+    assert_eq!(chunked_st, 413);
+    assert_eq!(chunked_body, json!({"error": "frame_too_large"}));
+
+    // 7. Missing Idempotency-Key, 0 B empty body, non-JSON, UTF-8 byte boundary (6000 vs 6001 B), escaped JSON >6000 raw bytes.
+    let no_key = client
+        .post(&url)
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .body(r#"{"text":"hi","expected_controller_epoch":2}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_key.status(), 400);
+    assert_eq!(
+        no_key.json::<Value>().await.unwrap()["error"],
+        "invalid_idempotency_key"
+    );
+
+    for (idem, raw_body) in [("idem-q11-empty", ""), ("idem-q11-nonjson", "hello")] {
+        let r = client
+            .post(&url)
+            .header("Cookie", &cookie_a)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf_a)
+            .header("Idempotency-Key", idem)
+            .body(raw_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"], "invalid_request");
+    }
+
+    // 2000 * 3-byte CJK = 6000 UTF-8 bytes -> 202; +1 ASCII = 6001 bytes -> 422 limit_exceeded!
+    let cjk_6000 = "中".repeat(2000);
+    assert_eq!(cjk_6000.len(), 6000);
+    let (s_6000, _) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        &d_id,
+        "idem-q11-utf8-6000",
+        &cjk_6000,
+        2,
+    )
+    .await;
+    assert_eq!(s_6000, 202);
+    let cjk_6001 = format!("{cjk_6000}a");
+    assert_eq!(cjk_6001.len(), 6001);
+    let (s_6001, b_6001) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        &d_id,
+        "idem-q11-utf8-6001",
+        &cjk_6001,
+        2,
+    )
+    .await;
+    assert_eq!(s_6001, 422);
+    assert_eq!(b_6001["error"], "limit_exceeded");
+
+    // Escaped quotes: decoded length = 5000 B (<= 6000), raw JSON body > 10,000 B (<= 16,384 B) -> 202!
+    let quotes_5000 = "\"".repeat(5000);
+    let escaped_raw =
+        serde_json::to_string(&json!({"text": quotes_5000, "expected_controller_epoch": 2}))
+            .unwrap();
+    assert!(escaped_raw.len() > 10_000 && escaped_raw.len() <= 16_384);
+    let (s_esc, _) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie_a,
+        &csrf_a,
+        &d_id,
+        "idem-q11-escaped",
+        &quotes_5000,
+        2,
+    )
+    .await;
+    assert_eq!(s_esc, 202);
+
+    // 8. Dual-scope Bearer works after takeover to that token, and revoked Bearer returns 401.
+    let tk = client
+        .post(server.url(&format!("/api/delegations/{d_id}/takeover")))
+        .header("Authorization", format!("Bearer {tok_both}"))
+        .json(&json!({"expected_controller_epoch": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tk.status(), 200);
+    let (s_br, b_br) = http_enqueue_supplement_bearer(
+        &server,
+        &client,
+        &tok_both,
+        &d_id,
+        "idem-q11-bearer-ok",
+        "bearer item",
+        3,
+    )
+    .await;
+    assert_eq!(s_br, 202);
+    assert!(
+        !b_br.to_string().contains(&tok_both),
+        "response must never echo bearer secret"
+    );
+
+    // Revoke token -> 401 unauthenticated.
+    let rev = client
+        .post(server.url(&format!("/api/tokens/{tok_both_id}/revoke")))
+        .header("Cookie", &cookie_a)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), 204);
+    let (s_rev, b_rev) = http_enqueue_supplement_bearer(
+        &server,
+        &client,
+        &tok_both,
+        &d_id,
+        "idem-q11-revoked",
+        "after revoke",
+        3,
+    )
+    .await;
+    assert_eq!(s_rev, 401);
+    assert_eq!(b_rev["error"], "unauthenticated");
+
+    daemon.handle.abort();
+}
+
+// #12: NB-01 child consistency, submitting/uncertain/succeeded rejection, offline target keeps queued
+#[tokio::test]
+async fn queue_nb01_child_consistency_and_submitting_uncertain_rejection() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q12", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q12_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q12-d1",
+        "nb01",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    // 1. `submitting` (child_session_id IS NULL) -> 409 binding_mismatch.
+    let sub_id = "dlg_q12_sub_0123456789abcdef";
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO delegations (
+                id, account_id, root_delegation_id, parent_delegation_id, parent_session_id, depth,
+                caller_kind, caller_id, request_key, fingerprint,
+                target_environment_id, target_instance_id, target_system_account,
+                target_directory, target_canonical_directory, target_provider_id, target_model_id, target_variant,
+                task_text, references_json, child_request_id, reserved_child_session_id, child_session_id,
+                target_connection_generation, state, result_delivery_state, needs_verification,
+                controller_kind, controller_id, controller_epoch, created_at, updated_at
+             ) VALUES (
+                ?1, 1, ?1, NULL, ?2, 1,
+                'http_browser', 'account:1', 'rk-q12-sub', ?3,
+                ?4, 'opencode-work', 'alice', '/work', '/work', 'anthropic', 'claude-sonnet', '',
+                'submitting', '[]', 'creq_q12_sub_0123456789abcde', 'ses_q12_rsv_0123456789abcdef', NULL,
+                ?5, 'submitting', 'none', 0, 'http_browser', 'account:1', 2, 100, 100
+             )",
+            params![sub_id, parent_sid, "a".repeat(64), env_id, i64::try_from(ready.connection_generation.unwrap()).unwrap()],
+        ).unwrap();
+    }
+    let (s_sub, b_sub) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        sub_id,
+        "idem-q12-sub",
+        "hi",
+        2,
+    )
+    .await;
+    assert_eq!(s_sub, 409);
+    assert_eq!(b_sub["error"], "binding_mismatch");
+
+    // 2. `uncertain` / `needs_verification=1` -> 409 delegation_uncertain.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("UPDATE delegations SET needs_verification = 1, uncertain_reason = 'server_restarted' WHERE id = ?1", params![d_id]).unwrap();
+    }
+    let (s_unc, b_unc) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q12-unc",
+        "hi",
+        2,
+    )
+    .await;
+    assert_eq!(s_unc, 409);
+    assert_eq!(b_unc["error"], "delegation_uncertain");
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET needs_verification = 0, uncertain_reason = NULL WHERE id = ?1",
+            params![d_id],
+        )
+        .unwrap();
+    }
+
+    // 3. NB-01 7-column drift -> 409 binding_mismatch.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE chat_sessions SET model_id = 'drifted-model' WHERE id = ?1",
+            params![d_csid],
+        )
+        .unwrap();
+    }
+    let (s_drift, b_drift) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q12-drift",
+        "hi",
+        2,
+    )
+    .await;
+    assert_eq!(s_drift, 409);
+    assert_eq!(b_drift["error"], "binding_mismatch");
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("UPDATE chat_sessions SET model_id = (SELECT target_model_id FROM delegations WHERE id = ?1) WHERE id = ?2", params![d_id, d_csid]).unwrap();
+    }
+
+    // 4. NB-01 execution_account drift -> 409 execution_account_mismatch.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("UPDATE environment_identities SET system_account = 'mallory' WHERE environment_id = ?1", params![env_id]).unwrap();
+    }
+    let (s_acc, b_acc) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q12-acc",
+        "hi",
+        2,
+    )
+    .await;
+    assert_eq!(s_acc, 409);
+    assert_eq!(b_acc["error"], "execution_account_mismatch");
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET system_account = 'alice' WHERE environment_id = ?1",
+            params![env_id],
+        )
+        .unwrap();
+    }
+
+    // 5. NB-01 environment revoked -> 409 environment_revoked.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = ?1",
+            params![env_id],
+        )
+        .unwrap();
+    }
+    let (s_rev, b_rev) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q12-envrev",
+        "hi",
+        2,
+    )
+    .await;
+    assert_eq!(s_rev, 409);
+    assert_eq!(b_rev["error"], "environment_revoked");
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE environment_identities SET status = 'active' WHERE environment_id = ?1",
+            params![env_id],
+        )
+        .unwrap();
+    }
+
+    // 6. Enqueue succeeds while healthy; disconnect Daemon so target is offline -> stays `queued` (NOT `uncertain`).
+    let (s_ok, b_ok) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q12-ok",
+        "offline queued",
+        2,
+    )
+    .await;
+    assert_eq!(s_ok, 202);
+    let q_id = b_ok["queue_id"].as_str().unwrap().to_owned();
+    daemon.handle.abort();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q_id
+        ),
+        "queued"
+    );
+}
+
+// #14: Integration 3-way ACK/event/sync convergence (1 event) + explicit ACK rejection -> failed blocks q3
+#[tokio::test]
+async fn queue_three_way_ack_event_sync_race_and_failed_blocking() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q14", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut beh = QueueDaemonBehavior::new(&env_id, "alice");
+    beh.chat_submit_hold = true; // Hold ChatAck so chat_event races ahead of ChatAck!
+    let daemon = QueueFakeDaemon::spawn(ws, beh);
+    let conn_gen = ready.connection_generation.unwrap();
+
+    let parent_sid = "ses_q14_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q14-d1",
+        "3way",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (_, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q14-1",
+        "q1",
+        2,
+    )
+    .await;
+    let (_, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q14-2",
+        "q2",
+        2,
+    )
+    .await;
+    let (_, b3) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q14-3",
+        "q3",
+        2,
+    )
+    .await;
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+    let q3_id = b3["queue_id"].as_str().unwrap().to_owned();
+
+    // Complete initial turn -> q1 dispatched & held in `dispatching`.
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(|| daemon.chat_submits().len() == 1, "q1 sent").await;
+    let req1 = format!("req_{q1_id}");
+
+    // 1. chat_event(Delta) arrives BEFORE ChatAck -> converges q1 -> materialized with 1 event!
+    daemon.send_chat_delta(&d_csid, &req1, &env_id, 1, "early delta");
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 converged by early event",
+    )
+    .await;
+
+    // 2. Late ChatAck(ok=true) AND chat_sync_batch arrive -> still strictly 1 supplement_materialized event!
+    daemon.send_chat_ack(&req1, &d_csid, &env_id, true, None);
+    daemon.send_chat_sync_batch(
+        &env_id,
+        conn_gen,
+        "alice",
+        vec![clowder_protocol::ChatSyncEvent {
+            session_id: d_csid.clone(),
+            request_id: req1.clone(),
+            event_id: format!("{req1}:1"),
+            daemon_seq: 1,
+            event: clowder_protocol::ChatEventData::Delta {
+                message_id: "msg_1".into(),
+                delta: "early delta".into(),
+            },
+        }],
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        1
+    );
+
+    // 3. Configure q2 to fail explicitly with `session_mapping_missing`, then finish q1 -> q2 becomes `failed("binding_mismatch")` and blocks q3!
+    {
+        let mut g = daemon.state.lock().unwrap();
+        g.chat_submit_hold = false;
+        g.chat_submit_reject_error = Some("session_mapping_missing".into());
+    }
+    daemon.send_chat_terminal(&d_csid, &req1, &env_id, 2, "succeeded");
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q2_id,
+            ) == "failed"
+        },
+        "q2 settled failed",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT error_code FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "binding_mismatch"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        daemon.chat_submits().len(),
+        2,
+        "q3 must be blocked after q2 failed"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q3_id
+        ),
+        "queued"
+    );
+    daemon.handle.abort();
+}
+
+// #15: Degraded target (tool_unavailable / request_in_progress / disconnect) -> allow_create_session=false, #110 tree reflects exact state/error_code
+#[tokio::test]
+async fn queue_old_client_and_degraded_target_behavior() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q15", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut beh = QueueDaemonBehavior::new(&env_id, "alice");
+    beh.chat_submit_reject_error = Some("tool_unavailable".into());
+    let daemon = QueueFakeDaemon::spawn(ws, beh);
+    let conn_gen = ready.connection_generation.unwrap();
+
+    let parent_sid = "ses_q15_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // Case A: Daemon rejects with `tool_unavailable` -> `failed("target_unavailable")` projected in #110 tree.
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q15-d1",
+        "tool unavail",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_creq = d1["child_request_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_q1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-q15-1",
+        "degraded 1",
+        2,
+    )
+    .await;
+    let q1_id = b_q1["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &d1_id,
+        &d1_creq,
+        &d1_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "failed"
+        },
+        "q1 failed",
+    )
+    .await;
+    assert!(!daemon.chat_submits()[0].allow_create_session);
+    let tree1 = http_get_tree(&server, &client, &cookie, &d1_id).await;
+    assert_eq!(tree1["tree"]["queued_supplements"][0]["state"], "failed");
+    assert_eq!(
+        tree1["tree"]["queued_supplements"][0]["error_code"],
+        "target_unavailable"
+    );
+
+    // Case B: Daemon returns `request_in_progress` -> `uncertain("delegation_uncertain")`, projected in #110 sessions/{id}/delegations!
+    daemon.state.lock().unwrap().chat_submit_reject_error = Some("request_in_progress".into());
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q15-d2",
+        "in progress",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_creq = d2["child_request_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_q2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-q15-2",
+        "degraded 2",
+        2,
+    )
+    .await;
+    let q2_id = b_q2["queue_id"].as_str().unwrap().to_owned();
+    daemon.send_delegation_terminal(
+        &d2_id,
+        &d2_creq,
+        &d2_csid,
+        &env_id,
+        conn_gen,
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q2_id,
+            ) == "uncertain"
+        },
+        "q2 uncertain",
+    )
+    .await;
+    let sess_del_resp = client
+        .get(server.url(&format!("/api/sessions/{parent_sid}/delegations")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_del_resp.status(), 200);
+    let sess_del: Value = sess_del_resp.json().await.unwrap();
+    let roots = sess_del["roots"].as_array().unwrap();
+    let d2_node = roots.iter().find(|r| r["delegation_id"] == d2_id).unwrap();
+    assert_eq!(d2_node["queued_supplements"][0]["state"], "uncertain");
+    assert_eq!(
+        d2_node["queued_supplements"][0]["error_code"],
+        "delegation_uncertain"
+    );
+    daemon.handle.abort();
+}
+
+// #18: BLOCKER 1 (v0.2): sync replay converges uncertain q1 -> materializes q2 once across generation boundary;
+//      Delta-only / failed / repeat replay produce 0 signals; q2 real-time terminal materializes q3!
+#[tokio::test]
+async fn queue_sync_replay_converges_uncertain_head_and_materializes_next_once() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q18", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut beh = QueueDaemonBehavior::new(&env_id, "alice");
+    beh.chat_submit_hold = true;
+    let daemon = QueueFakeDaemon::spawn(ws, beh);
+
+    let parent_sid = "ses_q18_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q18-d1",
+        "sync replay",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (_, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q18-1",
+        "q1",
+        2,
+    )
+    .await;
+    let (_, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q18-2",
+        "q2",
+        2,
+    )
+    .await;
+    let (_, b3) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q18-3",
+        "q3",
+        2,
+    )
+    .await;
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+    let q3_id = b3["queue_id"].as_str().unwrap().to_owned();
+    let req1 = format!("req_{q1_id}");
+
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(|| daemon.chat_submits().len() == 1, "q1 dispatched").await;
+
+    // Hard restart -> q1 becomes uncertain; then force a second connect on server2 so live_generation = 2 != stored 1!
+    daemon.handle.abort();
+    server.stop();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("UPDATE queued_supplements SET state = 'dispatching', error_code = NULL WHERE queue_id = ?1", params![q1_id]).unwrap();
+        conn.execute(
+            "UPDATE chat_requests SET state = 'submitting', error = NULL WHERE request_id = ?1",
+            params![req1],
+        )
+        .unwrap();
+    }
+    let server2 = fixture.start();
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "uncertain"
+    );
+
+    // Connect once and drop so next connection gets generation = 2 (cross-generation vs stored target_connection_generation = 1)!
+    let (ws_tmp, _) = connect_daemon(&server2, &fixture, &cred).await;
+    drop(ws_tmp);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let gen2 = ready2.connection_generation.unwrap();
+    assert!(gen2 >= 2, "expected cross-generation >= 2, got {gen2}");
+    let daemon2 = QueueFakeDaemon::spawn(ws2, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    // (c) Delta-only sync batch converges q1 -> materialized, does NOT schedule q2!
+    daemon2.send_chat_sync_batch(
+        &env_id,
+        gen2,
+        "alice",
+        vec![clowder_protocol::ChatSyncEvent {
+            session_id: d_csid.clone(),
+            request_id: req1.clone(),
+            event_id: format!("{req1}:1"),
+            daemon_seq: 1,
+            event: clowder_protocol::ChatEventData::Delta {
+                message_id: "msg_1".into(),
+                delta: "partial".into(),
+            },
+        }],
+    );
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 converged by sync delta",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon2.chat_submits().len(), 0);
+
+    // (a)+(d) Terminal(succeeded) sync batch on cross-generation `gen2 != 1`:
+    // BEFORE chat_sync_done(Synced), G4 MUST block cross-generation dispatch (0 chat_submit)!
+    let term_batch = vec![clowder_protocol::ChatSyncEvent {
+        session_id: d_csid.clone(),
+        request_id: req1.clone(),
+        event_id: format!("{req1}:2"),
+        daemon_seq: 2,
+        event: clowder_protocol::ChatEventData::Terminal {
+            status: "succeeded".into(),
+            error: None,
+        },
+    }];
+    daemon2.send_chat_sync_batch(&env_id, gen2, "alice", term_batch.clone());
+    wait_until(
+        || {
+            db_query_i64(
+                &fixture.db,
+                "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1 AND kind = 'terminal'",
+                &d_csid,
+            ) == 1
+        },
+        "q1 terminal synced",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        daemon2.chat_submits().len(),
+        0,
+        "G4 must fence until chat_sync_done(Synced)"
+    );
+
+    // Now send chat_sync_done(Synced) -> reconciles generation & pops pending -> materializes q2 ONCE!
+    let sync_done_sessions = vec![clowder_protocol::ChatSyncSessionStatus {
+        session_id: d_csid.clone(),
+        state: clowder_protocol::ChatSyncSessionState::Synced,
+        reason: None,
+        unverified_request_id: None,
+        active_interactions: vec![],
+        interactions: vec!["permission".into()],
+        supports_interrupt: true,
+        capabilities: None,
+    }];
+    daemon2.send_chat_sync_done(&env_id, gen2, "alice", sync_done_sessions.clone());
+    wait_until(
+        || daemon2.chat_submits().len() == 1,
+        "q2 materialized after chat_sync_done",
+    )
+    .await;
+    assert_eq!(
+        daemon2.chat_submits()[0].request_id,
+        format!("req_{q2_id}"),
+        "must never resend q1"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        2
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q3_id
+        ),
+        "queued"
+    );
+
+    // (b) Repeat identical sync batch & sync_done -> 0 duplicate submits, 0 duplicate events!
+    daemon2.send_chat_sync_batch(&env_id, gen2, "alice", term_batch);
+    daemon2.send_chat_sync_done(&env_id, gen2, "alice", sync_done_sessions);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon2.chat_submits().len(), 1);
+
+    // q2 real-time Terminal(succeeded) -> T2 materializes q3!
+    daemon2.send_chat_terminal(&d_csid, &format!("req_{q2_id}"), &env_id, 3, "succeeded");
+    wait_until(
+        || daemon2.chat_submits().len() == 2,
+        "q3 materialized after q2 terminal",
+    )
+    .await;
+    assert_eq!(daemon2.chat_submits()[1].request_id, format!("req_{q3_id}"));
+    daemon2.handle.abort();
+}
+
+// #19: BLOCKER 2 (v0.2): Startup parent delivery recovery converges pending -> delivered & triggers q1 once on reconnect sync_done
+#[tokio::test]
+async fn queue_parent_delivery_recovery_on_startup_triggers_materialization_once() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q19", "alice").await;
+    let (ws, _ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q19_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+
+    // D1: initial turn Succeeded, parent delivery failed/pending (no `{d1_id}:result` yet), q1 & q2 queued.
+    let d1 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q19-d1",
+        "delivery recover",
+    )
+    .await;
+    let d1_id = d1["delegation_id"].as_str().unwrap().to_owned();
+    let d1_csid = d1["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d1_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-q19-1",
+        "q1 after recovery",
+        2,
+    )
+    .await;
+    let (_, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d1_id,
+        "idem-q19-2",
+        "q2 waits",
+        2,
+    )
+    .await;
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+
+    // D2: initial turn Succeeded, parent delivery FAILED (retained without retry) -> must NOT trigger materialization!
+    let d2 = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q19-d2",
+        "delivery failed",
+    )
+    .await;
+    let d2_id = d2["delegation_id"].as_str().unwrap().to_owned();
+    let d2_csid = d2["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d2_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b_d2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d2_id,
+        "idem-q19-d2",
+        "must stay queued",
+        2,
+    )
+    .await;
+    let q_d2_id = b_d2["queue_id"].as_str().unwrap().to_owned();
+
+    daemon.handle.abort();
+    server.stop();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'succeeded', result_delivery_state = 'pending', terminal_at = 200 WHERE id = ?1",
+            params![d1_id],
+        ).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'succeeded', result_delivery_state = 'failed', terminal_at = 200 WHERE id = ?1",
+            params![d2_id],
+        ).unwrap();
+    }
+
+    // Restart Server: T4 startup recovery converges D1 to `delivered` and records T4 pending; D2 stays `failed`.
+    let mut server2 = fixture.start();
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT result_delivery_state FROM delegations WHERE id = ?1",
+            &d1_id
+        ),
+        "delivered"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT result_delivery_state FROM delegations WHERE id = ?1",
+            &d2_id
+        ),
+        "failed"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "queued"
+    );
+
+    // Reconnect Daemon & complete chat_sync_done(Synced) -> T4 pops pending and materializes D1 q1 ONCE!
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let gen2 = ready2.connection_generation.unwrap();
+    let daemon2 = QueueFakeDaemon::spawn(ws2, QueueDaemonBehavior::new(&env_id, "alice"));
+    let sync_sessions = vec![
+        clowder_protocol::ChatSyncSessionStatus {
+            session_id: d1_csid.clone(),
+            state: clowder_protocol::ChatSyncSessionState::Synced,
+            reason: None,
+            unverified_request_id: None,
+            active_interactions: vec![],
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            capabilities: None,
+        },
+        clowder_protocol::ChatSyncSessionStatus {
+            session_id: d2_csid.clone(),
+            state: clowder_protocol::ChatSyncSessionState::Synced,
+            reason: None,
+            unverified_request_id: None,
+            active_interactions: vec![],
+            interactions: vec!["permission".into()],
+            supports_interrupt: true,
+            capabilities: None,
+        },
+    ];
+    daemon2.send_chat_sync_done(&env_id, gen2, "alice", sync_sessions.clone());
+    wait_until(
+        || daemon2.chat_submits().len() == 1,
+        "T4 materialized D1 q1",
+    )
+    .await;
+    assert_eq!(daemon2.chat_submits()[0].request_id, format!("req_{q1_id}"));
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 materialized",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q_d2_id
+        ),
+        "queued"
+    );
+
+    // Repeat sync_done and another server restart -> idempotent 0 additional dispatches!
+    daemon2.send_chat_sync_done(&env_id, gen2, "alice", sync_sessions);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon2.chat_submits().len(), 1);
+    daemon2.handle.abort();
+    server2.stop();
+    let _server3 = fixture.start();
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q2_id
+        ),
+        "queued"
+    );
+}
+
+// #20: BLOCKER 3 (v0.2): Stale target_connection_generation + NeedsVerification blocks G4 materialization
+#[tokio::test]
+async fn queue_stale_target_connection_generation_blocks_materialization() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q20", "alice").await;
+    let (ws, _ready) = connect_daemon(&server, &fixture, &cred).await;
+    let daemon = QueueFakeDaemon::spawn(ws, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let parent_sid = "ses_q20_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q20-d1",
+        "stale gen",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+    let (_, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q20-1",
+        "must wait for valid sync",
+        2,
+    )
+    .await;
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+
+    // Put D into succeeded + pending delivery on generation 1, restart server so T4 records pending.
+    daemon.handle.abort();
+    server.stop();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations SET state = 'succeeded', result_delivery_state = 'pending', target_connection_generation = 1, terminal_at = 200 WHERE id = ?1",
+            params![d_id],
+        ).unwrap();
+    }
+    let server2 = fixture.start();
+    // Bump live generation to >= 2 via a transient connect.
+    let (ws_tmp, _) = connect_daemon(&server2, &fixture, &cred).await;
+    drop(ws_tmp);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let gen2 = ready2.connection_generation.unwrap();
+    assert!(gen2 >= 2);
+    let daemon2 = QueueFakeDaemon::spawn(ws2, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    // Send `chat_sync_done(NeedsVerification)` -> MUST NOT reconcile target_connection_generation and MUST NOT dispatch!
+    daemon2.send_chat_sync_done(
+        &env_id,
+        gen2,
+        "alice",
+        vec![clowder_protocol::ChatSyncSessionStatus {
+            session_id: d_csid.clone(),
+            state: clowder_protocol::ChatSyncSessionState::NeedsVerification,
+            reason: Some("daemon_restarted".into()),
+            unverified_request_id: None,
+            active_interactions: vec![],
+            interactions: vec![],
+            supports_interrupt: false,
+            capabilities: None,
+        }],
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(daemon2.chat_submits().len(), 0);
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT target_connection_generation FROM delegations WHERE id = ?1",
+            &d_id
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_requests WHERE session_id = ?1",
+            &d_csid
+        ),
+        0
+    );
+    daemon2.handle.abort();
+}
+
+// #23: BLOCKER 1 (v0.3): Crash window where `chat_events` already committed Terminal(succeeded)
+//      BEFORE queue converged -> restart puts q1/req1 into uncertain -> Duplicate sync replay
+//      converges q1 once (1 supplement_materialized, 0 chat_events rewrite, 0 q1 resend) &
+//      materializes q2 ONCE while q3 remains queued; repeat Duplicate/sync_done is 0-frame!
+#[tokio::test]
+async fn queue_sync_duplicate_terminal_after_crash_converges_head_and_materializes_next_once() {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, cred) = pair_daemon(&server, &client, &cookie, &csrf, "dev-q23", "alice").await;
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut beh = QueueDaemonBehavior::new(&env_id, "alice");
+    beh.chat_submit_hold = true;
+    let daemon = QueueFakeDaemon::spawn(ws, beh);
+
+    let parent_sid = "ses_q23_parent_0123456789abc";
+    seed_parent_session(
+        &fixture.db,
+        parent_sid,
+        1,
+        &env_id,
+        "opencode-work",
+        "/work",
+    );
+    let d = http_create_delegation_running(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        parent_sid,
+        &env_id,
+        "alice",
+        "rk-q23-d1",
+        "dup crash window",
+    )
+    .await;
+    let d_id = d["delegation_id"].as_str().unwrap().to_owned();
+    let d_creq = d["child_request_id"].as_str().unwrap().to_owned();
+    let d_csid = d["child_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http_takeover(&server, &client, &cookie, &csrf, &d_id, 1)
+            .await
+            .0,
+        200
+    );
+
+    let (_, b1) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q23-1",
+        "q1",
+        2,
+    )
+    .await;
+    let (_, b2) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q23-2",
+        "q2",
+        2,
+    )
+    .await;
+    let (_, b3) = http_enqueue_supplement(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &d_id,
+        "idem-q23-3",
+        "q3",
+        2,
+    )
+    .await;
+    let q1_id = b1["queue_id"].as_str().unwrap().to_owned();
+    let q2_id = b2["queue_id"].as_str().unwrap().to_owned();
+    let q3_id = b3["queue_id"].as_str().unwrap().to_owned();
+    let req1 = format!("req_{q1_id}");
+
+    // Dispatch q1 (held in `dispatching`).
+    daemon.send_delegation_terminal(
+        &d_id,
+        &d_creq,
+        &d_csid,
+        &env_id,
+        ready.connection_generation.unwrap(),
+        1,
+        DelegationTerminalState::Succeeded,
+    );
+    wait_until(|| daemon.chat_submits().len() == 1, "q1 dispatched").await;
+
+    // Simulate crash window: canonical `chat_events(Terminal(succeeded))` IS committed in SQLite,
+    // while `queued_supplements(q1)` is still `dispatching` (and `chat_requests(req1)` is `submitting`).
+    daemon.handle.abort();
+    server.stop();
+    let canonical_terminal_payload =
+        serde_json::to_string(&clowder_protocol::ChatEventData::Terminal {
+            status: "succeeded".into(),
+            error: None,
+        })
+        .unwrap();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO chat_events (session_id, seq, request_id, daemon_seq, event_id, kind, payload, created_at)
+             VALUES (?1, 1, ?2, 1, ?3, 'terminal', ?4, 200)",
+            params![d_csid, req1, format!("{req1}:1"), canonical_terminal_payload],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE queued_supplements SET state = 'dispatching', error_code = NULL WHERE queue_id = ?1",
+            params![q1_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chat_requests SET state = 'submitting', error = NULL WHERE request_id = ?1",
+            params![req1],
+        )
+        .unwrap();
+    }
+
+    // Restart Server -> startup recovery marks q1 & req1 `uncertain`, while `chat_events` already holds the terminal!
+    let server2 = fixture.start();
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q1_id
+        ),
+        "uncertain"
+    );
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM chat_requests WHERE request_id = ?1",
+            &req1
+        ),
+        "uncertain"
+    );
+    let chat_events_before = db_query_i64(
+        &fixture.db,
+        "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+        &d_csid,
+    );
+    assert_eq!(chat_events_before, 1);
+
+    // Reconnect Daemon on new generation (`gen2 >= 2`) and replay the EXACT SAME canonical terminal via `chat_sync_batch`
+    // -> `append_chat_event` returns `Duplicate`!
+    let (ws_tmp, _) = connect_daemon(&server2, &fixture, &cred).await;
+    drop(ws_tmp);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
+    let gen2 = ready2.connection_generation.unwrap();
+    assert!(gen2 >= 2);
+    let daemon2 = QueueFakeDaemon::spawn(ws2, QueueDaemonBehavior::new(&env_id, "alice"));
+
+    let dup_batch = vec![clowder_protocol::ChatSyncEvent {
+        session_id: d_csid.clone(),
+        request_id: req1.clone(),
+        event_id: format!("{req1}:1"),
+        daemon_seq: 1,
+        event: clowder_protocol::ChatEventData::Terminal {
+            status: "succeeded".into(),
+            error: None,
+        },
+    }];
+    daemon2.send_chat_sync_batch(&env_id, gen2, "alice", dup_batch.clone());
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q1_id,
+            ) == "materialized"
+        },
+        "q1 converged on Duplicate replay",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM chat_requests WHERE request_id = ?1",
+            &req1
+        ),
+        "accepted"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+            &d_csid
+        ),
+        chat_events_before,
+        "Duplicate must never rewrite or append chat_events"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        1
+    );
+    // Cross-generation: before chat_sync_done(Synced), 0 chat_submit!
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(daemon2.chat_submits().len(), 0);
+
+    // Complete `chat_sync_done(Synced)` -> reconciles generation & materializes q2 ONCE (never resends q1, q3 stays queued)!
+    let done_sessions = vec![clowder_protocol::ChatSyncSessionStatus {
+        session_id: d_csid.clone(),
+        state: clowder_protocol::ChatSyncSessionState::Synced,
+        reason: None,
+        unverified_request_id: None,
+        active_interactions: vec![],
+        interactions: vec!["permission".into()],
+        supports_interrupt: true,
+        capabilities: None,
+    }];
+    daemon2.send_chat_sync_done(&env_id, gen2, "alice", done_sessions.clone());
+    wait_until(|| daemon2.chat_submits().len() == 1, "q2 materialized once").await;
+    assert_eq!(daemon2.chat_submits()[0].request_id, format!("req_{q2_id}"));
+    assert_ne!(daemon2.chat_submits()[0].request_id, req1);
+    wait_until(
+        || {
+            db_query_str(
+                &fixture.db,
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                &q2_id,
+            ) == "materialized"
+        },
+        "q2 materialized",
+    )
+    .await;
+    assert_eq!(
+        db_query_str(
+            &fixture.db,
+            "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+            &q3_id
+        ),
+        "queued"
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        2
+    );
+
+    // Repeat Duplicate replay + repeat chat_sync_done(Synced) -> 0 extra events, 0 extra frames!
+    daemon2.send_chat_sync_batch(&env_id, gen2, "alice", dup_batch);
+    daemon2.send_chat_sync_done(&env_id, gen2, "alice", done_sessions);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(daemon2.chat_submits().len(), 1);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+            &d_csid
+        ),
+        chat_events_before
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+            &d_id
+        ),
+        2
+    );
     daemon2.handle.abort();
 }

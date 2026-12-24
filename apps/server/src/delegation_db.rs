@@ -9,9 +9,9 @@ use clowder_protocol::{
     DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState, DelegationSyncBatch,
     DelegationSyncCursor, DelegationSyncDone, DelegationSyncState, DelegationTerminalState,
     MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_DELEGATION_DEPTH, MAX_DELEGATION_EVENTS_PER_DELEGATION,
-    MAX_DELEGATION_SYNC_CURSORS, MAX_PRINCIPAL_ID_CHARS, MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION,
-    MAX_TOTAL_DELEGATIONS_PER_PARENT, StopOutcome, is_valid_chat_request_id,
-    is_valid_delegation_directory, is_valid_delegation_error_code,
+    MAX_DELEGATION_SYNC_CURSORS, MAX_PRINCIPAL_ID_CHARS, MAX_QUEUED_SUPPLEMENT_TEXT_BYTES,
+    MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION, MAX_TOTAL_DELEGATIONS_PER_PARENT, StopOutcome,
+    is_valid_chat_request_id, is_valid_delegation_directory, is_valid_delegation_error_code,
     is_valid_delegation_event_identity, is_valid_delegation_id, is_valid_delegation_label,
     is_valid_delegation_task_text, is_valid_delegation_variant, is_valid_environment_id,
     is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex, is_valid_system_account,
@@ -1280,6 +1280,103 @@ pub(crate) struct DelegationQueuedSupplementRecord {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnqueueSupplementParams<'a> {
+    pub(crate) queue_id: &'a str,
+    pub(crate) account_id: i64,
+    pub(crate) delegation_id: &'a str,
+    pub(crate) expectation: ControllerExpectation<'a>,
+    pub(crate) expected_controller_epoch: i64,
+    pub(crate) idempotency_key: &'a str,
+    pub(crate) text: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnqueueSupplementOutcome {
+    pub(crate) delegation_id: String,
+    pub(crate) child_session_id: String,
+    pub(crate) record: DelegationQueuedSupplementRecord,
+    pub(crate) idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EnqueueSupplementError {
+    DelegationUncertain,
+    Db(DelegationDbError),
+}
+
+impl From<DelegationDbError> for EnqueueSupplementError {
+    fn from(err: DelegationDbError) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<rusqlite::Error> for EnqueueSupplementError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(DelegationDbError::from(err))
+    }
+}
+
+impl From<StoreError> for EnqueueSupplementError {
+    fn from(err: StoreError) -> Self {
+        Self::Db(DelegationDbError::from(err))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaimedSupplementDispatch {
+    pub(crate) delegation: DelegationRecord,
+    pub(crate) child_session_id: String,
+    pub(crate) queue_id: String,
+    pub(crate) seq: i64,
+    pub(crate) text: String,
+    pub(crate) materialized_request_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) live_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupplementConvergenceOutcome {
+    pub(crate) delegation_id: String,
+    pub(crate) target_connection_generation: u64,
+    pub(crate) converged_to_materialized: bool,
+    pub(crate) recovery_blocked: bool,
+    pub(crate) should_schedule_followup: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectedDelegationResult {
+    pub(crate) delegation: DelegationRecord,
+    pub(crate) chat_event: Option<ChatEventRecord>,
+    pub(crate) transitioned_to_delivered: bool,
+    pub(crate) has_claimable_queued_supplement: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct DelegationStartupRecoveryOutcome {
+    pub(crate) report: DelegationStartupRecoveryReport,
+    pub(crate) delivered_with_queued_supplements: Vec<String>,
+}
+
+pub(crate) fn map_chat_ack_error_to_delegation_code(chat_code: &str) -> &'static str {
+    match chat_code {
+        "session_mapping_missing"
+        | "session_binding_changed"
+        | "session_mismatch"
+        | "session_not_owned"
+        | "account_mismatch" => "binding_mismatch",
+        "environment_mismatch" => "environment_mismatch",
+        "execution_account_mismatch" | "execution_account_unavailable" => {
+            "execution_account_mismatch"
+        }
+        "tool_unavailable" | "instance_not_found" | "login_unavailable" => "target_unavailable",
+        "request_conflict" => "request_conflict",
+        "invalid_request" | "invalid_directory" => "invalid_request",
+        "rate_limited" => "limit_exceeded",
+        _ => "query_failed",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DelegationCancelTargetRecord {
     pub delegation_id: String,
@@ -1638,6 +1735,105 @@ pub(crate) fn cancel_queued_supplements_for_delegation_tx(
         params![now, account_id, delegation_id],
     )?;
     Ok(changed)
+}
+
+fn has_unsettled_child_or_tree_cancel_tx(
+    tx: &Connection,
+    account_id: i64,
+    delegation_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM cancel_operation_targets t
+             JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+             WHERE c.account_id = ?1
+               AND t.delegation_id = ?2
+               AND c.scope IN ('child', 'tree')
+               AND (t.outcome IN ('pending', 'cancelling')
+                    OR (t.outcome = 'unconfirmed'
+                        AND t.error_code = 'cancel_unconfirmed'))
+         )",
+        params![account_id, delegation_id],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn has_claimable_queued_supplement_tx(
+    tx: &Connection,
+    delegation: &DelegationRecord,
+) -> Result<bool, rusqlite::Error> {
+    let blocked: i64 = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM queued_supplements
+             WHERE delegation_id = ?1 AND state IN ('dispatching', 'uncertain')
+         )",
+        params![delegation.id],
+        |row| row.get(0),
+    )?;
+    if blocked != 0 {
+        return Ok(false);
+    }
+    let has_queued: i64 = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM queued_supplements
+             WHERE account_id = ?1 AND delegation_id = ?2
+               AND state = 'queued' AND controller_epoch = ?3
+         )",
+        params![
+            delegation.account_id,
+            delegation.id,
+            delegation.controller_epoch
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(has_queued != 0)
+}
+
+fn child_session_recovery_blocked_tx(
+    tx: &Connection,
+    child_session_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let blocked: i64 = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM chat_session_recovery
+             WHERE session_id = ?1
+               AND (needs_verification != 0 OR continuation_unavailable_reason IS NOT NULL)
+         )",
+        params![child_session_id],
+        |row| row.get(0),
+    )?;
+    Ok(blocked != 0)
+}
+
+pub(crate) fn request_has_succeeded_terminal_tx(
+    tx: &Connection,
+    session_id: &str,
+    request_id: &str,
+) -> Result<bool, rusqlite::Error> {
+    let terminal_payload: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM chat_events
+             WHERE session_id = ?1 AND request_id = ?2 AND kind = 'terminal'
+             ORDER BY seq DESC LIMIT 1",
+            params![session_id, request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = terminal_payload else {
+        return Ok(false);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let status_ok = value
+        .get("status")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s == "succeeded");
+    let not_needs_verification =
+        value.get("error").and_then(|e| e.as_str()) != Some("needs_verification");
+    Ok(status_ok && not_needs_verification)
 }
 
 fn is_descendant_taken_over(node: &DelegationRecord) -> bool {
@@ -3112,6 +3308,16 @@ impl Store {
         if changed != 1 {
             return Err(DelegationDbError::StaleControllerEpoch);
         }
+        // Proactively invalidate any stale-epoch queued supplements in the same
+        // IMMEDIATE transaction so `< 16` quota and `#110` projections update
+        // immediately, while never touching `dispatching`/`uncertain`/terminal rows.
+        tx.execute(
+            "UPDATE queued_supplements
+             SET state = 'epoch_invalidated', error_code = NULL, updated_at = ?1
+             WHERE account_id = ?2 AND delegation_id = ?3
+               AND state = 'queued' AND controller_epoch < ?4",
+            params![now, account_id, delegation_id, epoch],
+        )?;
         let payload = serde_json::json!({"kind":"controller_changed","controller_kind":new_controller.kind.as_str(),"controller_id":new_controller.id,"controller_epoch":epoch,"previous_epoch":current.controller_epoch}).to_string();
         let event = append_delegation_event_fifo_tx(
             &tx,
@@ -4241,6 +4447,15 @@ impl Store {
         delegation_id: &str,
         now: i64,
     ) -> Result<Option<(DelegationRecord, Option<ChatEventRecord>)>, DelegationDbError> {
+        self.project_delegation_result_to_parent_with_transition(delegation_id, now)
+            .map(|projected| projected.map(|item| (item.delegation, item.chat_event)))
+    }
+
+    pub(crate) fn project_delegation_result_to_parent_with_transition(
+        &self,
+        delegation_id: &str,
+        now: i64,
+    ) -> Result<Option<ProjectedDelegationResult>, DelegationDbError> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(delegation) = read_delegation_tx(&tx, delegation_id)? else {
@@ -4326,8 +4541,17 @@ impl Store {
         let updated = read_delegation_tx(&tx, delegation_id)?.ok_or_else(|| {
             DelegationDbError::Internal("delegation missing after delivery".into())
         })?;
+        let has_claimable_queued_supplement = updated.state == DelegationState::Succeeded
+            && !updated.needs_verification
+            && updated.result_delivery_state == DelegationResultDeliveryState::Delivered
+            && has_claimable_queued_supplement_tx(&tx, &updated)?;
         tx.commit()?;
-        Ok(Some((updated, chat_event)))
+        Ok(Some(ProjectedDelegationResult {
+            delegation: updated,
+            chat_event,
+            transitioned_to_delivered: !was_delivered,
+            has_claimable_queued_supplement,
+        }))
     }
 
     /// Deterministic expected cursor selection for one delegation sync round.
@@ -4564,8 +4788,17 @@ impl Store {
         &self,
         now: i64,
     ) -> Result<DelegationStartupRecoveryReport, StoreError> {
+        self.recover_delegations_on_startup_with_followup(now)
+            .map(|outcome| outcome.report)
+    }
+
+    pub(crate) fn recover_delegations_on_startup_with_followup(
+        &self,
+        now: i64,
+    ) -> Result<DelegationStartupRecoveryOutcome, StoreError> {
         let mut report = DelegationStartupRecoveryReport::default();
         let mut candidates: Vec<(String, bool)> = Vec::new();
+        let mut newly_delivered_ids: Vec<String> = Vec::new();
         {
             let mut conn = self.conn.lock().expect("database mutex poisoned");
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4625,6 +4858,7 @@ impl Store {
                             now,
                         )?;
                         report.converged_delivering_to_delivered += 1;
+                        newly_delivered_ids.push(id);
                     }
                 } else if delivery_state == "uncertain" {
                     candidates.push((id, true));
@@ -4739,12 +4973,33 @@ impl Store {
                 }
             }
 
+            let dispatching_request_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT materialized_request_id FROM queued_supplements
+                     WHERE state = 'dispatching' AND materialized_request_id IS NOT NULL
+                     ORDER BY rowid",
+                )?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?
+            };
             report.converged_dispatching_supplements = tx.execute(
                 "UPDATE queued_supplements
-                 SET state = 'uncertain', updated_at = ?1
+                 SET state = 'uncertain',
+                     error_code = COALESCE(error_code, 'delegation_uncertain'),
+                     updated_at = ?1
                  WHERE state = 'dispatching'",
                 params![now],
             )?;
+            for req_id in dispatching_request_ids {
+                tx.execute(
+                    "UPDATE chat_requests
+                     SET state = 'uncertain',
+                         error = COALESCE(error, 'server_restarted'),
+                         updated_at = ?1
+                     WHERE request_id = ?2 AND state = 'submitting'",
+                    params![now, req_id],
+                )?;
+            }
 
             converge_or_seal_unsettled_cancel_targets_tx(&tx, None, now).map_err(|err| {
                 StoreError::Io(std::io::Error::other(format!(
@@ -4759,12 +5014,13 @@ impl Store {
             if was_uncertain {
                 report.retried_uncertain_deliveries += 1;
             }
-            let projection_failed = match self.project_delegation_result_to_parent(&id, now) {
-                Ok(Some(_)) => false,
-                Ok(None) | Err(_) => true,
-            };
-            if !projection_failed {
+            if let Ok(Some(projected)) =
+                self.project_delegation_result_to_parent_with_transition(&id, now)
+            {
                 report.converged_delivering_to_delivered += 1;
+                if projected.transitioned_to_delivered {
+                    newly_delivered_ids.push(id);
+                }
                 continue;
             }
             let marked = self.mark_delegation_delivery_uncertain(&id, now)?;
@@ -4777,7 +5033,34 @@ impl Store {
                 report.converged_delivering_to_uncertain += 1;
             }
         }
-        Ok(report)
+
+        // Phase C (read-only after all write transactions committed): filter newly
+        // delivered delegations that have a claimable queued supplement and no
+        // dispatching/uncertain head blocker.
+        let mut delivered_with_queued_supplements = Vec::new();
+        if !newly_delivered_ids.is_empty() {
+            let conn = self.conn.lock().expect("database mutex poisoned");
+            let mut seen = HashSet::new();
+            for id in newly_delivered_ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Some(delegation) = read_delegation_tx(&conn, &id)? else {
+                    continue;
+                };
+                if delegation.state == DelegationState::Succeeded
+                    && !delegation.needs_verification
+                    && delegation.result_delivery_state == DelegationResultDeliveryState::Delivered
+                    && has_claimable_queued_supplement_tx(&conn, &delegation)?
+                {
+                    delivered_with_queued_supplements.push(id);
+                }
+            }
+        }
+        Ok(DelegationStartupRecoveryOutcome {
+            report,
+            delivered_with_queued_supplements,
+        })
     }
 
     /// Apply a validated `delegation_sync_done` from the current target connection generation.
@@ -6437,6 +6720,896 @@ impl Store {
         Ok(next_seq)
     }
 
+    /// Full #116 transactional supplement enqueue with owner capability, Bearer
+    /// dual-scope check, #112 controller epoch CAS (before idempotency & state),
+    /// 4-column idempotency replay, terminal/uncertain/submitting/pending-cancel
+    /// guards, NB-01 consistency, `< 16` active quota and atomic `supplement_queued`.
+    pub(crate) fn enqueue_delegation_supplement_with_controller(
+        &self,
+        params: EnqueueSupplementParams<'_>,
+        now: i64,
+    ) -> Result<EnqueueSupplementOutcome, EnqueueSupplementError> {
+        if !is_valid_delegation_id(params.queue_id)
+            || !is_valid_delegation_id(params.delegation_id)
+            || !is_valid_request_key(params.idempotency_key)
+            || params.expected_controller_epoch < 1
+            || params.text.len() > MAX_QUEUED_SUPPLEMENT_TEXT_BYTES
+            || !is_valid_delegation_task_text(params.text)
+        {
+            return Err(DelegationDbError::InvalidRequest.into());
+        }
+        #[cfg(test)]
+        self.run_control_authorization_hook();
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Live owner & Bearer dual-scope capability check (403 strictly before 404).
+        check_owner_has_capability_tx(&tx, params.account_id, Capability::Delegation)?;
+        if let Some(token_id) = params.expectation.bearer_token_id {
+            Self::authorize_bearer_control_tx(
+                &tx,
+                params.account_id,
+                Some(BearerControlAuth {
+                    token_id,
+                    capabilities: vec![Capability::Delegation, Capability::WriteSessions],
+                }),
+                now,
+            )?;
+        }
+
+        // 2. Owner isolation (404) & #112 controller epoch CAS (409) strictly BEFORE
+        // idempotency lookup or terminal/state checks.
+        let delegation = ensure_delegation_controller_tx(
+            &tx,
+            params.delegation_id,
+            params.account_id,
+            params.expectation,
+            ControllerGuardOptions {
+                reject_terminal: false,
+                verify_child_consistency: false,
+            },
+            now,
+        )?;
+
+        // 3. Idempotency lookup using unique index (account_id, delegation_id, idempotency_key)
+        // with 4-column fingerprint (text, controller_kind, controller_id, controller_epoch).
+        struct ExistingQueuedRow {
+            queue_id: String,
+            child_session_id: String,
+            seq: i64,
+            controller_kind: String,
+            controller_id: String,
+            controller_epoch: i64,
+            text: String,
+            state: String,
+            error_code: Option<String>,
+            materialized_request_id: Option<String>,
+            created_at: i64,
+            updated_at: i64,
+        }
+        let existing: Option<ExistingQueuedRow> = tx
+            .query_row(
+                "SELECT queue_id, child_session_id, seq, controller_kind, controller_id,
+                        controller_epoch, text, state, error_code, materialized_request_id,
+                        created_at, updated_at
+                 FROM queued_supplements
+                 WHERE account_id = ?1 AND delegation_id = ?2 AND idempotency_key = ?3",
+                params![
+                    params.account_id,
+                    params.delegation_id,
+                    params.idempotency_key
+                ],
+                |row| {
+                    Ok(ExistingQueuedRow {
+                        queue_id: row.get(0)?,
+                        child_session_id: row.get(1)?,
+                        seq: row.get(2)?,
+                        controller_kind: row.get(3)?,
+                        controller_id: row.get(4)?,
+                        controller_epoch: row.get(5)?,
+                        text: row.get(6)?,
+                        state: row.get(7)?,
+                        error_code: row.get(8)?,
+                        materialized_request_id: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing.text != params.text
+                || existing.controller_kind != params.expectation.identity.kind.as_str()
+                || existing.controller_id != params.expectation.identity.id
+                || existing.controller_epoch != params.expected_controller_epoch
+            {
+                return Err(DelegationDbError::IdempotencyConflict.into());
+            }
+            tx.commit()?;
+            return Ok(EnqueueSupplementOutcome {
+                delegation_id: delegation.id,
+                child_session_id: existing.child_session_id,
+                record: DelegationQueuedSupplementRecord {
+                    queue_id: existing.queue_id,
+                    seq: existing.seq,
+                    state: existing.state,
+                    text: existing.text,
+                    controller_epoch: existing.controller_epoch,
+                    error_code: existing.error_code,
+                    materialized_request_id: existing.materialized_request_id,
+                    created_at: existing.created_at,
+                    updated_at: existing.updated_at,
+                },
+                idempotent_replay: true,
+            });
+        }
+
+        // 4. New key state checks (D1 Option A: terminal -> 409 already_terminal).
+        if delegation.state.is_terminal() {
+            return Err(DelegationDbError::AlreadyTerminal.into());
+        }
+        if delegation.state == DelegationState::Uncertain || delegation.needs_verification {
+            return Err(EnqueueSupplementError::DelegationUncertain);
+        }
+        if delegation.state == DelegationState::Submitting || delegation.child_session_id.is_none()
+        {
+            return Err(DelegationDbError::BindingMismatch.into());
+        }
+        if !matches!(
+            delegation.state,
+            DelegationState::Running | DelegationState::Waiting
+        ) {
+            return Err(DelegationDbError::InvalidStateTransition.into());
+        }
+        if has_unsettled_child_or_tree_cancel_tx(&tx, params.account_id, &delegation.id)? {
+            return Err(DelegationDbError::InvalidStateTransition.into());
+        }
+
+        // 5. NB-01 4-table consistency check.
+        let verified = verify_child_consistency_tx(&tx, &delegation.id, params.account_id)?;
+        let Some(child_session_id) = verified.child_session_id else {
+            return Err(DelegationDbError::BindingMismatch.into());
+        };
+
+        // 6. Active queue limit (< 16 across queued/dispatching/uncertain).
+        let active_queue: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM queued_supplements
+             WHERE delegation_id = ?1 AND state IN ('queued', 'dispatching', 'uncertain')",
+            params![delegation.id],
+            |row| row.get(0),
+        )?;
+        if active_queue >= MAX_QUEUED_SUPPLEMENTS_PER_DELEGATION as i64 {
+            return Err(DelegationDbError::QuotaLimitExceeded.into());
+        }
+
+        // 7. Monotonic sequence allocation + atomic INSERT + supplement_queued event.
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM queued_supplements WHERE delegation_id = ?1",
+            params![delegation.id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO queued_supplements (
+                queue_id, account_id, delegation_id, child_session_id, seq,
+                controller_kind, controller_id, controller_epoch, idempotency_key,
+                text, state, materialized_request_id, error_code, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', NULL, NULL, ?11, ?11)",
+            params![
+                params.queue_id,
+                params.account_id,
+                delegation.id,
+                child_session_id,
+                next_seq,
+                params.expectation.identity.kind.as_str(),
+                params.expectation.identity.id,
+                params.expected_controller_epoch,
+                params.idempotency_key,
+                params.text,
+                now
+            ],
+        )?;
+        let payload = serde_json::json!({
+            "kind": "supplement_queued",
+            "queue_id": params.queue_id,
+            "seq": next_seq,
+            "controller_epoch": params.expected_controller_epoch,
+        })
+        .to_string();
+        append_delegation_event_fifo_tx(
+            &tx,
+            &delegation.id,
+            None,
+            None,
+            "supplement_queued",
+            &payload,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(EnqueueSupplementOutcome {
+            delegation_id: delegation.id,
+            child_session_id,
+            record: DelegationQueuedSupplementRecord {
+                queue_id: params.queue_id.to_owned(),
+                seq: next_seq,
+                state: "queued".to_owned(),
+                text: params.text.to_owned(),
+                controller_epoch: params.expected_controller_epoch,
+                error_code: None,
+                materialized_request_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            idempotent_replay: false,
+        })
+    }
+
+    pub(crate) fn find_delegation_by_id_internal(
+        &self,
+        delegation_id: &str,
+    ) -> Result<Option<DelegationRecord>, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Ok(read_delegation_tx(&conn, delegation_id)?)
+    }
+
+    pub(crate) fn delegation_has_claimable_queued_supplement(
+        &self,
+        delegation_id: &str,
+    ) -> Result<bool, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let Some(delegation) = read_delegation_tx(&conn, delegation_id)? else {
+            return Ok(false);
+        };
+        if delegation.state != DelegationState::Succeeded
+            || delegation.needs_verification
+            || delegation.result_delivery_state != DelegationResultDeliveryState::Delivered
+        {
+            return Ok(false);
+        }
+        Ok(has_claimable_queued_supplement_tx(&conn, &delegation)?)
+    }
+
+    /// Atomic FIFO head claim enforcing G1–G7 inside a single IMMEDIATE transaction.
+    /// Must be invoked inside `TargetBroker::with_generation_gate` so `live_generation`
+    /// is synchronized with Presence/Broker (lock order: generation_gate -> SQLite tx).
+    pub(crate) fn claim_next_queued_supplement(
+        &self,
+        delegation_id: &str,
+        live_generation: u64,
+        attempt_id: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedSupplementDispatch>, DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let Some(delegation) = read_delegation_tx(&tx, delegation_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        // G1: Defensive stale-epoch invalidation (never dispatches old-epoch items).
+        tx.execute(
+            "UPDATE queued_supplements
+             SET state = 'epoch_invalidated', error_code = NULL, updated_at = ?1
+             WHERE account_id = ?2 AND delegation_id = ?3
+               AND state = 'queued' AND controller_epoch != ?4",
+            params![
+                now,
+                delegation.account_id,
+                delegation_id,
+                delegation.controller_epoch
+            ],
+        )?;
+
+        // G2: FIFO head blocker (`dispatching` or `uncertain` strictly blocks subsequent items).
+        let head_blocked: i64 = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM queued_supplements
+                 WHERE delegation_id = ?1 AND state IN ('dispatching', 'uncertain')
+             )",
+            params![delegation_id],
+            |row| row.get(0),
+        )?;
+        if head_blocked != 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // G3: Initial delegation turn must be authoritatively Succeeded with parent Delivered.
+        if delegation.state != DelegationState::Succeeded
+            || delegation.needs_verification
+            || delegation.result_delivery_state != DelegationResultDeliveryState::Delivered
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // G4: Strict target_connection_generation fencing + NB-01 4-table consistency.
+        if delegation.target_connection_generation != live_generation {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let delegation =
+            match verify_child_consistency_tx(&tx, delegation_id, delegation.account_id) {
+                Ok(d) => d,
+                Err(_) => {
+                    tx.commit()?;
+                    return Ok(None);
+                }
+            };
+        let Some(child_session_id) = delegation.child_session_id.clone() else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        // G5: Child session recovery health check (`needs_verification` / `continuation_unavailable`).
+        if child_session_recovery_blocked_tx(&tx, &child_session_id)? {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // G6: No active/uncertain chat_requests; latest request (`ORDER BY rowid DESC LIMIT 1`,
+        // relying on append-only monotonic SQLite rowid on `chat_requests`) must be `accepted`
+        // with authoritative `chat_events(kind='terminal', status='succeeded')`.
+        let active_or_uncertain_req: i64 = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM chat_requests r
+                 WHERE r.session_id = ?1
+                   AND (
+                       r.state IN ('submitting', 'uncertain')
+                       OR (
+                           r.state = 'accepted'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM chat_events e
+                               WHERE e.session_id = r.session_id
+                                 AND e.request_id = r.request_id
+                                 AND e.kind = 'terminal'
+                           )
+                       )
+                   )
+             )",
+            params![child_session_id],
+            |row| row.get(0),
+        )?;
+        if active_or_uncertain_req != 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let latest_req: Option<(String, String)> = tx
+            .query_row(
+                "SELECT request_id, state FROM chat_requests
+                 WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![child_session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((latest_req_id, latest_state)) = latest_req
+            && (latest_state != "accepted"
+                || !request_has_succeeded_terminal_tx(&tx, &child_session_id, &latest_req_id)?)
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // G7: Select FIFO head (`seq ASC LIMIT 1`) and verify exact binding.
+        let head: Option<(String, i64, String, String, i64, String)> = tx
+            .query_row(
+                "SELECT queue_id, seq, delegation_id, child_session_id, controller_epoch, text
+                 FROM queued_supplements
+                 WHERE account_id = ?1 AND delegation_id = ?2 AND state = 'queued'
+                 ORDER BY seq ASC LIMIT 1",
+                params![delegation.account_id, delegation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((queue_id, seq, row_delegation_id, row_child_sid, row_epoch, text)) = head else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if row_delegation_id != delegation.id
+            || row_child_sid != child_session_id
+            || row_epoch != delegation.controller_epoch
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let materialized_request_id = format!("req_{queue_id}");
+        if !is_valid_chat_request_id(&materialized_request_id) {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        let already_exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE request_id = ?1)",
+            params![materialized_request_id],
+            |row| row.get(0),
+        )?;
+        if already_exists != 0 {
+            return Err(DelegationDbError::RequestKeyConflict);
+        }
+
+        // Atomic two-table transition: INSERT chat_requests('submitting') + UPDATE queued_supplements('dispatching').
+        tx.execute(
+            "INSERT INTO chat_requests
+                (request_id, session_id, account_id, environment_id, instance_id,
+                 directory, canonical_directory, provider_id, model_id, variant,
+                 text, references_json, state, error, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', 'submitting', NULL, ?12, ?13, ?13)",
+            params![
+                materialized_request_id,
+                child_session_id,
+                delegation.account_id,
+                delegation.target_environment_id,
+                delegation.target_instance_id,
+                delegation.target_directory,
+                delegation.target_canonical_directory,
+                delegation.target_provider_id,
+                delegation.target_model_id,
+                delegation.target_variant,
+                text,
+                attempt_id,
+                now,
+            ],
+        )?;
+        let changed = tx.execute(
+            "UPDATE queued_supplements
+             SET state = 'dispatching',
+                 materialized_request_id = ?1,
+                 error_code = NULL,
+                 updated_at = ?2
+             WHERE queue_id = ?3 AND delegation_id = ?4 AND state = 'queued'",
+            params![materialized_request_id, now, queue_id, delegation_id],
+        )?;
+        if changed != 1 {
+            return Err(DelegationDbError::InvalidStateTransition);
+        }
+        tx.commit()?;
+        Ok(Some(ClaimedSupplementDispatch {
+            delegation,
+            child_session_id,
+            queue_id,
+            seq,
+            text,
+            materialized_request_id,
+            attempt_id: attempt_id.to_owned(),
+            live_generation,
+        }))
+    }
+
+    /// Settle a `dispatching` (or `uncertain`) supplement as `materialized` on
+    /// `ChatAck(ok=true)`, writing `supplement_materialized` strictly once.
+    pub(crate) fn settle_dispatching_supplement_materialized(
+        &self,
+        queue_id: &str,
+        request_id: &str,
+        delegation_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        now: i64,
+    ) -> Result<bool, DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE chat_requests
+             SET state = 'accepted', error = NULL, updated_at = ?1
+             WHERE request_id = ?2 AND account_id = ?3 AND attempt_id = ?4
+               AND state IN ('submitting', 'uncertain')",
+            params![now, request_id, account_id, attempt_id],
+        )?;
+        let seq: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM queued_supplements
+                 WHERE queue_id = ?1 AND delegation_id = ?2 AND account_id = ?3
+                   AND materialized_request_id = ?4
+                   AND state IN ('dispatching', 'uncertain')",
+                params![queue_id, delegation_id, account_id, request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let changed = tx.execute(
+            "UPDATE queued_supplements
+             SET state = 'materialized', error_code = NULL, updated_at = ?1
+             WHERE queue_id = ?2 AND delegation_id = ?3 AND account_id = ?4
+               AND materialized_request_id = ?5
+               AND state IN ('dispatching', 'uncertain')",
+            params![now, queue_id, delegation_id, account_id, request_id],
+        )?;
+        if changed == 1
+            && let Some(seq) = seq
+        {
+            let payload = serde_json::json!({
+                "kind": "supplement_materialized",
+                "queue_id": queue_id,
+                "seq": seq,
+                "materialized_request_id": request_id,
+            })
+            .to_string();
+            append_delegation_event_fifo_tx(
+                &tx,
+                delegation_id,
+                None,
+                None,
+                "supplement_materialized",
+                &payload,
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Settle a `dispatching` supplement to `failed` on explicit non-ambiguous
+    /// `ChatAck(ok=false)`. Never overwrites an already-materialized row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_dispatching_supplement_failed(
+        &self,
+        queue_id: &str,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        chat_error: &str,
+        delegation_error: &str,
+        now: i64,
+    ) -> Result<bool, DelegationDbError> {
+        if !is_valid_delegation_error_code(delegation_error) {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE chat_requests
+             SET state = 'failed', error = ?1, updated_at = ?2
+             WHERE request_id = ?3 AND account_id = ?4 AND attempt_id = ?5
+               AND state = 'submitting'",
+            params![chat_error, now, request_id, account_id, attempt_id],
+        )?;
+        let changed = tx.execute(
+            "UPDATE queued_supplements
+             SET state = 'failed', error_code = ?1, updated_at = ?2
+             WHERE queue_id = ?3 AND account_id = ?4
+               AND materialized_request_id = ?5
+               AND state = 'dispatching'",
+            params![delegation_error, now, queue_id, account_id, request_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Settle a `dispatching` supplement to `uncertain` on timeout, disconnect,
+    /// generation mismatch, `request_in_progress`/`request_unverified`, or Guard Drop.
+    /// Never overwrites an already-materialized row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_dispatching_supplement_uncertain(
+        &self,
+        queue_id: &str,
+        request_id: &str,
+        account_id: i64,
+        attempt_id: &str,
+        chat_error: &str,
+        delegation_error: &str,
+        now: i64,
+    ) -> Result<bool, DelegationDbError> {
+        if !is_valid_delegation_error_code(delegation_error) {
+            return Err(DelegationDbError::InvalidRequest);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE chat_requests
+             SET state = 'uncertain', error = ?1, updated_at = ?2
+             WHERE request_id = ?3 AND account_id = ?4 AND attempt_id = ?5
+               AND state = 'submitting'",
+            params![chat_error, now, request_id, account_id, attempt_id],
+        )?;
+        let changed = tx.execute(
+            "UPDATE queued_supplements
+             SET state = 'uncertain', error_code = ?1, updated_at = ?2
+             WHERE queue_id = ?3 AND account_id = ?4
+               AND materialized_request_id = ?5
+               AND state = 'dispatching'",
+            params![delegation_error, now, queue_id, account_id, request_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Strictly-bound convergence helper invoked after `append_chat_event` returns
+    /// `Inserted` (any event) or `Duplicate` (terminal succeeded).
+    ///
+    /// - Verifies strict bindings across `chat_requests`, `delegations`,
+    ///   `queued_supplements`, `child_session_id`, `account_id`, `environment_id`,
+    ///   `controller_epoch`, and NB-01 consistency.
+    /// - On `Duplicate`, only reads persisted authoritative `chat_events` (never
+    ///   rewrites or appends `chat_events`, never resends `q1`).
+    /// - Only the first conditional `dispatching|uncertain -> materialized` update
+    ///   writes the unique `supplement_materialized` event in the same IMMEDIATE tx.
+    /// - Computes whether a follow-up materialization signal should be emitted after
+    ///   the caller commits and releases `generation_gate`.
+    pub(crate) fn converge_uncertain_supplement_on_chat_event(
+        &self,
+        connection_environment_id: &str,
+        session_id: &str,
+        request_id: &str,
+        is_duplicate: bool,
+        is_succeeded_terminal: bool,
+        now: i64,
+    ) -> Result<Option<SupplementConvergenceOutcome>, DelegationDbError> {
+        if is_duplicate && !is_succeeded_terminal {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Verify persisted chat_requests binding.
+        let req_row: Option<(i64, String, String)> = tx
+            .query_row(
+                "SELECT account_id, environment_id, state
+                 FROM chat_requests
+                 WHERE request_id = ?1 AND session_id = ?2",
+                params![request_id, session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((req_account_id, req_env_id, req_state)) = req_row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if req_env_id != connection_environment_id || req_state == "failed" {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // 2. Verify delegation binding for this child_session_id.
+        let delegation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(delegation_id) = delegation_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let Some(delegation) = read_delegation_tx(&tx, &delegation_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if delegation.account_id != req_account_id
+            || delegation.target_environment_id != connection_environment_id
+            || delegation.child_session_id.as_deref() != Some(session_id)
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // 3. Verify queued_supplements strict 1-to-1 materialized_request_id binding.
+        let q_row: Option<(String, i64, i64, String, String, i64, String)> = tx
+            .query_row(
+                "SELECT queue_id, seq, account_id, delegation_id, child_session_id,
+                        controller_epoch, state
+                 FROM queued_supplements
+                 WHERE materialized_request_id = ?1",
+                params![request_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            queue_id,
+            seq,
+            q_account_id,
+            q_delegation_id,
+            q_child_session_id,
+            q_epoch,
+            q_state,
+        )) = q_row
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if q_account_id != delegation.account_id
+            || q_account_id != req_account_id
+            || q_delegation_id != delegation.id
+            || q_child_session_id != session_id
+            || q_epoch != delegation.controller_epoch
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if verify_child_consistency_tx(&tx, &delegation.id, delegation.account_id).is_err() {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // 4. Verify persisted authoritative chat_events fact (strictly required on Duplicate).
+        let has_succeeded_terminal =
+            request_has_succeeded_terminal_tx(&tx, session_id, request_id)?;
+        if is_duplicate && !has_succeeded_terminal {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if !is_duplicate {
+            let has_any_event: i64 = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM chat_events
+                     WHERE session_id = ?1 AND request_id = ?2
+                 )",
+                params![session_id, request_id],
+                |row| row.get(0),
+            )?;
+            if has_any_event == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
+
+        // 5. Conditional first convergence: `dispatching|uncertain -> materialized`
+        // + `chat_requests(submitting|uncertain -> accepted)` + unique event.
+        let mut converged_to_materialized = false;
+        if matches!(q_state.as_str(), "dispatching" | "uncertain") {
+            tx.execute(
+                "UPDATE chat_requests
+                 SET state = 'accepted', error = NULL, updated_at = ?1
+                 WHERE request_id = ?2 AND session_id = ?3 AND account_id = ?4
+                   AND state IN ('submitting', 'uncertain')",
+                params![now, request_id, session_id, delegation.account_id],
+            )?;
+            let changed = tx.execute(
+                "UPDATE queued_supplements
+                 SET state = 'materialized', error_code = NULL, updated_at = ?1
+                 WHERE queue_id = ?2 AND delegation_id = ?3 AND account_id = ?4
+                   AND materialized_request_id = ?5
+                   AND state IN ('dispatching', 'uncertain')",
+                params![
+                    now,
+                    queue_id,
+                    delegation.id,
+                    delegation.account_id,
+                    request_id
+                ],
+            )?;
+            if changed == 1 {
+                converged_to_materialized = true;
+                let payload = serde_json::json!({
+                    "kind": "supplement_materialized",
+                    "queue_id": queue_id,
+                    "seq": seq,
+                    "materialized_request_id": request_id,
+                })
+                .to_string();
+                append_delegation_event_fifo_tx(
+                    &tx,
+                    &delegation.id,
+                    None,
+                    None,
+                    "supplement_materialized",
+                    &payload,
+                    now,
+                )?;
+            }
+        } else if q_state != "materialized" {
+            // Failed / cancelled / epoch_invalidated / queued rows are never converged here.
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // 6. Determine whether to emit a post-commit follow-up materialization signal.
+        // Duplicate on an already-materialized head is strictly idempotent (0 writes, 0 signals).
+        let latest_req_id: Option<String> = tx
+            .query_row(
+                "SELECT request_id FROM chat_requests
+                 WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let recovery_blocked = child_session_recovery_blocked_tx(&tx, session_id)?;
+        let should_schedule_followup = is_succeeded_terminal
+            && has_succeeded_terminal
+            && (!is_duplicate || converged_to_materialized)
+            && latest_req_id.as_deref() == Some(request_id)
+            && delegation.state == DelegationState::Succeeded
+            && !delegation.needs_verification
+            && delegation.result_delivery_state == DelegationResultDeliveryState::Delivered
+            && has_claimable_queued_supplement_tx(&tx, &delegation)?;
+
+        tx.commit()?;
+        Ok(Some(SupplementConvergenceOutcome {
+            delegation_id: delegation.id,
+            target_connection_generation: delegation.target_connection_generation,
+            converged_to_materialized,
+            recovery_blocked,
+            should_schedule_followup,
+        }))
+    }
+
+    /// Reconcile `target_connection_generation` for a terminal `succeeded`
+    /// delegation whose child session completed a valid `chat_sync_done(Synced)`.
+    /// Strictly NEVER touches non-terminal delegations (owned exclusively by #108
+    /// `apply_delegation_sync_done`).
+    pub(crate) fn reconcile_succeeded_delegation_generation_on_chat_sync(
+        &self,
+        connection_environment_id: &str,
+        connection_system_account: &str,
+        generation: u64,
+        child_session_id: &str,
+        now: i64,
+    ) -> Result<Option<String>, DelegationDbError> {
+        let gen_i64 = i64::try_from(generation).map_err(|_| DelegationDbError::InvalidRequest)?;
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let delegation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM delegations
+                 WHERE child_session_id = ?1
+                   AND target_environment_id = ?2
+                   AND target_system_account = ?3",
+                params![
+                    child_session_id,
+                    connection_environment_id,
+                    connection_system_account
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(delegation_id) = delegation_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let Some(delegation) = read_delegation_tx(&tx, &delegation_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if delegation.state != DelegationState::Succeeded
+            || delegation.needs_verification
+            || delegation.result_delivery_state != DelegationResultDeliveryState::Delivered
+            || generation < delegation.target_connection_generation
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if child_session_recovery_blocked_tx(&tx, child_session_id)? {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if verify_child_consistency_tx(&tx, &delegation.id, delegation.account_id).is_err() {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if generation > delegation.target_connection_generation {
+            tx.execute(
+                "UPDATE delegations
+                 SET target_connection_generation = ?1, updated_at = ?2
+                 WHERE id = ?3
+                   AND state = 'succeeded'
+                   AND needs_verification = 0
+                   AND result_delivery_state = 'delivered'
+                   AND target_connection_generation < ?1",
+                params![gen_i64, now, delegation.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(delegation.id))
+    }
+
     /// Read-only projection page of root delegations anchored to a chat session,
     /// keyset-paginated by immutable `(created_at, id)` and owner-scoped.
     /// Returns `None` when the session does not exist for this owner.
@@ -6567,12 +7740,15 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use clowder_protocol::DelegationPrincipalKind;
+    use clowder_protocol::{
+        DelegationEventData, DelegationEventFrame, DelegationPrincipalKind, DelegationTerminalState,
+    };
     use rusqlite::params;
 
     use super::{
-        ControllerExpectation, ControllerIdentity, DelegationDbError, NewDelegation,
-        StartDelegationResult,
+        ControllerExpectation, ControllerIdentity, DelegationDbError, EnqueueSupplementError,
+        EnqueueSupplementParams, NewDelegation, StartDelegationResult,
+        map_chat_ack_error_to_delegation_code,
     };
     use crate::db::{
         ChatInteractionRecord, ChatRequestRecord, ChatSessionRecord, ControlWriteError, Store,
@@ -7792,6 +8968,8 @@ mod tests {
             ),
             before_cancel_events
         );
+        // Under #116, winning takeover proactively marks stale-epoch queued items
+        // `epoch_invalidated` (never `cancelled` by the fenced cancel attempt).
         let q_state: String = store
             .conn
             .lock()
@@ -7802,7 +8980,24 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(q_state, "queued");
+        assert_eq!(q_state, "epoch_invalidated");
+
+        // Enqueue a fresh epoch-3 supplement so Part 2 still proves winning Child cancel
+        // at epoch 3 transitions active `queued` items to `cancelled`.
+        store
+            .enqueue_delegation_supplement(
+                "que_db16_e3_0123456789abcdef",
+                1,
+                dlg_id,
+                child_sid,
+                DelegationPrincipalKind::HttpBrowser,
+                "account:1",
+                3,
+                "idem-que-db16-e3",
+                "epoch 3 follow-up work",
+                19,
+            )
+            .unwrap();
 
         // 2. Commit a cancel at epoch 3, then verify startup recovery seals it atomically
         //    and fails closed (rolling back Phase A) if a DB write fails inside Phase A.
@@ -7836,12 +9031,23 @@ mod tests {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT state FROM queued_supplements WHERE queue_id = 'que_db16_supp_0123456789abcd'",
+                "SELECT state FROM queued_supplements WHERE queue_id = 'que_db16_e3_0123456789abcdef'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         assert_eq!(q_state_after, "cancelled");
+        let q_old_state_after: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = 'que_db16_supp_0123456789abcd'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_old_state_after, "epoch_invalidated");
 
         // Inject a trigger that fails cancel_outcome insertion during startup recovery -> whole Phase A rolls back.
         store
@@ -7907,5 +9113,1038 @@ mod tests {
             sealed.targets[0].error_code.as_deref(),
             Some("delegation_uncertain")
         );
+    }
+
+    // =========================================================================
+    // #116 Unit Tests (#13 DB, #14 DB, #20 DB, #21, #22, #23 DB)
+    // =========================================================================
+
+    fn open_test_store(path: &std::path::Path) -> Store {
+        let (store, _) = Store::open_for_init(path).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        store
+    }
+
+    fn seed_running_delegation_for_queue(
+        store: &Store,
+        dlg_id: &str,
+        parent_sid: &str,
+        child_sid: &str,
+        creq_id: &str,
+        env_id: &str,
+    ) {
+        seed_env(store, 1, env_id, "alice_os");
+        seed_session(store, parent_sid, 1, env_id);
+        let fp = "a".repeat(64);
+        let created = store
+            .create_delegation_with_controller(
+                make_new_delegation(
+                    dlg_id,
+                    parent_sid,
+                    DelegationPrincipalKind::ParentSession,
+                    parent_sid,
+                    Some(env_id),
+                    &format!("rk-{dlg_id}"),
+                    &fp,
+                    env_id,
+                    creq_id,
+                    child_sid,
+                ),
+                None,
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(matches!(created, StartDelegationResult::Created(_)));
+        store
+            .confirm_delegation_child_session(dlg_id, creq_id, child_sid, 1, 11)
+            .unwrap();
+    }
+
+    fn complete_initial_turn_succeeded_delivered(
+        store: &Store,
+        dlg_id: &str,
+        creq_id: &str,
+        child_sid: &str,
+        env_id: &str,
+    ) {
+        let frame = DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_id.into(),
+            child_request_id: creq_id.into(),
+            child_session_id: child_sid.into(),
+            environment_id: env_id.into(),
+            connection_generation: 1,
+            daemon_seq: 1,
+            event_id: format!("{creq_id}:1"),
+            event: DelegationEventData::Terminal {
+                state: DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = store
+            .append_daemon_delegation_event_with_chat_events(&frame, 20)
+            .unwrap();
+        let projected = store
+            .project_delegation_result_to_parent_with_transition(dlg_id, 21)
+            .unwrap()
+            .unwrap();
+        assert!(projected.transitioned_to_delivered);
+    }
+
+    /// #116 Group #13 (DB): takeover-before-commit deterministic race on
+    /// `enqueue_delegation_supplement_with_controller` -> 409 stale_controller_epoch,
+    /// zero new rows, zero supplement_queued events, existing old-epoch queued
+    /// invalidated atomically by takeover.
+    #[test]
+    fn queue_takeover_before_commit_deterministic_race() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(open_test_store(&dir.path().join("t.db")));
+        let dlg_id = "dlg_q13_db_0123456789abcdef0";
+        let parent_sid = "ses_q13_par_0123456789abcdef";
+        let child_sid = "ses_q13_chd_0123456789abcdef";
+        let creq_id = "creq_q13_0123456789abcdef012";
+        seed_running_delegation_for_queue(
+            &store, dlg_id, parent_sid, child_sid, creq_id, "env_q13",
+        );
+
+        // Takeover 1 -> 2 to HttpBrowser, enqueue q1 at epoch 2.
+        assert_eq!(
+            store
+                .takeover_delegation(
+                    dlg_id,
+                    1,
+                    ControllerIdentity {
+                        kind: DelegationPrincipalKind::HttpBrowser,
+                        id: "account:1",
+                    },
+                    1,
+                    None,
+                    12,
+                )
+                .unwrap()
+                .controller_epoch,
+            2
+        );
+        let q1 = store
+            .enqueue_delegation_supplement_with_controller(
+                EnqueueSupplementParams {
+                    queue_id: "qsup_q13_1_0123456789abcdef0",
+                    account_id: 1,
+                    delegation_id: dlg_id,
+                    expectation: ControllerExpectation {
+                        identity: ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        expected_epoch: Some(2),
+                        bearer_token_id: None,
+                    },
+                    expected_controller_epoch: 2,
+                    idempotency_key: "idem-q13-1",
+                    text: "first queued item",
+                },
+                13,
+            )
+            .unwrap();
+        assert_eq!(q1.record.seq, 1);
+
+        let before_events = count_rows(
+            &store,
+            "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_queued'",
+        );
+        assert_eq!(before_events, 1);
+
+        // Pause epoch-2 enqueue before acquiring SQLite lock; takeover 2 -> 3 wins first!
+        {
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = guard.gate();
+            let (_sig, mark) = guard.attach_worker();
+            let ws = Arc::clone(&store);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                ws.enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id: "qsup_q13_2_0123456789abcdef0",
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::HttpBrowser,
+                                id: "account:1",
+                            },
+                            expected_epoch: Some(2),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 2,
+                        idempotency_key: "idem-q13-2",
+                        text: "raced queued item",
+                    },
+                    15,
+                )
+            });
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            assert_eq!(
+                store
+                    .takeover_delegation(
+                        dlg_id,
+                        1,
+                        ControllerIdentity {
+                            kind: DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        2,
+                        None,
+                        14,
+                    )
+                    .unwrap()
+                    .controller_epoch,
+                3
+            );
+            guard.release();
+            assert!(matches!(
+                join.join().unwrap(),
+                Err(EnqueueSupplementError::Db(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+            assert_eq!(gate.enter_count(), 1);
+            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
+            assert_eq!(guard.finish(), (true, true));
+        }
+
+        // Assert q1 was invalidated by takeover 2->3 and q2 produced 0 rows & 0 events.
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM queued_supplements"),
+            1
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_queued'"
+            ),
+            1
+        );
+        let q1_state: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = 'qsup_q13_1_0123456789abcdef0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q1_state, "epoch_invalidated");
+    }
+
+    /// #116 Group #14 (DB): 3-way ACK / chat_event / chat_sync_batch convergence
+    /// writes `supplement_materialized` strictly once, and explicit ACK failure
+    /// settles to `failed` and blocks subsequent `queued` items.
+    #[test]
+    fn queue_three_way_ack_event_sync_race_and_failed_blocking() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(&dir.path().join("t.db"));
+        let dlg_id = "dlg_q14_db_0123456789abcdef0";
+        let parent_sid = "ses_q14_par_0123456789abcdef";
+        let child_sid = "ses_q14_chd_0123456789abcdef";
+        let creq_id = "creq_q14_0123456789abcdef012";
+        seed_running_delegation_for_queue(
+            &store, dlg_id, parent_sid, child_sid, creq_id, "env_q14",
+        );
+
+        let q1 = store
+            .enqueue_delegation_supplement_with_controller(
+                EnqueueSupplementParams {
+                    queue_id: "qsup_q14_1_0123456789abcdef0",
+                    account_id: 1,
+                    delegation_id: dlg_id,
+                    expectation: ControllerExpectation {
+                        identity: ControllerIdentity {
+                            kind: DelegationPrincipalKind::ParentSession,
+                            id: parent_sid,
+                        },
+                        expected_epoch: Some(1),
+                        bearer_token_id: None,
+                    },
+                    expected_controller_epoch: 1,
+                    idempotency_key: "idem-q14-1",
+                    text: "first",
+                },
+                12,
+            )
+            .unwrap();
+        let _q2 = store
+            .enqueue_delegation_supplement_with_controller(
+                EnqueueSupplementParams {
+                    queue_id: "qsup_q14_2_0123456789abcdef0",
+                    account_id: 1,
+                    delegation_id: dlg_id,
+                    expectation: ControllerExpectation {
+                        identity: ControllerIdentity {
+                            kind: DelegationPrincipalKind::ParentSession,
+                            id: parent_sid,
+                        },
+                        expected_epoch: Some(1),
+                        bearer_token_id: None,
+                    },
+                    expected_controller_epoch: 1,
+                    idempotency_key: "idem-q14-2",
+                    text: "second",
+                },
+                13,
+            )
+            .unwrap();
+        complete_initial_turn_succeeded_delivered(&store, dlg_id, creq_id, child_sid, "env_q14");
+
+        // Claim q1 -> dispatching.
+        let claimed = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q14_1_0123456789abcdef", 22)
+            .unwrap()
+            .expect("q1 claimed");
+        assert_eq!(claimed.queue_id, q1.record.queue_id);
+        assert_eq!(
+            claimed.materialized_request_id,
+            format!("req_{}", q1.record.queue_id)
+        );
+
+        // Append authoritative Delta event before ACK arrives -> chat_event converges q1 -> materialized (1 event).
+        store
+            .append_chat_event(crate::db::NewChatEvent {
+                session_id: child_sid.into(),
+                request_id: claimed.materialized_request_id.clone(),
+                daemon_seq: Some(1),
+                event_id: Some(format!("{}:1", claimed.materialized_request_id)),
+                kind: "delta".into(),
+                payload: serde_json::json!({"kind":"delta","text":"hi"}).to_string(),
+                interaction: None,
+                expire_interactions: false,
+                now: 23,
+            })
+            .unwrap();
+        let conv1 = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q14",
+                child_sid,
+                &claimed.materialized_request_id,
+                false,
+                false,
+                23,
+            )
+            .unwrap()
+            .expect("delta converged dispatching -> materialized");
+        assert!(conv1.converged_to_materialized);
+        assert!(!conv1.should_schedule_followup);
+
+        // Late ChatAck(ok=true) & second sync convergence MUST be idempotent (0 duplicate events).
+        let ack_changed = store
+            .settle_dispatching_supplement_materialized(
+                &claimed.queue_id,
+                &claimed.materialized_request_id,
+                dlg_id,
+                1,
+                &claimed.attempt_id,
+                24,
+            )
+            .unwrap();
+        assert!(!ack_changed, "already converged by chat_event");
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_materialized'"
+            ),
+            1
+        );
+
+        // Terminal(succeeded) for q1 enables claiming q2!
+        store
+            .append_chat_event(crate::db::NewChatEvent {
+                session_id: child_sid.into(),
+                request_id: claimed.materialized_request_id.clone(),
+                daemon_seq: Some(2),
+                event_id: Some(format!("{}:2", claimed.materialized_request_id)),
+                kind: "terminal".into(),
+                payload: serde_json::json!({"kind":"terminal","status":"succeeded"}).to_string(),
+                interaction: None,
+                expire_interactions: true,
+                now: 25,
+            })
+            .unwrap();
+        let conv_term = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q14",
+                child_sid,
+                &claimed.materialized_request_id,
+                false,
+                true,
+                25,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!conv_term.converged_to_materialized);
+        assert!(conv_term.should_schedule_followup);
+
+        // Claim q2 -> explicit ChatAck(ok=false, session_mapping_missing) -> failed("binding_mismatch") blocks q3!
+        let _q3 = store.enqueue_delegation_supplement_with_controller(
+            EnqueueSupplementParams {
+                queue_id: "qsup_q14_3_0123456789abcdef0",
+                account_id: 1,
+                delegation_id: dlg_id,
+                expectation: ControllerExpectation {
+                    identity: ControllerIdentity {
+                        kind: DelegationPrincipalKind::ParentSession,
+                        id: parent_sid,
+                    },
+                    expected_epoch: Some(1),
+                    bearer_token_id: None,
+                },
+                expected_controller_epoch: 1,
+                idempotency_key: "idem-q14-3",
+                text: "third",
+            },
+            26,
+        );
+        // D is already succeeded -> new key returns AlreadyTerminal (D1 Option A)!
+        assert!(matches!(
+            _q3,
+            Err(EnqueueSupplementError::Db(
+                DelegationDbError::AlreadyTerminal
+            ))
+        ));
+
+        let claimed2 = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q14_2_0123456789abcdef", 27)
+            .unwrap()
+            .expect("q2 claimed");
+        let failed = store
+            .settle_dispatching_supplement_failed(
+                &claimed2.queue_id,
+                &claimed2.materialized_request_id,
+                1,
+                &claimed2.attempt_id,
+                "session_mapping_missing",
+                map_chat_ack_error_to_delegation_code("session_mapping_missing"),
+                28,
+            )
+            .unwrap();
+        assert!(failed);
+        // Seed a q3 row directly to verify failed predecessor blocks G6.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO queued_supplements (
+                    queue_id, account_id, delegation_id, child_session_id, seq,
+                    controller_kind, controller_id, controller_epoch, idempotency_key,
+                    text, state, materialized_request_id, error_code, created_at, updated_at
+                 ) VALUES (
+                    'qsup_q14_3_0123456789abcdef0', 1, ?1, ?2, 3,
+                    'parent_session', ?3, 1, 'idem-q14-3',
+                    'third', 'queued', NULL, NULL, 28, 28
+                 )",
+                params![dlg_id, child_sid, parent_sid],
+            )
+            .unwrap();
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 1, "att_q14_3_0123456789abcdef", 29)
+                .unwrap()
+                .is_none(),
+            "failed predecessor chat_request must block subsequent queued items"
+        );
+    }
+
+    /// #116 Group #20 (DB): G4 strictly blocks claim when `target_connection_generation != live_generation`
+    /// and reconciles generation ONLY on valid `chat_sync_done(Synced)` for terminal `succeeded`.
+    #[test]
+    fn queue_stale_target_connection_generation_blocks_materialization() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(&dir.path().join("t.db"));
+        let dlg_id = "dlg_q20_db_0123456789abcdef0";
+        let parent_sid = "ses_q20_par_0123456789abcdef";
+        let child_sid = "ses_q20_chd_0123456789abcdef";
+        let creq_id = "creq_q20_0123456789abcdef012";
+        seed_running_delegation_for_queue(
+            &store, dlg_id, parent_sid, child_sid, creq_id, "env_q20",
+        );
+        store
+            .enqueue_delegation_supplement_with_controller(
+                EnqueueSupplementParams {
+                    queue_id: "qsup_q20_1_0123456789abcdef0",
+                    account_id: 1,
+                    delegation_id: dlg_id,
+                    expectation: ControllerExpectation {
+                        identity: ControllerIdentity {
+                            kind: DelegationPrincipalKind::ParentSession,
+                            id: parent_sid,
+                        },
+                        expected_epoch: Some(1),
+                        bearer_token_id: None,
+                    },
+                    expected_controller_epoch: 1,
+                    idempotency_key: "idem-q20-1",
+                    text: "wait for generation reconciliation",
+                },
+                12,
+            )
+            .unwrap();
+        complete_initial_turn_succeeded_delivered(&store, dlg_id, creq_id, child_sid, "env_q20");
+
+        // Delegation is on generation 1 while live connection is generation 2 -> G4 MUST block!
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 2, "att_q20_1_0123456789abcdef", 25)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(count_rows(&store, "SELECT COUNT(*) FROM chat_requests"), 0);
+        let q_state: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = 'qsup_q20_1_0123456789abcdef0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_state, "queued");
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            1
+        );
+
+        // Valid `chat_sync_done(Synced)` reconciles generation 1 -> 2, unlocking G4!
+        let reconciled = store
+            .reconcile_succeeded_delegation_generation_on_chat_sync(
+                "env_q20", "alice_os", 2, child_sid, 26,
+            )
+            .unwrap();
+        assert_eq!(reconciled.as_deref(), Some(dlg_id));
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            2
+        );
+        let claimed = store
+            .claim_next_queued_supplement(dlg_id, 2, "att_q20_2_0123456789abcdef", 27)
+            .unwrap()
+            .expect("claim succeeds once target_connection_generation == live_generation");
+        assert_eq!(claimed.live_generation, 2);
+    }
+
+    /// #116 Group #21: Startup recovery call order & idempotency align with #108.
+    #[test]
+    fn startup_recovery_call_order_and_idempotency_align_with_108() {
+        // Sequence 1: recover_on_startup -> recover_delegations_on_startup_with_followup
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = open_test_store(&dir.path().join("s1.db"));
+            let dlg_id = "dlg_q21_s1_0123456789abcdef0";
+            let parent_sid = "ses_q21_p1_0123456789abcdef0";
+            let child_sid = "ses_q21_c1_0123456789abcdef0";
+            let creq_id = "creq_q21_1_0123456789abcdef0";
+            seed_running_delegation_for_queue(
+                &store,
+                dlg_id,
+                parent_sid,
+                child_sid,
+                creq_id,
+                "env_q21_1",
+            );
+            store
+                .enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id: "qsup_q21_1_0123456789abcdef0",
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::ParentSession,
+                                id: parent_sid,
+                            },
+                            expected_epoch: Some(1),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 1,
+                        idempotency_key: "idem-q21-1",
+                        text: "item 1",
+                    },
+                    12,
+                )
+                .unwrap();
+            complete_initial_turn_succeeded_delivered(
+                &store,
+                dlg_id,
+                creq_id,
+                child_sid,
+                "env_q21_1",
+            );
+            let claimed = store
+                .claim_next_queued_supplement(dlg_id, 1, "att_q21_1_0123456789abcdef", 22)
+                .unwrap()
+                .unwrap();
+
+            let r1 = store.recover_on_startup(30).unwrap();
+            assert_eq!(r1.converged_requests, 1);
+            let r2 = store
+                .recover_delegations_on_startup_with_followup(30)
+                .unwrap();
+            assert_eq!(r2.report.converged_dispatching_supplements, 1);
+            assert!(r2.delivered_with_queued_supplements.is_empty());
+
+            let (q_state, q_err): (String, Option<String>) = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state, error_code FROM queued_supplements WHERE queue_id = ?1",
+                    params![claimed.queue_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(q_state, "uncertain");
+            assert_eq!(q_err.as_deref(), Some("delegation_uncertain"));
+            let req_state: String = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM chat_requests WHERE request_id = ?1",
+                    params![claimed.materialized_request_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(req_state, "uncertain");
+        }
+
+        // Sequence 2: standalone recover_delegations_on_startup (both Some and legacy NULL materialized_request_id)
+        // + Sequence 3: double call idempotency for newly delivered parent result with queued supplement.
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = open_test_store(&dir.path().join("s2.db"));
+            let dlg_id = "dlg_q21_s2_0123456789abcdef0";
+            let parent_sid = "ses_q21_p2_0123456789abcdef0";
+            let child_sid = "ses_q21_c2_0123456789abcdef0";
+            let creq_id = "creq_q21_2_0123456789abcdef0";
+            seed_running_delegation_for_queue(
+                &store,
+                dlg_id,
+                parent_sid,
+                child_sid,
+                creq_id,
+                "env_q21_2",
+            );
+            store
+                .enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id: "qsup_q21_2_0123456789abcdef0",
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::ParentSession,
+                                id: parent_sid,
+                            },
+                            expected_epoch: Some(1),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 1,
+                        idempotency_key: "idem-q21-2",
+                        text: "queued awaiting delivery",
+                    },
+                    12,
+                )
+                .unwrap();
+            // Terminal(Succeeded) persisted, parent delivery NOT yet run (pending).
+            let frame = DelegationEventFrame {
+                message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+                delegation_id: dlg_id.into(),
+                child_request_id: creq_id.into(),
+                child_session_id: child_sid.into(),
+                environment_id: "env_q21_2".into(),
+                connection_generation: 1,
+                daemon_seq: 1,
+                event_id: format!("{creq_id}:1"),
+                event: DelegationEventData::Terminal {
+                    state: DelegationTerminalState::Succeeded,
+                    error_code: None,
+                    summary: None,
+                },
+            };
+            let _ = store
+                .append_daemon_delegation_event_with_chat_events(&frame, 20)
+                .unwrap();
+
+            // Also seed a legacy #108 dispatching row with NULL materialized_request_id on a separate delegation.
+            let dlg_null = "dlg_q21_nl_0123456789abcdef0";
+            let csid_null = "ses_q21_cn_0123456789abcdef0";
+            let creq_null = "creq_q21_n_0123456789abcdef0";
+            let fp_null = "b".repeat(64);
+            let created = store
+                .create_delegation_with_controller(
+                    make_new_delegation(
+                        dlg_null,
+                        parent_sid,
+                        DelegationPrincipalKind::ParentSession,
+                        parent_sid,
+                        Some("env_q21_2"),
+                        "rk-q21-null",
+                        &fp_null,
+                        "env_q21_2",
+                        creq_null,
+                        csid_null,
+                    ),
+                    None,
+                    None,
+                    15,
+                )
+                .unwrap();
+            assert!(matches!(created, StartDelegationResult::Created(_)));
+            store
+                .confirm_delegation_child_session(dlg_null, creq_null, csid_null, 1, 16)
+                .unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO queued_supplements (
+                        queue_id, account_id, delegation_id, child_session_id, seq,
+                        controller_kind, controller_id, controller_epoch, idempotency_key,
+                        text, state, materialized_request_id, error_code, created_at, updated_at
+                     ) VALUES (
+                        'qsup_q21_nl_0123456789abcdef', 1, ?1, ?2, 1,
+                        'parent_session', ?3, 1, 'idem-q21-nl',
+                        'legacy null dispatching', 'dispatching', NULL, NULL, 17, 17
+                     )",
+                    params![dlg_null, csid_null, parent_sid],
+                )
+                .unwrap();
+
+            // First recovery converges pending delivery -> delivered AND reports dlg_id for T4 followup.
+            let first = store
+                .recover_delegations_on_startup_with_followup(30)
+                .unwrap();
+            assert_eq!(first.report.converged_delivering_to_delivered, 1);
+            assert_eq!(first.report.converged_dispatching_supplements, 1);
+            assert_eq!(
+                first.delivered_with_queued_supplements,
+                vec![dlg_id.to_owned()]
+            );
+
+            // Second recovery is strictly idempotent: 0 newly delivered, empty followup!
+            let second = store
+                .recover_delegations_on_startup_with_followup(31)
+                .unwrap();
+            assert_eq!(second.report.converged_delivering_to_delivered, 0);
+            assert_eq!(second.report.converged_dispatching_supplements, 0);
+            assert!(second.delivered_with_queued_supplements.is_empty());
+        }
+    }
+
+    /// #116 Group #22: When `SupplementDispatchGuard::drop` fails to settle a
+    /// `dispatching` row, G2 keeps subsequent `queued` items strictly blocked in-process,
+    /// an authoritative `chat_event` can still converge it, and restart recovery
+    /// deterministically settles both tables to `uncertain`.
+    #[test]
+    fn supplement_dispatch_guard_failure_leaves_head_safely_blocked_until_recovery() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(open_test_store(&dir.path().join("g.db")));
+        let dlg_id = "dlg_q22_db_0123456789abcdef0";
+        let parent_sid = "ses_q22_par_0123456789abcdef";
+        let child_sid = "ses_q22_chd_0123456789abcdef";
+        let creq_id = "creq_q22_0123456789abcdef012";
+        seed_running_delegation_for_queue(
+            &store, dlg_id, parent_sid, child_sid, creq_id, "env_q22",
+        );
+        for (idx, qid) in [
+            (1, "qsup_q22_1_0123456789abcdef0"),
+            (2, "qsup_q22_2_0123456789abcdef0"),
+        ] {
+            store
+                .enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id: qid,
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::ParentSession,
+                                id: parent_sid,
+                            },
+                            expected_epoch: Some(1),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 1,
+                        idempotency_key: &format!("idem-q22-{idx}"),
+                        text: &format!("item {idx}"),
+                    },
+                    12 + idx,
+                )
+                .unwrap();
+        }
+        complete_initial_turn_succeeded_delivered(&store, dlg_id, creq_id, child_sid, "env_q22");
+        let claimed = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q22_1_0123456789abcdef", 22)
+            .unwrap()
+            .unwrap();
+
+        // Inject DB trigger failing `dispatching -> uncertain` so Guard Drop fails both attempts!
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_q22_guard_uncertain
+                 BEFORE UPDATE OF state ON queued_supplements
+                 WHEN OLD.state = 'dispatching' AND NEW.state = 'uncertain'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_guard_drop_failure');
+                 END;",
+            )
+            .unwrap();
+
+        let attempts = Arc::new(crate::server::ChatAttemptTracker::default());
+        attempts.register(&claimed.attempt_id);
+        {
+            let _guard = crate::delegation::SupplementDispatchGuard {
+                store: Arc::clone(&store),
+                attempts: Arc::clone(&attempts),
+                queue_id: claimed.queue_id.clone(),
+                request_id: claimed.materialized_request_id.clone(),
+                account_id: 1,
+                attempt_id: claimed.attempt_id.clone(),
+                armed: true,
+            };
+            // Drop without disarming -> fails both retries cleanly without panicking.
+        }
+        assert!(!attempts.is_active(&claimed.attempt_id));
+
+        // 1. Residual `dispatching` row strictly blocks q2 via G2!
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 1, "att_q22_2_0123456789abcdef", 23)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Removing trigger & running startup recovery deterministically converges both tables to `uncertain`.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_q22_guard_uncertain;")
+            .unwrap();
+        let report = store.recover_delegations_on_startup(25).unwrap();
+        assert_eq!(report.converged_dispatching_supplements, 1);
+        let q1_state: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                params![claimed.queue_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let req1_state: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM chat_requests WHERE request_id = ?1",
+                params![claimed.materialized_request_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q1_state, "uncertain");
+        assert_eq!(req1_state, "uncertain");
+        // Still blocks q2!
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 1, "att_q22_3_0123456789abcdef", 26)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// #116 Group #23 (DB): Crash window where `chat_events` committed `Terminal(succeeded)`
+    /// BEFORE `queued_supplements` converged, restart puts q1/req1 into `uncertain`,
+    /// and a strictly-bound `Duplicate` replay converges q1 -> `materialized` once
+    /// (writing 1 `supplement_materialized` event) and enables q2; repeat Duplicate is 0-write/0-signal.
+    #[test]
+    fn queue_sync_duplicate_terminal_after_crash_converges_head_and_materializes_next_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(&dir.path().join("c.db"));
+        let dlg_id = "dlg_q23_db_0123456789abcdef0";
+        let parent_sid = "ses_q23_par_0123456789abcdef";
+        let child_sid = "ses_q23_chd_0123456789abcdef";
+        let creq_id = "creq_q23_0123456789abcdef012";
+        seed_running_delegation_for_queue(
+            &store, dlg_id, parent_sid, child_sid, creq_id, "env_q23",
+        );
+        for (idx, qid) in [
+            (1, "qsup_q23_1_0123456789abcdef0"),
+            (2, "qsup_q23_2_0123456789abcdef0"),
+            (3, "qsup_q23_3_0123456789abcdef0"),
+        ] {
+            store
+                .enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id: qid,
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::ParentSession,
+                                id: parent_sid,
+                            },
+                            expected_epoch: Some(1),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 1,
+                        idempotency_key: &format!("idem-q23-{idx}"),
+                        text: &format!("crash window item {idx}"),
+                    },
+                    12 + idx,
+                )
+                .unwrap();
+        }
+        complete_initial_turn_succeeded_delivered(&store, dlg_id, creq_id, child_sid, "env_q23");
+
+        // 1. Claim q1 -> dispatching; Daemon commits canonical Terminal(succeeded) into `chat_events`.
+        let claimed1 = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q23_1_0123456789abcdef", 22)
+            .unwrap()
+            .unwrap();
+        let make_terminal_event = || crate::db::NewChatEvent {
+            session_id: child_sid.into(),
+            request_id: claimed1.materialized_request_id.clone(),
+            daemon_seq: Some(1),
+            event_id: Some(format!("{}:1", claimed1.materialized_request_id)),
+            kind: "terminal".into(),
+            payload: serde_json::json!({"kind":"terminal","status":"succeeded"}).to_string(),
+            interaction: None,
+            expire_interactions: true,
+            now: 23,
+        };
+        assert!(matches!(
+            store.append_chat_event(make_terminal_event()).unwrap(),
+            crate::db::AppendChatEventResult::Inserted { .. }
+        ));
+
+        // 2. Crash BEFORE `converge_uncertain_supplement_on_chat_event` ran -> restart converges q1 to uncertain.
+        //    Also simulate `chat_requests` still `uncertain` to test full atomic convergence.
+        let report = store.recover_delegations_on_startup(24).unwrap();
+        assert_eq!(report.converged_dispatching_supplements, 1);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE chat_requests SET state = 'uncertain' WHERE request_id = ?1",
+                params![claimed1.materialized_request_id],
+            )
+            .unwrap();
+
+        // 3. Reconnect replays the SAME canonical terminal -> `append_chat_event` returns Duplicate!
+        assert!(matches!(
+            store.append_chat_event(make_terminal_event()).unwrap(),
+            crate::db::AppendChatEventResult::Duplicate { .. }
+        ));
+        let event_count_before = count_rows(&store, "SELECT COUNT(*) FROM chat_events");
+
+        // Wrong environment binding MUST be rejected with 0 writes.
+        assert!(
+            store
+                .converge_uncertain_supplement_on_chat_event(
+                    "env_wrong",
+                    child_sid,
+                    &claimed1.materialized_request_id,
+                    true,
+                    true,
+                    25,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Strictly-bound Duplicate converges q1 -> materialized (1 supplement_materialized event) & signals q2!
+        let conv = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q23",
+                child_sid,
+                &claimed1.materialized_request_id,
+                true,
+                true,
+                25,
+            )
+            .unwrap()
+            .expect("strict-binding Duplicate must converge q1");
+        assert!(conv.converged_to_materialized);
+        assert!(conv.should_schedule_followup);
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM chat_events"),
+            event_count_before,
+            "Duplicate convergence must never rewrite or append chat_events"
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_materialized'"
+            ),
+            1
+        );
+
+        // 4. Repeat Duplicate replay is strictly idempotent (0 writes, 0 events, 0 followup signal).
+        let conv_repeat = store
+            .converge_uncertain_supplement_on_chat_event(
+                "env_q23",
+                child_sid,
+                &claimed1.materialized_request_id,
+                true,
+                true,
+                26,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!conv_repeat.converged_to_materialized);
+        assert!(!conv_repeat.should_schedule_followup);
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE kind = 'supplement_materialized'"
+            ),
+            1
+        );
+
+        // 5. Claiming next FIFO item picks q2 (q1 never resent, q3 remains queued).
+        let claimed2 = store
+            .claim_next_queued_supplement(dlg_id, 1, "att_q23_2_0123456789abcdef", 27)
+            .unwrap()
+            .expect("q2 must now be claimable");
+        assert_eq!(claimed2.queue_id, "qsup_q23_2_0123456789abcdef0");
+        assert_eq!(claimed2.seq, 2);
+        let q3_state: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM queued_supplements WHERE queue_id = 'qsup_q23_3_0123456789abcdef0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q3_state, "queued");
     }
 }

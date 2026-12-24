@@ -248,6 +248,13 @@ pub fn required_capability(method: &str, path: &str) -> Option<Capability> {
         {
             return Some(Capability::Delegation);
         }
+        if method == "POST"
+            && rest
+                .strip_suffix("/supplements")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(Capability::Delegation);
+        }
         if method == "GET" && !rest.is_empty() && !rest.contains('/') {
             return Some(Capability::Delegation);
         }
@@ -396,6 +403,11 @@ mod tests {
                 "/api/delegations/dlg_example/cancel",
                 Some(Capability::Delegation),
             ),
+            (
+                "POST",
+                "/api/delegations/dlg_example/supplements",
+                Some(Capability::Delegation),
+            ),
             ("OPTIONS", "/api/sessions", None),
             ("OPTIONS", "/api/sessions/ses_example/stop", None),
             (
@@ -416,6 +428,16 @@ mod tests {
             ("DELETE", "/api/delegations/dlg_example/cancel", None),
             ("POST", "/api/delegations//cancel", None),
             ("POST", "/api/delegations/dlg_example/cancel/extra", None),
+            ("OPTIONS", "/api/delegations/dlg_example/supplements", None),
+            ("GET", "/api/delegations/dlg_example/supplements", None),
+            ("PUT", "/api/delegations/dlg_example/supplements", None),
+            ("DELETE", "/api/delegations/dlg_example/supplements", None),
+            ("POST", "/api/delegations//supplements", None),
+            (
+                "POST",
+                "/api/delegations/dlg_example/supplements/extra",
+                None,
+            ),
             ("GET", "/api/delegations", None),
             (
                 "GET",

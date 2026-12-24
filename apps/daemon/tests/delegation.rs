@@ -4823,3 +4823,167 @@ async fn daemon_delegation_active_request_cleanup_on_adapter_failure_and_panic()
         }
     }
 }
+
+/// #116 Group #17: Daemon consumes Server-materialized `chat_submit` on a
+/// delegation child session (`allow_create_session = false`) with zero Daemon
+/// source changes, reuses the exact `native_session_id`, deduplicates repeated
+/// `request_id` via `ChatStore`, and exposes `supports_steer = false` /
+/// `CapabilityState::Unsupported` on both `effective_capabilities` and
+/// `ChatAck.capabilities` / `project_capabilities` seams (D3).
+#[tokio::test]
+async fn delegation_child_consumes_materialized_chat_submit_with_dedup_and_no_steer() {
+    use clowder_daemon::adapter::project_capabilities;
+    use clowder_protocol::{
+        CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_SUBMIT_TYPE, CapabilityEntry, CapabilitySource,
+        CapabilityState, ChatAck, ChatEventData, ChatEventFrame,
+    };
+
+    let mut h = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+
+    // 1. Complete initial delegation turn -> creates local SessionRow(CSES_A) bound to native_session_id.
+    let init_submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "initial delegation turn", vec![]);
+    let turn1_tx = accept_child(&mut h, init_submit).await;
+    let terminal1 = finish_child_success(&mut h, &turn1_tx).await;
+    assert_eq!(terminal1["event"]["state"], json!("succeeded"));
+
+    let initial_native_sid = {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.create_count, 1);
+        assert_eq!(st.open_count, 1);
+        st.opened_turns[0].native_session_id.clone()
+    };
+
+    // 2. Dispatch materialized supplement `ChatSubmit` with `allow_create_session = false`.
+    let materialized_req_id = "req_qsup_0123456789abcdef0123456".to_owned();
+    let submit = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.to_owned(),
+        request_id: materialized_req_id.clone(),
+        session_id: CSES_A.to_owned(),
+        environment_id: ENVIRONMENT.to_owned(),
+        instance_id: INSTANCE.to_owned(),
+        directory: h.project.to_string_lossy().into_owned(),
+        expected_system_account: Some(h.account.clone()),
+        allow_create_session: false,
+        provider_id: "fake-provider".to_owned(),
+        model_id: "fake-model-1".to_owned(),
+        variant: "default".to_owned(),
+        text: "next-round supplement turn".to_owned(),
+        references: Vec::new(),
+    };
+
+    let chat_submit_handle = {
+        let chat = Arc::clone(&h.chat);
+        let tx = h.chat_tx.clone();
+        let sub = submit.clone();
+        tokio::spawn(async move { chat.handle_submit(sub, tx).await })
+    };
+
+    // Receive ChatAck(ok = true) on chat outbound channel.
+    let ack: ChatAck = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), h.chat_rx.recv())
+            .await
+            .expect("chat_ack timeout")
+            .expect("chat_ack frame");
+        let text = raw.into_text().expect("chat_ack text");
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val.get("type").and_then(Value::as_str) == Some(CHAT_ACK_TYPE) {
+            break serde_json::from_value(val).unwrap();
+        }
+    };
+    assert!(ack.ok, "materialized chat_submit must be accepted: {ack:?}");
+    assert_eq!(ack.request_id, materialized_req_id);
+    assert_eq!(ack.session_id, CSES_A);
+
+    // D3 Seam 1 & 2: `effective_capabilities`, `ChatAck.capabilities`, and `project_capabilities`
+    // all strictly report `supports_steer = false` / `CapabilityState::Unsupported`.
+    let eff_caps = h.chat.effective_capabilities(INSTANCE, Some(CSES_A));
+    assert!(
+        !eff_caps.supports_steer,
+        "Daemon effective_capabilities must never claim supports_steer"
+    );
+    let projected = project_capabilities(
+        TOOL,
+        INSTANCE,
+        SERVER_GEN,
+        &eff_caps,
+        CapabilitySource::AdapterProjection,
+    );
+    assert_eq!(
+        projected.supports_steer,
+        CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection)
+    );
+    assert_eq!(projected.supports_steer.state, CapabilityState::Unsupported);
+    if let Some(ack_caps) = ack.capabilities.as_ref() {
+        assert_eq!(ack_caps.supports_steer.state, CapabilityState::Unsupported);
+    }
+
+    // Complete Turn 2 on the adopted native session (no new session created).
+    wait_open_count(&h.fake, 2).await;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.create_count, 1,
+            "must reuse native session without creating new one"
+        );
+        assert!(st.adopt_count >= 1);
+        assert_eq!(st.opened_turns[1].native_session_id, initial_native_sid);
+        st.turn_senders
+            .last()
+            .unwrap()
+            .send(Ok(AdapterEvent::ExecutionSucceeded {
+                session_id: initial_native_sid.clone(),
+            }))
+            .unwrap();
+    }
+
+    // Receive ChatEventFrame(Terminal(succeeded)) for materialized_req_id.
+    let terminal2: ChatEventFrame = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), h.chat_rx.recv())
+            .await
+            .expect("chat_event timeout")
+            .expect("chat_event frame");
+        let text = raw.into_text().expect("chat_event text");
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val.get("type").and_then(Value::as_str) == Some(CHAT_EVENT_TYPE) {
+            let frame: ChatEventFrame = serde_json::from_value(val).unwrap();
+            if frame.request_id == materialized_req_id
+                && matches!(frame.event, ChatEventData::Terminal { .. })
+            {
+                break frame;
+            }
+        }
+    };
+    assert!(matches!(
+        terminal2.event,
+        ChatEventData::Terminal { ref status, .. } if status == "succeeded"
+    ));
+    chat_submit_handle.await.unwrap();
+
+    // 3. Retransmit the exact same `request_id`: ChatStore deduplicates without opening a 3rd turn!
+    let (dedup_tx, mut dedup_rx) = mpsc::unbounded_channel();
+    Arc::clone(&h.chat).handle_submit(submit, dedup_tx).await;
+    let dedup_ack: ChatAck = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), dedup_rx.recv())
+            .await
+            .expect("dedup chat_ack timeout")
+            .expect("dedup chat_ack frame");
+        let text = raw.into_text().expect("dedup chat_ack text");
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val.get("type").and_then(Value::as_str) == Some(CHAT_ACK_TYPE) {
+            break serde_json::from_value(val).unwrap();
+        }
+    };
+    assert!(dedup_ack.ok);
+    assert_eq!(dedup_ack.request_id, materialized_req_id);
+    assert_eq!(
+        h.fake.lock().unwrap().open_count,
+        2,
+        "retransmitted materialized request_id must not open a duplicate turn"
+    );
+
+    h.service.disconnect().await;
+}
