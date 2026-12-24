@@ -1043,3 +1043,32 @@ test('接管 404 在树级禁用入口且切换节点后仍保持禁用，不循
   expect(screen.getByText(/当前接管接口不可用或委派不存在/)).toBeTruthy()
   expect(posts).toBe(1)
 })
+
+test('树投影按 operation.scope 计算未决，current_turn 未决不锁 child', async () => {
+  const root = node(ROOT_ID, 1, {
+    controller_id: 'account:1',
+    controller_epoch: 7,
+    cancel_operations: [{
+      cancel_id: 'cancel-current', scope: 'current_turn', status: 'accepted', expected_controller_epoch: 7,
+      error_code: null, created_at: 1, updated_at: 1, targets: [{ delegation_id: ROOT_ID, outcome: 'pending' }],
+    }],
+  })
+  const fetchMock = vi.fn(async () => json(200, page([root])))
+  vi.stubGlobal('fetch', fetchMock)
+  render(
+    <DelegationTree
+      {...baseProps}
+      csrfToken="csrf"
+      environmentStatuses={{ env_laptop_alice: 'online' }}
+      controllerSnapshots={{ ses_child_0123456789abcdef: { childSessionId: 'ses_child_0123456789abcdef', controllerKind: 'http_browser', controllerId: 'account:1', controllerEpoch: 7 } }}
+      onSessionExpired={vi.fn()}
+    />,
+  )
+  const tree = await screen.findByRole('tree', { name: '调用树' })
+  await userEvent.click(within(tree).getByRole('treeitem', { name: new RegExp(ROOT_ID) }))
+  const detail = screen.getByRole('region', { name: '子会话详情与控制权接管' })
+  const cancel = screen.getByRole('region', { name: '取消控制' })
+  expect((within(cancel).getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(true)
+  expect((within(cancel).getByRole('radio', { name: '单个子会话' }) as HTMLInputElement).disabled).toBe(false)
+  expect(detail).toBeTruthy()
+})

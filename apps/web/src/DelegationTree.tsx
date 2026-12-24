@@ -759,6 +759,7 @@ export function DelegationTree({
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const [loadNonce, setLoadNonce] = useState(0)
   const refreshQueuedRef = useRef(false)
+  const refreshWaitersRef = useRef<Array<() => void>>([])
   const [activeKey, setActiveKey] = useState<string | null>(null)
   const staleControllerRefs = useRef(new Map<string, { childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>())
   const [staleControllerVersion, setStaleControllerVersion] = useState(0)
@@ -832,13 +833,19 @@ export function DelegationTree({
     onSnapshotUpdate({ sourceSessionId: sessionId, snapshots, knownChildSessionIds: accumulated, invalidateChildSessionIds: invalidated, reason: invalidReason ?? (staleInvalid.length > 0 ? 'stale_controller_epoch' : invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
   }, [onSnapshotUpdate, sessionId])
 
-  const refreshTree = useCallback(() => {
-    if (refreshQueuedRef.current) return
+  const refreshTree = useCallback((): Promise<void> => {
+    const promise = new Promise<void>((resolve) => refreshWaitersRef.current.push(resolve))
+    if (refreshQueuedRef.current) return promise
     refreshQueuedRef.current = true
     queueMicrotask(() => {
       refreshQueuedRef.current = false
       setLoadNonce((value) => value + 1)
     })
+    return promise
+  }, [])
+  const finishRefresh = useCallback(() => {
+    const waiters = refreshWaitersRef.current.splice(0)
+    waiters.forEach((resolve) => resolve())
   }, [])
 
   useEffect(() => {
@@ -924,6 +931,7 @@ export function DelegationTree({
         }
         if (outcome.error.kind === 'expired') onSessionExpiredRef.current()
         onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: knownChildIdsRef.current, invalidateChildSessionIds: knownChildIdsRef.current, reason: outcome.error.kind })
+        finishRefresh()
         return
       }
       setRoots(outcome.page.roots)
@@ -931,6 +939,7 @@ export function DelegationTree({
       setNextCursor(outcome.page.next_cursor)
       setLoading(false)
       reportProjection(outcome.page)
+      finishRefresh()
     }
 
     void load()
@@ -942,7 +951,7 @@ export function DelegationTree({
       }
       if (epoch === epochRef.current) epochRef.current += 1
     }
-  }, [sessionId, loadNonce, clearLoaded, connectionRefreshNonce, refreshNonce])
+  }, [sessionId, loadNonce, clearLoaded, connectionRefreshNonce, refreshNonce, finishRefresh])
 
   const requestMore = useCallback(
     async (cursor: string): Promise<void> => {
@@ -1016,11 +1025,12 @@ export function DelegationTree({
     return new Set(Array.from(staleControllerRefs.current.values()).map((item) => item.childSessionId))
   }, [staleControllerVersion, tombstonedChildSessionIds])
   const unsettledScopes = useMemo(() => {
-    const hasUnsettled = (node: DelegationNode): boolean => node.cancel_operations.some((operation) => operation.targets.some((target) => target.outcome === 'pending' || target.outcome === 'cancelling'))
-    const selectedUnsettled = selectedNode ? hasUnsettled(selectedNode) : false
-    const walk = (node: DelegationNode): boolean => hasUnsettled(node) || node.children.some(walk)
-    const allUnsettled = roots.some(walk)
-    const selectedTreeUnsettled = selectedNode ? walk(selectedNode) : false
+    const hasUnsettled = (node: DelegationNode, scope?: 'child' | 'tree'): boolean => node.cancel_operations.some((operation) => (scope === undefined || operation.scope === scope) && operation.targets.some((target) => target.outcome === 'pending' || target.outcome === 'cancelling'))
+    const selectedUnsettled = selectedNode ? hasUnsettled(selectedNode, 'child') : false
+    const walkTree = (node: DelegationNode): boolean => hasUnsettled(node, 'tree') || node.children.some(walkTree)
+    const walkAny = (node: DelegationNode): boolean => hasUnsettled(node) || node.children.some(walkAny)
+    const allUnsettled = roots.some(walkAny)
+    const selectedTreeUnsettled = selectedNode ? walkTree(selectedNode) : false
     return { current_turn: allUnsettled, child: selectedUnsettled, tree: selectedTreeUnsettled }
   }, [roots, selectedNode])
   const notice = offlineNotice(connection, environmentStatus)
@@ -1424,7 +1434,7 @@ export function DelegationTree({
                       ? '控制权状态待核实，请先接管控制权。'
                       : undefined}
                   unsettledScopes={unsettledScopes}
-                  onRefresh={() => { refreshTree(); onTakeoverRefresh?.() }}
+                  onRefresh={() => refreshTree()}
                   onSessionExpired={onSessionExpired}
                   onControllerConflict={(event) => {
                     if (event.reason === 'stale_controller_epoch' && selectedNode.child_session_id) {
@@ -1435,12 +1445,12 @@ export function DelegationTree({
                         controllerEpoch: selectedNode.controller_epoch,
                       })
                       setStaleControllerVersion((value) => value + 1)
-                      return
+                      return refreshTree()
                     }
                     const invalidate = event.invalidateChildSessionIds?.length
                       ? event.invalidateChildSessionIds
                       : event.reason === 'stale_controller_epoch'
-                        ? selectedChildSessionIds
+                        ? (event.child_session_id ? [event.child_session_id] : [])
                         : (event.child_session_id ? [event.child_session_id] : selectedChildSessionIds)
                     onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: invalidate, invalidateChildSessionIds: invalidate, reason: event.reason })
                   }}

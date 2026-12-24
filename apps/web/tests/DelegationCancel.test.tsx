@@ -76,7 +76,7 @@ test('current_turn 混合未决仅依赖 409 invalid_state_transition 的安全�
   fireEvent.click(screen.getByRole('radio', { name: '整棵树' }))
   fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
   expect(await screen.findByText('当前状态不允许此范围的取消。')).toBeTruthy()
-  expect(onRefresh).not.toHaveBeenCalled()
+  expect(onRefresh).toHaveBeenCalledTimes(1)
 })
 
 test('401 只清 snapshot，不写 tombstone', async () => {
@@ -177,7 +177,7 @@ test('current_turn 的 cancel_unconfirmed 显式新 key 得到 409 invalid_state
   fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
   expect(await screen.findByText('当前状态不允许此范围的取消。')).toBeTruthy()
   expect(fetchMock).toHaveBeenCalledTimes(1)
-  expect(onRefresh).not.toHaveBeenCalled()
+  expect(onRefresh).toHaveBeenCalledTimes(1)
 })
 
 test('200 confirmed/failed 和 idempotent_replay 只产生 operation result，projection 非终态可新 key', async () => {
@@ -199,12 +199,14 @@ test('初始 GET、取消 GET、重开树 GET 的 terminal 以最新 projection 
   expect((screen.getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(false)
 })
 
-test('409 already_terminal 显示真实终态并隐藏入口', async () => {
+test('409 already_terminal 等待最新 GET 决定真实终态', async () => {
+  const onRefresh = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async () => response(409, { error: 'already_terminal' })))
-  render(<DelegationCancel {...props} />)
+  render(<DelegationCancel {...props} onRefresh={onRefresh} />)
   fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
   expect(await screen.findByText('委派已结束，请以最新调用树为准。')).toBeTruthy()
-  expect(screen.queryByRole('button', { name: /取消控制/ })).toBeNull()
+  expect(onRefresh).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('button', { name: /取消控制/ })).toBeTruthy()
 })
 
 test('409 generation_mismatch、binding_mismatch、execution_account_mismatch、environment_revoked、request_key_conflict 固定文案', async () => {
@@ -294,4 +296,62 @@ test('focus、visibility、reconnect、初始挂载、重开树和 BC 共用一�
   fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
   await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1))
   expect(channel.postMessage).toHaveBeenCalledWith(expect.objectContaining({ delegation_id: 'dlg_1', scope: 'tree', source: 'test', refresh: true }))
+})
+
+test('缺少 child snapshot 时 current_turn 仍可切换并发送，fieldset 不会锁住其他 scope', async () => {
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => response(200, { cancel_id: 'current', status: 'confirmed', targets: [] }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<DelegationCancel {...props} childSnapshot={null} snapshotBlockedReason="快照缺失" />)
+  expect((screen.getByRole('radio', { name: '整棵树' }) as HTMLInputElement).disabled).toBe(true)
+  expect((screen.getByRole('radio', { name: '当前轮次' }) as HTMLInputElement).disabled).toBe(false)
+  fireEvent.click(screen.getByRole('radio', { name: '当前轮次' }))
+  fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+  expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({ scope: 'current_turn' })
+})
+
+test('2xx 非 JSON、缺 status 和未知 status 都 fail-closed', async () => {
+  for (const result of [new Response('not-json', { status: 200 }), response(202, { targets: [] }), response(200, { status: 'invented', targets: [] })]) {
+    cleanup()
+    vi.stubGlobal('fetch', vi.fn(async () => result))
+    render(<DelegationCancel {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
+    expect(await screen.findByText('取消响应无效，请以最新树状态为准。')).toBeTruthy()
+    expect(screen.queryByText('取消操作已确认')).toBeNull()
+  }
+})
+
+test('POST 到共享 GET 完成前保持 busy，完成后保留 operation result', async () => {
+  let resolveRefresh!: () => void
+  const refresh = vi.fn(() => new Promise<void>((resolve) => { resolveRefresh = resolve }))
+  const fetchMock = vi.fn(async () => response(202, { cancel_id: 'stable', status: 'accepted', targets: [{ delegation_id: 'dlg_1', outcome: 'pending' }] }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<DelegationCancel {...props} onRefresh={refresh} />)
+  const button = screen.getByRole('button', { name: /取消控制/ })
+  fireEvent.click(button)
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+  expect((screen.getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(button)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(screen.getByText('stable')).toBeTruthy()
+  resolveRefresh()
+  await waitFor(() => expect((screen.getByRole('button', { name: /取消控制/ }) as HTMLButtonElement).disabled).toBe(false))
+  expect(screen.getByText('等待权威树确认')).toBeTruthy()
+})
+
+test('卸载会 abort 在途请求，迟到 response 不污染切换后的节点', async () => {
+  let resolveResponse!: (value: Response) => void
+  const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+    init?.signal?.addEventListener('abort', () => undefined)
+    return new Promise<Response>((resolve) => { resolveResponse = resolve })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const view = render(<DelegationCancel {...props} />)
+  fireEvent.click(screen.getByRole('button', { name: /取消控制/ }))
+  const signal = fetchMock.mock.calls[0]?.[1]?.signal as AbortSignal
+  view.rerender(<DelegationCancel {...props} node={node({ delegation_id: 'new-node' })} />)
+  expect(signal.aborted).toBe(true)
+  resolveResponse(response(200, { cancel_id: 'old', status: 'confirmed', targets: [] }))
+  await Promise.resolve()
+  expect(screen.queryByText('old')).toBeNull()
 })
