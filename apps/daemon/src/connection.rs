@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,6 +78,23 @@ enum ConnectFailure {
     Transient(String),
 }
 
+enum ConnectOutcome {
+    Disconnected,
+    Shutdown,
+}
+
+struct ConnectOnceRequest<'a, F> {
+    url: &'a str,
+    credential: &'a str,
+    tls_config: Arc<rustls::ClientConfig>,
+    identity_environment_id: &'a str,
+    identity_system_account: &'a str,
+    chat: Arc<ChatService>,
+    registry: Arc<Mutex<TargetRegistry>>,
+    shutdown: Pin<&'a mut F>,
+    definitions: Vec<InstanceDef>,
+}
+
 fn classify_connect_error(error: WsError) -> ConnectFailure {
     match error {
         WsError::Http(response) => match response.status().as_u16() {
@@ -128,28 +147,27 @@ fn daemon_upgrade_request(
     Ok(request)
 }
 
-async fn connect_once(
-    url: &str,
-    credential: &str,
-    tls_config: Arc<rustls::ClientConfig>,
-    identity_environment_id: &str,
-    identity_system_account: &str,
-    chat: Arc<ChatService>,
-    definitions: Vec<InstanceDef>,
-) -> Result<(), ConnectFailure> {
+async fn connect_once<F>(
+    request: ConnectOnceRequest<'_, F>,
+) -> Result<ConnectOutcome, ConnectFailure>
+where
+    F: Future<Output = ()>,
+{
+    let ConnectOnceRequest {
+        url,
+        credential,
+        tls_config,
+        identity_environment_id,
+        identity_system_account,
+        chat,
+        registry,
+        mut shutdown,
+        definitions,
+    } = request;
     // Target probes remain connection-scoped, while probed instance capabilities
     // are shared with ChatService so reconnect sync reports real capabilities.
     // ChatService is owned by run_connect so established turns and their
     // adapters survive reconnects.
-    let registry = Arc::new(Mutex::new(
-        TargetRegistry::new(
-            identity_environment_id,
-            identity_system_account,
-            definitions.clone(),
-        )
-        .with_adapter_registry(chat.adapter_registry())
-        .with_capabilities_cache(chat.capabilities_cache()),
-    ));
     let files = Arc::new(FileService::new(
         identity_environment_id,
         identity_system_account,
@@ -167,30 +185,36 @@ async fn connect_once(
     let config = WebSocketConfig::default()
         .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
         .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
-    let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-        request,
-        Some(config),
-        false,
-        Some(connector),
-    )
-    .await
-    .map_err(classify_connect_error)?;
+    let (socket, ready) = tokio::select! {
+        _ = shutdown.as_mut() => return Ok(ConnectOutcome::Shutdown),
+        result = async move {
+            let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                Some(config),
+                false,
+                Some(connector),
+            )
+            .await
+            .map_err(classify_connect_error)?;
 
-    let ready_frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.next()).await;
-    let Some(Ok(Message::Text(text))) = ready_frame.ok().flatten() else {
-        return Err(ConnectFailure::Transient(
-            "中心服务没有完成实时握手，正在重连…".to_owned(),
-        ));
+            let ready_frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.next()).await;
+            let Some(Ok(Message::Text(text))) = ready_frame.ok().flatten() else {
+                return Err(ConnectFailure::Transient(
+                    "中心服务没有完成实时握手，正在重连…".to_owned(),
+                ));
+            };
+            let ready: DaemonReady =
+                serde_json::from_str(text.as_str()).map_err(|_| ConnectFailure::Protocol)?;
+            if ready.message_type != "daemon_ready"
+                || ready.protocol != PROTOCOL_VERSION
+                || ready.environment_id.is_empty()
+                || ready.connection_generation == Some(0)
+            {
+                return Err(ConnectFailure::Protocol);
+            }
+            Ok::<_, ConnectFailure>((socket, ready))
+        } => result?,
     };
-    let ready: DaemonReady =
-        serde_json::from_str(text.as_str()).map_err(|_| ConnectFailure::Protocol)?;
-    if ready.message_type != "daemon_ready"
-        || ready.protocol != PROTOCOL_VERSION
-        || ready.environment_id.is_empty()
-        || ready.connection_generation == Some(0)
-    {
-        return Err(ConnectFailure::Protocol);
-    }
     println!("运行环境 {} 已连接中心服务。", ready.environment_id);
     let account_error = registry.lock().await.account_error();
     if let Some(error) = account_error {
@@ -238,9 +262,14 @@ async fn connect_once(
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_rx = tokio::time::Instant::now();
+    let mut shutdown_requested = false;
     let outcome: Result<(), ConnectFailure> = async {
     loop {
         tokio::select! {
+            _ = shutdown.as_mut() => {
+                shutdown_requested = true;
+                return Ok(());
+            }
             _ = heartbeat.tick() => {
                 if last_rx.elapsed() >= LIVENESS_TIMEOUT {
                     return Err(ConnectFailure::Transient(
@@ -485,7 +514,13 @@ async fn connect_once(
     // Bounded cleanup of connection-scoped probe adapters; ChatService-owned
     // execution adapters and active turns stay alive across reconnects.
     registry.lock().await.shutdown().await;
-    outcome
+    outcome.map(|()| {
+        if shutdown_requested {
+            ConnectOutcome::Shutdown
+        } else {
+            ConnectOutcome::Disconnected
+        }
+    })
 }
 
 async fn shutdown_signal() {
@@ -547,23 +582,37 @@ pub async fn run_connect(
     tokio::pin!(shutdown);
     let outcome = async {
         loop {
-            let result = tokio::select! {
-                _ = &mut shutdown => {
-                    // Dropping the current connection future stops its registry and isolated instances.
-                    return Ok(());
-                }
-                result = connect_once(
-                    &url,
-                    &identity.credential,
-                    tls_config.clone(),
+            let registry = Arc::new(Mutex::new(
+                TargetRegistry::new(
                     &identity.environment_id,
                     &identity.system_account,
-                    Arc::clone(&chat),
                     definitions.clone(),
-                ) => result,
-            };
+                )
+                .with_adapter_registry(chat.adapter_registry())
+                .with_capabilities_cache(chat.capabilities_cache()),
+            ));
+            let result = connect_once(ConnectOnceRequest {
+                url: &url,
+                credential: &identity.credential,
+                tls_config: tls_config.clone(),
+                identity_environment_id: &identity.environment_id,
+                identity_system_account: &identity.system_account,
+                chat: Arc::clone(&chat),
+                registry: Arc::clone(&registry),
+                shutdown: shutdown.as_mut(),
+                definitions: definitions.clone(),
+            })
+            .await;
             match result {
-                Ok(()) => {
+                Ok(ConnectOutcome::Shutdown) => {
+                    // Terminal cleanup is explicit and symmetric with
+                    // `chat.shutdown()` below. `connect_once` already ran the
+                    // bounded cleanup on graceful loop exit; awaiting here also
+                    // covers a canceled connection/setup future.
+                    registry.lock().await.shutdown().await;
+                    return Ok(());
+                }
+                Ok(ConnectOutcome::Disconnected) => {
                     eprintln!("与中心服务的连接已断开，正在重连…");
                 }
                 Err(ConnectFailure::Revoked) => {
@@ -590,7 +639,10 @@ pub async fn run_connect(
                 }
             }
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
+                _ = shutdown.as_mut() => {
+                    registry.lock().await.shutdown().await;
+                    return Ok(());
+                }
                 _ = tokio::time::sleep(RECONNECT_DELAY) => {}
             }
         }
