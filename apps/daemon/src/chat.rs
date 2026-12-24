@@ -1732,9 +1732,11 @@ struct ActiveRequest {
     instance_id: String,
     native_session_id: String,
     adapter: tokio::sync::watch::Receiver<AdapterResolution>,
+    adapter_tx: tokio::sync::watch::Sender<AdapterResolution>,
     /// Remembers that an in-flight interrupt was already forwarded so repeated
     /// stop frames stay idempotent until this turn reaches its terminal state.
     stop_forwarded: std::sync::Arc<tokio::sync::Mutex<bool>>,
+    cancel_requested: std::sync::Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2615,20 +2617,35 @@ impl ChatService {
             session_id: child.child_session_id.clone(),
             request_id: child.child_request_id.clone(),
         };
-        let (ready_tx, ready_rx) = tokio::sync::watch::channel(None);
-        self.active_requests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                active_key.clone(),
-                ActiveRequest {
-                    environment_id: child.environment_id.clone(),
-                    instance_id: child.instance_id.clone(),
-                    native_session_id: child.native_session_id.clone(),
-                    adapter: ready_rx,
-                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                },
-            );
+        let (ready_tx, _ready_rx, cancel_requested) = {
+            let mut active_requests = self
+                .active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(active) = active_requests.get(&active_key) {
+                (
+                    active.adapter_tx.clone(),
+                    active.adapter.clone(),
+                    active.cancel_requested.clone(),
+                )
+            } else {
+                let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
+                let cancel_requested = std::sync::Arc::new(AtomicBool::new(false));
+                active_requests.insert(
+                    active_key.clone(),
+                    ActiveRequest {
+                        environment_id: child.environment_id.clone(),
+                        instance_id: child.instance_id.clone(),
+                        native_session_id: child.native_session_id.clone(),
+                        adapter: adapter_rx.clone(),
+                        adapter_tx: adapter_tx.clone(),
+                        stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                        cancel_requested: cancel_requested.clone(),
+                    },
+                );
+                (adapter_tx, adapter_rx, cancel_requested)
+            }
+        };
         struct ActiveRequestCleanupGuard {
             active_requests:
                 std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
@@ -2665,6 +2682,12 @@ impl ChatService {
             ready_tx: ready_tx.clone(),
             armed: true,
         };
+        if cancel_requested.load(Ordering::SeqCst) || *child.cancel.borrow() {
+            let _ = ready_tx.send(Some(None));
+            self.clear_active_request(&active_key).await;
+            active_guard.disarm();
+            return Err(ChatError::Cancelled);
+        }
         let (adapter, ephemeral) = match self
             .adapter_for(&def, &model, Some(&child.child_session_id), &launch_options)
             .await
@@ -2684,6 +2707,21 @@ impl ChatService {
                 return Err(ChatError::QueryFailed);
             }
         };
+        if cancel_requested.load(Ordering::SeqCst) || *child.cancel.borrow() {
+            self.finish_delegation_turn_resources(
+                &def,
+                &model,
+                &child.child_session_id,
+                &adapter,
+                ephemeral,
+                true,
+            )
+            .await;
+            let _ = ready_tx.send(Some(None));
+            self.clear_active_request(&active_key).await;
+            active_guard.disarm();
+            return Err(ChatError::Cancelled);
+        }
         let effort = if child.variant.is_empty() || child.variant == "default" {
             None
         } else {
@@ -2904,6 +2942,7 @@ impl ChatService {
         else {
             return Ok(false);
         };
+        active.cancel_requested.store(true, Ordering::SeqCst);
         let mut adapter_rx = active.adapter.clone();
         let resolved = tokio::select! {
             biased;
@@ -2924,7 +2963,7 @@ impl ChatService {
             turn_handle,
         }) = resolved
         else {
-            return Err(ChatError::QueryFailed);
+            return Ok(active.cancel_requested.load(Ordering::SeqCst));
         };
         let mut forwarded = tokio::select! {
             biased;
@@ -4765,6 +4804,52 @@ impl ChatService {
         self.clear_request_interactions(key).await;
     }
 
+    /// Reserve a child request before its submit ACK is visible. The turn
+    /// runner adopts this exact entry, so a cancel racing the ACK cannot see a
+    /// missing request and the runner cannot replace a cancellation gate.
+    pub(crate) fn register_delegation_child_active(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        session_id: String,
+        request_id: String,
+    ) {
+        let key = ActiveRequestKey {
+            session_id,
+            request_id,
+        };
+        let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
+        self.active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                key,
+                ActiveRequest {
+                    environment_id,
+                    instance_id,
+                    native_session_id,
+                    adapter: adapter_rx,
+                    adapter_tx,
+                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                    cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
+                },
+            );
+    }
+
+    pub(crate) async fn clear_delegation_child_active_by_request(&self, request_id: &str) {
+        let key = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .find(|key| key.request_id == request_id)
+            .cloned();
+        if let Some(key) = key {
+            self.clear_active_request(&key).await;
+        }
+    }
+
     fn interaction_ack(
         &self,
         reply: &ChatInteractionReply,
@@ -5821,7 +5906,9 @@ impl ChatService {
                     instance_id: submit.instance_id.clone(),
                     native_session_id: native_session_id.to_owned(),
                     adapter: adapter_rx,
+                    adapter_tx: adapter_tx.clone(),
                     stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                    cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
                 },
             );
         let launch_options = AdapterLaunchOptions {

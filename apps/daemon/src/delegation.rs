@@ -160,6 +160,7 @@ struct ChildState {
     next_seq: u64,
     outbox_bytes: usize,
     text_progress_sent: bool,
+    cancel_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -396,6 +397,13 @@ impl DelegationService {
             self.send_cancel_ack(&cancel, true, outcome, None).await;
             return;
         }
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .children
+            .get_mut(&cancel.child_request_id)
+            .expect("child was checked above")
+            .cancel_requested = true;
         match self
             .chat
             .interrupt_delegation_child(
@@ -658,6 +666,16 @@ impl DelegationService {
             self.send_failure_ack(&submit, "query_failed").await;
             return;
         }
+        // Reserve the cancellable request before publishing the ACK or the
+        // running status. The child turn adopts this entry instead of
+        // inserting a second one after the submit handshake.
+        self.chat.register_delegation_child_active(
+            submit.environment_id.clone(),
+            submit.instance_id.clone(),
+            write.native_session_id.clone(),
+            submit.child_session_id.clone(),
+            submit.child_request_id.clone(),
+        );
         {
             let mut state = self
                 .state
@@ -673,6 +691,7 @@ impl DelegationService {
                     next_seq: 1,
                     outbox_bytes: 0,
                     text_progress_sent: false,
+                    cancel_requested: false,
                 },
             );
         }
@@ -798,7 +817,27 @@ impl DelegationService {
                 self.emit_limit_exceeded_terminal(child_request_id).await;
             }
             Err(ChatError::Cancelled) => {
-                self.release_active(child_request_id);
+                let explicitly_cancelled = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .children
+                    .get(child_request_id)
+                    .is_some_and(|child| child.cancel_requested && !child.terminal);
+                if explicitly_cancelled {
+                    let _ = self
+                        .emit_terminal(
+                            child_request_id,
+                            DelegationEventData::Terminal {
+                                state: DelegationTerminalState::Cancelled,
+                                error_code: None,
+                                summary: None,
+                            },
+                        )
+                        .await;
+                } else {
+                    self.release_active(child_request_id);
+                }
             }
             Err(_) => {
                 let _ = self
@@ -906,6 +945,9 @@ impl DelegationService {
                 "query_failed",
                 session_row,
             )
+            .await;
+        self.chat
+            .clear_delegation_child_active_by_request(child_request_id)
             .await;
         let mut state = self
             .state

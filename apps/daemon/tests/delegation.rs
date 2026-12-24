@@ -4258,6 +4258,76 @@ async fn daemon_chat_stop_stops_initial_delegation_child_turn_including_cold_sta
 }
 
 #[tokio::test]
+async fn daemon_cancel_after_ack_before_child_turn_registration_is_cancelling_once() {
+    let open_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior = ControlledBehavior::new();
+    behavior.open_gate = Some(Arc::clone(&open_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    h.service.spawn_submit(make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "cancel before child turn is ready",
+        vec![],
+    ));
+    let submit_ack = recv_json_frame(&mut h.delegation_rx, "submit ack").await;
+    assert_eq!(submit_ack["ok"], true);
+    assert_eq!(submit_ack["type"], DELEGATION_SUBMIT_ACK_TYPE);
+
+    // The ACK is already observable while open_turn is deliberately blocked.
+    // Cancellation must use the pre-ACK active placeholder and wait for the
+    // same readiness transition instead of returning NotFound.
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_pending_0123456789abcdef0",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        clowder_protocol::DelegationCancelScope::Child,
+    ));
+    open_gate.notify_waiters();
+    let cancel_ack = recv_cancel_ack(&mut h.delegation_rx, "pending child cancel").await;
+    assert!(cancel_ack.ok);
+    assert_eq!(
+        cancel_ack.outcome,
+        clowder_protocol::DelegationCancelAckOutcome::Cancelling
+    );
+    assert_ne!(
+        cancel_ack.outcome,
+        clowder_protocol::DelegationCancelAckOutcome::NotFound
+    );
+
+    let turn_tx = wait_for_turn_sender(&h.fake, 0).await;
+    let native_sid = h.fake.lock().unwrap().opened_turns[0]
+        .native_session_id
+        .clone();
+    turn_tx
+        .send(Ok(AdapterEvent::ExecutionInterrupted {
+            session_id: native_sid,
+            reason: "pending_cancel".into(),
+        }))
+        .unwrap();
+    let terminal = recv_terminal_event(&mut h.delegation_rx, DLG_A).await;
+    assert!(matches!(
+        terminal.event,
+        DelegationEventData::Terminal {
+            state: DelegationTerminalState::Cancelled,
+            error_code: None,
+            ..
+        }
+    ));
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
 async fn daemon_delegation_cancel_same_id_replay_and_different_id_concurrency() {
     let interrupt_gate = Arc::new(tokio::sync::Notify::new());
     let mut behavior = ControlledBehavior::new();
