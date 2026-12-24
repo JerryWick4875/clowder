@@ -22100,6 +22100,9 @@ async fn queue_auth_csrf_bearer_scopes_owner_isolation_and_strict_body() {
                 tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
+                while tls.conn.is_handshaking() {
+                    tls.conn.complete_io(&mut tls.sock).unwrap();
+                }
                 let mut req_head = format!(
                     "POST {path} HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
                     addr
@@ -22108,35 +22111,87 @@ async fn queue_auth_csrf_bearer_scopes_owner_isolation_and_strict_body() {
                     req_head.push_str(&format!("{k}: {v}\r\n"));
                 }
                 req_head.push_str("\r\n");
-                let _ = tls.write_all(req_head.as_bytes());
                 let chunk_hdr = format!("{chunk_size:x}\r\n");
                 let chunk_data = vec![fill; chunk_size];
-                for _ in 0..chunk_count {
+                let mut raw: Vec<u8> = Vec::new();
+                let pump = |tls: &mut rustls::StreamOwned<
+                    rustls::ClientConnection,
+                    std::net::TcpStream,
+                >,
+                           raw: &mut Vec<u8>| {
                     let _ = tls.sock.set_nonblocking(true);
-                    let mut peek = [0u8; 1];
-                    let server_replied = matches!(tls.sock.peek(&mut peek), Ok(n) if n > 0);
-                    let _ = tls.sock.set_nonblocking(false);
-                    if server_replied {
-                        break;
+                    loop {
+                        match tls.conn.read_tls(&mut tls.sock) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let _ = tls.conn.process_new_packets();
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    match tls.conn.reader().read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                        Err(ref e)
+                                            if e.kind()
+                                                == std::io::ErrorKind::WouldBlock =>
+                                        {
+                                            break
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock =>
+                            {
+                                break
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    if tls.write_all(chunk_hdr.as_bytes()).is_err()
-                        || tls.write_all(&chunk_data).is_err()
-                        || tls.write_all(b"\r\n").is_err()
-                        || tls.flush().is_err()
+                    let _ = tls.sock.set_nonblocking(false);
+                };
+                let send = |tls: &mut rustls::StreamOwned<
+                    rustls::ClientConnection,
+                    std::net::TcpStream,
+                >,
+                            data: &[u8]| {
+                    let _ = tls.conn.writer().write_all(data);
+                    while tls.conn.wants_write() {
+                        if tls.conn.write_tls(&mut tls.sock).is_err() {
+                            break;
+                        }
+                    }
+                };
+                send(&mut tls, req_head.as_bytes());
+                pump(&mut tls, &mut raw);
+                if raw.is_empty() {
+                    for _ in 0..chunk_count {
+                        let mut chunk = chunk_hdr.as_bytes().to_vec();
+                        chunk.extend_from_slice(&chunk_data);
+                        chunk.extend_from_slice(b"\r\n");
+                        send(&mut tls, &chunk);
+                        // Read concurrently with body writes so an early 403/413
+                        // response is captured before the server closes/RSTs the
+                        // connection, instead of losing the response buffer.
+                        pump(&mut tls, &mut raw);
+                        if !raw.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                if raw.is_empty() {
+                    send(&mut tls, b"0\r\n\r\n");
+                }
+                for _ in 0..400 {
+                    pump(&mut tls, &mut raw);
+                    let text = String::from_utf8_lossy(&raw);
+                    if text.contains("\r\n\r\n")
+                        && (text.contains("\"error\"") || text.contains("\"status\""))
                     {
                         break;
                     }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                let _ = tls.sock.set_nonblocking(true);
-                let mut peek = [0u8; 1];
-                let server_replied = matches!(tls.sock.peek(&mut peek), Ok(n) if n > 0);
-                let _ = tls.sock.set_nonblocking(false);
-                if !server_replied {
-                    let _ = tls.write_all(b"0\r\n\r\n");
-                    let _ = tls.flush();
-                }
-                let mut raw = Vec::new();
-                let _ = tls.read_to_end(&mut raw);
                 let text = String::from_utf8_lossy(&raw).into_owned();
                 let status_line = text.lines().next().unwrap_or("");
                 let status: u16 = status_line
