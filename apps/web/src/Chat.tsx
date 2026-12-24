@@ -49,6 +49,27 @@ const MAX_OLDER_PAGES_PER_BATCH = 5
 /** Mirrors the Server's hard limit per submission (ADR-0028 M3). */
 const MAX_DRAFT_REFERENCES = 8
 
+export interface ControllerSnapshot {
+  delegationId: string
+  childSessionId: string
+  controllerKind: string
+  controllerId: string
+  controllerEpoch: number
+}
+
+interface ControllerEpochStore {
+  snapshots: Map<string, ControllerSnapshot>
+  knownChildren: Set<string>
+  tombstones: Map<string, string>
+  childrenByParent: Map<string, Set<string>>
+}
+
+const DEFINITIVE_CONTROLLER_ERRORS = new Set([
+  'stale_controller_epoch', 'already_terminal', 'binding_mismatch',
+  'execution_account_mismatch', 'generation_mismatch', 'environment_revoked',
+  'invalid_state_transition',
+])
+
 export interface ChatEventMessage {
   nonce: number
   data: unknown
@@ -1429,6 +1450,7 @@ function classifyErrorState(
   code: string,
   state: string | null,
 ): 'failed' | 'uncertain' | 'submitting' {
+  if (response.status === 409 && DEFINITIVE_CONTROLLER_ERRORS.has(code)) return 'failed'
   if (state === 'failed' || state === 'uncertain' || state === 'submitting') return state
   if (response.status === 409) {
     if (code === 'request_in_flight') return 'submitting'
@@ -1532,6 +1554,13 @@ const MANUAL_RETRY_GENERATION_REASON =
 
 function chatErrorReason(code: string): string {
   switch (code) {
+    case 'stale_controller_epoch':
+      return '控制权已被其他客户端更新，请重新核对调用树。'
+    case 'already_terminal':
+      return '会话已结束，不能继续操作。'
+    case 'binding_mismatch':
+    case 'invalid_state_transition':
+      return '控制权或目标绑定已变化，请重新核对调用树。'
     case 'invalid_directory':
       return '工作目录无效、已变化或不在实例允许范围内。'
     case 'instance_not_found':
@@ -2058,6 +2087,14 @@ function stopUiKey(sessionId: string, requestId: string): string {
 
 function stopErrorReason(code: string): string {
   switch (code) {
+    case 'stale_controller_epoch':
+      return '控制权已被其他客户端更新，请重新核对调用树。'
+    case 'already_terminal':
+      return '会话已结束，不能继续操作。'
+    case 'binding_mismatch':
+    case 'invalid_state_transition':
+    case 'generation_mismatch':
+      return '控制权或目标绑定已变化，请重新核对调用树。'
     case 'no_active_turn':
     case 'not_active':
       return '当前没有可停止的运行，任务可能已经结束。'
@@ -3124,6 +3161,13 @@ export function Chat({
   const [showFiles, setShowFiles] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
   const [showDelegations, setShowDelegations] = useState(false)
+  const epochStore = useRef<ControllerEpochStore>({
+    snapshots: new Map(),
+    knownChildren: new Set(),
+    tombstones: new Map(),
+    childrenByParent: new Map(),
+  })
+  const [, setEpochStoreVersion] = useState(0)
   const stopInFlight = useRef(new Set<string>())
   const pendingSubmissions = useRef(new Map<string, PendingSubmission>())
   const [notice, setNotice] = useState('')
@@ -3155,6 +3199,49 @@ export function Chat({
   const archiveBannerRef = useRef<HTMLElement>(null)
   const pendingArchiveFocus = useRef<string | null>(null)
   const announcedVerification = useRef(new Set<string>())
+
+  const invalidateControllerSnapshot = useCallback((sessionId: string, reason: string) => {
+    const store = epochStore.current
+    store.snapshots.delete(sessionId)
+    store.knownChildren.add(sessionId)
+    store.tombstones.set(sessionId, reason)
+    setEpochStoreVersion((value) => value + 1)
+  }, [])
+
+  const handleDelegationSnapshot = useCallback((update: {
+    sourceSessionId: string
+    snapshots: ControllerSnapshot[]
+    knownChildSessionIds: string[]
+    invalidateChildSessionIds?: string[]
+    reason?: string
+  }) => {
+    const store = epochStore.current
+    const children = store.childrenByParent.get(update.sourceSessionId) ?? new Set<string>()
+    for (const child of update.knownChildSessionIds) {
+      store.knownChildren.add(child)
+      children.add(child)
+    }
+    store.childrenByParent.set(update.sourceSessionId, children)
+    for (const child of update.invalidateChildSessionIds ?? []) {
+      store.snapshots.delete(child)
+      store.tombstones.set(child, update.reason ?? 'refresh_failed')
+    }
+    for (const snapshot of update.snapshots) {
+      if (!Number.isSafeInteger(snapshot.controllerEpoch) || snapshot.controllerEpoch < 1) continue
+      store.snapshots.set(snapshot.childSessionId, snapshot)
+      store.tombstones.delete(snapshot.childSessionId)
+    }
+    setEpochStoreVersion((value) => value + 1)
+  }, [])
+
+  function controllerHeader(sessionId: string): { blocked: boolean; epoch?: number } {
+    const store = epochStore.current
+    if (!store.knownChildren.has(sessionId)) return { blocked: false }
+    if (store.tombstones.has(sessionId)) return { blocked: true }
+    const snapshot = store.snapshots.get(sessionId)
+    if (!snapshot || !Number.isSafeInteger(snapshot.controllerEpoch) || snapshot.controllerEpoch < 1) return { blocked: true }
+    return { blocked: false, epoch: snapshot.controllerEpoch }
+  }
 
   const hasEnvironments = environments !== null && environments.length > 0
   // The Bot entry replaces the normal target selection for the new-session
@@ -4011,6 +4098,15 @@ export function Chat({
   }, [connection])
 
   useEffect(() => {
+    if (connection === 'connected') return
+    epochStore.current.snapshots.clear()
+    for (const child of epochStore.current.knownChildren) {
+      epochStore.current.tombstones.set(child, 'connection_unavailable')
+    }
+    setEpochStoreVersion((value) => value + 1)
+  }, [connection])
+
+  useEffect(() => {
     if (!activeSessionId) {
       detailEpoch.current += 1
       setDetail(null)
@@ -4238,12 +4334,19 @@ export function Chat({
           text,
         }
       }
+      const finalSessionId = typeof body.session_id === 'string' ? body.session_id : null
+      const controller = finalSessionId ? controllerHeader(finalSessionId) : { blocked: false }
+      if (controller.blocked) {
+        report('请重新打开父会话核对调用树。')
+        return
+      }
       const response = await fetch('/api/sessions', {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           'X-CSRF-Token': csrfToken,
+          ...(controller.epoch !== undefined ? { 'X-Controller-Epoch': String(controller.epoch) } : {}),
         },
         body: JSON.stringify(body),
       })
@@ -4320,6 +4423,9 @@ export function Chat({
       if (pendingSubmissions.current.get(requestId) !== pending) return
       const outcome = classifyErrorState(response, info.code, info.state)
       const reason = chatErrorReason(info.code)
+      if (response.status === 409 && DEFINITIVE_CONTROLLER_ERRORS.has(info.code) && finalSessionId) {
+        invalidateControllerSnapshot(finalSessionId, info.code)
+      }
       const continuationFailure =
         startSessionId && isContinuationUnavailableCode(info.code) ? info.code : null
       if (continuationFailure && startSessionId) {
@@ -4550,6 +4656,14 @@ export function Chat({
       }))
       return
     }
+    const controller = controllerHeader(sessionId)
+    if (controller.blocked) {
+      setStopUi((current) => ({
+        ...current,
+        [key]: { ...current[key], busy: false, pending: false, error: '请重新打开父会话核对调用树。' },
+      }))
+      return
+    }
     stopInFlight.current.add(key)
     const activeAtStart = activeSessionIdRef.current === sessionId
     function reloadIfActive() {
@@ -4573,6 +4687,7 @@ export function Chat({
         headers: {
           'Content-Type': 'application/json',
           'X-CSRF-Token': csrfToken,
+          ...(controller.epoch !== undefined ? { 'X-Controller-Epoch': String(controller.epoch) } : {}),
         },
         body: JSON.stringify({ connection_generation: generation }),
       })
@@ -4596,6 +4711,9 @@ export function Chat({
       }
       const code = await readStopError(response)
       const reason = stopErrorReason(code)
+      if (response.status === 409 && DEFINITIVE_CONTROLLER_ERRORS.has(code)) {
+        invalidateControllerSnapshot(sessionId, code)
+      }
       setStopUi((current) => ({
         ...current,
         [key]: { ...current[key], pending: false, busy: false, error: reason },
@@ -4624,6 +4742,14 @@ export function Chat({
   ) {
     const key = interactionUiKey(sessionId, interaction.interaction_id)
     if (interactionInFlight.current.has(key)) return
+    const controller = controllerHeader(sessionId)
+    if (controller.blocked) {
+      setInteractionUi((current) => ({
+        ...current,
+        [key]: { ...current[key], busy: false, error: '请重新打开父会话核对调用树。' },
+      }))
+      return
+    }
     interactionInFlight.current.add(key)
     const activeAtStart = activeSessionIdRef.current === sessionId
     function reloadIfActive() {
@@ -4659,6 +4785,7 @@ export function Chat({
           headers: {
             'Content-Type': 'application/json',
             'X-CSRF-Token': csrfToken,
+            ...(controller.epoch !== undefined ? { 'X-Controller-Epoch': String(controller.epoch) } : {}),
           },
           body: JSON.stringify(payload),
         },
@@ -4697,15 +4824,20 @@ export function Chat({
       }
       const info = await readInteractionError(response)
       if (response.status === 409) {
+        if (DEFINITIVE_CONTROLLER_ERRORS.has(info.code)) invalidateControllerSnapshot(sessionId, info.code)
         const currentState = interactionStateFromConflict(info.state)
         const nextState = currentState && currentState !== 'pending' ? currentState : undefined
         const generationConflict = info.code === 'target_generation_mismatch'
+        const deterministicControllerConflict = DEFINITIVE_CONTROLLER_ERRORS.has(info.code)
         const permanentConflict =
+          deterministicControllerConflict ||
           generationConflict ||
           info.code === 'environment_revoked' ||
           info.code === 'environment_unavailable'
         const blocked = !nextState || currentState === 'pending' || permanentConflict
-        const reason = interactionErrorReason(info.code || 'conflict')
+        const reason = deterministicControllerConflict
+          ? chatErrorReason(info.code)
+          : interactionErrorReason(info.code || 'conflict')
         const claimedByOther = currentState === 'claimed' && !blocked
         setInteractionUi((current) => {
           const previous = current[key] ?? {}
@@ -4713,7 +4845,9 @@ export function Chat({
             ...previous,
             busy: false,
             action: undefined,
-            overrideState: nextState ?? previous.overrideState,
+            overrideState: deterministicControllerConflict
+              ? previous.overrideState
+              : nextState ?? previous.overrideState,
             overrideDecision: null,
             overrideOutcome: info.outcome ?? previous.overrideOutcome ?? null,
             blocked,
@@ -5591,7 +5725,15 @@ export function Chat({
           sessionId={activeSessionId}
           connection={connection}
           environmentStatus={activeEnvironment?.status ?? null}
-          onSessionExpired={onSessionExpired}
+          environmentStatuses={Object.fromEntries((environments ?? []).map((environment) => [environment.id, environment.status]))}
+          csrfToken={csrfToken}
+          onSnapshotUpdate={handleDelegationSnapshot}
+          onTakeoverRefresh={() => setDetailReload((value) => value + 1)}
+          onSessionExpired={() => {
+            epochStore.current.snapshots.clear()
+            setEpochStoreVersion((value) => value + 1)
+            onSessionExpired()
+          }}
         />
       )}
     </section>

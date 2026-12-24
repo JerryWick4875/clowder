@@ -9,6 +9,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+
 function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
     status,
@@ -273,6 +274,14 @@ test.each([
     status: 409,
     body: { error: 'request_conflict', state: 'failed' },
     alert: '消息未提交',
+    button: '发送',
+    sameId: false,
+  },
+  {
+    name: '409/stale_controller_epoch 确定拒绝',
+    status: 409,
+    body: { error: 'stale_controller_epoch' },
+    alert: '控制权已被其他客户端更新',
     button: '发送',
     sameId: false,
   },

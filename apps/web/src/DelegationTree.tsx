@@ -17,6 +17,7 @@ import {
   type ReactNode,
 } from 'react'
 import styles from './DelegationTree.module.css'
+import { DelegationTakeover } from './DelegationTakeover'
 
 const DELEGATION_STATES = [
   'submitting',
@@ -127,6 +128,16 @@ export interface DelegationTreeProps {
   sessionId: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   environmentStatus?: 'online' | 'offline' | 'revoked' | null
+  environmentStatuses?: Record<string, 'online' | 'offline' | 'revoked'>
+  csrfToken?: string
+  onSnapshotUpdate?: (update: {
+    sourceSessionId: string
+    snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>
+    knownChildSessionIds: string[]
+    invalidateChildSessionIds?: string[]
+    reason?: string
+  }) => void
+  onTakeoverRefresh?: () => void
   onSessionExpired: () => void
 }
 
@@ -186,6 +197,7 @@ const CANCEL_OUTCOME_LABEL: Record<string, string> = {
 
 const MAX_TREE_DEPTH = 3
 const MAX_PARSE_NESTING = 16
+const TERMINAL_STATES = new Set<DelegationLifecycleState>(['succeeded', 'failed', 'cancelled', 'incomplete'])
 
 type LoadErrorKind = 'not_found' | 'forbidden' | 'expired' | 'retryable' | 'malformed'
 
@@ -721,6 +733,10 @@ export function DelegationTree({
   connection,
   environmentStatus = null,
   onSessionExpired,
+  environmentStatuses = {},
+  csrfToken = '',
+  onSnapshotUpdate,
+  onTakeoverRefresh,
 }: DelegationTreeProps) {
   const [roots, setRoots] = useState<DelegationNode[]>([])
   const [loading, setLoading] = useState(true)
@@ -742,6 +758,55 @@ export function DelegationTree({
   const onSessionExpiredRef = useRef(onSessionExpired)
   onSessionExpiredRef.current = onSessionExpired
   const treeRef = useRef<HTMLUListElement>(null)
+  const knownChildIdsRef = useRef<string[]>([])
+  const reportProjection = useCallback((page: DelegationPage, invalidReason?: string) => {
+    if (!onSnapshotUpdate) return
+    const snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }> = []
+    const known: string[] = []
+    const invalid: string[] = []
+    const walk = (nodes: DelegationNode[]) => {
+      for (const node of nodes) {
+        if (node.child_session_id) {
+          known.push(node.child_session_id)
+          if (!TERMINAL_STATES.has(node.state) && node.controller_epoch >= 1 && Number.isSafeInteger(node.controller_epoch)) {
+            snapshots.push({ delegationId: node.delegation_id, childSessionId: node.child_session_id, controllerKind: node.controller_kind, controllerId: node.controller_id, controllerEpoch: node.controller_epoch })
+          } else invalid.push(node.child_session_id)
+        }
+        walk(node.children)
+      }
+    }
+    walk(page.roots)
+    knownChildIdsRef.current = known
+    onSnapshotUpdate({ sourceSessionId: page.session_id, snapshots, knownChildSessionIds: known, invalidateChildSessionIds: invalidReason ? known : invalid, reason: invalidReason ?? (invalid.length > 0 ? 'terminal_or_invalid_epoch' : undefined) })
+  }, [onSnapshotUpdate])
+
+  const refreshTree = useCallback(() => setLoadNonce((value) => value + 1), [])
+
+  useEffect(() => {
+    const refresh = () => refreshTree()
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    let channel: BroadcastChannel | null = null
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel('clowder-delegations')
+      channel.addEventListener('message', (event: MessageEvent<unknown>) => {
+        const value = event.data
+        if (!isRecord(value) || typeof value.delegation_id !== 'string') return
+        const index = buildNodeIndex(roots)
+        if (!index.has(value.delegation_id)) return
+        const node = index.get(value.delegation_id)
+        if (node?.child_session_id) {
+          onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: [node.child_session_id], invalidateChildSessionIds: [node.child_session_id], reason: 'broadcast' })
+        }
+        refreshTree()
+      })
+    }
+    return () => {
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+      channel?.close()
+    }
+  }, [onSnapshotUpdate, refreshTree, roots, sessionId])
 
   const clearLoaded = useCallback(() => {
     setRoots([])
@@ -793,12 +858,14 @@ export function DelegationTree({
           clearLoaded()
         }
         if (outcome.error.kind === 'expired') onSessionExpiredRef.current()
+        onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: knownChildIdsRef.current, invalidateChildSessionIds: knownChildIdsRef.current, reason: outcome.error.kind })
         return
       }
       setRoots(outcome.page.roots)
       setHasMore(outcome.page.has_more)
       setNextCursor(outcome.page.next_cursor)
       setLoading(false)
+      reportProjection(outcome.page)
     }
 
     void load()
@@ -845,11 +912,13 @@ export function DelegationTree({
           } else {
             setLoadMoreError(outcome.error)
           }
+          onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: knownChildIdsRef.current, invalidateChildSessionIds: knownChildIdsRef.current, reason: outcome.error.kind })
           return
         }
         setRoots((current) => mergeRoots(current, outcome.page.roots))
         setHasMore(outcome.page.has_more)
         setNextCursor(outcome.page.next_cursor)
+        reportProjection(outcome.page)
       } finally {
         if (loadMoreControllerRef.current === controller) {
           loadMoreControllerRef.current = null
@@ -860,7 +929,7 @@ export function DelegationTree({
         }
       }
     },
-    [clearLoaded, sessionId],
+    [clearLoaded, reportProjection, sessionId, onSnapshotUpdate],
   )
 
   const rows = useMemo(() => buildTreeRows(roots, collapsed), [roots, collapsed])
@@ -948,7 +1017,7 @@ export function DelegationTree({
           <Network aria-hidden />
           <strong>调用树</strong>
         </div>
-        <Badge tone="neutral">只读</Badge>
+        <Badge tone="neutral">只读查看 · 受控接管</Badge>
       </header>
       {notice && (
         <p role="status" className={styles.offlineNotice}>
@@ -1232,6 +1301,22 @@ export function DelegationTree({
                   </DetailField>
                 </dl>
               </section>
+              {csrfToken && (
+                <DelegationTakeover
+                  node={selectedNode}
+                  childSessionId={selectedNode.child_session_id}
+                  csrfToken={csrfToken}
+                  connection={connection}
+                  targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id]}
+                  onSessionExpired={onSessionExpired}
+                  onRefresh={() => { refreshTree(); onTakeoverRefresh?.() }}
+                  onConflict={(reason) => {
+                    if (selectedNode.child_session_id) {
+                      onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: [selectedNode.child_session_id], invalidateChildSessionIds: [selectedNode.child_session_id], reason })
+                    }
+                  }}
+                />
+              )}
               <section className={styles.detailGroup} aria-label="queued_supplements">
                 <h4>queued_supplements</h4>
                 {selectedNode.queued_supplements.length === 0 ? (

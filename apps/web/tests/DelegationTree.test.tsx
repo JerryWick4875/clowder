@@ -228,7 +228,7 @@ test('首屏加载中显示只读状态，响应后渲染 depth 1→3 调用树�
   expect(onSessionExpired).not.toHaveBeenCalled()
 })
 
-test('选择 root/child 节点显示只读详情，安全渲染总结与队列文本且不提供任何控制', async () => {
+test('选择 root/child 节点显示详情，安全渲染总结与队列文本且不提供取消、停止、发送等控制', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async () => json(200, page([completeRoot()])))
   vi.stubGlobal('fetch', fetchMock)
@@ -519,7 +519,7 @@ test('切换会话与卸载取消旧请求，迟到响应和迟到 401 不覆盖
   expect(onSessionExpired).not.toHaveBeenCalled()
 })
 
-test('离线、重连与撤销显示只读快照提示，仍保留已加载树且无任何写控件', async () => {
+test('离线、重连与撤销显示只读快照提示，仍保留已加载树且不提供接管控件', async () => {
   const fetchMock = vi.fn(async () => json(200, page([completeRoot()])))
   vi.stubGlobal('fetch', fetchMock)
   const onSessionExpired = vi.fn()
@@ -556,7 +556,7 @@ test('离线、重连与撤销显示只读快照提示，仍保留已加载树�
   expect(buttons.some((label) => /取消|停止|接管|入队|重试发送|发送|批准/.test(label))).toBe(false)
 })
 
-test('不显示控制写区：只有只读查看/展开/选择/分页按钮且所有请求均为 GET', async () => {
+test('不显示其他控制写区：只有查看/展开/选择/分页按钮且所有请求均为 GET', async () => {
   const user = userEvent.setup()
   const root = completeRoot()
   root.children = [
