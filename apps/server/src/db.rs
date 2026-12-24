@@ -984,6 +984,7 @@ impl Store {
             create_session,
             authorization,
             idempotency,
+            Some(expectation),
         )?;
         tx.commit()?;
         Ok(result)
@@ -1001,6 +1002,8 @@ impl Store {
         authorization: Option<BearerControlAuth<'_>>,
         expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
     ) -> Result<(), ControlWriteError> {
+        #[cfg(test)]
+        self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::delegation_db::ensure_session_controller_tx(
@@ -1010,6 +1013,17 @@ impl Store {
             expectation,
             now,
         )?;
+        if let Some(existing) = Self::read_chat_request(&tx, request_id, Some(account_id))?
+            && existing.session_id != session_id
+        {
+            crate::delegation_db::ensure_session_controller_tx(
+                &tx,
+                &existing.session_id,
+                account_id,
+                expectation,
+                now,
+            )?;
+        }
         Self::bind_chat_idempotency_tx(
             &tx,
             account_id,
@@ -4350,7 +4364,8 @@ impl Store {
         create_session: bool,
         authorization: Option<BearerControlAuth<'_>>,
         idempotency: Option<(&str, &str)>,
-    ) -> Result<StartChatRequestResult, StoreError> {
+        enforce_controller: Option<Option<crate::delegation_db::ControllerExpectation<'_>>>,
+    ) -> Result<StartChatRequestResult, ControlWriteError> {
         let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(
             tx,
@@ -4379,15 +4394,24 @@ impl Store {
                     &existing,
                     request.updated_at,
                 )?;
+                if let Some(expectation) = enforce_controller {
+                    crate::delegation_db::ensure_session_controller_tx(
+                        tx,
+                        &existing.session_id,
+                        request.account_id,
+                        expectation,
+                        request.updated_at,
+                    )?;
+                }
                 if stored_fingerprint != fingerprint {
-                    return Err(StoreError::IdempotencyConflict);
+                    return Err(StoreError::IdempotencyConflict.into());
                 }
                 return Ok(StartChatRequestResult::IdempotencyHit(existing));
             }
         }
         if let Some(existing) = Self::read_chat_request(tx, &request.request_id, None)? {
             if existing.account_id != request.account_id {
-                return Err(StoreError::RequestConflict);
+                return Err(StoreError::RequestConflict.into());
             }
             Self::authorize_existing_chat_scope_tx(
                 tx,
@@ -4396,6 +4420,15 @@ impl Store {
                 &existing,
                 request.updated_at,
             )?;
+            if let Some(expectation) = enforce_controller {
+                crate::delegation_db::ensure_session_controller_tx(
+                    tx,
+                    &existing.session_id,
+                    request.account_id,
+                    expectation,
+                    request.updated_at,
+                )?;
+            }
             return Ok(StartChatRequestResult::RequestIdHit(existing));
         }
         if create_session {
@@ -4440,7 +4473,7 @@ impl Store {
                 |row| row.get(0),
             )?;
             if exists == 0 {
-                return Err(StoreError::EnvironmentNotFound);
+                return Err(StoreError::EnvironmentNotFound.into());
             }
         }
         tx.execute(
@@ -4496,14 +4529,19 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = Self::start_chat_request_tx(
+        let result = match Self::start_chat_request_tx(
             &tx,
             session,
             request,
             create_session,
             authorization,
             idempotency,
-        )?;
+            None,
+        ) {
+            Ok(result) => result,
+            Err(ControlWriteError::Store(err)) => return Err(err),
+            Err(ControlWriteError::Delegation(err)) => return Err(err.into()),
+        };
         tx.commit()?;
         Ok(result)
     }
@@ -6065,13 +6103,16 @@ impl Store {
 
 #[cfg(test)]
 pub(crate) mod test_control_sync {
-    use super::Store;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
+    use crate::db::Store;
+
+    /// Bounded timeout constants (EVERY wait on both worker and test threads is strictly bounded).
     pub(crate) const HOOK_ENTER_TIMEOUT: Duration = Duration::from_secs(2);
     pub(crate) const HOOK_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
     pub(crate) const WORKER_RECLAIM_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Short timeout used by failure-path unit test `hook_timeout_does_not_leak_worker`.
     pub(crate) const TEST_SHORT_HOOK_TIMEOUT: Duration = Duration::from_millis(50);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6081,186 +6122,274 @@ pub(crate) mod test_control_sync {
         TimedOut,
     }
 
-    #[derive(Default)]
-    struct State {
+    #[derive(Debug)]
+    struct GateState {
         entered: bool,
         released: bool,
         cancelled: bool,
         hook_exited: bool,
-        outcome: Option<HookWaitOutcome>,
+        last_outcome: Option<HookWaitOutcome>,
         enter_count: usize,
     }
 
     pub(crate) struct ControlHookGate {
-        state: Mutex<State>,
+        state: Mutex<GateState>,
         cv: Condvar,
     }
+
     impl ControlHookGate {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex::new(State::default()),
+                state: Mutex::new(GateState {
+                    entered: false,
+                    released: false,
+                    cancelled: false,
+                    hook_exited: false,
+                    last_outcome: None,
+                    enter_count: 0,
+                }),
                 cv: Condvar::new(),
             })
         }
-        pub(crate) fn on_hook_enter(&self, timeout: Duration) -> HookWaitOutcome {
-            let mut state = self.state.lock().unwrap();
-            state.entered = true;
-            state.enter_count += 1;
+
+        /// Executed inside the Store's `control_authorization_hook` closure on the worker thread.
+        /// Guaranteed to return within `release_timeout` OR immediately on `release()`/`cancel()`.
+        pub(crate) fn on_hook_enter(&self, release_timeout: Duration) -> HookWaitOutcome {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enter_count += 1;
+            guard.entered = true;
             self.cv.notify_all();
-            let deadline = Instant::now() + timeout;
-            loop {
-                if state.cancelled {
-                    state.outcome = Some(HookWaitOutcome::Cancelled);
-                    state.hook_exited = true;
-                    self.cv.notify_all();
-                    return HookWaitOutcome::Cancelled;
-                }
-                if state.released {
-                    state.outcome = Some(HookWaitOutcome::Released);
-                    state.hook_exited = true;
-                    self.cv.notify_all();
-                    return HookWaitOutcome::Released;
-                }
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                    state.outcome = Some(HookWaitOutcome::TimedOut);
-                    state.hook_exited = true;
+
+            let deadline = Instant::now() + release_timeout;
+            while !guard.released && !guard.cancelled {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    guard.hook_exited = true;
+                    guard.last_outcome = Some(HookWaitOutcome::TimedOut);
                     self.cv.notify_all();
                     return HookWaitOutcome::TimedOut;
                 };
-                let (next, result) = self.cv.wait_timeout(state, left).unwrap();
-                state = next;
-                if result.timed_out() {
-                    state.outcome = Some(HookWaitOutcome::TimedOut);
-                    state.hook_exited = true;
+                let (next_guard, wait_res) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && !guard.released && !guard.cancelled {
+                    guard.hook_exited = true;
+                    guard.last_outcome = Some(HookWaitOutcome::TimedOut);
                     self.cv.notify_all();
                     return HookWaitOutcome::TimedOut;
                 }
             }
+
+            let outcome = if guard.cancelled {
+                HookWaitOutcome::Cancelled
+            } else {
+                HookWaitOutcome::Released
+            };
+            guard.hook_exited = true;
+            guard.last_outcome = Some(outcome);
+            self.cv.notify_all();
+            outcome
         }
-        pub(crate) fn wait_entered(&self, timeout: Duration) -> bool {
+
+        /// Bounded wait on the test thread until the worker enters the hook closure.
+        pub(crate) fn wait_entered(&self, timeout: Duration) -> Result<(), &'static str> {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + timeout;
-            let mut state = self.state.lock().unwrap();
-            while !state.entered {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                    return false;
+            while !guard.entered && !guard.cancelled {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("control hook enter timeout");
                 };
-                let (next, result) = self.cv.wait_timeout(state, left).unwrap();
-                state = next;
-                if result.timed_out() {
-                    return state.entered;
+                let (next_guard, wait_res) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && !guard.entered && !guard.cancelled {
+                    return Err("control hook enter timeout");
                 }
             }
-            true
+            if guard.entered {
+                Ok(())
+            } else {
+                Err("control hook cancelled before entry")
+            }
         }
+
+        /// Normal path: release the paused worker.
         pub(crate) fn release(&self) {
-            self.state.lock().unwrap().released = true;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.released = true;
             self.cv.notify_all();
         }
+
+        /// Abort/cleanup path: wake any paused worker immediately and prevent late entries from blocking.
         pub(crate) fn cancel(&self) {
-            self.state.lock().unwrap().cancelled = true;
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancelled = true;
             self.cv.notify_all();
         }
+
+        /// Bounded wait confirming the hook closure has exited (no-op if hook was never entered).
         pub(crate) fn wait_hook_exited(&self, timeout: Duration) -> bool {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.entered || guard.hook_exited {
+                return true;
+            }
             let deadline = Instant::now() + timeout;
-            let mut s = self.state.lock().unwrap();
-            while !s.hook_exited {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            while !guard.hook_exited {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
-                let (n, r) = self.cv.wait_timeout(s, left).unwrap();
-                s = n;
-                if r.timed_out() {
-                    return s.hook_exited;
+                let (next_guard, wait_res) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && !guard.hook_exited {
+                    return false;
                 }
             }
             true
         }
-        pub(crate) fn enter_count(&self) -> usize {
-            self.state.lock().unwrap().enter_count
-        }
+
         pub(crate) fn last_outcome(&self) -> Option<HookWaitOutcome> {
-            self.state.lock().unwrap().outcome
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_outcome
+        }
+
+        pub(crate) fn enter_count(&self) -> usize {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .enter_count
         }
     }
 
-    #[derive(Clone, Default)]
-    pub(crate) struct WorkerExitSignal {
-        done: Arc<(Mutex<bool>, Condvar)>,
-    }
+    #[derive(Clone)]
+    pub(crate) struct WorkerExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+    pub(crate) struct WorkerExitMark(Arc<(Mutex<bool>, Condvar)>);
+
     impl WorkerExitSignal {
-        pub(crate) fn new() -> Self {
-            Self::default()
+        pub(crate) fn pair() -> (Self, WorkerExitMark) {
+            let inner = Arc::new((Mutex::new(false), Condvar::new()));
+            (Self(Arc::clone(&inner)), WorkerExitMark(inner))
         }
-        pub(crate) fn mark(&self) -> WorkerExitMark {
-            WorkerExitMark {
-                signal: self.clone(),
-            }
-        }
+
         pub(crate) fn is_done(&self) -> bool {
-            *self.done.0.lock().unwrap()
+            *self.0.0.lock().unwrap_or_else(|e| e.into_inner())
         }
+
         pub(crate) fn wait_done(&self, timeout: Duration) -> bool {
+            let (lock, cv) = &*self.0;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + timeout;
-            let mut done = self.done.0.lock().unwrap();
             while !*done {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
-                let (n, r) = self.done.1.wait_timeout(done, left).unwrap();
-                done = n;
-                if r.timed_out() {
-                    return *done;
+                let (next_done, wait_res) = cv
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = next_done;
+                if wait_res.timed_out() && !*done {
+                    return false;
                 }
             }
             true
         }
     }
-    pub(crate) struct WorkerExitMark {
-        signal: WorkerExitSignal,
-    }
+
     impl Drop for WorkerExitMark {
         fn drop(&mut self) {
-            *self.signal.done.0.lock().unwrap() = true;
-            self.signal.done.1.notify_all();
+            let (lock, cv) = &*self.0;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
         }
     }
 
     pub(crate) struct ControlHookResetGuard<'a> {
         store: &'a Store,
-        pub(crate) gate: Arc<ControlHookGate>,
-        pub(crate) worker: WorkerExitSignal,
-        finished: bool,
+        gate: Arc<ControlHookGate>,
+        worker: Option<WorkerExitSignal>,
+        reclaim_timeout: Duration,
+        cleaned: bool,
     }
+
     impl<'a> ControlHookResetGuard<'a> {
-        pub(crate) fn new(
-            store: &'a Store,
-            gate: Arc<ControlHookGate>,
-            worker: WorkerExitSignal,
-        ) -> Self {
+        pub(crate) fn install(store: &'a Store, release_timeout: Duration) -> Self {
+            let gate = ControlHookGate::new();
+            let hook_gate = Arc::clone(&gate);
+            store.set_control_authorization_hook(Some(Arc::new(move || {
+                let _ = hook_gate.on_hook_enter(release_timeout);
+            })));
             Self {
                 store,
                 gate,
-                worker,
-                finished: false,
+                worker: None,
+                reclaim_timeout: WORKER_RECLAIM_TIMEOUT,
+                cleaned: false,
             }
         }
-        pub(crate) fn finish(&mut self) -> (bool, bool) {
+
+        pub(crate) fn gate(&self) -> Arc<ControlHookGate> {
+            Arc::clone(&self.gate)
+        }
+
+        pub(crate) fn attach_worker(&mut self) -> (WorkerExitSignal, WorkerExitMark) {
+            let (signal, mark) = WorkerExitSignal::pair();
+            self.worker = Some(signal.clone());
+            (signal, mark)
+        }
+
+        pub(crate) fn wait_entered(&self, timeout: Duration) -> Result<(), &'static str> {
+            self.gate.wait_entered(timeout)
+        }
+
+        pub(crate) async fn wait_entered_async(
+            &self,
+            timeout: Duration,
+        ) -> Result<(), &'static str> {
+            let gate = Arc::clone(&self.gate);
+            tokio::task::spawn_blocking(move || gate.wait_entered(timeout))
+                .await
+                .map_err(|_| "wait_entered blocking task panicked")?
+        }
+
+        pub(crate) fn release(&self) {
             self.gate.release();
-            let hook = self.gate.wait_hook_exited(WORKER_RECLAIM_TIMEOUT);
-            let worker = self.worker.wait_done(WORKER_RECLAIM_TIMEOUT);
+        }
+
+        pub(crate) fn finish(mut self) -> (bool, bool) {
+            self.cleanup_in_order()
+        }
+
+        fn cleanup_in_order(&mut self) -> (bool, bool) {
+            if self.cleaned {
+                return (true, true);
+            }
+            self.cleaned = true;
+            // Step 1: Wake any paused worker in hook closure FIRST.
+            self.gate.cancel();
+            // Step 2: Bounded wait for hook exit + worker reclamation.
+            let hook_exited = self.gate.wait_hook_exited(self.reclaim_timeout);
+            let worker_reclaimed = self
+                .worker
+                .take()
+                .is_none_or(|w| w.wait_done(self.reclaim_timeout));
+            // Step 3: Clear Store hook pointer LAST.
             self.store.set_control_authorization_hook(None);
-            self.finished = true;
-            (hook, worker)
+            (hook_exited, worker_reclaimed)
         }
     }
+
     impl Drop for ControlHookResetGuard<'_> {
         fn drop(&mut self) {
-            if !self.finished {
-                self.gate.cancel();
-                let _ = self.gate.wait_hook_exited(WORKER_RECLAIM_TIMEOUT);
-                let _ = self.worker.wait_done(WORKER_RECLAIM_TIMEOUT);
-                self.store.set_control_authorization_hook(None);
-            }
+            let _ = self.cleanup_in_order();
         }
     }
 }
@@ -6268,78 +6397,177 @@ pub(crate) mod test_control_sync {
 #[cfg(test)]
 mod control_sync_tests {
     use super::{Store, test_control_sync::*};
-    use std::sync::Arc;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn seeded_plain_stop_store() -> (tempfile::TempDir, Arc<Store>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO environments (id, name, created_at) VALUES ('env_sync_1', 'sync', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_sessions (
+                    id, account_id, environment_id, instance_id, directory,
+                    canonical_directory, provider_id, model_id, variant, created_at, updated_at
+                 ) VALUES (
+                    'ses_sync_plain_0123456789ab', 1, 'env_sync_1', 'opencode-work',
+                    '/work', '/work', 'anthropic', 'claude-sonnet', '', 1, 1
+                 )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_requests (
+                    request_id, session_id, account_id, environment_id, instance_id,
+                    directory, canonical_directory, provider_id, model_id, variant,
+                    text, references_json, state, attempt_id, created_at, updated_at
+                 ) VALUES (
+                    'req_sync_plain_0123456789ab', 'ses_sync_plain_0123456789ab', 1,
+                    'env_sync_1', 'opencode-work', '/work', '/work',
+                    'anthropic', 'claude-sonnet', '', 'hi', '[]', 'accepted',
+                    'att_sync_plain_0123456789ab', 1, 1
+                 )",
+                [],
+            )
+            .unwrap();
+        }
+        (dir, Arc::new(store))
+    }
 
     #[test]
     fn hook_timeout_does_not_leak_worker() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
-        let gate = ControlHookGate::new();
-        let worker = WorkerExitSignal::new();
-        let worker_mark = worker.mark();
-        let gate_for_worker = Arc::clone(&gate);
+        let (_dir, store) = seeded_plain_stop_store();
+        let mut guard = ControlHookResetGuard::install(&store, TEST_SHORT_HOOK_TIMEOUT);
+        let gate = guard.gate();
+        let (sig, mark) = guard.attach_worker();
+        let worker_store = Arc::clone(&store);
+        let started = Instant::now();
         let join = thread::spawn(move || {
-            let _mark = worker_mark;
-            assert!(matches!(
-                gate_for_worker.on_hook_enter(TEST_SHORT_HOOK_TIMEOUT),
-                HookWaitOutcome::TimedOut | HookWaitOutcome::Released
-            ));
+            let _mark = mark;
+            worker_store
+                .begin_chat_stop_with_controller(
+                    "ses_sync_plain_0123456789ab",
+                    "req_sync_plain_0123456789ab",
+                    1,
+                    None,
+                    10,
+                    None,
+                )
+                .unwrap()
         });
-        assert!(gate.wait_entered(HOOK_ENTER_TIMEOUT));
+        assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+        // Deliberately DO NOT call `guard.release()` or `cancel()`.
+        assert!(
+            sig.wait_done(WORKER_RECLAIM_TIMEOUT),
+            "worker must exit automatically after short hook timeout"
+        );
+        let elapsed = started.elapsed();
+        let _ = join.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected short timeout exit <1s, took {elapsed:?}"
+        );
+        assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::TimedOut));
         assert_eq!(gate.enter_count(), 1);
-        let mut reset = ControlHookResetGuard::new(&store, gate.clone(), worker);
-        let (hook, reclaimed) = reset.finish();
-        join.join().unwrap();
-        assert!(hook && reclaimed);
+        assert!(sig.is_done());
+
+        drop(guard);
+        // Subsequent control write must NOT enter the cleared hook.
+        let followup = store
+            .begin_chat_stop_with_controller(
+                "ses_sync_plain_0123456789ab",
+                "req_sync_plain_0123456789ab",
+                1,
+                None,
+                11,
+                None,
+            )
+            .unwrap();
         assert!(matches!(
-            gate.last_outcome(),
-            Some(HookWaitOutcome::TimedOut | HookWaitOutcome::Released)
+            followup,
+            super::BeginChatStopResult::AlreadyPending
         ));
-        assert!(reset.worker.is_done());
+        assert_eq!(gate.enter_count(), 1);
     }
 
     #[test]
     fn hook_guard_drop_cancels_and_reclaims_worker_on_panic() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
-        let gate = ControlHookGate::new();
-        let worker = WorkerExitSignal::new();
-        let worker_mark = worker.mark();
-        let gate_for_worker = Arc::clone(&gate);
-        let join = thread::spawn(move || {
-            let _mark = worker_mark;
-            let _ = gate_for_worker.on_hook_enter(HOOK_RELEASE_TIMEOUT);
-            panic!("test worker panic");
-        });
-        assert!(gate.wait_entered(HOOK_ENTER_TIMEOUT));
-        {
-            let _reset = ControlHookResetGuard::new(&store, gate, worker);
-        }
-        assert!(join.join().is_err());
-    }
+        let (_dir, store) = seeded_plain_stop_store();
+        let captured_gate: Arc<Mutex<Option<Arc<ControlHookGate>>>> = Arc::new(Mutex::new(None));
+        let captured_sig: Arc<Mutex<Option<WorkerExitSignal>>> = Arc::new(Mutex::new(None));
+        let captured_join: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
 
-    #[test]
-    fn db_takeover_before_commit_all_control_writes_and_create_delegation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
-        store.create_initial_account("alice", "hash", 1).unwrap();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_for_hook = Arc::clone(&calls);
-        store.set_control_authorization_hook(Some(Arc::new(move || {
-            calls_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        })));
-        store.run_control_authorization_hook();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let conn = store.conn.lock().unwrap();
-        let tables: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('delegations','chat_requests','chat_interactions')",
-                [],
-                |row| row.get(0),
+        let gate_slot = Arc::clone(&captured_gate);
+        let sig_slot = Arc::clone(&captured_sig);
+        let join_slot = Arc::clone(&captured_join);
+        let store_for_panic = Arc::clone(&store);
+
+        let started = Instant::now();
+        let panic_result = catch_unwind(AssertUnwindSafe(move || {
+            let mut guard = ControlHookResetGuard::install(&store_for_panic, HOOK_RELEASE_TIMEOUT);
+            *gate_slot.lock().unwrap() = Some(guard.gate());
+            let (sig, mark) = guard.attach_worker();
+            *sig_slot.lock().unwrap() = Some(sig);
+            let worker_store = Arc::clone(&store_for_panic);
+            let join = thread::spawn(move || {
+                let _mark = mark;
+                let _ = worker_store.begin_chat_stop_with_controller(
+                    "ses_sync_plain_0123456789ab",
+                    "req_sync_plain_0123456789ab",
+                    1,
+                    None,
+                    20,
+                    None,
+                );
+            });
+            *join_slot.lock().unwrap() = Some(join);
+            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
+            // Simulate test assertion panic while worker is blocked on the 2s hook.
+            panic!("simulated test failure");
+        }));
+        let elapsed = started.elapsed();
+
+        assert!(panic_result.is_err(), "expected simulated test panic");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Drop must cancel immediately (<500ms) instead of waiting 2s, took {elapsed:?}"
+        );
+        let gate = captured_gate.lock().unwrap().clone().unwrap();
+        let sig = captured_sig.lock().unwrap().clone().unwrap();
+        assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Cancelled));
+        assert!(sig.is_done(), "Drop must reclaim worker before returning");
+        captured_join
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // Subsequent control write must run immediately without touching cleared hook.
+        let followup = store
+            .begin_chat_stop_with_controller(
+                "ses_sync_plain_0123456789ab",
+                "req_sync_plain_0123456789ab",
+                1,
+                None,
+                21,
+                None,
             )
             .unwrap();
-        assert_eq!(tables, 3);
+        assert!(matches!(
+            followup,
+            super::BeginChatStopResult::AlreadyPending
+        ));
+        assert_eq!(gate.enter_count(), 1);
     }
 }
 

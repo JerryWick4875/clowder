@@ -384,8 +384,7 @@ mod tests {
                 "/api/delegations/dlg_example/takeover",
                 Some(Capability::Delegation),
             ),
-            ("OPTIONS", "/api/delegations/dlg_example/takeover", None),
-            ("GET", "/api/delegations/dlg_example/takeover", None),
+            ("OPTIONS", "/api/sessions", None),
             ("OPTIONS", "/api/sessions/ses_example/stop", None),
             (
                 "OPTIONS",
@@ -393,6 +392,12 @@ mod tests {
                 None,
             ),
             ("OPTIONS", "/api/delegations", None),
+            ("OPTIONS", "/api/delegations/dlg_example/takeover", None),
+            ("GET", "/api/delegations/dlg_example/takeover", None),
+            ("PUT", "/api/delegations/dlg_example/takeover", None),
+            ("DELETE", "/api/delegations/dlg_example/takeover", None),
+            ("POST", "/api/delegations//takeover", None),
+            ("POST", "/api/delegations/dlg_example/takeover/extra", None),
             ("GET", "/api/delegations", None),
             (
                 "GET",

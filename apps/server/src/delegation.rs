@@ -207,27 +207,12 @@ pub(crate) struct TakeoverPayload {
     expected_controller_epoch: i64,
 }
 
-pub(crate) async fn takeover_delegation_http(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    AxumPath(delegation_id): AxumPath<String>,
-    headers: HeaderMap,
-    uri: Uri,
-    payload: Result<Json<TakeoverPayload>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
-        return response;
-    }
-    if uri.query().is_some() {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
-    }
-    let Ok(Json(payload)) = payload else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
-    };
-    if payload.expected_controller_epoch < 1 {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
-    }
-    let (kind, controller_id, token_id) = match &context.method {
+const MAX_TAKEOVER_HTTP_BODY_BYTES: usize = 4096;
+
+pub(crate) fn controller_from_auth_context(
+    context: &AuthContext,
+) -> (DelegationPrincipalKind, String, Option<&str>) {
+    match &context.method {
         AuthMethod::Browser(_) => (
             DelegationPrincipalKind::HttpBrowser,
             format!("account:{}", context.account_id),
@@ -238,7 +223,45 @@ pub(crate) async fn takeover_delegation_http(
             format!("token:{}", bearer.token_id),
             Some(bearer.token_id.as_str()),
         ),
+    }
+}
+
+pub(crate) async fn takeover_delegation_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(delegation_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    if uri.query().is_some() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
+    }
+    if !is_valid_delegation_id(&delegation_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_delegation");
+    }
+    if let Some(cl) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        && cl > MAX_TAKEOVER_HTTP_BODY_BYTES
+    {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large");
+    }
+    let bytes = match axum::body::to_bytes(body, MAX_TAKEOVER_HTTP_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large"),
     };
+    let Ok(payload) = serde_json::from_slice::<TakeoverPayload>(&bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if payload.expected_controller_epoch < 1 {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let (kind, controller_id, token_id) = controller_from_auth_context(&context);
     match state.store.takeover_delegation(
         &delegation_id,
         context.account_id,
@@ -969,46 +992,22 @@ pub(crate) async fn create_delegation_http(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    let (controller_kind, controller_id, bearer_token_id) = match &context.method {
-        AuthMethod::Browser(_) => (
-            DelegationPrincipalKind::HttpBrowser,
-            format!("account:{}", context.account_id),
-            None,
-        ),
-        AuthMethod::Bearer(bearer) => (
-            DelegationPrincipalKind::HttpToken,
-            format!("token:{}", bearer.token_id),
-            Some(bearer.token_id.as_str()),
-        ),
-    };
+    let (caller_kind, caller_id, bearer_token_id) = controller_from_auth_context(&context);
     if let Err(error) = state.store.check_session_controller_access(
         &parent_session.id,
         context.account_id,
-        expected_controller_epoch.map(|epoch| crate::delegation_db::ControllerExpectation {
+        Some(crate::delegation_db::ControllerExpectation {
             identity: ControllerIdentity {
-                kind: controller_kind,
-                id: &controller_id,
+                kind: caller_kind,
+                id: &caller_id,
             },
-            expected_epoch: Some(epoch),
+            expected_epoch: expected_controller_epoch,
             bearer_token_id,
         }),
         auth::now_unix_secs(),
     ) {
         return delegation_db_error_response(error);
     }
-
-    let (caller_kind, caller_id, bearer_token_id) = match &context.method {
-        AuthMethod::Browser(_) => (
-            DelegationPrincipalKind::HttpBrowser,
-            format!("account:{}", context.account_id),
-            None,
-        ),
-        AuthMethod::Bearer(bearer) => (
-            DelegationPrincipalKind::HttpToken,
-            format!("token:{}", bearer.token_id),
-            Some(bearer.token_id.as_str()),
-        ),
-    };
 
     // 8. R4 Idempotency pre-check BEFORE online parent verification or target probe:
     // recheck Bearer Files scope first, then compare R1 generation-free fingerprint,
@@ -1746,15 +1745,7 @@ pub(crate) async fn handle_delegation_call(
                 account_id,
                 &conn_environment_id,
             ) {
-                let code = match error {
-                    DelegationDbError::NotFound => "not_found",
-                    DelegationDbError::BindingMismatch => "binding_mismatch",
-                    DelegationDbError::StaleControllerEpoch => "stale_controller_epoch",
-                    DelegationDbError::AlreadyTerminal => "already_terminal",
-                    DelegationDbError::Forbidden => "forbidden",
-                    _ => "internal_error",
-                };
-                reply_err(code);
+                reply_err(delegation_db_error_code(&error));
                 return;
             }
 
