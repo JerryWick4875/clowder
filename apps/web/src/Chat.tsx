@@ -185,6 +185,14 @@ export type ReferenceObservation =
       diffScope: ReferenceDiffScope | null
       status: 'unusable'
       reason: string
+      /**
+       * Digest a Server verdict was issued against. When present the verdict
+       * covers only references with exactly that digest, so retrying an older
+       * request must not mark a reference whose digest was updated afterwards
+       * as stale. Panel verdicts leave it undefined: they describe the target
+       * regardless of digest.
+       */
+      digest?: string
     }
 
 interface ChatRequest {
@@ -527,7 +535,8 @@ export function parseSession(value: unknown): ChatSession | null {
   }
 }
 
-const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
+/** Shared by the composer and both panels: a digest is only trusted when it is a full lowercase SHA-256. */
+export const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
 
 function parseReferenceBinding(value: unknown): ReferenceBinding | null {
   if (!isRecord(value)) return null
@@ -1552,7 +1561,13 @@ function verificationReasonDetail(reason: string | null): string {
 const MANUAL_RETRY_GENERATION_REASON =
   '该请求的引用绑定旧连接代次，按原请求 ID 重试只会重复得到冲突；请重新添加当前代次的引用后作为新消息发送（会使用新的请求 ID）。'
 
-function chatErrorReason(code: string): string {
+/**
+ * Human reason for a submit error code. `withReferences` picks the
+ * reference-specific wording for codes whose plain meaning differs: the same
+ * code is about the references when the attempt carried some, and about the
+ * request itself when it carried none.
+ */
+function chatErrorReason(code: string, withReferences = false): string {
   switch (code) {
     case 'stale_controller_epoch':
       return '控制权已被其他客户端更新，请重新核对调用树。'
@@ -1581,9 +1596,13 @@ function chatErrorReason(code: string): string {
     case 'environment_unavailable':
       return '运行环境当前不可用。'
     case 'forbidden':
-      return '当前登录或 Token 没有提交此请求所需的权限；引用文件或 Git 差异需要文件读取权限。'
+      return withReferences
+        ? '当前登录或 Token 没有提交此请求所需的权限；引用文件或 Git 差异需要文件读取权限。'
+        : '当前登录或 Token 没有提交此请求所需的权限。'
     case 'invalid_request':
-      return '请求内容无效，或引用不完整（可能已截断、为二进制、不是常规文件或无读取权限）。'
+      return withReferences
+        ? '请求内容无效，或引用不完整（可能已截断、为二进制、不是常规文件或无读取权限）。'
+        : '请求内容无效。'
     case 'git_config_forbidden':
       return '仓库 Git 配置包含受限制的选项，无法核对差异引用。'
     case 'query_failed':
@@ -1855,13 +1874,18 @@ function referenceStaleness(
   }
   if (observation) {
     if (observation.status === 'unusable') {
-      return {
-        stale: true,
-        reason: 'content',
-        detail: referenceUnusableReason(observation.reason),
+      // A Server verdict carries the digest it was issued against and covers
+      // only references with that digest: retrying an older request must not
+      // mark a reference whose digest was updated afterwards as stale. Panel
+      // verdicts carry no digest and describe the target as a whole.
+      if (observation.digest === undefined || observation.digest === reference.digest) {
+        return {
+          stale: true,
+          reason: 'content',
+          detail: referenceUnusableReason(observation.reason),
+        }
       }
-    }
-    if (observation.digest !== reference.digest) {
+    } else if (observation.digest !== reference.digest) {
       return {
         stale: true,
         reason: 'content',
@@ -1870,6 +1894,53 @@ function referenceStaleness(
     }
   }
   return { stale: false }
+}
+
+/**
+ * Upper bound on remembered panel / Server verdicts. The table is keyed by
+ * logical target and normally holds a handful of entries; the cap keeps a
+ * long-lived tab bounded even when sessions and drafts churn. The least
+ * recently observed targets are dropped first.
+ */
+export const MAX_REFERENCE_OBSERVATIONS = 64
+
+function sameObservation(left: ReferenceObservation, right: ReferenceObservation): boolean {
+  if (left.status !== right.status) return false
+  if (left.status === 'usable') return right.status === 'usable' && left.digest === right.digest
+  return (
+    right.status === 'unusable' &&
+    left.reason === right.reason &&
+    left.digest === right.digest
+  )
+}
+
+/**
+ * Stores the latest verdict for one logical target and keeps the table
+ * bounded: a changed verdict moves the target to the most-recent position and
+ * the least recently observed entries are dropped past
+ * `MAX_REFERENCE_OBSERVATIONS`. An identical verdict returns the same object
+ * (keeping its position) so React can skip the update.
+ */
+export function applyReferenceObservation(
+  current: Record<string, ReferenceObservation>,
+  observation: ReferenceObservation,
+): Record<string, ReferenceObservation> {
+  const key = observationKey(
+    observation.sessionId,
+    observation.kind,
+    observation.path,
+    observation.diffScope,
+  )
+  const existing = current[key]
+  if (existing && sameObservation(existing, observation)) return current
+  const next = { ...current }
+  delete next[key]
+  next[key] = observation
+  const surplus = Object.keys(next).length - MAX_REFERENCE_OBSERVATIONS
+  if (surplus > 0) {
+    for (const evicted of Object.keys(next).slice(0, surplus)) delete next[evicted]
+  }
+  return next
 }
 
 function normalizedTerminal(status: string, error: string | null): { status: string; error: string | null } {
@@ -3149,7 +3220,9 @@ export function Chat({
   const focusHistoryAfterLoad = useRef(false)
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({})
   // Latest panel verdict per (session, kind, path, scope); survives panel
-  // unmounts so a reference observed stale stays stale until re-added.
+  // unmounts so a reference observed stale stays stale until re-added. The
+  // table is bounded by MAX_REFERENCE_OBSERVATIONS (least recently observed
+  // targets are dropped first) so a long-lived tab cannot grow it without limit.
   const [referenceObservations, setReferenceObservations] = useState<
     Record<string, ReferenceObservation>
   >({})
@@ -3474,25 +3547,7 @@ export function Chat({
   )
 
   const observeReference = useCallback((observation: ReferenceObservation) => {
-    setReferenceObservations((current) => {
-      const key = observationKey(
-        observation.sessionId,
-        observation.kind,
-        observation.path,
-        observation.diffScope,
-      )
-      const existing = current[key]
-      if (
-        existing &&
-        existing.status === observation.status &&
-        (observation.status === 'usable'
-          ? existing.status === 'usable' && existing.digest === observation.digest
-          : existing.status === 'unusable' && existing.reason === observation.reason)
-      ) {
-        return current
-      }
-      return { ...current, [key]: observation }
-    })
+    setReferenceObservations((current) => applyReferenceObservation(current, observation))
   }, [])
 
   // References are added only inside an existing session (the Server rejects
@@ -4262,7 +4317,10 @@ export function Chat({
      * A definitive Server verdict against a submitted reference (stale digest,
      * binding/generation mismatch, truncated/binary/unreadable content) marks
      * the matching draft references stale right away; query failures carry no
-     * such verdict and leave them untouched.
+     * such verdict and leave them untouched. The verdict is recorded with the
+     * digest it was issued against, so only a draft reference that still
+     * carries that exact digest is covered (a manual retry replays the
+     * references the Server persisted, which the draft may have updated since).
      */
     function markReferencesStale(code: string) {
       if (references.length === 0 || !REFERENCE_FAILURE_CODES.has(code)) return
@@ -4274,6 +4332,7 @@ export function Chat({
           diffScope: reference.diff_scope,
           status: 'unusable',
           reason: code,
+          digest: reference.digest,
         })
       }
     }
@@ -4445,7 +4504,7 @@ export function Chat({
       const info = await readErrorInfo(response)
       if (pendingSubmissions.current.get(requestId) !== pending) return
       const outcome = classifyErrorState(response, info.code, info.state)
-      const reason = chatErrorReason(info.code)
+      const reason = chatErrorReason(info.code, references.length > 0)
       if (response.status === 409 && DEFINITIVE_CONTROLLER_ERRORS.has(info.code) && finalSessionId) {
         invalidateControllerSnapshot(finalSessionId, info.code)
       }
@@ -4557,6 +4616,7 @@ export function Chat({
   const stopErrorId = useId()
   const stopReasonId = useId()
   const retryHintBase = useId()
+  const staleReasonId = useId()
   function sendHint() {
     if (continuationUnavailable) return '该会话无法继续原生上下文，历史已保留为只读；请新建会话。'
     if (connection === 'connecting') return '实时连接建立中，请稍候再发送；历史与草稿会保留。'
@@ -5446,7 +5506,10 @@ export function Chat({
                       {request.state !== 'accepted' && !view.sawEvent && (
                         <p className={styles.note}>
                           {request.state === 'failed'
-                            ? `消息未提交：${chatErrorReason(request.error ?? 'query_failed')}`
+                            ? `消息未提交：${chatErrorReason(
+                                request.error ?? 'query_failed',
+                                (request.references?.length ?? 0) > 0,
+                              )}`
                             : request.state === 'uncertain'
                               ? '提交结果不确定：消息可能已被接受，尚未收到执行确认。'
                               : '正在提交，尚未收到接受确认。'}
@@ -5627,30 +5690,39 @@ export function Chat({
           />
           {draftReferenceStates.length > 0 && (
             <ul className={styles.toolList} aria-label="草稿引用">
-              {draftReferenceStates.map(({ reference, staleness }) => (
-                <li key={referenceTargetKey(reference)} data-stale={staleness.stale || undefined}>
-                  {reference.kind === 'file' ? <FileText aria-hidden /> : <GitCompare aria-hidden />}
-                  <span>{referenceLabel(reference)}</span>
-                  {staleness.stale ? (
-                    <span title={staleness.detail}>
-                      <Badge tone="warning">
-                        {`已失效 · ${REFERENCE_STALE_LABEL[staleness.reason]}`}
-                      </Badge>
+              {draftReferenceStates.map(({ reference, staleness }, index) => {
+                const staleDetailId = `${staleReasonId}-${index}`
+                return (
+                  <li key={referenceTargetKey(reference)} data-stale={staleness.stale || undefined}>
+                    {reference.kind === 'file' ? <FileText aria-hidden /> : <GitCompare aria-hidden />}
+                    <span>{referenceLabel(reference)}</span>
+                    {staleness.stale ? (
+                      <>
+                        <span title={staleness.detail} aria-describedby={staleDetailId}>
+                          <Badge tone="warning">
+                            {`已失效 · ${REFERENCE_STALE_LABEL[staleness.reason]}`}
+                          </Badge>
+                        </span>
+                        {/* The concrete reason is text for assistive technology, not only a tooltip. */}
+                        <span id={staleDetailId} className={styles.visuallyHidden}>
+                          {staleness.detail}
+                        </span>
+                      </>
+                    ) : (
+                      <Badge tone="neutral">随消息提交</Badge>
+                    )}
+                    <span className={styles.state}>
+                      <Button
+                        variant="quiet"
+                        aria-label={`移除引用 ${referencePathLabel(reference)}`}
+                        onClick={() => removeDraftReference(referenceTargetKey(reference))}
+                      >
+                        移除
+                      </Button>
                     </span>
-                  ) : (
-                    <Badge tone="neutral">随消息提交</Badge>
-                  )}
-                  <span className={styles.state}>
-                    <Button
-                      variant="quiet"
-                      aria-label={`移除引用 ${referencePathLabel(reference)}`}
-                      onClick={() => removeDraftReference(referenceTargetKey(reference))}
-                    >
-                      移除
-                    </Button>
-                  </span>
-                </li>
-              ))}
+                  </li>
+                )
+              })}
             </ul>
           )}
           {activeError && (

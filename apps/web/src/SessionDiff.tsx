@@ -1,7 +1,7 @@
 import { Badge, Button, Empty } from '@clowder/ui'
 import { FileDiff, GitBranch, GitCompare, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import type { ChatReference, ReferenceObservation } from './Chat'
+import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
 import styles from './SessionDiff.module.css'
 
 type DiffScope = 'unstaged' | 'staged'
@@ -137,10 +137,16 @@ export interface SessionDiffProps {
 }
 
 /**
- * Verdicts that prove a previously referenced diff is no longer usable as
- * sent. Transient failures (network, timeout, concurrency, `git_unavailable`,
- * `git_failed`) and binding/protocol mismatches are not reported: they say
- * nothing about the content.
+ * Verdicts that make a previously referenced diff unusable as sent and are
+ * reported to the composer fail-closed. Besides content verdicts (truncated,
+ * invalid UTF-8, response too large, unreadable, not a Git repository,
+ * forbidden or out-of-root Git metadata / config, forbidden or invalid paths)
+ * this deliberately includes binding and environment verdicts (session /
+ * generation / account mismatch, protocol mismatch, offline, revoked,
+ * unavailable): a reference that cannot be re-verified against the current
+ * binding is not safe to send either. Only transient failures (network,
+ * timeout, concurrency, `git_unavailable`, `git_failed`) and cancellations say
+ * nothing about the content and are not reported.
  */
 const REFERENCE_BREAKING_CODES = new Set([
   'forbidden',
@@ -175,8 +181,6 @@ const REFERENCE_BREAKING_CODES = new Set([
   'execution_account_unavailable',
   'not_found',
 ])
-
-const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
 
 const CHANGE_KINDS: GitChangeKind[] = [
   'unmodified',
