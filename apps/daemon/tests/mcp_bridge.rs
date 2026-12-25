@@ -42,6 +42,15 @@ fn sha256_hex_12(s: &str) -> String {
     out
 }
 
+fn make_secure_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("create 0700 tempdir in /tmp");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
 fn make_0700_dir(base: &Path, name: &str) -> PathBuf {
     let p = base.join(name);
     fs::create_dir(&p).unwrap();
@@ -313,7 +322,7 @@ impl BridgeRequestHandler for EchoHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bridge_mode_a_socketpair_auth_and_non_cloexec_fd_isolation() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let rt_dir = make_0700_dir(tmp.path(), "runtime");
 
     // 1. Parent deliberately opens 3 real NON-CLOEXEC FDs: regular file, socket, pipe.
@@ -481,7 +490,7 @@ async fn mcp_bridge_mode_a_socketpair_auth_and_non_cloexec_fd_isolation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bridge_fail_closed_default_handler_exposes_no_tools() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let rt_dir = make_0700_dir(tmp.path(), "runtime");
     let mut cfg = BridgeHostConfig::new("env_t03", "master", 1, daemon_bin());
     cfg.runtime_dir = Some(rt_dir);
@@ -619,7 +628,7 @@ async fn mcp_bridge_rejects_unauthenticated_wrong_peer_and_bad_fds() {
     }
 
     // 6. Shell wrapper script as `bridge_binary`: `/proc/<pid>/exe` is `/bin/sh`, NOT script inode -> rejected!
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let rt_dir = make_0700_dir(tmp.path(), "runtime");
     let wrapper = tmp.path().join("fake_wrapper.sh");
     fs::write(&wrapper, "#!/bin/sh\nsleep 5\n").unwrap();
@@ -723,7 +732,7 @@ async fn mcp_bridge_handshake_timeout_concurrent_cas_replay_and_revoke_race() {
     assert!(out.stdout.is_empty());
 
     // 2. Immediate revoke racing with handshake on bridge A never disrupts active bridge B.
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let rt_dir = make_0700_dir(tmp.path(), "runtime");
     let mut cfg = BridgeHostConfig::new("env_t06", "master", 2, daemon_bin());
     cfg.runtime_dir = Some(rt_dir);
@@ -770,7 +779,7 @@ async fn mcp_bridge_handshake_timeout_concurrent_cas_replay_and_revoke_race() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bridge_multi_parent_isolation_and_context_immutability() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let rt_dir = make_0700_dir(tmp.path(), "runtime");
     let mut cfg = BridgeHostConfig::new("env_t07", "master", 11, daemon_bin());
     cfg.runtime_dir = Some(rt_dir.clone());
@@ -853,7 +862,7 @@ async fn mcp_bridge_multi_parent_isolation_and_context_immutability() {
 
 #[test]
 fn mcp_bridge_pinned_dir_permissions_rename_toctou_and_ledger_file_replace() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
 
     // 1. Strict string-level path rejections.
     for bad in [
@@ -958,7 +967,7 @@ fn mcp_bridge_pinned_dir_permissions_rename_toctou_and_ledger_file_replace() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bridge_dos_quotas_preparse_depth_bounded_stdio_and_slow_reader() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
 
     // 1. Per-bridge concurrency limit (4) + per-parent quota fairness (A full doesn't block B).
     {
@@ -1316,7 +1325,7 @@ async fn mcp_bridge_dos_quotas_preparse_depth_bounded_stdio_and_slow_reader() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bridge_shutdown_deadlines_cancel_panic_drop_and_reaper_handoff() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
 
     // 1. Path A: stdin EOF exits 0 in <= 500ms; revoke_bridge & shutdown <= 500ms, empty residuals.
     {
@@ -1502,7 +1511,7 @@ async fn mcp_bridge_pdeathsig_daemon_sigkill_active_ledger_tamper_and_pid_reuse_
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let locked_daemon = LockedBinary::lock(&daemon_bin()).unwrap();
 
     // T12a: Transient Tokio `spawn_blocking` thread exits MUST NOT kill active Mode A bridge!
@@ -1871,8 +1880,16 @@ async fn mcp_bridge_pdeathsig_daemon_sigkill_active_ledger_tamper_and_pid_reuse_
         );
         assert_eq!(sweep.terminated_orphans, 0);
         assert_eq!(
-            sweep.removed_stale_dirs, 1,
-            "only reused stale dir should be removed"
+            sweep.removed_stale_dirs, 0,
+            "B1 fail-closed: reused stale dir must retain ledger while current-kernel PID is still alive"
+        );
+        assert!(
+            rt_b6
+                .join(sha256_hex_12("env_t12de"))
+                .join("d888882-reused01")
+                .join("breused01.pid.json")
+                .exists(),
+            "B1: reused PID ledger must be retained until process exits"
         );
         assert!(
             other_marker.exists(),
@@ -1892,6 +1909,14 @@ async fn mcp_bridge_pdeathsig_daemon_sigkill_active_ledger_tamper_and_pid_reuse_
         let _ = live_non_bridge_daemon.wait();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
+
+        // After `/bin/sleep` exits (`pidfd_open` returns `ESRCH`), subsequent sweep removes the reused stale dir cleanly!
+        let sweep_after_exit =
+            sweep_stale_bridge_runtimes(Some(&rt_b6), None, "env_t12de", &locked_daemon).unwrap();
+        assert_eq!(
+            sweep_after_exit.removed_stale_dirs, 2,
+            "both dead forged and dead reused stale dirs should now be cleaned once their PIDs are gone"
+        );
 
         let _ = host.shutdown().await;
     }
@@ -2008,7 +2033,7 @@ async fn mcp_bridge_output_sanitization_and_no_secret_leak() {
 
     // 3. End-to-end: handler returning reserved sensitive key is fail-closed to ExecutionFailed
     //    and CANARY value NEVER reaches MCP client!
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = make_secure_tempdir();
     let rt = make_0700_dir(tmp.path(), "rt_t13");
     let handler = Arc::new(EchoHandler {
         seen_contexts: Arc::new(Mutex::new(Vec::new())),

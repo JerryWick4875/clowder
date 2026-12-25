@@ -111,8 +111,13 @@ struct BridgeRuntimeCleanupGuard {
 
 impl BridgeRuntimeCleanupGuard {
     fn shutdown_now(&mut self) {
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown(self.has_residuals.load(Ordering::Acquire));
+        if let Some(rt) = self.runtime.take()
+            && let Err(error) = rt.shutdown(self.has_residuals.load(Ordering::Acquire))
+        {
+            eprintln!(
+                "警告：本地 MCP bridge 运行目录清理未完全完成（{}）。",
+                error
+            );
         }
     }
 }
@@ -569,7 +574,7 @@ where
     delegation.disconnect().await;
     if let Some(host) = bridge_host.take() {
         let report = host.shutdown().await;
-        if !report.residual_pids.is_empty() {
+        if !report.residual_pids.is_empty() || report.runtime_cleanup_inconsistent {
             bridge_has_residuals.store(true, Ordering::Release);
         }
     }

@@ -12,8 +12,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -73,7 +73,7 @@ pub const SWEEP_SIGTERM_TIMEOUT: Duration = Duration::from_millis(500);
 pub const SWEEP_SIGKILL_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_CLOSE_PASSES: usize = 1_024;
-const REAPER_CHANNEL_CAPACITY: usize = 64;
+const REAPER_CHANNEL_CAPACITY: usize = 128;
 const REAPER_FAST_POLL: Duration = Duration::from_millis(20);
 const REAPER_SLOW_POLL: Duration = Duration::from_millis(500);
 const REAPER_FAST_WINDOW: Duration = Duration::from_secs(5);
@@ -439,6 +439,9 @@ pub enum ResidualReason {
     EchildStillAlive,
     WaitpidError,
     ReaperHandoffFailed,
+    SignalFailed,
+    AcquireRollbackFailed,
+    RuntimeCleanupFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,6 +453,7 @@ pub struct ResidualProcess {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BridgeShutdownReport {
     pub residual_pids: Vec<ResidualProcess>,
+    pub runtime_cleanup_inconsistent: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2566,9 +2570,68 @@ fn parse_proc_cmdline_bytes(raw: &[u8]) -> Vec<Vec<u8>> {
 mod linux_impl {
     use super::*;
     use std::ffi::{CStr, CString};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+    /// RAII buffer wrapper that best-effort wipes its backing bytes via
+    /// `wipe_bytes` on drop (including all early returns and error paths).
+    pub(super) struct WipeVecGuard(pub(super) Vec<u8>);
+
+    impl WipeVecGuard {
+        pub(super) fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for WipeVecGuard {
+        fn drop(&mut self) {
+            wipe_bytes(&mut self.0);
+        }
+    }
+
+    /// Wait-free fallback ring for recording `ReaperHandoffFailed` PIDs from
+    /// strictly non-blocking `Drop` paths when the shared `residuals` mutex is
+    /// contended (`TryLockError::WouldBlock`).
+    const HANDOFF_FALLBACK_SLOTS: usize = 64;
+
+    pub(super) struct LockFreeHandoffResiduals {
+        pids: [AtomicU32; HANDOFF_FALLBACK_SLOTS],
+        cursor: AtomicUsize,
+    }
+
+    impl LockFreeHandoffResiduals {
+        pub(super) fn new() -> Self {
+            Self {
+                pids: std::array::from_fn(|_| AtomicU32::new(0)),
+                cursor: AtomicUsize::new(0),
+            }
+        }
+
+        pub(super) fn record(&self, pid: u32) {
+            if pid == 0 {
+                return;
+            }
+            let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
+            self.pids[idx].store(pid, Ordering::Release);
+        }
+
+        pub(super) fn drain_into(&self, out: &mut Vec<ResidualProcess>) {
+            for slot in &self.pids {
+                let pid = slot.swap(0, Ordering::AcqRel);
+                if pid != 0
+                    && !out
+                        .iter()
+                        .any(|r| r.pid == pid && r.reason == ResidualReason::ReaperHandoffFailed)
+                {
+                    out.push(ResidualProcess {
+                        pid,
+                        reason: ResidualReason::ReaperHandoffFailed,
+                    });
+                }
+            }
+        }
+    }
 
     use tokio::io::unix::AsyncFd;
     use tokio::io::{AsyncRead, ReadBuf};
@@ -2676,14 +2739,15 @@ mod linux_impl {
         fn probe_alive(&self, pid: u32, expected_starttime: u64) -> ProbeOutcome {
             match pidfd_open_raw(pid) {
                 Ok(Some(fd)) => {
-                    // Close test pidfd after inspecting `/proc/<pid>/stat`.
+                    // Close test pidfd unconditionally after inspecting `/proc/<pid>/stat`.
+                    // Fail closed (`ProbeOutcome::Alive`) on `/proc` read errors, missing stat,
+                    // or zombie state while `pidfd` is open; only return `Absent` when
+                    // `starttime_ticks` proves PID reuse by a different process.
                     let outcome = match read_proc_stat_raw(pid) {
-                        Ok(Some(st))
-                            if st.state != b'Z' && st.starttime_ticks == expected_starttime =>
-                        {
-                            ProbeOutcome::Alive
+                        Ok(Some(st)) if st.starttime_ticks != expected_starttime => {
+                            ProbeOutcome::Absent
                         }
-                        _ => ProbeOutcome::Absent,
+                        Ok(Some(_)) | Ok(None) | Err(_) => ProbeOutcome::Alive,
                     };
                     // SAFETY: `fd` was returned by `pidfd_open`.
                     unsafe {
@@ -2899,7 +2963,7 @@ mod linux_impl {
         }
     }
 
-    fn read_boot_id_raw() -> Result<String, BridgeError> {
+    pub(super) fn read_boot_id_raw() -> Result<String, BridgeError> {
         let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map_err(|_| BridgeError::UnsupportedPlatform)?;
         let trimmed = raw.trim();
@@ -2912,7 +2976,9 @@ mod linux_impl {
     pub(super) fn read_proc_stat_raw(pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
         let path = format!("/proc/{pid}/stat");
         match std::fs::read(&path) {
-            Ok(bytes) => Ok(parse_proc_stat_bytes(&bytes)),
+            Ok(bytes) => parse_proc_stat_bytes(&bytes)
+                .map(Some)
+                .ok_or(BridgeError::IoFailed),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
             Err(_) => Err(BridgeError::IoFailed),
@@ -2929,7 +2995,7 @@ mod linux_impl {
             Ok(Some((st.st_dev, st.st_ino)))
         } else {
             let err = last_errno();
-            if matches!(err, libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM) {
+            if matches!(err, libc::ENOENT | libc::ESRCH) {
                 Ok(None)
             } else {
                 Err(BridgeError::IoFailed)
@@ -3068,6 +3134,130 @@ mod linux_impl {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct DirStatMeta {
+        pub(super) mode: u32,
+        pub(super) uid: u32,
+    }
+
+    pub(super) trait PathWalkBackend {
+        type Handle;
+
+        fn current_euid(&self) -> u32;
+        fn open_root(&self) -> Result<Self::Handle, BridgeError>;
+        fn open_child_nofollow(
+            &self,
+            parent: &Self::Handle,
+            segment: &CStr,
+        ) -> Result<Self::Handle, BridgeError>;
+        fn stat_handle(&self, handle: &Self::Handle) -> Result<DirStatMeta, BridgeError>;
+    }
+
+    pub(super) struct LinuxPathWalkBackend;
+
+    impl PathWalkBackend for LinuxPathWalkBackend {
+        type Handle = OwnedFd;
+
+        fn current_euid(&self) -> u32 {
+            // SAFETY: `geteuid` has no preconditions.
+            unsafe { libc::geteuid() }
+        }
+
+        fn open_root(&self) -> Result<OwnedFd, BridgeError> {
+            let root_c = CString::new("/").expect("static slash");
+            // SAFETY: Opening `/` with `O_DIRECTORY | O_CLOEXEC`.
+            let raw = unsafe {
+                libc::open(
+                    root_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            // SAFETY: `raw` is newly opened.
+            Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+
+        fn open_child_nofollow(
+            &self,
+            parent: &OwnedFd,
+            segment: &CStr,
+        ) -> Result<OwnedFd, BridgeError> {
+            let next_raw = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    segment.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = last_errno();
+                return Err(match err {
+                    libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM => {
+                        BridgeError::InsecurePath
+                    }
+                    _ => BridgeError::IoFailed,
+                });
+            }
+            // SAFETY: `next_raw` is newly opened.
+            Ok(unsafe { OwnedFd::from_raw_fd(next_raw) })
+        }
+
+        fn stat_handle(&self, handle: &OwnedFd) -> Result<DirStatMeta, BridgeError> {
+            let st = fstat_raw(handle.as_raw_fd()).map_err(|_| BridgeError::InsecurePath)?;
+            Ok(DirStatMeta {
+                mode: st.st_mode,
+                uid: st.st_uid,
+            })
+        }
+    }
+
+    /// Verifies a parent directory component opened during `walk_parents_nofollow`:
+    /// - Must be a real directory (`S_ISDIR`).
+    /// - Must be owned by `euid` or `root` (`0`); foreign non-root UIDs are rejected.
+    /// - Must NOT be group-writable or world-writable (`mode & 0o022 == 0`), except
+    ///   for root-owned sticky system directories (`uid == 0 && S_ISVTX`, e.g. `/tmp`),
+    ///   where POSIX sticky bit prevents non-root users from renaming or unlinking
+    ///   `euid`-owned entries. Non-root sticky directories and non-sticky writable
+    ///   root directories are rejected fail-closed.
+    pub(super) fn verify_parent_dir_meta(meta: DirStatMeta, euid: u32) -> Result<(), BridgeError> {
+        if (meta.mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(BridgeError::InsecurePath);
+        }
+        let is_owner = meta.uid == euid;
+        let is_root = meta.uid == 0;
+        if !is_owner && !is_root {
+            return Err(BridgeError::InsecurePath);
+        }
+        if (meta.mode & 0o022) != 0 {
+            let is_root_sticky = is_root && (meta.mode & libc::S_ISVTX) != 0;
+            if !is_root_sticky {
+                return Err(BridgeError::InsecurePath);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn walk_parents_nofollow_with<B: PathWalkBackend>(
+        backend: &B,
+        segments: &[String],
+    ) -> Result<B::Handle, BridgeError> {
+        let euid = backend.current_euid();
+        let mut cur = backend.open_root()?;
+        let root_meta = backend.stat_handle(&cur)?;
+        verify_parent_dir_meta(root_meta, euid)?;
+
+        for seg in segments {
+            let cseg = validate_c_segment(seg)?;
+            let next = backend.open_child_nofollow(&cur, &cseg)?;
+            let meta = backend.stat_handle(&next)?;
+            verify_parent_dir_meta(meta, euid)?;
+            cur = next;
+        }
+        Ok(cur)
+    }
+
     impl PinnedRuntimeDir {
         pub fn dev_ino(&self) -> (u64, u64) {
             (self.dev, self.ino)
@@ -3095,41 +3285,7 @@ mod linux_impl {
         }
 
         fn walk_parents_nofollow(segments: &[String]) -> Result<OwnedFd, BridgeError> {
-            let root_c = CString::new("/").expect("static slash");
-            // SAFETY: Opening `/` with `O_DIRECTORY | O_CLOEXEC`.
-            let raw = unsafe {
-                libc::open(
-                    root_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if raw < 0 {
-                return Err(BridgeError::IoFailed);
-            }
-            // SAFETY: `raw` is newly opened.
-            let mut cur = unsafe { OwnedFd::from_raw_fd(raw) };
-            for seg in segments {
-                let cseg = validate_c_segment(seg)?;
-                let next_raw = unsafe {
-                    libc::openat(
-                        cur.as_raw_fd(),
-                        cseg.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if next_raw < 0 {
-                    let err = last_errno();
-                    return Err(match err {
-                        libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM => {
-                            BridgeError::InsecurePath
-                        }
-                        _ => BridgeError::IoFailed,
-                    });
-                }
-                // SAFETY: `next_raw` is newly opened.
-                cur = unsafe { OwnedFd::from_raw_fd(next_raw) };
-            }
-            Ok(cur)
+            walk_parents_nofollow_with(&LinuxPathWalkBackend, segments)
         }
 
         /// Opens an existing directory strictly without following any symlink
@@ -3327,7 +3483,17 @@ mod linux_impl {
             }
             // SAFETY: `raw` is newly opened.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::InsecurePath)?;
+            let st = match fstat_raw(fd.as_raw_fd()) {
+                Ok(st) => st,
+                Err(_) => {
+                    drop(fd);
+                    unsafe {
+                        let _ = libc::unlinkat(self.fd.as_raw_fd(), cname.as_ptr(), 0);
+                    }
+                    return Err(BridgeError::InsecurePath);
+                }
+            };
+            let dev_ino = (st.st_dev, st.st_ino);
             // SAFETY: `geteuid` has no preconditions.
             let euid = unsafe { libc::geteuid() };
             if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
@@ -3335,13 +3501,17 @@ mod linux_impl {
                 || (st.st_mode & 0o077) != 0
                 || st.st_nlink != 1
             {
+                let _ = self.safe_unlinkat(name, dev_ino);
+                drop(fd);
                 return Err(BridgeError::InsecurePath);
             }
             let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
+                let _ = self.safe_unlinkat(name, dev_ino);
+                drop(fd);
                 return Err(BridgeError::SystemCallFailed);
             }
-            Ok((fd, (st.st_dev, st.st_ino)))
+            Ok((fd, dev_ino))
         }
 
         /// Opens existing `instance.lock` WITHOUT `O_CREAT`, verifies attributes,
@@ -3446,7 +3616,16 @@ mod linux_impl {
                 written += rc as usize;
             }
 
-            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::IoFailed)?;
+            let st = match fstat_raw(fd.as_raw_fd()) {
+                Ok(st) => st,
+                Err(_) => {
+                    drop(fd);
+                    unsafe {
+                        let _ = libc::unlinkat(self.fd.as_raw_fd(), ctmp.as_ptr(), 0);
+                    }
+                    return Err(BridgeError::IoFailed);
+                }
+            };
             // SAFETY: `geteuid` has no preconditions.
             let euid = unsafe { libc::geteuid() };
             if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
@@ -3684,13 +3863,200 @@ mod linux_impl {
         Err(BridgeError::InsecurePath)
     }
 
-    // --- BridgeRuntimeInstance (dual flock + owner.json inode binding) ---
+    // --- BridgeRuntimeInstance (dual flock + owner.json inode binding + B5 RAII rollback) ---
+
+    pub(super) trait AcquireBackend {
+        fn check_pidfd_supported(&self) -> Result<(), BridgeError>;
+        fn host_pid(&self) -> u32;
+        fn random_nonce(&self) -> Result<String, BridgeError>;
+        fn try_flock_inst_dir(&self, inst_dir: &PinnedRuntimeDir) -> Result<bool, BridgeError>;
+        fn create_lock_file(
+            &self,
+            inst_dir: &PinnedRuntimeDir,
+            name: &str,
+        ) -> Result<(OwnedFd, (u64, u64)), BridgeError>;
+        fn read_host_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError>;
+        fn read_boot_id(&self) -> Result<String, BridgeError>;
+        fn serialize_owner_ledger(&self, ledger: &OwnerLedger) -> Result<Vec<u8>, BridgeError>;
+        fn write_owner_ledger(
+            &self,
+            inst_dir: &PinnedRuntimeDir,
+            name: &str,
+            bytes: &[u8],
+        ) -> Result<(u64, u64), BridgeError>;
+        fn post_owner_write_hook(&self, _inst_dir: &PinnedRuntimeDir) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    pub(super) struct LinuxAcquireBackend;
+
+    impl AcquireBackend for LinuxAcquireBackend {
+        fn check_pidfd_supported(&self) -> Result<(), BridgeError> {
+            check_pidfd_self_support()
+        }
+
+        fn host_pid(&self) -> u32 {
+            // SAFETY: `getpid` is always safe.
+            (unsafe { libc::getpid() }) as u32
+        }
+
+        fn random_nonce(&self) -> Result<String, BridgeError> {
+            Ok(bytes_to_hex(&getrandom_bytes::<4>()?))
+        }
+
+        fn try_flock_inst_dir(&self, inst_dir: &PinnedRuntimeDir) -> Result<bool, BridgeError> {
+            inst_dir.try_flock_exclusive()
+        }
+
+        fn create_lock_file(
+            &self,
+            inst_dir: &PinnedRuntimeDir,
+            name: &str,
+        ) -> Result<(OwnedFd, (u64, u64)), BridgeError> {
+            inst_dir.create_exclusive_lock_file(name)
+        }
+
+        fn read_host_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+            read_proc_stat_raw(pid)
+        }
+
+        fn read_boot_id(&self) -> Result<String, BridgeError> {
+            read_boot_id_raw()
+        }
+
+        fn serialize_owner_ledger(&self, ledger: &OwnerLedger) -> Result<Vec<u8>, BridgeError> {
+            serde_json::to_vec(ledger).map_err(|_| BridgeError::IoFailed)
+        }
+
+        fn write_owner_ledger(
+            &self,
+            inst_dir: &PinnedRuntimeDir,
+            name: &str,
+            bytes: &[u8],
+        ) -> Result<(u64, u64), BridgeError> {
+            inst_dir.write_atomic_ledger(name, bytes)
+        }
+    }
+
+    /// RAII rollback guard for `BridgeRuntimeInstance::acquire` (B5).
+    /// Ensures any failure after creating the instance directory safely unlinks
+    /// any bound `owner.json` / `instance.lock` by `(st_dev, st_ino)`, releases
+    /// both `flock` FDs, and removes the empty instance directory. Any rollback
+    /// failure records `ResidualReason::AcquireRollbackFailed` and is surfaced.
+    struct InstanceAcquireRollbackGuard<'a> {
+        env_dir: Option<PinnedRuntimeDir>,
+        inst_dir_name: String,
+        inst_dir: Option<Arc<PinnedRuntimeDir>>,
+        lock_fd: Option<OwnedFd>,
+        lock_dev_ino: Option<(u64, u64)>,
+        owner_ledger_dev_ino: Option<(u64, u64)>,
+        host_pid: u32,
+        rollback_residuals: Option<&'a Mutex<Vec<ResidualProcess>>>,
+        rollback_failed: &'a mut bool,
+        committed: bool,
+    }
+
+    impl<'a> InstanceAcquireRollbackGuard<'a> {
+        fn rollback_now(&mut self) {
+            if self.committed {
+                return;
+            }
+            self.committed = true;
+
+            let mut inconsistent = false;
+
+            if let Some(inst_dir) = self.inst_dir.as_ref() {
+                if let Some(owner_di) = self.owner_ledger_dev_ino.take() {
+                    match inst_dir.safe_unlinkat("owner.json", owner_di) {
+                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                            inconsistent = true;
+                        }
+                    }
+                }
+                if let Some(lock_di) = self.lock_dev_ino.take() {
+                    match inst_dir.safe_unlinkat("instance.lock", lock_di) {
+                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                            inconsistent = true;
+                        }
+                    }
+                }
+            }
+
+            // Release `instance.lock` flock and close FD before dropping `inst_dir`.
+            let _ = self.lock_fd.take();
+
+            // Record `(dev, ino)` and drop `inst_dir` to release `inst_dirfd` flock.
+            let inst_dir_dev_ino = self.inst_dir.take().map(|d| d.dev_ino());
+
+            if let (Some(env_dir), Some(dir_di)) = (self.env_dir.take(), inst_dir_dev_ino) {
+                match env_dir.safe_rmdir_child(&self.inst_dir_name, dir_di) {
+                    Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                    Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                        inconsistent = true;
+                    }
+                }
+            }
+
+            if inconsistent {
+                *self.rollback_failed = true;
+                if let Some(residuals) = self.rollback_residuals {
+                    let mut guard = residuals.lock().unwrap_or_else(|p| p.into_inner());
+                    if !guard.iter().any(|r| {
+                        r.pid == self.host_pid && r.reason == ResidualReason::AcquireRollbackFailed
+                    }) {
+                        guard.push(ResidualProcess {
+                            pid: self.host_pid,
+                            reason: ResidualReason::AcquireRollbackFailed,
+                        });
+                    }
+                }
+            }
+        }
+
+        fn commit(
+            mut self,
+            owner_identity: ProcessIdentity,
+        ) -> Result<BridgeRuntimeInstance, BridgeError> {
+            let env_dir = self.env_dir.take().ok_or(BridgeError::SystemCallFailed)?;
+            let inst_dir = self.inst_dir.take().ok_or(BridgeError::SystemCallFailed)?;
+            let lock_fd = self.lock_fd.take().ok_or(BridgeError::SystemCallFailed)?;
+            let lock_dev_ino = self
+                .lock_dev_ino
+                .take()
+                .ok_or(BridgeError::SystemCallFailed)?;
+            let owner_ledger_dev_ino = self
+                .owner_ledger_dev_ino
+                .take()
+                .ok_or(BridgeError::SystemCallFailed)?;
+            self.committed = true;
+
+            Ok(BridgeRuntimeInstance {
+                env_dir,
+                inst_dir_name: std::mem::take(&mut self.inst_dir_name),
+                inst_dir,
+                lock_fd: AtomicI32::new(lock_fd.into_raw_fd()),
+                lock_dev_ino,
+                owner_ledger_dev_ino,
+                owner_identity,
+                shutdown_done: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Drop for InstanceAcquireRollbackGuard<'_> {
+        fn drop(&mut self) {
+            self.rollback_now();
+        }
+    }
 
     pub struct BridgeRuntimeInstance {
         env_dir: PinnedRuntimeDir,
         inst_dir_name: String,
         inst_dir: Arc<PinnedRuntimeDir>,
-        lock_fd: Mutex<Option<OwnedFd>>,
+        lock_fd: AtomicI32,
         lock_dev_ino: (u64, u64),
         owner_ledger_dev_ino: (u64, u64),
         owner_identity: ProcessIdentity,
@@ -3704,7 +4070,25 @@ mod linux_impl {
             environment_id: &str,
             locked_exe: &LockedBinary,
         ) -> Result<Self, BridgeError> {
-            check_pidfd_self_support()?;
+            Self::acquire_with(
+                &LinuxAcquireBackend,
+                runtime_dir,
+                state_dir,
+                environment_id,
+                locked_exe.dev_ino(),
+                None,
+            )
+        }
+
+        pub(super) fn acquire_with<A: AcquireBackend>(
+            backend: &A,
+            runtime_dir: Option<&Path>,
+            state_dir: Option<&Path>,
+            environment_id: &str,
+            locked_exe_dev_ino: (u64, u64),
+            rollback_residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<Self, BridgeError> {
+            backend.check_pidfd_supported()?;
             if environment_id.is_empty() || environment_id.len() > 128 {
                 return Err(BridgeError::InvalidConfig);
             }
@@ -3712,53 +4096,95 @@ mod linux_impl {
             let env_hash = &sha256_hex(environment_id.as_bytes())[..12];
             let env_dir = root.open_or_create_subdir_0700(env_hash)?;
 
-            // SAFETY: `getpid` is always safe.
-            let host_pid = unsafe { libc::getpid() } as u32;
-            let nonce = bytes_to_hex(&getrandom_bytes::<4>()?);
+            let host_pid = backend.host_pid();
+            let nonce = backend.random_nonce()?;
             let inst_dir_name = format!("d{host_pid}-{nonce}");
             let inst_dir = Arc::new(env_dir.create_exclusive_subdir_0700(&inst_dir_name)?);
 
-            // Dual lock #1: flock on `inst_dirfd`.
-            if !inst_dir.try_flock_exclusive()? {
-                return Err(BridgeError::SystemCallFailed);
+            let mut rollback_failed = false;
+            let res = (|| -> Result<BridgeRuntimeInstance, BridgeError> {
+                let mut guard = InstanceAcquireRollbackGuard {
+                    env_dir: Some(env_dir),
+                    inst_dir_name,
+                    inst_dir: Some(inst_dir),
+                    lock_fd: None,
+                    lock_dev_ino: None,
+                    owner_ledger_dev_ino: None,
+                    host_pid,
+                    rollback_residuals,
+                    rollback_failed: &mut rollback_failed,
+                    committed: false,
+                };
+
+                // Dual lock #1: flock on `inst_dirfd`.
+                let dir_locked = {
+                    let d = guard.inst_dir.as_ref().expect("inst_dir armed");
+                    backend.try_flock_inst_dir(d)?
+                };
+                if !dir_locked {
+                    return Err(BridgeError::SystemCallFailed);
+                }
+
+                // Dual lock #2: exclusive `instance.lock` FD + flock.
+                let (lock_fd, lock_dev_ino) = {
+                    let d = guard.inst_dir.as_ref().expect("inst_dir armed");
+                    backend.create_lock_file(d, "instance.lock")?
+                };
+                guard.lock_fd = Some(lock_fd);
+                guard.lock_dev_ino = Some(lock_dev_ino);
+
+                let stat = backend
+                    .read_host_proc_stat(host_pid)?
+                    .ok_or(BridgeError::SystemCallFailed)?;
+                let boot_id = backend.read_boot_id()?;
+                let (exe_dev, exe_ino) = locked_exe_dev_ino;
+                let owner_identity = ProcessIdentity {
+                    pid: host_pid,
+                    starttime_ticks: stat.starttime_ticks,
+                    boot_id,
+                    exe_dev,
+                    exe_ino,
+                };
+
+                let (dir_dev, dir_ino) = guard.inst_dir.as_ref().expect("inst_dir armed").dev_ino();
+                let owner_ledger = OwnerLedger {
+                    dir_dev,
+                    dir_ino,
+                    lock_dev: lock_dev_ino.0,
+                    lock_ino: lock_dev_ino.1,
+                    instance_nonce: nonce,
+                    owner: owner_identity.clone(),
+                };
+                let json_bytes = backend.serialize_owner_ledger(&owner_ledger)?;
+                let owner_ledger_dev_ino = {
+                    let d = guard.inst_dir.as_ref().expect("inst_dir armed");
+                    backend.write_owner_ledger(d, "owner.json", &json_bytes)?
+                };
+                guard.owner_ledger_dev_ino = Some(owner_ledger_dev_ino);
+
+                {
+                    let d = guard.inst_dir.as_ref().expect("inst_dir armed");
+                    backend.post_owner_write_hook(d)?;
+                }
+
+                guard.commit(owner_identity)
+            })();
+
+            match res {
+                Ok(inst) => Ok(inst),
+                Err(_) if rollback_failed => Err(BridgeError::LedgerInconsistent),
+                Err(err) => Err(err),
             }
-            // Dual lock #2: exclusive `instance.lock` FD + flock.
-            let (lock_fd, lock_dev_ino) = inst_dir.create_exclusive_lock_file("instance.lock")?;
+        }
 
-            let stat = read_proc_stat_raw(host_pid)?.ok_or(BridgeError::SystemCallFailed)?;
-            let boot_id = read_boot_id_raw()?;
-            let (exe_dev, exe_ino) = locked_exe.dev_ino();
-            let owner_identity = ProcessIdentity {
-                pid: host_pid,
-                starttime_ticks: stat.starttime_ticks,
-                boot_id,
-                exe_dev,
-                exe_ino,
-            };
-
-            let (dir_dev, dir_ino) = inst_dir.dev_ino();
-            let owner_ledger = OwnerLedger {
-                dir_dev,
-                dir_ino,
-                lock_dev: lock_dev_ino.0,
-                lock_ino: lock_dev_ino.1,
-                instance_nonce: nonce,
-                owner: owner_identity.clone(),
-            };
-            let json_bytes =
-                serde_json::to_vec(&owner_ledger).map_err(|_| BridgeError::IoFailed)?;
-            let owner_ledger_dev_ino = inst_dir.write_atomic_ledger("owner.json", &json_bytes)?;
-
-            Ok(Self {
-                env_dir,
-                inst_dir_name,
-                inst_dir,
-                lock_fd: Mutex::new(Some(lock_fd)),
-                lock_dev_ino,
-                owner_ledger_dev_ino,
-                owner_identity,
-                shutdown_done: AtomicBool::new(false),
-            })
+        fn release_lock_fd(&self) {
+            let raw = self.lock_fd.swap(-1, Ordering::AcqRel);
+            if raw >= 0 {
+                // SAFETY: `raw` was exclusively owned by `self.lock_fd` and swapped to `-1`.
+                unsafe {
+                    let _ = libc::close(raw);
+                }
+            }
         }
 
         pub fn inst_dir(&self) -> Arc<PinnedRuntimeDir> {
@@ -3807,54 +4233,94 @@ mod linux_impl {
         /// empty instance directory ONLY when `has_residuals == false`.
         /// When `has_residuals == true`, retains all ledger files & directory
         /// intact for the next startup sweep (§3.6(2), B9).
-        pub fn shutdown(&self, has_residuals: bool) {
+        /// Surfaces any `safe_unlinkat` / `safe_rmdir_child` inconsistency or
+        /// I/O error as `Err(BridgeError::LedgerInconsistent)` instead of
+        /// silently ignoring it.
+        pub fn shutdown(&self, has_residuals: bool) -> Result<(), BridgeError> {
             if self.shutdown_done.swap(true, Ordering::AcqRel) {
-                return;
+                return Ok(());
             }
+            let mut inconsistent = false;
             if !has_residuals {
-                let _ = self
+                match self
                     .inst_dir
-                    .safe_unlinkat("owner.json", self.owner_ledger_dev_ino);
-                let _ = self
-                    .inst_dir
-                    .safe_unlinkat("instance.lock", self.lock_dev_ino);
+                    .safe_unlinkat("owner.json", self.owner_ledger_dev_ino)
+                {
+                    Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                    Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                        inconsistent = true;
+                    }
+                }
+                if !inconsistent {
+                    match self
+                        .inst_dir
+                        .safe_unlinkat("instance.lock", self.lock_dev_ino)
+                    {
+                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                            inconsistent = true;
+                        }
+                    }
+                }
             }
-            // Drop `lock_fd` to release file lock.
-            let mut guard = self
-                .lock_fd
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let _ = guard.take();
-            drop(guard);
+            // Always release `lock_fd` lock-free to avoid leaking FD/flock.
+            self.release_lock_fd();
 
-            if !has_residuals {
-                let _ = self
+            if !has_residuals && !inconsistent {
+                match self
                     .env_dir
-                    .safe_rmdir_child(&self.inst_dir_name, self.inst_dir.dev_ino());
+                    .safe_rmdir_child(&self.inst_dir_name, self.inst_dir.dev_ino())
+                {
+                    Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                    Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                        inconsistent = true;
+                    }
+                }
+            }
+
+            if inconsistent {
+                Err(BridgeError::LedgerInconsistent)
+            } else {
+                Ok(())
             }
         }
     }
 
     impl Drop for BridgeRuntimeInstance {
         fn drop(&mut self) {
-            // If `shutdown` was never called explicitly, preserve ledgers
-            // conservatively if any `b*.pid.json` still exists; otherwise clean up.
-            if !self.shutdown_done.load(Ordering::Acquire) {
-                let has_bridge_ledgers = self
-                    .inst_dir
-                    .list_entry_names()
-                    .map(|names| {
-                        names
-                            .iter()
-                            .any(|n| n.starts_with('b') && n.ends_with(".pid.json"))
-                    })
-                    .unwrap_or(true);
-                self.shutdown(has_bridge_ledgers);
-            }
+            // Strictly O(1) non-blocking Drop (B3): release lock FD lock-free
+            // without Mutex locks or directory scanning/unlink I/O. If explicit
+            // `shutdown()` was never called, ledgers are conservatively retained
+            // for the next startup sweep once locks close.
+            self.shutdown_done.store(true, Ordering::Release);
+            self.release_lock_fd();
         }
     }
 
-    // --- Startup Sweep (§3.7, B6 & B9) ---
+    // --- Startup Sweep (§3.7, B1, B2, B6 & B9) ---
+
+    /// RAII guard guaranteeing `backend.close_pidfd(fd)` runs on every return,
+    /// `continue`, error, or panic path (B2).
+    struct PidfdGuard<'a, B: SweepProcessBackend> {
+        backend: &'a B,
+        fd: i32,
+    }
+
+    impl<'a, B: SweepProcessBackend> PidfdGuard<'a, B> {
+        fn new(backend: &'a B, fd: i32) -> Self {
+            Self { backend, fd }
+        }
+
+        fn fd(&self) -> i32 {
+            self.fd
+        }
+    }
+
+    impl<B: SweepProcessBackend> Drop for PidfdGuard<'_, B> {
+        fn drop(&mut self) {
+            self.backend.close_pidfd(self.fd);
+        }
+    }
 
     pub(super) fn sweep_stale_bridge_runtimes_with<B: SweepProcessBackend>(
         backend: &B,
@@ -3940,22 +4406,48 @@ mod linux_impl {
                 continue;
             }
 
-            // Step 3: verify owner liveness.
-            if owner_ledger.owner.boot_id == current_boot_id
-                && let Ok(Some(st)) = backend.read_proc_stat(owner_ledger.owner.pid)
-                && st.state != b'Z'
-                && st.starttime_ticks == owner_ledger.owner.starttime_ticks
-                && let Ok(Some(exe)) = backend.read_proc_exe_dev_ino(owner_ledger.owner.pid)
-                && exe == (owner_ledger.owner.exe_dev, owner_ledger.owner.exe_ino)
-            {
-                report.skipped_active_instances += 1;
-                continue;
+            // Step 3: verify owner liveness (B1: strictly fail-closed on any `/proc` read error,
+            // zombie owner with matching starttime, or missing `/proc/<owner>/exe`).
+            if owner_ledger.owner.boot_id == current_boot_id {
+                match backend.read_proc_stat(owner_ledger.owner.pid) {
+                    Ok(Some(st)) => {
+                        if st.starttime_ticks == owner_ledger.owner.starttime_ticks {
+                            if st.state == b'Z' {
+                                report.skipped_inconsistent_ledger += 1;
+                                continue;
+                            }
+                            match backend.read_proc_exe_dev_ino(owner_ledger.owner.pid) {
+                                Ok(Some(exe))
+                                    if exe
+                                        == (
+                                            owner_ledger.owner.exe_dev,
+                                            owner_ledger.owner.exe_ino,
+                                        ) =>
+                                {
+                                    report.skipped_active_instances += 1;
+                                    continue;
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) | Err(_) => {
+                                    report.skipped_inconsistent_ledger += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        report.skipped_inconsistent_ledger += 1;
+                        continue;
+                    }
+                }
             }
 
             // Step 4: iterate `b*.pid.json` records.
             let mut dir_inconsistent = 0usize;
             let mut dir_live_parent = 0usize;
             let mut dir_residual = 0usize;
+            let mut dir_pid_reused = 0usize;
 
             let files = match stale_dir.list_entry_names() {
                 Ok(f) => f,
@@ -3996,78 +4488,171 @@ mod linux_impl {
                 }
 
                 if rec.bridge.boot_id != current_boot_id {
-                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    match stale_dir.safe_unlinkat(&fname, rec_dev_ino) {
+                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                            dir_inconsistent += 1;
+                        }
+                    }
                     continue;
                 }
 
-                let pidfd = match backend.pidfd_open(rec.bridge.pid)? {
-                    Some(fd) => fd,
-                    None => {
-                        let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                let raw_pidfd = match backend.pidfd_open(rec.bridge.pid) {
+                    Ok(Some(fd)) => fd,
+                    Ok(None) => {
+                        match stale_dir.safe_unlinkat(&fname, rec_dev_ino) {
+                            Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                            Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                                dir_inconsistent += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(BridgeError::UnsupportedPlatform) => {
+                        return Err(BridgeError::UnsupportedPlatform);
+                    }
+                    Err(_) => {
+                        dir_inconsistent += 1;
                         continue;
                     }
                 };
 
-                // 6-point verification while holding `pidfd`.
-                let stat_opt = backend.read_proc_stat(rec.bridge.pid).ok().flatten();
-                let exe_opt = backend.read_proc_exe_dev_ino(rec.bridge.pid).ok().flatten();
-                let uid_opt = backend.read_proc_uid(rec.bridge.pid).ok().flatten();
-                let cmd_opt = backend.read_proc_cmdline(rec.bridge.pid).ok().flatten();
+                // RAII guard guarantees `close_pidfd` runs on EVERY exit path (B2).
+                let pidfd = PidfdGuard::new(backend, raw_pidfd);
 
-                let Some(live_stat) = stat_opt else {
-                    backend.close_pidfd(pidfd);
-                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
-                    continue;
+                // B1: 6-point verification while holding `pidfd`. NEVER flatten `/proc`
+                // errors into absence, NEVER signal on uncertain identity, and NEVER
+                // unlink a current-kernel process's ledger without `pidfd` exit
+                // confirmation (`poll_pidfd_exit == Exited`).
+                let live_stat = match backend.read_proc_stat(rec.bridge.pid) {
+                    Ok(Some(st)) => st,
+                    Ok(None) | Err(_) => {
+                        dir_inconsistent += 1;
+                        continue;
+                    }
                 };
                 if live_stat.state == b'Z' {
-                    backend.close_pidfd(pidfd);
-                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    dir_inconsistent += 1;
+                    continue;
+                }
+
+                let live_exe = match backend.read_proc_exe_dev_ino(rec.bridge.pid) {
+                    Ok(Some(exe)) => exe,
+                    Ok(None) | Err(_) => {
+                        dir_inconsistent += 1;
+                        continue;
+                    }
+                };
+                let live_uid = match backend.read_proc_uid(rec.bridge.pid) {
+                    Ok(Some(uid)) => uid,
+                    Ok(None) | Err(_) => {
+                        dir_inconsistent += 1;
+                        continue;
+                    }
+                };
+                let live_cmdline = match backend.read_proc_cmdline(rec.bridge.pid) {
+                    Ok(Some(cmd)) => cmd,
+                    Ok(None) | Err(_) => {
+                        dir_inconsistent += 1;
+                        continue;
+                    }
+                };
+
+                if (rec.bridge.exe_dev, rec.bridge.exe_ino) != locked_exe {
+                    dir_inconsistent += 1;
                     continue;
                 }
 
                 let identity_matches = live_stat.starttime_ticks == rec.bridge.starttime_ticks
-                    && exe_opt == Some((rec.bridge.exe_dev, rec.bridge.exe_ino))
-                    && exe_opt == Some(locked_exe)
-                    && uid_opt == Some(euid);
+                    && live_exe == (rec.bridge.exe_dev, rec.bridge.exe_ino)
+                    && live_uid == euid;
 
                 if !identity_matches {
-                    backend.close_pidfd(pidfd);
-                    report.skipped_pid_reused += 1;
-                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    // PID reuse / identity mismatch: never signal, and retain ledger
+                    // fail-closed until `pidfd` is absent (`ESRCH`) on a future sweep.
+                    dir_pid_reused += 1;
                     continue;
                 }
 
                 // Exact 6-segment cmdline check (blocks forged ledgers targeting `clowder-daemon connect`).
-                let cmd_matches = cmd_opt.as_deref().is_some_and(is_exact_bridge_cmdline);
-                if !cmd_matches {
-                    backend.close_pidfd(pidfd);
+                if !is_exact_bridge_cmdline(&live_cmdline) {
                     dir_live_parent += 1;
                     continue;
                 }
 
                 // Live parent daemon check (blocks forged ledgers targeting another live daemon's bridge).
-                if live_stat.ppid > 1
-                    && backend.read_proc_exe_dev_ino(live_stat.ppid).ok().flatten()
-                        == Some(locked_exe)
-                {
-                    backend.close_pidfd(pidfd);
-                    dir_live_parent += 1;
-                    continue;
+                if live_stat.ppid > 1 {
+                    match backend.read_proc_exe_dev_ino(live_stat.ppid) {
+                        Ok(Some(parent_exe)) if parent_exe == locked_exe => {
+                            dir_live_parent += 1;
+                            continue;
+                        }
+                        Ok(Some(_)) | Ok(None) => {}
+                        Err(_) => {
+                            dir_inconsistent += 1;
+                            continue;
+                        }
+                    }
                 }
 
                 // Signal and verify exit via `poll(pidfd, POLLIN)` BEFORE unlinking ledger!
-                let confirmed_exit = !backend.pidfd_send_signal(pidfd, libc::SIGTERM)?
-                    || backend.poll_pidfd_exit(pidfd, SWEEP_SIGTERM_TIMEOUT)
-                        == PollExitOutcome::Exited
-                    || !backend.pidfd_send_signal(pidfd, libc::SIGKILL)?
-                    || backend.poll_pidfd_exit(pidfd, SWEEP_SIGKILL_CONFIRM_TIMEOUT)
-                        == PollExitOutcome::Exited;
+                // Any `pidfd_send_signal` error drops `PidfdGuard` (closing `pidfd`),
+                // retains the ledger, and records a residual (B2).
+                let confirmed_exit = match backend.pidfd_send_signal(pidfd.fd(), libc::SIGTERM) {
+                    Ok(false) => {
+                        backend.poll_pidfd_exit(pidfd.fd(), SWEEP_SIGTERM_TIMEOUT)
+                            == PollExitOutcome::Exited
+                    }
+                    Ok(true) => {
+                        if backend.poll_pidfd_exit(pidfd.fd(), SWEEP_SIGTERM_TIMEOUT)
+                            == PollExitOutcome::Exited
+                        {
+                            true
+                        } else {
+                            match backend.pidfd_send_signal(pidfd.fd(), libc::SIGKILL) {
+                                Ok(_) => {
+                                    backend
+                                        .poll_pidfd_exit(pidfd.fd(), SWEEP_SIGKILL_CONFIRM_TIMEOUT)
+                                        == PollExitOutcome::Exited
+                                }
+                                Err(BridgeError::UnsupportedPlatform) => {
+                                    return Err(BridgeError::UnsupportedPlatform);
+                                }
+                                Err(_) => {
+                                    dir_residual += 1;
+                                    report.residual_pids.push(ResidualProcess {
+                                        pid: rec.bridge.pid,
+                                        reason: ResidualReason::SignalFailed,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Err(BridgeError::UnsupportedPlatform) => {
+                        return Err(BridgeError::UnsupportedPlatform);
+                    }
+                    Err(_) => {
+                        dir_residual += 1;
+                        report.residual_pids.push(ResidualProcess {
+                            pid: rec.bridge.pid,
+                            reason: ResidualReason::SignalFailed,
+                        });
+                        continue;
+                    }
+                };
 
-                backend.close_pidfd(pidfd);
+                drop(pidfd);
 
                 if confirmed_exit {
-                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
-                    report.terminated_orphans += 1;
+                    match stale_dir.safe_unlinkat(&fname, rec_dev_ino) {
+                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {
+                            report.terminated_orphans += 1;
+                        }
+                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                            dir_inconsistent += 1;
+                        }
+                    }
                 } else {
                     // MUST retain `b*.pid.json`, `owner.json`, `instance.lock`, and directory.
                     dir_residual += 1;
@@ -4081,8 +4666,13 @@ mod linux_impl {
             report.skipped_inconsistent_ledger += dir_inconsistent;
             report.skipped_live_parent_bridge += dir_live_parent;
             report.skipped_residual_orphans += dir_residual;
+            report.skipped_pid_reused += dir_pid_reused;
 
-            if dir_inconsistent == 0 && dir_live_parent == 0 && dir_residual == 0 {
+            if dir_inconsistent == 0
+                && dir_live_parent == 0
+                && dir_residual == 0
+                && dir_pid_reused == 0
+            {
                 let remaining_bridge_ledgers = stale_dir
                     .list_entry_names()
                     .map(|names| {
@@ -4416,6 +5006,16 @@ mod linux_impl {
             reply_tx: mpsc::SyncSender<Result<Child, io::Error>>,
         },
         Reap(ReapTicket),
+        CleanupGrant {
+            grant: Arc<BridgeGrantState>,
+            grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+            quotas: Arc<Mutex<HostQuotaState>>,
+        },
+        CleanupHost {
+            grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+            quotas: Arc<Mutex<HostQuotaState>>,
+            deadline: Instant,
+        },
         DrainAndStop {
             deadline: Instant,
             reply_tx: oneshot::Sender<BridgeShutdownReport>,
@@ -4502,6 +5102,7 @@ mod linux_impl {
         rx: mpsc::Receiver<SpawnerCommand>,
         backend: B,
         residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        handoff_fallback: Arc<LockFreeHandoffResiduals>,
     ) {
         let mut pending: Vec<ReapTicket> = Vec::new();
         let mut drain_deadline: Option<Instant> = None;
@@ -4521,10 +5122,102 @@ mod linux_impl {
                 .unwrap_or_else(|poison| poison.into_inner());
             guard.retain(|r| r.pid != pid);
         };
+        let handle_cmd =
+            |cmd: SpawnerCommand,
+             pending: &mut Vec<ReapTicket>,
+             drain_deadline: &mut Option<Instant>,
+             drain_reply: &mut Option<oneshot::Sender<BridgeShutdownReport>>| {
+                match cmd {
+                    SpawnerCommand::Spawn {
+                        binary_path,
+                        child_ipc_fd,
+                        boot_read_fd,
+                        reply_tx,
+                    } => {
+                        let res = spawn_bridge_child_on_spawner_thread(
+                            &binary_path,
+                            child_ipc_fd,
+                            boot_read_fd,
+                        );
+                        let _ = reply_tx.send(res);
+                    }
+                    SpawnerCommand::Reap(ticket) => {
+                        pending.push(ticket);
+                    }
+                    SpawnerCommand::CleanupGrant {
+                        grant,
+                        grants_map,
+                        quotas,
+                    } => {
+                        if let Some(task) = grant
+                            .session_task
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            task.abort();
+                        }
+                        grant.release_active_quota(&quotas);
+                        let mut map = grants_map.lock().unwrap_or_else(|p| p.into_inner());
+                        map.remove(&grant.context.bridge_id);
+                    }
+                    SpawnerCommand::CleanupHost {
+                        grants_map,
+                        quotas,
+                        deadline,
+                    } => {
+                        let remaining: Vec<Arc<BridgeGrantState>> = {
+                            let mut map = grants_map.lock().unwrap_or_else(|p| p.into_inner());
+                            map.drain().map(|(_, v)| v).collect()
+                        };
+                        for grant in remaining {
+                            grant.phase.store(PHASE_CLOSED, Ordering::Release);
+                            if let Some(ah) = grant.session_abort.get() {
+                                ah.abort();
+                            }
+                            if let Some(task) = grant
+                                .session_task
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take()
+                            {
+                                task.abort();
+                            }
+                            grant.process.close_stdio();
+                            let _ = backend.kill_process_group(grant.process.pgid, libc::SIGKILL);
+                            let _ = backend.kill_pid(grant.process.pid, libc::SIGKILL);
+                            if !grant.process.reaped_by_host.load(Ordering::Acquire) {
+                                pending.push(grant.process.make_reap_ticket());
+                            }
+                            grant.release_active_quota(&quotas);
+                        }
+                        if drain_deadline.is_none() {
+                            *drain_deadline = Some(deadline);
+                        }
+                    }
+                    SpawnerCommand::DrainAndStop { deadline, reply_tx } => {
+                        *drain_deadline = Some(deadline);
+                        *drain_reply = Some(reply_tx);
+                    }
+                    SpawnerCommand::StopNonBlocking { deadline } => {
+                        if drain_deadline.is_none() {
+                            *drain_deadline = Some(deadline);
+                        }
+                    }
+                }
+            };
 
         let mut last_poll = Instant::now();
 
         loop {
+            // Merge any lock-free fallback residuals recorded under mutex contention.
+            {
+                let mut guard = residuals
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                handoff_fallback.drain_into(&mut guard);
+            }
+
             // If draining and either empty or deadline reached, finish!
             if let Some(deadline) = drain_deadline
                 && (pending.is_empty() || Instant::now() >= deadline)
@@ -4537,6 +5230,7 @@ mod linux_impl {
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
                         .clone(),
+                    runtime_cleanup_inconsistent: false,
                 };
                 if let Some(tx) = drain_reply.take() {
                     let _ = tx.send(report);
@@ -4587,69 +5281,25 @@ mod linux_impl {
             };
 
             if let Some(cmd) = cmd_opt {
-                match cmd {
-                    SpawnerCommand::Spawn {
-                        binary_path,
-                        child_ipc_fd,
-                        boot_read_fd,
-                        reply_tx,
-                    } => {
-                        let res = spawn_bridge_child_on_spawner_thread(
-                            &binary_path,
-                            child_ipc_fd,
-                            boot_read_fd,
-                        );
-                        let _ = reply_tx.send(res);
-                    }
-                    SpawnerCommand::Reap(ticket) => {
-                        pending.push(ticket);
-                    }
-                    SpawnerCommand::DrainAndStop { deadline, reply_tx } => {
-                        drain_deadline = Some(deadline);
-                        drain_reply = Some(reply_tx);
-                    }
-                    SpawnerCommand::StopNonBlocking { deadline } => {
-                        drain_deadline = Some(deadline);
-                    }
-                }
+                handle_cmd(cmd, &mut pending, &mut drain_deadline, &mut drain_reply);
                 // Drain any immediately queued commands before polling.
                 while let Ok(more) = rx.try_recv() {
-                    match more {
-                        SpawnerCommand::Spawn {
-                            binary_path,
-                            child_ipc_fd,
-                            boot_read_fd,
-                            reply_tx,
-                        } => {
-                            let res = spawn_bridge_child_on_spawner_thread(
-                                &binary_path,
-                                child_ipc_fd,
-                                boot_read_fd,
-                            );
-                            let _ = reply_tx.send(res);
-                        }
-                        SpawnerCommand::Reap(ticket) => pending.push(ticket),
-                        SpawnerCommand::DrainAndStop { deadline, reply_tx } => {
-                            drain_deadline = Some(deadline);
-                            drain_reply = Some(reply_tx);
-                        }
-                        SpawnerCommand::StopNonBlocking { deadline } => {
-                            if drain_deadline.is_none() {
-                                drain_deadline = Some(deadline);
-                            }
-                        }
-                    }
+                    handle_cmd(more, &mut pending, &mut drain_deadline, &mut drain_reply);
                 }
             }
 
             // Poll every pending reap ticket once.
+            // EINTR retry semantics (reaper thread only; Drop NEVER retries EINTR):
+            // - On `Err(EINTR)`, perform at most ONE immediate retry in the current
+            //   poll cycle so transient signal interruption does not delay reaping.
+            // - If the second call also returns `Err(EINTR)`, do NOT hot-loop and do
+            //   NOT increment `consecutive_wait_errors`; defer to the next 20ms cycle.
             last_poll = Instant::now();
             let mut idx = 0usize;
             while idx < pending.len() {
                 let ticket = &mut pending[idx];
                 let mut wait_res = backend.waitpid_nohang(ticket.pid);
                 if wait_res == Err(libc::EINTR) {
-                    // Retry at most once immediately per cycle (never hot-loop).
                     wait_res = backend.waitpid_nohang(ticket.pid);
                 }
 
@@ -4732,11 +5382,13 @@ mod linux_impl {
         ledger_dev_ino: (u64, u64),
         reaped_by_host: Arc<AtomicBool>,
         ledger_claimed: Arc<AtomicBool>,
-        reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+        pub(super) reaper_tx: mpsc::SyncSender<SpawnerCommand>,
         residuals: Arc<Mutex<Vec<ResidualProcess>>>,
-        // Held here until taken by caller (or dropped on shutdown/drop to send EOF).
-        stdin: Mutex<Option<ChildStdin>>,
-        stdout: Mutex<Option<ChildStdout>>,
+        handoff_fallback: Arc<LockFreeHandoffResiduals>,
+        // Raw FDs stored atomically (`-1` = absent/taken/closed) so Drop and
+        // `close_stdio` are strictly lock-free O(1) with ZERO Mutex locks (B3).
+        stdin_fd: AtomicI32,
+        stdout_fd: AtomicI32,
         // Keep `Child` handle dropped only after reaping (or we reap via raw pid
         // using `waitpid`, so we avoid `std::process::Child` double-wait issues
         // by never calling `Child::wait` once raw pid is managed!).
@@ -4753,9 +5405,12 @@ mod linux_impl {
             ledger_dev_ino: (u64, u64),
             reaper_tx: mpsc::SyncSender<SpawnerCommand>,
             residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+            handoff_fallback: Arc<LockFreeHandoffResiduals>,
             stdin: Option<ChildStdin>,
             stdout: Option<ChildStdout>,
         ) -> Self {
+            let stdin_raw = stdin.map(|s| OwnedFd::from(s).into_raw_fd()).unwrap_or(-1);
+            let stdout_raw = stdout.map(|s| OwnedFd::from(s).into_raw_fd()).unwrap_or(-1);
             Self {
                 pid,
                 pgid: pid,
@@ -4767,8 +5422,9 @@ mod linux_impl {
                 ledger_claimed: Arc::new(AtomicBool::new(false)),
                 reaper_tx,
                 residuals,
-                stdin: Mutex::new(stdin),
-                stdout: Mutex::new(stdout),
+                handoff_fallback,
+                stdin_fd: AtomicI32::new(stdin_raw),
+                stdout_fd: AtomicI32::new(stdout_raw),
                 _child_reaped_manually: (),
             }
         }
@@ -4782,21 +5438,51 @@ mod linux_impl {
         }
 
         pub fn take_stdio(&self) -> Option<(ChildStdin, ChildStdout)> {
-            let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
-            let stdout = self.stdout.lock().unwrap_or_else(|p| p.into_inner()).take();
-            match (stdin, stdout) {
-                (Some(i), Some(o)) => Some((i, o)),
-                _ => None,
+            let stdin_raw = self.stdin_fd.swap(-1, Ordering::AcqRel);
+            let stdout_raw = self.stdout_fd.swap(-1, Ordering::AcqRel);
+            match (stdin_raw >= 0, stdout_raw >= 0) {
+                (true, true) => {
+                    // SAFETY: Both FDs were exclusively owned by `stdin_fd`/`stdout_fd`
+                    // and atomically swapped to `-1`.
+                    let stdin = ChildStdin::from(unsafe { OwnedFd::from_raw_fd(stdin_raw) });
+                    let stdout = ChildStdout::from(unsafe { OwnedFd::from_raw_fd(stdout_raw) });
+                    Some((stdin, stdout))
+                }
+                (true, false) => {
+                    unsafe {
+                        let _ = libc::close(stdin_raw);
+                    }
+                    None
+                }
+                (false, true) => {
+                    unsafe {
+                        let _ = libc::close(stdout_raw);
+                    }
+                    None
+                }
+                (false, false) => None,
             }
         }
 
         pub fn close_stdin(&self) {
-            let _ = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let raw = self.stdin_fd.swap(-1, Ordering::AcqRel);
+            if raw >= 0 {
+                // SAFETY: `raw` was exclusively owned by `self.stdin_fd` and swapped to `-1`.
+                unsafe {
+                    let _ = libc::close(raw);
+                }
+            }
         }
 
         pub fn close_stdio(&self) {
             self.close_stdin();
-            let _ = self.stdout.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let raw = self.stdout_fd.swap(-1, Ordering::AcqRel);
+            if raw >= 0 {
+                // SAFETY: `raw` was exclusively owned by `self.stdout_fd` and swapped to `-1`.
+                unsafe {
+                    let _ = libc::close(raw);
+                }
+            }
         }
 
         fn make_reap_ticket(&self) -> ReapTicket {
@@ -4814,19 +5500,36 @@ mod linux_impl {
             }
         }
 
+        /// Strictly non-blocking O(1) residual recording (B3):
+        /// NEVER calls `Mutex::lock()`. Uses `try_lock()`, recovers poisoned
+        /// locks without blocking or panicking, and falls back to the wait-free
+        /// `LockFreeHandoffResiduals` ring on `WouldBlock`.
         fn record_handoff_failed(&self) {
-            let mut guard = self
-                .residuals
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if !guard
-                .iter()
-                .any(|r| r.pid == self.pid && r.reason == ResidualReason::ReaperHandoffFailed)
-            {
-                guard.push(ResidualProcess {
-                    pid: self.pid,
-                    reason: ResidualReason::ReaperHandoffFailed,
-                });
+            match self.residuals.try_lock() {
+                Ok(mut guard) => {
+                    if !guard.iter().any(|r| {
+                        r.pid == self.pid && r.reason == ResidualReason::ReaperHandoffFailed
+                    }) {
+                        guard.push(ResidualProcess {
+                            pid: self.pid,
+                            reason: ResidualReason::ReaperHandoffFailed,
+                        });
+                    }
+                }
+                Err(TryLockError::Poisoned(poison)) => {
+                    let mut guard = poison.into_inner();
+                    if !guard.iter().any(|r| {
+                        r.pid == self.pid && r.reason == ResidualReason::ReaperHandoffFailed
+                    }) {
+                        guard.push(ResidualProcess {
+                            pid: self.pid,
+                            reason: ResidualReason::ReaperHandoffFailed,
+                        });
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    self.handoff_fallback.record(self.pid);
+                }
             }
         }
 
@@ -4950,11 +5653,11 @@ mod linux_impl {
     // --- McpBridgeHost & BridgeGrantHandle (§3.3–§3.6) ---
 
     pub(super) struct HostQuotaState {
-        active_total: usize,
-        active_per_parent: HashMap<String, usize>,
-        pending_total: usize,
-        pending_per_parent: HashMap<String, usize>,
-        spawn_history: HashMap<String, VecDeque<Instant>>,
+        pub(super) active_total: usize,
+        pub(super) active_per_parent: HashMap<String, usize>,
+        pub(super) pending_total: usize,
+        pub(super) pending_per_parent: HashMap<String, usize>,
+        pub(super) spawn_history: HashMap<String, VecDeque<Instant>>,
     }
 
     impl HostQuotaState {
@@ -4980,6 +5683,7 @@ mod linux_impl {
         pub(super) active_quota_released: AtomicBool,
         pub(super) revoke_tx: watch::Sender<Option<BridgeRevokeReason>>,
         pub(super) process: Arc<OwnedBridgeProcess>,
+        pub(super) session_abort: OnceLock<tokio::task::AbortHandle>,
         pub(super) session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     }
 
@@ -5013,12 +5717,92 @@ mod linux_impl {
                 }
             }
         }
+
+        /// Strictly non-blocking best-effort cleanup using ONLY `try_lock()` (B3).
+        /// Returns `true` if all mutex-guarded state (session task handle, quotas,
+        /// grants map entry) was cleaned up without blocking, or `false` if any
+        /// mutex returned `WouldBlock` and must be completed off-thread by reaper.
+        pub(super) fn try_cleanup_nonblocking(
+            &self,
+            grants_map: &Mutex<HashMap<String, Arc<BridgeGrantState>>>,
+            quotas: &Mutex<HostQuotaState>,
+        ) -> bool {
+            let mut complete = true;
+
+            match self.session_task.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(task) = guard.take() {
+                        task.abort();
+                    }
+                }
+                Err(TryLockError::Poisoned(poison)) => {
+                    if let Some(task) = poison.into_inner().take() {
+                        task.abort();
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    complete = false;
+                }
+            }
+
+            let pending_needed = !self.pending_quota_released.load(Ordering::Acquire);
+            let active_needed = !self.active_quota_released.load(Ordering::Acquire);
+            if pending_needed || active_needed {
+                let quota_guard = match quotas.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                    Err(TryLockError::WouldBlock) => {
+                        complete = false;
+                        None
+                    }
+                };
+                if let Some(mut q) = quota_guard {
+                    if !self.pending_quota_released.swap(true, Ordering::AcqRel) {
+                        q.pending_total = q.pending_total.saturating_sub(1);
+                        if let Some(cnt) = q
+                            .pending_per_parent
+                            .get_mut(&self.context.parent_session_id)
+                        {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                q.pending_per_parent.remove(&self.context.parent_session_id);
+                            }
+                        }
+                    }
+                    if !self.active_quota_released.swap(true, Ordering::AcqRel) {
+                        q.active_total = q.active_total.saturating_sub(1);
+                        if let Some(cnt) =
+                            q.active_per_parent.get_mut(&self.context.parent_session_id)
+                        {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                q.active_per_parent.remove(&self.context.parent_session_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            match grants_map.try_lock() {
+                Ok(mut map) => {
+                    map.remove(&self.context.bridge_id);
+                }
+                Err(TryLockError::Poisoned(poison)) => {
+                    poison.into_inner().remove(&self.context.bridge_id);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    complete = false;
+                }
+            }
+
+            complete
+        }
     }
 
     pub struct BridgeGrantHandle {
-        grant: Arc<BridgeGrantState>,
-        grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
-        quotas: Arc<Mutex<HostQuotaState>>,
+        pub(super) grant: Arc<BridgeGrantState>,
+        pub(super) grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+        pub(super) quotas: Arc<Mutex<HostQuotaState>>,
     }
 
     impl fmt::Debug for BridgeGrantHandle {
@@ -5059,28 +5843,30 @@ mod linux_impl {
 
     impl Drop for BridgeGrantHandle {
         fn drop(&mut self) {
-            // Strict O(1) non-blocking emergency teardown if not already closed/revoked!
+            // Strict O(1) non-blocking emergency teardown (B3):
+            // ZERO `Mutex::lock()`, ZERO `watch::Sender::send()`, ZERO blocking wait.
             let prev = self.grant.phase.swap(PHASE_CLOSED, Ordering::AcqRel);
             if prev != PHASE_CLOSED {
-                let _ = self
-                    .grant
-                    .revoke_tx
-                    .send(Some(BridgeRevokeReason::BridgeClosed));
-                if let Some(task) = self
-                    .grant
-                    .session_task
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
-                    task.abort();
+                if let Some(ah) = self.grant.session_abort.get() {
+                    ah.abort();
                 }
                 self.grant
                     .process
                     .emergency_teardown_with(&LinuxReaperBackend);
-                self.grant.release_active_quota(&self.quotas);
-                let mut map = self.grants_map.lock().unwrap_or_else(|p| p.into_inner());
-                map.remove(&self.grant.context.bridge_id);
+                if !self
+                    .grant
+                    .try_cleanup_nonblocking(&self.grants_map, &self.quotas)
+                {
+                    let _ = self
+                        .grant
+                        .process
+                        .reaper_tx
+                        .try_send(SpawnerCommand::CleanupGrant {
+                            grant: Arc::clone(&self.grant),
+                            grants_map: Arc::clone(&self.grants_map),
+                            quotas: Arc::clone(&self.quotas),
+                        });
+                }
             }
         }
     }
@@ -5091,11 +5877,12 @@ mod linux_impl {
         runtime_instance: Arc<BridgeRuntimeInstance>,
         owns_runtime_instance: bool,
         handler: Arc<dyn BridgeRequestHandler>,
-        grants: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
-        quotas: Arc<Mutex<HostQuotaState>>,
+        pub(super) grants: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+        pub(super) quotas: Arc<Mutex<HostQuotaState>>,
         host_in_flight_sem: Arc<Semaphore>,
         reaper_tx: mpsc::SyncSender<SpawnerCommand>,
         reaper_residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        handoff_fallback: Arc<LockFreeHandoffResiduals>,
         reaper_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
         closed: Arc<AtomicBool>,
     }
@@ -5124,12 +5911,19 @@ mod linux_impl {
 
             let (reaper_tx, reaper_rx) = mpsc::sync_channel(REAPER_CHANNEL_CAPACITY);
             let reaper_residuals = Arc::new(Mutex::new(Vec::new()));
+            let handoff_fallback = Arc::new(LockFreeHandoffResiduals::new());
             let residuals_for_thread = Arc::clone(&reaper_residuals);
+            let fallback_for_thread = Arc::clone(&handoff_fallback);
 
             let reaper_handle = std::thread::Builder::new()
                 .name("bridge-spawner-reaper".to_owned())
                 .spawn(move || {
-                    run_reaper_loop(reaper_rx, LinuxReaperBackend, residuals_for_thread);
+                    run_reaper_loop(
+                        reaper_rx,
+                        LinuxReaperBackend,
+                        residuals_for_thread,
+                        fallback_for_thread,
+                    );
                 })
                 .map_err(|_| BridgeError::SystemCallFailed)?;
 
@@ -5147,6 +5941,7 @@ mod linux_impl {
                 host_in_flight_sem,
                 reaper_tx,
                 reaper_residuals,
+                handoff_fallback,
                 reaper_thread: Mutex::new(Some(reaper_handle)),
                 closed: Arc::new(AtomicBool::new(false)),
             })
@@ -5422,6 +6217,7 @@ mod linux_impl {
                 ledger_dev_ino,
                 self.reaper_tx.clone(),
                 Arc::clone(&self.reaper_residuals),
+                Arc::clone(&self.handoff_fallback),
                 stdin,
                 stdout,
             ));
@@ -5446,6 +6242,7 @@ mod linux_impl {
                 active_quota_released: AtomicBool::new(false),
                 revoke_tx,
                 process,
+                session_abort: OnceLock::new(),
                 session_task: Mutex::new(None),
             });
 
@@ -5477,6 +6274,7 @@ mod linux_impl {
             };
 
             let task = tokio::spawn(run_host_ipc_session(session_params));
+            let _ = grant.session_abort.set(task.abort_handle());
             *grant.session_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
 
             Ok(BridgeGrantHandle {
@@ -5569,7 +6367,7 @@ mod linux_impl {
 
             let deadline = Instant::now() + self.config.shutdown_policy.reap_drain;
             let (reply_tx, reply_rx) = oneshot::channel();
-            let report = if self
+            let mut report = if self
                 .reaper_tx
                 .try_send(SpawnerCommand::DrainAndStop { deadline, reply_tx })
                 .is_ok()
@@ -5587,6 +6385,7 @@ mod linux_impl {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .clone(),
+                        runtime_cleanup_inconsistent: false,
                     },
                 }
             } else {
@@ -5596,8 +6395,10 @@ mod linux_impl {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone(),
+                    runtime_cleanup_inconsistent: false,
                 }
             };
+            self.handoff_fallback.drain_into(&mut report.residual_pids);
 
             let handle = self
                 .reaper_thread
@@ -5611,9 +6412,24 @@ mod linux_impl {
                 .await;
             }
 
-            if self.owns_runtime_instance {
-                self.runtime_instance
-                    .shutdown(!report.residual_pids.is_empty());
+            if self.owns_runtime_instance
+                && self
+                    .runtime_instance
+                    .shutdown(!report.residual_pids.is_empty())
+                    .is_err()
+            {
+                report.runtime_cleanup_inconsistent = true;
+                let owner_pid = self.runtime_instance.owner_identity().pid;
+                if !report
+                    .residual_pids
+                    .iter()
+                    .any(|r| r.pid == owner_pid && r.reason == ResidualReason::RuntimeCleanupFailed)
+                {
+                    report.residual_pids.push(ResidualProcess {
+                        pid: owner_pid,
+                        reason: ResidualReason::RuntimeCleanupFailed,
+                    });
+                }
             }
             report
         }
@@ -5621,35 +6437,58 @@ mod linux_impl {
 
     impl Drop for McpBridgeHost {
         fn drop(&mut self) {
+            // Strict O(1) non-blocking Drop (B3): ZERO `Mutex::lock()`, ZERO `join()`.
             self.closed.store(true, Ordering::Release);
-            // Recover from any poisoned mutex so every spawned bridge is killed and handed to reaper.
-            let remaining: Vec<Arc<BridgeGrantState>> = {
-                let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
-                map.drain().map(|(_, v)| v).collect()
+            let deadline = Instant::now() + self.config.shutdown_policy.reap_drain;
+
+            let drained = match self.grants.try_lock() {
+                Ok(mut map) => Some(map.drain().map(|(_, v)| v).collect::<Vec<_>>()),
+                Err(TryLockError::Poisoned(poison)) => Some(
+                    poison
+                        .into_inner()
+                        .drain()
+                        .map(|(_, v)| v)
+                        .collect::<Vec<_>>(),
+                ),
+                Err(TryLockError::WouldBlock) => None,
             };
-            for grant in remaining {
-                grant.phase.store(PHASE_CLOSED, Ordering::Release);
-                let _ = grant
-                    .revoke_tx
-                    .send(Some(BridgeRevokeReason::DaemonShutdown));
-                if let Some(task) = grant
-                    .session_task
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
-                    task.abort();
+
+            match drained {
+                Some(remaining) => {
+                    for grant in remaining {
+                        grant.phase.store(PHASE_CLOSED, Ordering::Release);
+                        if let Some(ah) = grant.session_abort.get() {
+                            ah.abort();
+                        }
+                        grant.process.emergency_teardown_with(&LinuxReaperBackend);
+                        if !grant.try_cleanup_nonblocking(&self.grants, &self.quotas) {
+                            let _ = self.reaper_tx.try_send(SpawnerCommand::CleanupGrant {
+                                grant,
+                                grants_map: Arc::clone(&self.grants),
+                                quotas: Arc::clone(&self.quotas),
+                            });
+                        }
+                    }
+                    // Non-blocking handoff: instruct reaper thread to drain & exit on its own.
+                    let _ = self
+                        .reaper_tx
+                        .try_send(SpawnerCommand::StopNonBlocking { deadline });
                 }
-                grant.process.emergency_teardown_with(&LinuxReaperBackend);
-                grant.release_active_quota(&self.quotas);
+                None => {
+                    // `self.grants` is contended: offload draining, teardown, and drain-stop
+                    // to the dedicated reaper thread without blocking Drop!
+                    let _ = self.reaper_tx.try_send(SpawnerCommand::CleanupHost {
+                        grants_map: Arc::clone(&self.grants),
+                        quotas: Arc::clone(&self.quotas),
+                        deadline,
+                    });
+                }
             }
-            // Non-blocking handoff: instruct reaper thread to drain & exit on its own (never join in Drop!).
-            let _ = self.reaper_tx.try_send(SpawnerCommand::StopNonBlocking {
-                deadline: Instant::now() + self.config.shutdown_policy.reap_drain,
-            });
+
+            // `&mut self` grants lock-free access to `reaper_thread` (never joins in Drop!).
             let _ = self
                 .reaper_thread
-                .lock()
+                .get_mut()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
         }
@@ -5707,7 +6546,7 @@ mod linux_impl {
         };
 
         let (raw_bytes, cred) = match first_frame {
-            Ok(Ok(RecvOutcome::Packet { data, cred })) => (data, cred),
+            Ok(Ok(RecvOutcome::Packet { data, cred })) => (WipeVecGuard(data), cred),
             Err(_elapsed) => {
                 // Handshake timed out (monotonic clock).
                 let _ = send_response_bounded(
@@ -5731,16 +6570,20 @@ mod linux_impl {
 
         // Kernel & /proc depth verification BEFORE JSON scan/parse (§3.3(4)):
         // any mismatch closes silently (zero bytes written).
+        // `raw_bytes` (`WipeVecGuard`) is best-effort zeroed on every exit path.
         let peer_pid = cred.pid as u32;
         if cred.uid != host_euid || cred.gid != host_egid || peer_pid != params.grant.expected_pid {
+            drop(raw_bytes);
             cleanup_session_exit(&params, None).await;
             return;
         }
         if read_proc_exe_dev_ino_raw(peer_pid).ok().flatten() != Some(params.locked_exe_dev_ino) {
+            drop(raw_bytes);
             cleanup_session_exit(&params, None).await;
             return;
         }
         let Some(peer_stat) = read_proc_stat_raw(peer_pid).ok().flatten() else {
+            drop(raw_bytes);
             cleanup_session_exit(&params, None).await;
             return;
         };
@@ -5748,16 +6591,21 @@ mod linux_impl {
             || peer_stat.ppid != host_pid
             || peer_stat.starttime_ticks != params.grant.expected_starttime_ticks
         {
+            drop(raw_bytes);
             cleanup_session_exit(&params, None).await;
             return;
         }
 
         // Pre-parse scanner on Hello frame (`IPC_HELLO_LIMITS`).
-        if validate_json_limits_before_parse(&raw_bytes, &IPC_HELLO_LIMITS).is_err() {
+        if validate_json_limits_before_parse(raw_bytes.as_slice(), &IPC_HELLO_LIMITS).is_err() {
+            drop(raw_bytes);
             cleanup_session_exit(&params, None).await;
             return;
         }
-        let Ok(req) = serde_json::from_slice::<BridgeIpcRequest>(&raw_bytes) else {
+        let req_res = serde_json::from_slice::<BridgeIpcRequest>(raw_bytes.as_slice());
+        // Explicitly wipe raw Hello wire bytes immediately after parsing (best-effort).
+        drop(raw_bytes);
+        let Ok(req) = req_res else {
             cleanup_session_exit(&params, None).await;
             return;
         };
@@ -5932,7 +6780,7 @@ mod linux_impl {
                 res = tokio::time::timeout(idle_timeout, socket.recv_packet()) => res,
             };
 
-            let (data, cred) = match recv_res {
+            let (mut data, cred) = match recv_res {
                 Ok(Ok(RecvOutcome::Packet { data, cred })) => (data, cred),
                 Ok(Ok(RecvOutcome::Eof)) => break,
                 Ok(Ok(RecvOutcome::Truncated)) | Ok(Ok(RecvOutcome::ProtocolError)) => {
@@ -5951,6 +6799,7 @@ mod linux_impl {
                 || cred.gid != host_egid
                 || (cred.pid as u32) != params.grant.expected_pid
             {
+                wipe_bytes(&mut data);
                 final_revoke_reason = Some(BridgeRevokeReason::SecurityViolation);
                 break;
             }
@@ -5958,6 +6807,7 @@ mod linux_impl {
             let stats = match validate_json_limits_before_parse(&data, &IPC_INVOKE_TOOL_LIMITS) {
                 Ok(s) => s,
                 Err(_) => {
+                    wipe_bytes(&mut data);
                     final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
                     break;
                 }
@@ -5966,6 +6816,7 @@ mod linux_impl {
             let req = match serde_json::from_slice::<BridgeIpcRequest>(&data) {
                 Ok(r) => r,
                 Err(_) => {
+                    wipe_bytes(&mut data);
                     final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
                     break;
                 }
@@ -5973,6 +6824,7 @@ mod linux_impl {
 
             // Runtime Hello replay detection (§3.3(4), T06).
             if let BridgeIpcRequest::Hello { mut capability, .. } = req {
+                wipe_bytes(&mut data);
                 let digest = capability_digest(capability.as_bytes());
                 unsafe { wipe_bytes(capability.as_bytes_mut()) };
                 if constant_time_capability_eq(&digest, &params.grant.capability_hash) {
@@ -7075,7 +7927,9 @@ mod non_linux_impl {
             Err(BridgeError::UnsupportedPlatform)
         }
 
-        pub fn shutdown(&self, _has_residuals: bool) {}
+        pub fn shutdown(&self, _has_residuals: bool) -> Result<(), BridgeError> {
+            Ok(())
+        }
     }
 
     pub fn sweep_stale_bridge_runtimes(
@@ -7142,8 +7996,25 @@ mod tests {
     use super::linux_impl::*;
     use super::*;
     use std::collections::VecDeque;
-    use std::os::fd::AsRawFd;
+    use std::ffi::CStr;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::process::{ChildStdin, ChildStdout};
     use std::sync::atomic::AtomicUsize;
+
+    /// Serializes `fork()`-using tests against `flock()`/`/proc/self/fd` tests
+    /// so a concurrent `fork()` without `execve` cannot inherit another test's
+    /// `flock`ed FD during parallel `cargo test`.
+    static PROCESS_ISOLATED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn make_secure_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("create 0700 tempdir in /tmp");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
 
     fn make_dirent64_buf(names: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -7196,7 +8067,7 @@ mod tests {
         // Test in a forked child so we never touch the test runner's own FDs,
         // and simultaneously prove `close_fds_ge_5_with(&ProcfsOnlySyscalls)` is
         // 100% async-signal-safe after `fork()`.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = make_secure_tempdir();
         let file_path =
             std::ffi::CString::new(tmp.path().join("leaked.txt").to_str().unwrap()).unwrap();
 
@@ -8177,7 +9048,7 @@ mod tests {
 
     #[test]
     fn t11_fake_reaper_covers_d_state_eintr_echild_einval_foreign_inode_and_handoff_fail() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = make_secure_tempdir();
         let rt_root = tmp.path().join("rt");
         let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_root).unwrap();
         let inst_dir = Arc::new(
@@ -8193,6 +9064,7 @@ mod tests {
             .unwrap();
         let (tx, rx) = mpsc::sync_channel(16);
         let residuals = Arc::new(Mutex::new(Vec::new()));
+        let handoff_fallback = Arc::new(LockFreeHandoffResiduals::new());
 
         let drop_backend = FakeReaperBackend::new();
         drop_backend
@@ -8208,6 +9080,7 @@ mod tests {
             l1_di,
             tx.clone(),
             Arc::clone(&residuals),
+            Arc::clone(&handoff_fallback),
             None,
             None,
         );
@@ -8328,7 +9201,12 @@ mod tests {
         })
         .unwrap();
 
-        run_reaper_loop(rx, rb, Arc::clone(&residuals));
+        run_reaper_loop(
+            rx,
+            rb,
+            Arc::clone(&residuals),
+            Arc::clone(&handoff_fallback),
+        );
         let report = reply_rx
             .try_recv()
             .expect("reaper must return shutdown report");
@@ -8400,6 +9278,7 @@ mod tests {
             l9,
             dead_tx,
             Arc::clone(&res_fail),
+            Arc::new(LockFreeHandoffResiduals::new()),
             None,
             None,
         );
@@ -8503,7 +9382,7 @@ mod tests {
 
     #[test]
     fn t12_fake_sweep_retains_ledger_on_sigkill_poll_timeout_and_cleans_on_pollin() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = make_secure_tempdir();
         let rt_path = tmp.path().join("rt");
         let root = PinnedRuntimeDir::open_or_create_0700(&rt_path).unwrap();
         let env_id = "env_sweep_unit";
@@ -8647,7 +9526,7 @@ mod tests {
 
     #[tokio::test]
     async fn t04_t05_t06_t10_host_session_handshake_cas_replay_revoke_and_dos_matrix() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = make_secure_tempdir();
         let rt_dir = tmp.path().join("rt");
         let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
         let inst_dir = Arc::new(pinned_root.create_exclusive_subdir_0700("d1-unit").unwrap());
@@ -8678,6 +9557,7 @@ mod tests {
                 ledger_di,
                 rtx,
                 residuals,
+                Arc::new(LockFreeHandoffResiduals::new()),
                 None,
                 None,
             ));
@@ -8702,6 +9582,7 @@ mod tests {
                 active_quota_released: AtomicBool::new(true),
                 revoke_tx,
                 process: proc,
+                session_abort: OnceLock::new(),
                 session_task: Mutex::new(None),
             });
             let mut cfg =
@@ -8756,6 +9637,7 @@ mod tests {
                 ledger_di,
                 rtx,
                 residuals,
+                Arc::new(LockFreeHandoffResiduals::new()),
                 None,
                 None,
             ));
@@ -8779,6 +9661,7 @@ mod tests {
                 active_quota_released: AtomicBool::new(true),
                 revoke_tx,
                 process: proc,
+                session_abort: OnceLock::new(),
                 session_task: Mutex::new(None),
             });
             let mut cfg =
@@ -8832,6 +9715,7 @@ mod tests {
                 ledger_di,
                 rtx,
                 residuals,
+                Arc::new(LockFreeHandoffResiduals::new()),
                 None,
                 None,
             ));
@@ -8855,6 +9739,7 @@ mod tests {
                 active_quota_released: AtomicBool::new(true),
                 revoke_tx,
                 process: proc,
+                session_abort: OnceLock::new(),
                 session_task: Mutex::new(None),
             });
             let cfg = BridgeHostConfig::new("env_1", "acct", 7, std::env::current_exe().unwrap());
@@ -8915,7 +9800,8 @@ mod tests {
     /// and T10 (Ping flood, deep JSON, duplicate key, MSG_TRUNC, IdleTimeout).
     #[tokio::test]
     async fn t05_t06_t10_host_session_real_child_raw_seqpacket_matrix() {
-        let tmp = tempfile::tempdir().unwrap();
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
+        let tmp = make_secure_tempdir();
         let rt_dir = tmp.path().join("rt");
         let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
         let inst_dir = Arc::new(pinned_root.create_exclusive_subdir_0700("d2-raw").unwrap());
@@ -9000,6 +9886,7 @@ mod tests {
                 ledger_di,
                 rtx,
                 residuals,
+                Arc::new(LockFreeHandoffResiduals::new()),
                 None,
                 None,
             ));
@@ -9034,6 +9921,7 @@ mod tests {
                 active_quota_released: AtomicBool::new(true),
                 revoke_tx,
                 process: proc,
+                session_abort: OnceLock::new(),
                 session_task: Mutex::new(None),
             });
             let mut cfg =
@@ -9274,5 +10162,1436 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic regression tests for B1–B5 and non-blocking hardening
+    // -----------------------------------------------------------------------
+
+    fn count_proc_self_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .count()
+    }
+
+    fn setup_stale_dir_fixture(
+        rt_path: &Path,
+        env_id: &str,
+        dir_name: &str,
+        owner_pid: u32,
+        bridge_pid: u32,
+        boot_id: &str,
+        exe_di: (u64, u64),
+    ) -> (PinnedRuntimeDir, PathBuf) {
+        let root = PinnedRuntimeDir::open_or_create_0700(rt_path).unwrap();
+        let env_hash = &sha256_hex(env_id.as_bytes())[..12];
+        let env_dir = root.open_or_create_subdir_0700(env_hash).unwrap();
+        let stale = env_dir.create_exclusive_subdir_0700(dir_name).unwrap();
+        let (lfd, lock_di) = stale.create_exclusive_lock_file("instance.lock").unwrap();
+        drop(lfd);
+
+        let owner_ledger = OwnerLedger {
+            dir_dev: stale.dev_ino().0,
+            dir_ino: stale.dev_ino().1,
+            lock_dev: lock_di.0,
+            lock_ino: lock_di.1,
+            instance_nonce: "fixtest1".into(),
+            owner: ProcessIdentity {
+                pid: owner_pid,
+                starttime_ticks: 100,
+                boot_id: boot_id.to_owned(),
+                exe_dev: exe_di.0,
+                exe_ino: exe_di.1,
+            },
+        };
+        stale
+            .write_atomic_ledger("owner.json", &serde_json::to_vec(&owner_ledger).unwrap())
+            .unwrap();
+
+        let bridge_ledger = BridgeLedger {
+            dir_dev: stale.dev_ino().0,
+            dir_ino: stale.dev_ino().1,
+            owner_pid,
+            owner_starttime_ticks: 100,
+            owner_boot_id: boot_id.to_owned(),
+            bridge: ProcessIdentity {
+                pid: bridge_pid,
+                starttime_ticks: 200,
+                boot_id: boot_id.to_owned(),
+                exe_dev: exe_di.0,
+                exe_ino: exe_di.1,
+            },
+        };
+        stale
+            .write_atomic_ledger(
+                "b12345678.pid.json",
+                &serde_json::to_vec(&bridge_ledger).unwrap(),
+            )
+            .unwrap();
+        drop(stale);
+        let stale_path = rt_path.join(env_hash).join(dir_name);
+        (root, stale_path)
+    }
+
+    struct ConfigurableSweepBackend {
+        boot_id: String,
+        euid: u32,
+        owner_pid: u32,
+        bridge_pid: u32,
+        parent_pid: u32,
+        owner_stat: Result<Option<LiveProcStat>, BridgeError>,
+        owner_exe: Result<Option<(u64, u64)>, BridgeError>,
+        bridge_pidfd_present: bool,
+        real_fd_mode: bool,
+        bridge_stat: Result<Option<LiveProcStat>, BridgeError>,
+        bridge_exe: Result<Option<(u64, u64)>, BridgeError>,
+        bridge_uid: Result<Option<u32>, BridgeError>,
+        bridge_cmdline: Result<Option<Vec<Vec<u8>>>, BridgeError>,
+        parent_exe: Result<Option<(u64, u64)>, BridgeError>,
+        sigterm_result: Result<bool, BridgeError>,
+        sigkill_result: Result<bool, BridgeError>,
+        poll_outcome: PollExitOutcome,
+        opened_pidfds: AtomicUsize,
+        closed_pidfds: AtomicUsize,
+        last_opened_fd: AtomicI32,
+        signals_sent: AtomicUsize,
+    }
+
+    impl ConfigurableSweepBackend {
+        fn healthy_orphan(boot_id: &str, euid: u32, exe_di: (u64, u64)) -> Self {
+            Self {
+                boot_id: boot_id.to_owned(),
+                euid,
+                owner_pid: 55555,
+                bridge_pid: 66666,
+                parent_pid: 1,
+                owner_stat: Ok(None),
+                owner_exe: Ok(None),
+                bridge_pidfd_present: true,
+                real_fd_mode: false,
+                bridge_stat: Ok(Some(LiveProcStat {
+                    state: b'S',
+                    ppid: 1,
+                    starttime_ticks: 200,
+                })),
+                bridge_exe: Ok(Some(exe_di)),
+                bridge_uid: Ok(Some(euid)),
+                bridge_cmdline: Ok(Some(vec![
+                    b"/usr/bin/clowder-daemon".to_vec(),
+                    b"mcp-bridge".to_vec(),
+                    b"--ipc-fd".to_vec(),
+                    b"3".to_vec(),
+                    b"--bootstrap-fd".to_vec(),
+                    b"4".to_vec(),
+                ])),
+                parent_exe: Ok(None),
+                sigterm_result: Ok(true),
+                sigkill_result: Ok(true),
+                poll_outcome: PollExitOutcome::Exited,
+                opened_pidfds: AtomicUsize::new(0),
+                closed_pidfds: AtomicUsize::new(0),
+                last_opened_fd: AtomicI32::new(-1),
+                signals_sent: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SweepProcessBackend for ConfigurableSweepBackend {
+        fn check_pidfd_supported(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn current_boot_id(&self) -> Result<String, BridgeError> {
+            Ok(self.boot_id.clone())
+        }
+        fn current_euid(&self) -> u32 {
+            self.euid
+        }
+        fn read_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+            if pid == self.owner_pid {
+                self.owner_stat.clone()
+            } else if pid == self.bridge_pid {
+                self.bridge_stat.clone()
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_proc_exe_dev_ino(&self, pid: u32) -> Result<Option<(u64, u64)>, BridgeError> {
+            if pid == self.owner_pid {
+                self.owner_exe
+            } else if pid == self.bridge_pid {
+                self.bridge_exe
+            } else if pid == self.parent_pid && self.parent_pid > 1 {
+                self.parent_exe
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_proc_uid(&self, pid: u32) -> Result<Option<u32>, BridgeError> {
+            if pid == self.bridge_pid {
+                self.bridge_uid
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_proc_cmdline(&self, pid: u32) -> Result<Option<Vec<Vec<u8>>>, BridgeError> {
+            if pid == self.bridge_pid {
+                self.bridge_cmdline.clone()
+            } else {
+                Ok(None)
+            }
+        }
+        fn pidfd_open(&self, pid: u32) -> Result<Option<i32>, BridgeError> {
+            if pid != self.bridge_pid || !self.bridge_pidfd_present {
+                return Ok(None);
+            }
+            let fd = if self.real_fd_mode {
+                let raw = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 200) };
+                assert!(raw >= 200, "F_DUPFD_CLOEXEC(>=200) must succeed in test");
+                raw
+            } else {
+                777
+            };
+            self.opened_pidfds.fetch_add(1, Ordering::SeqCst);
+            self.last_opened_fd.store(fd, Ordering::SeqCst);
+            Ok(Some(fd))
+        }
+        fn pidfd_send_signal(&self, _pidfd: i32, sig: i32) -> Result<bool, BridgeError> {
+            self.signals_sent.fetch_add(1, Ordering::SeqCst);
+            if sig == libc::SIGTERM {
+                self.sigterm_result
+            } else {
+                self.sigkill_result
+            }
+        }
+        fn poll_pidfd_exit(&self, _pidfd: i32, _timeout: Duration) -> PollExitOutcome {
+            self.poll_outcome
+        }
+        fn close_pidfd(&self, pidfd: i32) {
+            self.closed_pidfds.fetch_add(1, Ordering::SeqCst);
+            if self.real_fd_mode {
+                let rc = unsafe { libc::close(pidfd) };
+                assert_eq!(rc, 0, "real pidfd close must succeed");
+            }
+        }
+    }
+
+    /// B1 regression: every `/proc` read error, missing entry while `pidfd` is open,
+    /// zombie state (`'Z'`), and identity mismatch / PID reuse MUST fail closed:
+    /// retain `b*.pid.json`, `owner.json`, `instance.lock`, and dir, send ZERO
+    /// signals, close `pidfd`, and only unlink once `pidfd_open` confirms `ESRCH`
+    /// or `poll(pidfd, POLLIN)` confirms exit.
+    #[test]
+    fn b1_sweep_fail_closed_on_proc_errors_missing_zombie_and_identity_mismatch() {
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
+        let tmp = make_secure_tempdir();
+        let rt_path = tmp.path().join("rt_b1");
+        let env_id = "env_b1";
+        let boot_id = "boot-b1-test";
+        let exe_di = (42u64, 9001u64);
+        let euid = unsafe { libc::geteuid() };
+
+        let (root, stale_path) = setup_stale_dir_fixture(
+            &rt_path,
+            env_id,
+            "d55555-b1000001",
+            55555,
+            66666,
+            boot_id,
+            exe_di,
+        );
+
+        let assert_retained = |backend: &ConfigurableSweepBackend,
+                               rep: &StaleSweepReport,
+                               exp_inconsistent: usize,
+                               exp_reused: usize,
+                               label: &str| {
+            assert_eq!(
+                rep.skipped_inconsistent_ledger, exp_inconsistent,
+                "{label}: skipped_inconsistent_ledger"
+            );
+            assert_eq!(
+                rep.skipped_pid_reused, exp_reused,
+                "{label}: skipped_pid_reused"
+            );
+            assert_eq!(rep.terminated_orphans, 0, "{label}: no termination");
+            assert_eq!(rep.removed_stale_dirs, 0, "{label}: dir must remain");
+            assert_eq!(
+                backend.signals_sent.load(Ordering::SeqCst),
+                0,
+                "{label}: ZERO signals may be sent"
+            );
+            assert_eq!(
+                backend.opened_pidfds.load(Ordering::SeqCst),
+                backend.closed_pidfds.load(Ordering::SeqCst),
+                "{label}: every opened pidfd must be closed"
+            );
+            assert!(
+                stale_path.join("b12345678.pid.json").exists(),
+                "{label}: bridge ledger MUST be retained"
+            );
+            assert!(
+                stale_path.join("owner.json").exists(),
+                "{label}: owner.json MUST be retained"
+            );
+            assert!(
+                stale_path.join("instance.lock").exists(),
+                "{label}: instance.lock MUST be retained"
+            );
+        };
+
+        // 1. Owner `/proc/<owner>/stat` read error -> fail-closed, never reach bridge signaling!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.owner_stat = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "owner stat Err");
+
+        // 2. Owner `/proc/<owner>/exe` read error while owner stat matches live owner -> fail-closed!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.owner_stat = Ok(Some(LiveProcStat {
+            state: b'S',
+            ppid: 1,
+            starttime_ticks: 100,
+        }));
+        b.owner_exe = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "owner exe Err");
+
+        // 3. Owner zombie state (`Z`) with matching starttime -> fail-closed!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.owner_stat = Ok(Some(LiveProcStat {
+            state: b'Z',
+            ppid: 1,
+            starttime_ticks: 100,
+        }));
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "owner zombie Z");
+
+        // 4. Bridge `/proc/<pid>/stat` read error -> fail-closed (old `.ok().flatten()` unlinked!).
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_stat = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge stat Err");
+
+        // 5. Bridge `/proc/<pid>/stat` missing (`Ok(None)`) while `pidfd` is open -> fail-closed!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_stat = Ok(None);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge stat missing");
+
+        // 6. Bridge `state == 'Z'` -> fail-closed, no unlink without pidfd exit!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_stat = Ok(Some(LiveProcStat {
+            state: b'Z',
+            ppid: 1,
+            starttime_ticks: 200,
+        }));
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge zombie Z");
+
+        // 7. Bridge `/proc/<pid>/exe` read error & missing -> fail-closed!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_exe = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge exe Err");
+
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_exe = Ok(None);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge exe missing");
+
+        // 8. Bridge `/proc/<pid>` UID read error & missing -> fail-closed!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_uid = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge uid Err");
+
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_uid = Ok(None);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge uid missing");
+
+        // 9. Bridge `/proc/<pid>/cmdline` read error -> fail-closed!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_cmdline = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "bridge cmdline Err");
+
+        // 10. Parent `/proc/<ppid>/exe` read error when `ppid > 1` -> fail-closed, never kill!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.parent_pid = 4242;
+        b.bridge_stat = Ok(Some(LiveProcStat {
+            state: b'S',
+            ppid: 4242,
+            starttime_ticks: 200,
+        }));
+        b.parent_exe = Err(BridgeError::IoFailed);
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_retained(&b, &rep, 1, 0, "parent exe Err");
+
+        // 11. Identity mismatch / PID reuse (starttime, exe, or uid mismatch) ->
+        //     `skipped_pid_reused == 1`, ZERO signals, ledger RETAINED while `pidfd` is alive!
+        for (label, mutate) in [
+            (
+                "pid reuse starttime mismatch",
+                (|b: &mut ConfigurableSweepBackend| {
+                    b.bridge_stat = Ok(Some(LiveProcStat {
+                        state: b'S',
+                        ppid: 1,
+                        starttime_ticks: 999_999,
+                    }));
+                }) as fn(&mut ConfigurableSweepBackend),
+            ),
+            (
+                "pid reuse exe mismatch",
+                (|b: &mut ConfigurableSweepBackend| {
+                    b.bridge_exe = Ok(Some((99, 8888)));
+                }) as fn(&mut ConfigurableSweepBackend),
+            ),
+            (
+                "pid reuse uid mismatch",
+                (|b: &mut ConfigurableSweepBackend| {
+                    b.bridge_uid = Ok(Some(b.euid.wrapping_add(1)));
+                }) as fn(&mut ConfigurableSweepBackend),
+            ),
+        ] {
+            let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+            mutate(&mut b);
+            let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+            assert_retained(&b, &rep, 0, 1, label);
+        }
+
+        // 12. Once the PID no longer exists in kernel (`pidfd_open` returns `Ok(None)` / `ESRCH`),
+        //     sweep cleanly removes ledger & stale directory!
+        let mut b = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b.bridge_pidfd_present = false;
+        let rep = sweep_stale_bridge_runtimes_with(&b, &root, env_id, exe_di, None).unwrap();
+        assert_eq!(rep.removed_stale_dirs, 1);
+        assert_eq!(rep.skipped_inconsistent_ledger, 0);
+        assert!(!stale_path.exists());
+    }
+
+    /// B2 regression: `pidfd_send_signal` error on SIGTERM, SIGKILL, or `UnsupportedPlatform`
+    /// MUST unconditionally close `pidfd` via RAII guard (verified against real `/proc/self/fd`
+    /// count), retain all ledger files, and record `ResidualReason::SignalFailed`.
+    #[test]
+    fn b2_sweep_pidfd_send_signal_error_closes_pidfd_without_fd_leak() {
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
+        let tmp = make_secure_tempdir();
+        let rt_path = tmp.path().join("rt_b2");
+        let env_id = "env_b2";
+        let boot_id = "boot-b2-test";
+        let exe_di = (42u64, 9001u64);
+        let euid = unsafe { libc::geteuid() };
+
+        let (root, stale_path) = setup_stale_dir_fixture(
+            &rt_path,
+            env_id,
+            "d55555-b2000001",
+            55555,
+            66666,
+            boot_id,
+            exe_di,
+        );
+
+        let assert_fd_closed = |fd: i32, label: &str| {
+            let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_eq!(rc, -1, "{label}: real pidfd {fd} must be closed");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EBADF),
+                "{label}: closed pidfd {fd} must report EBADF"
+            );
+        };
+
+        let single_threaded = std::env::var("RUST_TEST_THREADS").as_deref() == Ok("1");
+        let fds_before = count_proc_self_fds();
+
+        // Case 1: `pidfd_send_signal(SIGTERM)` fails with `SystemCallFailed` across 32 iterations
+        // (old `?` implementation would leak 32 FDs!).
+        let mut b1 = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b1.real_fd_mode = true;
+        b1.sigterm_result = Err(BridgeError::SystemCallFailed);
+        for _ in 0..32 {
+            let rep1 = sweep_stale_bridge_runtimes_with(&b1, &root, env_id, exe_di, None).unwrap();
+            assert_fd_closed(b1.last_opened_fd.load(Ordering::SeqCst), "SIGTERM err");
+            assert_eq!(rep1.skipped_residual_orphans, 1);
+            assert_eq!(rep1.terminated_orphans, 0);
+            assert_eq!(rep1.removed_stale_dirs, 0);
+            assert_eq!(
+                rep1.residual_pids,
+                vec![ResidualProcess {
+                    pid: 66666,
+                    reason: ResidualReason::SignalFailed,
+                }]
+            );
+        }
+        assert_eq!(b1.opened_pidfds.load(Ordering::SeqCst), 32);
+        assert_eq!(b1.closed_pidfds.load(Ordering::SeqCst), 32);
+        let fds_after_1 = count_proc_self_fds();
+        if single_threaded {
+            assert_eq!(fds_after_1, fds_before, "SIGTERM signal error leaked pidfd");
+        } else {
+            assert!(
+                fds_after_1 < fds_before + 16,
+                "SIGTERM signal error leaked pidfds across 32 runs (before={fds_before}, after={fds_after_1})"
+            );
+        }
+        assert!(stale_path.join("b12345678.pid.json").exists());
+        assert!(stale_path.join("owner.json").exists());
+
+        // Case 2: SIGTERM succeeds + poll times out, then `pidfd_send_signal(SIGKILL)` fails.
+        let mut b2 = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b2.real_fd_mode = true;
+        b2.sigterm_result = Ok(true);
+        b2.poll_outcome = PollExitOutcome::TimedOut;
+        b2.sigkill_result = Err(BridgeError::SystemCallFailed);
+        for _ in 0..32 {
+            let rep2 = sweep_stale_bridge_runtimes_with(&b2, &root, env_id, exe_di, None).unwrap();
+            assert_fd_closed(b2.last_opened_fd.load(Ordering::SeqCst), "SIGKILL err");
+            assert_eq!(rep2.skipped_residual_orphans, 1);
+            assert_eq!(
+                rep2.residual_pids,
+                vec![ResidualProcess {
+                    pid: 66666,
+                    reason: ResidualReason::SignalFailed,
+                }]
+            );
+        }
+        assert_eq!(b2.opened_pidfds.load(Ordering::SeqCst), 32);
+        assert_eq!(b2.closed_pidfds.load(Ordering::SeqCst), 32);
+        assert!(stale_path.join("b12345678.pid.json").exists());
+
+        // Case 3: `pidfd_send_signal(SIGTERM)` returns `UnsupportedPlatform` -> returns Err AND closes pidfd!
+        let mut b3 = ConfigurableSweepBackend::healthy_orphan(boot_id, euid, exe_di);
+        b3.real_fd_mode = true;
+        b3.sigterm_result = Err(BridgeError::UnsupportedPlatform);
+        for _ in 0..32 {
+            let err3 =
+                sweep_stale_bridge_runtimes_with(&b3, &root, env_id, exe_di, None).unwrap_err();
+            assert_eq!(err3, BridgeError::UnsupportedPlatform);
+            assert_fd_closed(
+                b3.last_opened_fd.load(Ordering::SeqCst),
+                "UnsupportedPlatform err",
+            );
+        }
+        assert_eq!(b3.opened_pidfds.load(Ordering::SeqCst), 32);
+        assert_eq!(b3.closed_pidfds.load(Ordering::SeqCst), 32);
+        let fds_after_all = count_proc_self_fds();
+        if single_threaded {
+            assert_eq!(
+                fds_after_all, fds_before,
+                "96 error-injected sweeps leaked FDs"
+            );
+        } else {
+            assert!(
+                fds_after_all < fds_before + 16,
+                "96 error-injected sweeps leaked FDs (before={fds_before}, after={fds_after_all})"
+            );
+        }
+        assert!(stale_path.join("b12345678.pid.json").exists());
+    }
+
+    /// B3 regression: `OwnedBridgeProcess::drop`, `BridgeGrantHandle::drop`,
+    /// `McpBridgeHost::drop`, and `BridgeRuntimeInstance::drop` MUST remain
+    /// strictly non-blocking when all shared mutexes (`grants_map`, `quotas`,
+    /// `session_task`, `residuals`) are held by another thread, and MUST NOT
+    /// panic when those mutexes are poisoned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b3_drop_strictly_nonblocking_under_mutex_contention_and_poison() {
+        let tmp = make_secure_tempdir();
+        let rt_dir = tmp.path().join("rt_b3");
+        let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
+        let inst_dir = Arc::new(pinned_root.create_exclusive_subdir_0700("d1-b3").unwrap());
+
+        // --- Part 1: Active lock contention on ALL 4 shared mutexes ---
+        let (reaper_tx, reaper_rx) = mpsc::sync_channel(REAPER_CHANNEL_CAPACITY);
+        let residuals = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let handoff_fallback = Arc::new(LockFreeHandoffResiduals::new());
+        let reaper_res_clone = Arc::clone(&residuals);
+        let reaper_fb_clone = Arc::clone(&handoff_fallback);
+        let reaper_handle = std::thread::spawn(move || {
+            let backend = FakeReaperBackend::new();
+            backend
+                .wait_script
+                .lock()
+                .unwrap()
+                .insert(999_801, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
+            run_reaper_loop(reaper_rx, backend, reaper_res_clone, reaper_fb_clone);
+        });
+
+        let l1 = inst_dir
+            .write_atomic_ledger("b30000001.pid.json", b"{}")
+            .unwrap();
+        let l2 = inst_dir
+            .write_atomic_ledger("b30000002.pid.json", b"{}")
+            .unwrap();
+
+        let (p_r1, p_w1) = create_pipe_cloexec().unwrap();
+        let (p_r2, p_w2) = create_pipe_cloexec().unwrap();
+        let fake_stdin = ChildStdin::from(p_w1);
+        let fake_stdout = ChildStdout::from(p_r2);
+        drop(p_r1);
+        drop(p_w2);
+
+        let proc1 = Arc::new(OwnedBridgeProcess::new(
+            999_801,
+            10,
+            Arc::clone(&inst_dir),
+            "b30000001.pid.json".into(),
+            l1,
+            reaper_tx.clone(),
+            Arc::clone(&residuals),
+            Arc::clone(&handoff_fallback),
+            Some(fake_stdin),
+            Some(fake_stdout),
+        ));
+
+        let grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let quotas = Arc::new(Mutex::new(HostQuotaState::new()));
+        {
+            let mut q = quotas.lock().unwrap();
+            q.active_total = 1;
+            q.pending_total = 1;
+            q.active_per_parent.insert("ses_b3".into(), 1);
+            q.pending_per_parent.insert("ses_b3".into(), 1);
+        }
+
+        let dummy_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let abort_handle = dummy_task.abort_handle();
+        let (revoke_tx, _revoke_rx) = watch::channel(None);
+        let grant = Arc::new(BridgeGrantState {
+            context: BridgeSessionContext {
+                bridge_id: "brg_b3_01".into(),
+                parent_session_id: "ses_b3".into(),
+                environment_id: "env_b3".into(),
+                system_account: "acct".into(),
+                connection_generation: 1,
+            },
+            expected_pid: 999_801,
+            expected_starttime_ticks: 10,
+            capability_hash: [0u8; 32],
+            handshake_deadline: Instant::now() + Duration::from_secs(5),
+            phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+            pending_quota_released: AtomicBool::new(false),
+            active_quota_released: AtomicBool::new(false),
+            revoke_tx,
+            process: Arc::clone(&proc1),
+            session_abort: OnceLock::new(),
+            session_task: Mutex::new(Some(dummy_task)),
+        });
+        let _ = grant.session_abort.set(abort_handle);
+        grants_map
+            .lock()
+            .unwrap()
+            .insert("brg_b3_01".into(), Arc::clone(&grant));
+
+        let grant_handle = BridgeGrantHandle {
+            grant: Arc::clone(&grant),
+            grants_map: Arc::clone(&grants_map),
+            quotas: Arc::clone(&quotas),
+        };
+
+        // Second OwnedBridgeProcess with disconnected channel to trigger `record_handoff_failed`
+        // WHILE `residuals` mutex is held!
+        let (dead_tx, dead_rx) = mpsc::sync_channel(1);
+        drop(dead_rx);
+        let proc_handoff = OwnedBridgeProcess::new(
+            999_802,
+            20,
+            Arc::clone(&inst_dir),
+            "b30000002.pid.json".into(),
+            l2,
+            dead_tx,
+            Arc::clone(&residuals),
+            Arc::clone(&handoff_fallback),
+            None,
+            None,
+        );
+
+        let locked_barrier = Arc::new(std::sync::Barrier::new(2));
+        let release_barrier = Arc::new(std::sync::Barrier::new(2));
+        let lb_bg = Arc::clone(&locked_barrier);
+        let rb_bg = Arc::clone(&release_barrier);
+        let gm_bg = Arc::clone(&grants_map);
+        let q_bg = Arc::clone(&quotas);
+        let g_bg = Arc::clone(&grant);
+        let res_bg = Arc::clone(&residuals);
+
+        let holder = std::thread::spawn(move || {
+            let _g1 = gm_bg.lock().unwrap();
+            let _g2 = q_bg.lock().unwrap();
+            let _g3 = g_bg.session_task.lock().unwrap();
+            let _g4 = res_bg.lock().unwrap();
+            lb_bg.wait();
+            rb_bg.wait();
+        });
+
+        // Wait until background thread holds ALL 4 mutexes.
+        locked_barrier.wait();
+
+        let started = Instant::now();
+        drop(grant_handle);
+        proc_handoff.emergency_teardown_with(&FakeReaperBackend::new());
+        drop(proc_handoff);
+        let elapsed = started.elapsed();
+
+        // Release all 4 mutexes so reaper can finish off-thread cleanup.
+        release_barrier.wait();
+        holder.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "Drop MUST NOT block under mutex contention (took {elapsed:?})"
+        );
+
+        // Drain reaper and verify all offloaded mutex cleanup completed cleanly!
+        let (reply_tx, reply_rx) = oneshot::channel();
+        reaper_tx
+            .send(SpawnerCommand::DrainAndStop {
+                deadline: Instant::now() + Duration::from_millis(300),
+                reply_tx,
+            })
+            .unwrap();
+        let report = reply_rx.await.unwrap();
+        reaper_handle.join().unwrap();
+
+        assert!(
+            grants_map.lock().unwrap().is_empty(),
+            "reaper CleanupGrant must remove contended grant from grants_map"
+        );
+        assert_eq!(quotas.lock().unwrap().active_total, 0);
+        assert_eq!(quotas.lock().unwrap().pending_total, 0);
+        assert!(
+            report.residual_pids.contains(&ResidualProcess {
+                pid: 999_802,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "lock-free handoff fallback must merge contended residual PID into report"
+        );
+
+        // --- Part 2: Poisoned mutexes MUST NOT panic on Drop ---
+        let poison_grants: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let poison_quotas = Arc::new(Mutex::new(HostQuotaState::new()));
+        let poison_residuals = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let poison_fallback = Arc::new(LockFreeHandoffResiduals::new());
+
+        let (p_tx, p_rx) = mpsc::sync_channel(1);
+        drop(p_rx);
+        let l3 = inst_dir
+            .write_atomic_ledger("b30000003.pid.json", b"{}")
+            .unwrap();
+        let poison_proc = Arc::new(OwnedBridgeProcess::new(
+            999_803,
+            30,
+            Arc::clone(&inst_dir),
+            "b30000003.pid.json".into(),
+            l3,
+            p_tx,
+            Arc::clone(&poison_residuals),
+            Arc::clone(&poison_fallback),
+            None,
+            None,
+        ));
+        let (rtx_p, _rrx_p) = watch::channel(None);
+        let poison_grant = Arc::new(BridgeGrantState {
+            context: BridgeSessionContext {
+                bridge_id: "brg_b3_poison".into(),
+                parent_session_id: "ses_p".into(),
+                environment_id: "env_b3".into(),
+                system_account: "acct".into(),
+                connection_generation: 1,
+            },
+            expected_pid: 999_803,
+            expected_starttime_ticks: 30,
+            capability_hash: [0u8; 32],
+            handshake_deadline: Instant::now() + Duration::from_secs(5),
+            phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+            pending_quota_released: AtomicBool::new(false),
+            active_quota_released: AtomicBool::new(false),
+            revoke_tx: rtx_p,
+            process: Arc::clone(&poison_proc),
+            session_abort: OnceLock::new(),
+            session_task: Mutex::new(None),
+        });
+        poison_grants
+            .lock()
+            .unwrap()
+            .insert("brg_b3_poison".into(), Arc::clone(&poison_grant));
+
+        // Poison every mutex intentionally!
+        let _ = std::thread::spawn({
+            let m = Arc::clone(&poison_grants);
+            move || {
+                let _g = m.lock().unwrap();
+                panic!("poison grants");
+            }
+        })
+        .join();
+        let _ = std::thread::spawn({
+            let m = Arc::clone(&poison_quotas);
+            move || {
+                let _g = m.lock().unwrap();
+                panic!("poison quotas");
+            }
+        })
+        .join();
+        let _ = std::thread::spawn({
+            let m = Arc::clone(&poison_residuals);
+            move || {
+                let _g = m.lock().unwrap();
+                panic!("poison residuals");
+            }
+        })
+        .join();
+        let _ = std::thread::spawn({
+            let g = Arc::clone(&poison_grant);
+            move || {
+                let _g = g.session_task.lock().unwrap();
+                panic!("poison session_task");
+            }
+        })
+        .join();
+        assert!(poison_grants.is_poisoned());
+        assert!(poison_quotas.is_poisoned());
+        assert!(poison_residuals.is_poisoned());
+        assert!(poison_grant.session_task.is_poisoned());
+
+        let poison_handle = BridgeGrantHandle {
+            grant: Arc::clone(&poison_grant),
+            grants_map: Arc::clone(&poison_grants),
+            quotas: Arc::clone(&poison_quotas),
+        };
+        drop(poison_handle);
+        assert!(
+            poison_grants
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "poisoned grants_map must still be cleaned without panicking"
+        );
+
+        // --- Part 3: `McpBridgeHost::drop` MUST NOT block when `host.grants` is held ---
+        let rt_host_drop = tmp.path().join("rt_b3_host_drop");
+        let mut host_cfg =
+            BridgeHostConfig::new("env_b3_host", "acct", 1, std::env::current_exe().unwrap());
+        host_cfg.runtime_dir = Some(rt_host_drop);
+        let host = McpBridgeHost::new(host_cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let host_grants_arc = Arc::clone(&host.grants);
+
+        let hb_locked = Arc::new(std::sync::Barrier::new(2));
+        let hb_release = Arc::new(std::sync::Barrier::new(2));
+        let hb_l2 = Arc::clone(&hb_locked);
+        let hb_r2 = Arc::clone(&hb_release);
+        let host_holder = std::thread::spawn(move || {
+            let _g = host_grants_arc.lock().unwrap();
+            hb_l2.wait();
+            hb_r2.wait();
+        });
+        hb_locked.wait();
+        let host_drop_start = Instant::now();
+        drop(host);
+        let host_drop_elapsed = host_drop_start.elapsed();
+        hb_release.wait();
+        host_holder.join().unwrap();
+        assert!(
+            host_drop_elapsed < Duration::from_millis(50),
+            "McpBridgeHost::drop MUST NOT block under grants lock contention (took {host_drop_elapsed:?})"
+        );
+    }
+
+    struct FakePathWalkBackend {
+        euid: u32,
+        root_meta: DirStatMeta,
+        nodes: HashMap<String, Result<DirStatMeta, BridgeError>>,
+    }
+
+    impl PathWalkBackend for FakePathWalkBackend {
+        type Handle = String;
+
+        fn current_euid(&self) -> u32 {
+            self.euid
+        }
+
+        fn open_root(&self) -> Result<String, BridgeError> {
+            Ok("/".to_owned())
+        }
+
+        fn open_child_nofollow(
+            &self,
+            parent: &String,
+            segment: &CStr,
+        ) -> Result<String, BridgeError> {
+            let seg = segment.to_str().map_err(|_| BridgeError::InsecurePath)?;
+            let next = if parent == "/" {
+                format!("/{seg}")
+            } else {
+                format!("{parent}/{seg}")
+            };
+            match self.nodes.get(&next) {
+                Some(Ok(_)) => Ok(next),
+                Some(Err(e)) => Err(*e),
+                None => Err(BridgeError::IoFailed),
+            }
+        }
+
+        fn stat_handle(&self, handle: &String) -> Result<DirStatMeta, BridgeError> {
+            if handle == "/" {
+                return Ok(self.root_meta);
+            }
+            match self.nodes.get(handle) {
+                Some(Ok(meta)) => Ok(*meta),
+                Some(Err(e)) => Err(*e),
+                None => Err(BridgeError::InsecurePath),
+            }
+        }
+    }
+
+    /// B4 regression: `walk_parents_nofollow` MUST verify `S_ISDIR`, owner UID,
+    /// and group/other-write permissions on EVERY ancestor directory component
+    /// (not only the final directory), failing closed on any violation.
+    #[test]
+    fn b4_walk_parents_verifies_every_ancestor_uid_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // --- Part 1: Real filesystem tree (no root required) ---
+        let tmp = make_secure_tempdir();
+        let make_dir_mode = |p: &Path, mode: u32| {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Loose immediate parent modes: 0770 (group-write), 0775 (group-write),
+        // 0757 (other-write), 0777 (world-write), 1777 (non-root sticky!).
+        for (name, mode) in [
+            ("p_0770", 0o770),
+            ("p_0775", 0o775),
+            ("p_0757", 0o757),
+            ("p_0777", 0o777),
+            ("p_1777_nonroot", 0o1777),
+        ] {
+            let parent = tmp.path().join(name);
+            let final_dir = parent.join("rt");
+            make_dir_mode(&parent, 0o700);
+            make_dir_mode(&final_dir, 0o700);
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            assert_eq!(
+                PinnedRuntimeDir::open_existing(&final_dir).unwrap_err(),
+                BridgeError::InsecurePath,
+                "open_existing must reject parent {name} ({mode:#o})"
+            );
+            assert_eq!(
+                PinnedRuntimeDir::open_or_create_0700(&final_dir).unwrap_err(),
+                BridgeError::InsecurePath,
+                "open_or_create_0700 must reject parent {name} ({mode:#o})"
+            );
+            // Restore safe mode so TempDir cleanup succeeds cleanly.
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Grandparent is loose `0770` while immediate parent and final dir are strict `0700`.
+        let gp = tmp.path().join("gp_0770");
+        let mid = gp.join("mid_0700");
+        let leaf = mid.join("leaf_0700");
+        make_dir_mode(&gp, 0o700);
+        make_dir_mode(&mid, 0o700);
+        make_dir_mode(&leaf, 0o700);
+        std::fs::set_permissions(&gp, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            PinnedRuntimeDir::open_existing(&leaf).unwrap_err(),
+            BridgeError::InsecurePath,
+            "loose grandparent MUST be rejected even when immediate parent and leaf are 0700"
+        );
+        std::fs::set_permissions(&gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Intermediate parent symlink MUST be rejected (`O_NOFOLLOW` -> `ELOOP` -> `InsecurePath`).
+        let real_p = tmp.path().join("real_parent");
+        let real_leaf = real_p.join("leaf");
+        make_dir_mode(&real_p, 0o700);
+        make_dir_mode(&real_leaf, 0o700);
+        let sym_p = tmp.path().join("sym_parent");
+        std::os::unix::fs::symlink(&real_p, &sym_p).unwrap();
+        assert_eq!(
+            PinnedRuntimeDir::open_existing(&sym_p.join("leaf")).unwrap_err(),
+            BridgeError::InsecurePath
+        );
+
+        // Clean `0750` -> `0700` -> `0700` chain succeeds!
+        let clean_p = tmp.path().join("clean_0750");
+        let clean_leaf = clean_p.join("leaf_0700");
+        make_dir_mode(&clean_p, 0o750);
+        make_dir_mode(&clean_leaf, 0o700);
+        assert!(PinnedRuntimeDir::open_existing(&clean_leaf).is_ok());
+
+        // --- Part 2: Controlled FakePathWalkBackend (foreign UID, root modes, non-dir) ---
+        let segs = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let dir = |uid: u32, perm: u32| DirStatMeta {
+            mode: libc::S_IFDIR | perm,
+            uid,
+        };
+
+        // 2a. Valid `/run/user/1000` chain (root 0755 -> root 0755 -> euid 0700).
+        let ok_run = FakePathWalkBackend {
+            euid: 1000,
+            root_meta: dir(0, 0o755),
+            nodes: HashMap::from([
+                ("/run".into(), Ok(dir(0, 0o755))),
+                ("/run/user".into(), Ok(dir(0, 0o755))),
+                ("/run/user/1000".into(), Ok(dir(1000, 0o700))),
+            ]),
+        };
+        assert!(walk_parents_nofollow_with(&ok_run, &segs(&["run", "user", "1000"])).is_ok());
+
+        // 2b. Valid root-owned sticky `/tmp` (`0o1777`) -> `euid` `0700`.
+        let ok_tmp = FakePathWalkBackend {
+            euid: 1000,
+            root_meta: dir(0, 0o755),
+            nodes: HashMap::from([
+                ("/tmp".into(), Ok(dir(0, 0o1777))),
+                ("/tmp/priv".into(), Ok(dir(1000, 0o700))),
+            ]),
+        };
+        assert!(walk_parents_nofollow_with(&ok_tmp, &segs(&["tmp", "priv"])).is_ok());
+
+        // 2c. Foreign non-root UID (`uid = 9999`) even with restrictive `0700` -> REJECT!
+        let foreign_uid = FakePathWalkBackend {
+            euid: 1000,
+            root_meta: dir(0, 0o755),
+            nodes: HashMap::from([
+                ("/home".into(), Ok(dir(0, 0o755))),
+                ("/home/other".into(), Ok(dir(9999, 0o700))),
+            ]),
+        };
+        assert_eq!(
+            walk_parents_nofollow_with(&foreign_uid, &segs(&["home", "other"])).unwrap_err(),
+            BridgeError::InsecurePath
+        );
+
+        // 2d. Root-owned group-writable WITHOUT sticky bit (`0o775`) -> REJECT!
+        let root_gwrite = FakePathWalkBackend {
+            euid: 1000,
+            root_meta: dir(0, 0o755),
+            nodes: HashMap::from([("/var".into(), Ok(dir(0, 0o775)))]),
+        };
+        assert_eq!(
+            walk_parents_nofollow_with(&root_gwrite, &segs(&["var"])).unwrap_err(),
+            BridgeError::InsecurePath
+        );
+
+        // 2e. Writable `/` without sticky bit -> REJECT immediately!
+        let bad_root = FakePathWalkBackend {
+            euid: 1000,
+            root_meta: dir(0, 0o777),
+            nodes: HashMap::new(),
+        };
+        assert_eq!(
+            walk_parents_nofollow_with(&bad_root, &segs(&[])).unwrap_err(),
+            BridgeError::InsecurePath
+        );
+
+        // 2f. Non-directory (`S_IFREG`) component -> REJECT!
+        let not_dir = FakePathWalkBackend {
+            euid: 1000,
+            root_meta: dir(0, 0o755),
+            nodes: HashMap::from([(
+                "/notadir".into(),
+                Ok(DirStatMeta {
+                    mode: libc::S_IFREG | 0o700,
+                    uid: 1000,
+                }),
+            )]),
+        };
+        assert_eq!(
+            walk_parents_nofollow_with(&not_dir, &segs(&["notadir"])).unwrap_err(),
+            BridgeError::InsecurePath
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AcquireFailPoint {
+        None,
+        DirFlockContended,
+        DirFlockErr,
+        CreateLockErr,
+        ReadStatErr,
+        ReadStatNone,
+        ReadBootIdErr,
+        SerializeErr,
+        WriteOwnerErr,
+        PostOwnerWriteErr,
+        PostOwnerTamperLockThenErr,
+    }
+
+    struct FakeAcquireBackend {
+        fail_point: AcquireFailPoint,
+        nonce: String,
+    }
+
+    impl AcquireBackend for FakeAcquireBackend {
+        fn check_pidfd_supported(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn host_pid(&self) -> u32 {
+            unsafe { libc::getpid() as u32 }
+        }
+        fn random_nonce(&self) -> Result<String, BridgeError> {
+            Ok(self.nonce.clone())
+        }
+        fn try_flock_inst_dir(&self, inst_dir: &PinnedRuntimeDir) -> Result<bool, BridgeError> {
+            match self.fail_point {
+                AcquireFailPoint::DirFlockContended => Ok(false),
+                AcquireFailPoint::DirFlockErr => Err(BridgeError::SystemCallFailed),
+                _ => inst_dir.try_flock_exclusive(),
+            }
+        }
+        fn create_lock_file(
+            &self,
+            inst_dir: &PinnedRuntimeDir,
+            name: &str,
+        ) -> Result<(OwnedFd, (u64, u64)), BridgeError> {
+            if self.fail_point == AcquireFailPoint::CreateLockErr {
+                return Err(BridgeError::IoFailed);
+            }
+            inst_dir.create_exclusive_lock_file(name)
+        }
+        fn read_host_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+            match self.fail_point {
+                AcquireFailPoint::ReadStatErr => Err(BridgeError::IoFailed),
+                AcquireFailPoint::ReadStatNone => Ok(None),
+                _ => read_proc_stat_raw(pid),
+            }
+        }
+        fn read_boot_id(&self) -> Result<String, BridgeError> {
+            if self.fail_point == AcquireFailPoint::ReadBootIdErr {
+                return Err(BridgeError::UnsupportedPlatform);
+            }
+            read_boot_id_raw()
+        }
+        fn serialize_owner_ledger(&self, ledger: &OwnerLedger) -> Result<Vec<u8>, BridgeError> {
+            if self.fail_point == AcquireFailPoint::SerializeErr {
+                return Err(BridgeError::IoFailed);
+            }
+            serde_json::to_vec(ledger).map_err(|_| BridgeError::IoFailed)
+        }
+        fn write_owner_ledger(
+            &self,
+            inst_dir: &PinnedRuntimeDir,
+            name: &str,
+            bytes: &[u8],
+        ) -> Result<(u64, u64), BridgeError> {
+            if self.fail_point == AcquireFailPoint::WriteOwnerErr {
+                return Err(BridgeError::IoFailed);
+            }
+            inst_dir.write_atomic_ledger(name, bytes)
+        }
+        fn post_owner_write_hook(&self, inst_dir: &PinnedRuntimeDir) -> Result<(), BridgeError> {
+            match self.fail_point {
+                AcquireFailPoint::PostOwnerWriteErr => Err(BridgeError::SystemCallFailed),
+                AcquireFailPoint::PostOwnerTamperLockThenErr => {
+                    // Replace `instance.lock` with a foreign inode so `safe_unlinkat`
+                    // refuses to delete it and `safe_rmdir_child` fails -> triggers
+                    // rollback residual recording!
+                    let _ = inst_dir.write_atomic_ledger("instance.lock", b"foreign");
+                    Err(BridgeError::IoFailed)
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// B5 regression: every failure point after `BridgeRuntimeInstance::acquire`
+    /// creates the instance directory MUST roll back cleanly (0 leftover dirs,
+    /// files, locks, or FDs), and rollback failure MUST record
+    /// `ResidualReason::AcquireRollbackFailed` and return `LedgerInconsistent`.
+    #[test]
+    fn b5_acquire_failure_rolls_back_all_artifacts_and_records_rollback_residual() {
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
+        let tmp = make_secure_tempdir();
+        let rt_path = tmp.path().join("rt_b5");
+        let env_id = "env_b5";
+        let env_hash = &sha256_hex(env_id.as_bytes())[..12];
+        let exe_di = (42u64, 9001u64);
+
+        let single_threaded = std::env::var("RUST_TEST_THREADS").as_deref() == Ok("1");
+        let fds_before = count_proc_self_fds();
+
+        // Run 4 rounds across all 9 failure points (36 failed acquires) to prove
+        // zero leftover directories/files/locks and zero FD leaks.
+        for round in 0..4usize {
+            for (idx, fp) in [
+                AcquireFailPoint::DirFlockContended,
+                AcquireFailPoint::DirFlockErr,
+                AcquireFailPoint::CreateLockErr,
+                AcquireFailPoint::ReadStatErr,
+                AcquireFailPoint::ReadStatNone,
+                AcquireFailPoint::ReadBootIdErr,
+                AcquireFailPoint::SerializeErr,
+                AcquireFailPoint::WriteOwnerErr,
+                AcquireFailPoint::PostOwnerWriteErr,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let backend = FakeAcquireBackend {
+                    fail_point: fp,
+                    nonce: format!("r{round}fail0{idx}"),
+                };
+                let residuals = Mutex::new(Vec::new());
+                let res = BridgeRuntimeInstance::acquire_with(
+                    &backend,
+                    Some(&rt_path),
+                    None,
+                    env_id,
+                    exe_di,
+                    Some(&residuals),
+                );
+                assert!(
+                    res.is_err(),
+                    "round {round} fail point #{idx} must return Err"
+                );
+                assert!(
+                    residuals.lock().unwrap().is_empty(),
+                    "clean rollback at fail point #{idx} must have 0 rollback residuals"
+                );
+
+                let env_dir_path = rt_path.join(env_hash);
+                let remaining: Vec<_> = std::fs::read_dir(&env_dir_path)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    remaining.is_empty(),
+                    "round {round} fail point #{idx} left behind entries: {remaining:?}"
+                );
+            }
+        }
+        let fds_after_clean = count_proc_self_fds();
+        if single_threaded {
+            assert_eq!(fds_after_clean, fds_before, "36 failed acquires leaked FDs");
+        } else {
+            assert!(
+                fds_after_clean < fds_before + 16,
+                "36 failed acquires leaked FDs (before={fds_before}, after={fds_after_clean})"
+            );
+        }
+
+        // Rollback failure path: foreign-inode replacement of `instance.lock` before rollback.
+        let backend_rb_fail = FakeAcquireBackend {
+            fail_point: AcquireFailPoint::PostOwnerTamperLockThenErr,
+            nonce: "rberr001".to_owned(),
+        };
+        let rb_residuals = Mutex::new(Vec::new());
+        let err = match BridgeRuntimeInstance::acquire_with(
+            &backend_rb_fail,
+            Some(&rt_path),
+            None,
+            env_id,
+            exe_di,
+            Some(&rb_residuals),
+        ) {
+            Ok(_) => panic!("rollback failure test must return Err"),
+            Err(e) => e,
+        };
+        assert_eq!(err, BridgeError::LedgerInconsistent);
+        assert_eq!(
+            *rb_residuals.lock().unwrap(),
+            vec![ResidualProcess {
+                pid: unsafe { libc::getpid() as u32 },
+                reason: ResidualReason::AcquireRollbackFailed,
+            }]
+        );
+        let fds_after_rb = count_proc_self_fds();
+        if single_threaded {
+            assert_eq!(
+                fds_after_rb, fds_before,
+                "rollback failure must still close all FDs"
+            );
+        } else {
+            assert!(
+                fds_after_rb < fds_before + 16,
+                "rollback failure leaked FDs (before={fds_before}, after={fds_after_rb})"
+            );
+        }
+        // Verify foreign-inode `instance.lock` was NOT unlinked by rollback.
+        let leftover_dir = rt_path
+            .join(env_hash)
+            .join(format!("d{}-rberr001", unsafe { libc::getpid() }));
+        assert!(leftover_dir.join("instance.lock").exists());
+        assert!(!leftover_dir.join("owner.json").exists());
+    }
+
+    /// Non-blocking hardening regressions:
+    /// 1. `BridgeRuntimeInstance::shutdown` surfaces `safe_unlinkat`/`safe_rmdir_child`
+    ///    inconsistencies instead of silently ignoring errors.
+    /// 2. `run_reaper_loop` bounded `EINTR` retry semantics (at most 1 immediate retry
+    ///    per 20ms cycle; 2nd `EINTR` defers to next cycle without tripping `WaitpidError`).
+    /// 3. `WipeVecGuard` explicitly zeroes its raw Hello buffer on drop.
+    #[test]
+    fn nonblocking_shutdown_cleanup_residual_reaper_eintr_and_hello_wipe() {
+        let tmp = make_secure_tempdir();
+
+        // 1. `BridgeRuntimeInstance::shutdown` error observability on foreign-inode `owner.json`.
+        let rt_nb = tmp.path().join("rt_nb");
+        let exe_di = (42u64, 9001u64);
+        let backend = FakeAcquireBackend {
+            fail_point: AcquireFailPoint::None,
+            nonce: "shut0001".to_owned(),
+        };
+        let inst = BridgeRuntimeInstance::acquire_with(
+            &backend,
+            Some(&rt_nb),
+            None,
+            "env_nb",
+            exe_di,
+            None,
+        )
+        .unwrap();
+        // Replace `owner.json` with a foreign inode before calling `shutdown(false)`.
+        let _ = inst
+            .inst_dir()
+            .write_atomic_ledger("owner.json", b"{\"foreign\":true}")
+            .unwrap();
+        assert_eq!(
+            inst.shutdown(false).unwrap_err(),
+            BridgeError::LedgerInconsistent,
+            "shutdown MUST surface safe_unlinkat InodeMismatch as LedgerInconsistent"
+        );
+        let inst_path = rt_nb
+            .join(&sha256_hex(b"env_nb")[..12])
+            .join(inst.inst_dir_name());
+        assert!(
+            inst_path.join("owner.json").exists(),
+            "foreign owner.json must NOT be deleted"
+        );
+        drop(inst);
+
+        // 1b. `McpBridgeHost::shutdown()` surfaces `runtime_cleanup_inconsistent` and
+        //     `ResidualReason::RuntimeCleanupFailed` when owned runtime cleanup fails.
+        let rt_nb_host = tmp.path().join("rt_nb_host");
+        let mut nb_cfg =
+            BridgeHostConfig::new("env_nb_host", "acct", 1, std::env::current_exe().unwrap());
+        nb_cfg.runtime_dir = Some(rt_nb_host);
+        let nb_host = McpBridgeHost::new(nb_cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let _ = nb_host
+            .runtime_instance()
+            .inst_dir()
+            .write_atomic_ledger("owner.json", b"{\"foreign\":true}")
+            .unwrap();
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let shut_report = rt_tokio.block_on(nb_host.shutdown());
+        assert!(
+            shut_report.runtime_cleanup_inconsistent,
+            "McpBridgeHost::shutdown MUST surface runtime_cleanup_inconsistent"
+        );
+        assert!(shut_report.residual_pids.contains(&ResidualProcess {
+            pid: nb_host.runtime_instance().owner_identity().pid,
+            reason: ResidualReason::RuntimeCleanupFailed,
+        }));
+
+        // 2. `run_reaper_loop` bounded `EINTR` retry semantics:
+        //    - pid 2001: [EINTR, Exited(0)] -> reaped in 2 calls within cycle 1.
+        //    - pid 2002: [EINTR, EINTR, Exited(0)] -> bounded to 2 calls in cycle 1,
+        //      deferred to next 20ms cycle, reaped on call 3 without tripping `WaitpidError`.
+        let rt_eintr = tmp.path().join("rt_eintr");
+        let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_eintr).unwrap();
+        let inst_dir = Arc::new(
+            pinned_root
+                .create_exclusive_subdir_0700("d1-eintr")
+                .unwrap(),
+        );
+        let l1 = inst_dir
+            .write_atomic_ledger("b20010001.pid.json", b"{}")
+            .unwrap();
+        let l2 = inst_dir
+            .write_atomic_ledger("b20020002.pid.json", b"{}")
+            .unwrap();
+
+        let rb = FakeReaperBackend::new();
+        {
+            let mut ws = rb.wait_script.lock().unwrap();
+            ws.insert(
+                2001,
+                VecDeque::from([Err(libc::EINTR), Ok(WaitOutcome::Exited(0))]),
+            );
+            ws.insert(
+                2002,
+                VecDeque::from([
+                    Err(libc::EINTR),
+                    Err(libc::EINTR),
+                    Ok(WaitOutcome::Exited(0)),
+                ]),
+            );
+        }
+        let wait_calls = Arc::clone(&rb.wait_calls);
+
+        let (tx, rx) = mpsc::sync_channel(16);
+        let residuals = Arc::new(Mutex::new(Vec::new()));
+        let fallback = Arc::new(LockFreeHandoffResiduals::new());
+        let mk_ticket = |pid: u32, name: &str, di: (u64, u64)| ReapTicket {
+            pid,
+            expected_starttime_ticks: 10,
+            inst_dir: Arc::clone(&inst_dir),
+            ledger_name: name.into(),
+            ledger_dev_ino: di,
+            reaped_by_host: Arc::new(AtomicBool::new(false)),
+            ledger_claimed: Arc::new(AtomicBool::new(false)),
+            enqueued_at: Instant::now(),
+            consecutive_wait_errors: 0,
+            slow_notified: false,
+        };
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            2001,
+            "b20010001.pid.json",
+            l1,
+        )))
+        .unwrap();
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            2002,
+            "b20020002.pid.json",
+            l2,
+        )))
+        .unwrap();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        tx.send(SpawnerCommand::DrainAndStop {
+            deadline: Instant::now() + Duration::from_millis(250),
+            reply_tx,
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        run_reaper_loop(rx, rb, Arc::clone(&residuals), Arc::clone(&fallback));
+        let elapsed = started.elapsed();
+        let report = reply_rx.try_recv().unwrap();
+
+        assert!(report.residual_pids.is_empty());
+        assert_eq!(
+            wait_calls.load(Ordering::SeqCst),
+            5,
+            "2 calls for pid 2001 + 2 calls in cycle 1 + 1 call in cycle 2 for pid 2002"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(10),
+            "double EINTR must defer to next 20ms cycle instead of hot-looping (took {elapsed:?})"
+        );
+        assert!(!rt_eintr.join("d1-eintr/b20010001.pid.json").exists());
+        assert!(!rt_eintr.join("d1-eintr/b20020002.pid.json").exists());
+
+        // 3. `WipeVecGuard` explicitly zeroes its backing bytes.
+        let mut raw = b"{\"type\":\"hello\",\"capability\":\"super_secret_cap_123\"}".to_vec();
+        wipe_bytes(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
+
+        let mut guard = WipeVecGuard(b"{\"capability\":\"secret_hello_frame\"}".to_vec());
+        assert!(guard.as_slice().starts_with(b"{\"capability\""));
+        wipe_bytes(&mut guard.0);
+        assert!(guard.as_slice().iter().all(|&b| b == 0));
+        drop(guard);
     }
 }
