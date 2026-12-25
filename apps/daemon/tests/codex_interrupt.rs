@@ -693,6 +693,25 @@ impl Harness {
         short_seams: bool,
         skipped_pids: &[u32],
     ) -> Self {
+        Self::new_with_turn_timeout(
+            leader_mode,
+            persistent,
+            request_timeout,
+            Duration::from_secs(5),
+            short_seams,
+            skipped_pids,
+        )
+        .await
+    }
+
+    async fn new_with_turn_timeout(
+        leader_mode: LeaderMode,
+        persistent: bool,
+        request_timeout: Duration,
+        turn_timeout: Duration,
+        short_seams: bool,
+        skipped_pids: &[u32],
+    ) -> Self {
         let work = TempDir::new().unwrap();
         let project = make_project(&work);
         let auth = make_auth_file(&work);
@@ -710,7 +729,7 @@ impl Harness {
         );
         config.persistent_session = persistent;
         config.request_timeout = request_timeout;
-        config.turn_timeout = Duration::from_secs(5);
+        config.turn_timeout = turn_timeout;
 
         let leader_env_root = config.session_root.clone();
         let codex_home = config
@@ -2317,6 +2336,118 @@ async fn codex_interrupt_turn_completed_requires_thread_binding() {
         turn.terminal(),
         Some(TurnStatus::Interrupted { reason }) if reason == "user"
     ));
+    let _ = turn.finish(None);
+}
+
+#[tokio::test]
+async fn codex_turn_deadline_during_interrupt_requested_runs_coordinator_cleanup_not_shortcut() {
+    let harness = Harness::new_with_turn_timeout(
+        LeaderMode::CleanTree,
+        false,
+        Duration::from_secs(1),
+        Duration::from_millis(250),
+        true,
+        &[],
+    )
+    .await;
+    // Keep the post-ACK deadline far beyond turn_deadline so the turn deadline
+    // is what expires while the turn sits in InterruptRequested.
+    harness
+        .adapter
+        .configure_interrupt_test_seams(5_000, 80, 80, 20, &[]);
+    let hdir = leader_dir(&harness.work);
+    let same = wait_for_pid_file(&hdir.join("same.pid"));
+    let cross = wait_for_pid_file(&hdir.join("cross.pid"));
+    assert!(process_alive(same));
+    assert!(process_alive(cross));
+
+    let mut turn = harness.open_turn("interrupt near turn deadline").await;
+    let handle = turn.turn_handle().clone();
+    let started = Instant::now();
+    assert!(
+        harness
+            .adapter
+            .interrupt(&harness.session_id, &handle)
+            .await
+            .unwrap()
+    );
+    // ACK is the default empty object; no turn/completed ever arrives.
+    let events = harness.drain_turn(&mut turn, Duration::from_secs(5)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "turn_deadline must drive the cleanup wait: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "coordinator cleanup must stay bounded: {elapsed:?}"
+    );
+    assert_eq!(
+        count_interrupted(&events),
+        0,
+        "turn_deadline cleanup must never fabricate ExecutionInterrupted"
+    );
+    assert!(
+        matches!(turn.terminal(), Some(TurnStatus::Incomplete { .. })),
+        "turn_deadline coordinator cleanup must settle as Incomplete: {:?}",
+        turn.terminal()
+    );
+    let result = turn.finish(None);
+    assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+    assert!(
+        !process_alive(same),
+        "leader-pgid descendant must be cleaned"
+    );
+    assert!(
+        !process_alive(cross),
+        "detached owned_roots orphan must be cleaned by coordinator cleanup"
+    );
+    assert!(harness.adapter.process_exited());
+    assert!(harness.handle.shutdown_calls() >= 1);
+    assert_eq!(harness.interrupt_requests().len(), 1);
+    assert!(
+        !harness
+            .adapter
+            .interrupt(&harness.session_id, &handle)
+            .await
+            .unwrap()
+    );
+    let next = harness
+        .adapter
+        .open_turn(&harness.session_id, harness.turn_request("after"))
+        .await;
+    assert!(next.is_err(), "retired adapter must reject new turns");
+}
+
+#[tokio::test]
+async fn codex_external_adapter_shutdown_fails_running_turn_immediately_without_waiting_turn_deadline()
+ {
+    let harness = Harness::new_with_turn_timeout(
+        LeaderMode::Bare,
+        false,
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+        true,
+        &[],
+    )
+    .await;
+    let mut turn = harness.open_turn("running when shutdown").await;
+    assert!(turn.terminal().is_none());
+    let started = Instant::now();
+    harness.adapter.shutdown().await;
+    let error = tokio::time::timeout(Duration::from_secs(1), turn.next_event())
+        .await
+        .expect("external shutdown must not wait for the 30s turn deadline")
+        .expect_err("running turn must fail closed after external shutdown");
+    assert!(
+        matches!(error, AdapterError::Protocol(_)),
+        "expected fail-closed protocol error, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "running turn must settle immediately after external shutdown: {:?}",
+        started.elapsed()
+    );
     let _ = turn.finish(None);
 }
 

@@ -2400,20 +2400,23 @@ impl AdapterTurn for CodexTurn {
                         continue;
                     }
                     TurnDirective::WaitCleanup => {
-                        let remaining =
-                            self.turn_deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(self.cleanup_fail_closed("codex turn timed out").await);
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(remaining) => {
+                        match self
+                            .interrupt_coordinator
+                            .wait_for_cleanup_outcome(
+                                self.interrupt_generation,
+                                &self.native_session_id,
+                                &self.native_turn_id,
+                            )
+                            .await
+                        {
+                            Some(outcome) => {
+                                self.apply_interrupt_outcome(outcome);
+                                continue;
+                            }
+                            None => {
                                 return Err(self.cleanup_fail_closed("codex turn timed out").await);
                             }
-                            signal = self.coordinator_signals.recv() => {
-                                let _ = signal;
-                            }
                         }
-                        continue;
                     }
                     TurnDirective::Wait(deadline) => deadline,
                     TurnDirective::Continue => None,
@@ -2421,7 +2424,29 @@ impl AdapterTurn for CodexTurn {
                 let now = Instant::now();
                 let remaining_turn = self.turn_deadline.saturating_duration_since(now);
                 if remaining_turn.is_zero() {
-                    return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                    match self.interrupt_coordinator.begin_turn_timeout_cleanup(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    ) {
+                        TransportFailureDecision::RunCleanup => {
+                            let outcome = self
+                                .interrupt_coordinator
+                                .run_claimed_cleanup(
+                                    self.interrupt_generation,
+                                    &self.native_session_id,
+                                    &self.native_turn_id,
+                                    self.cleanup.as_ref(),
+                                )
+                                .await;
+                            self.apply_interrupt_outcome(outcome);
+                            continue;
+                        }
+                        TransportFailureDecision::WaitCleanup => continue,
+                        TransportFailureDecision::NotInterruptRequested => {
+                            return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                        }
+                    }
                 }
                 let remaining = match wait_at {
                     Some(deadline) => {

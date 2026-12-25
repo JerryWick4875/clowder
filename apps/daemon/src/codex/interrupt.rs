@@ -40,7 +40,8 @@ pub(super) struct InterruptTimeouts {
     pub term_wait: Duration,
     /// Bounded SIGKILL/reap grace for owned descendants.
     pub kill_wait: Duration,
-    /// Reserved final rescan bound (never unbounded).
+    /// Bounded final rescan window used by `second_boundary_cleanup` (never
+    /// unbounded).
     pub rescan_wait: Duration,
 }
 
@@ -512,6 +513,48 @@ impl InterruptCoordinator {
         }
     }
 
+    /// `turn_deadline` elapsed while this turn is in `InterruptRequested` (or
+    /// already cleaning). Route through the bounded coordinator cleanup instead
+    /// of the non-interrupt fail-closed shortcut so descendant cleanup and
+    /// outcome settlement are never skipped (#183).
+    pub(super) fn begin_turn_timeout_cleanup(
+        &self,
+        generation: u64,
+        session_id: &str,
+        turn_handle: &str,
+    ) -> TransportFailureDecision {
+        let mut inner = self.lock();
+        let Some(active) = matching_active_mut(
+            &mut inner,
+            &self.adapter_id,
+            generation,
+            session_id,
+            turn_handle,
+        ) else {
+            return TransportFailureDecision::NotInterruptRequested;
+        };
+        match active.phase {
+            Phase::InterruptRequested { .. } => {
+                active.phase = Phase::Cleaning(CleanupTrigger::PostAckTimeout);
+                active.cleanup_claimed = true;
+                active.outcome_delivered = false;
+                self.notify();
+                TransportFailureDecision::RunCleanup
+            }
+            Phase::Cleaning(_) => {
+                if active.cleanup_claimed {
+                    TransportFailureDecision::WaitCleanup
+                } else {
+                    active.cleanup_claimed = true;
+                    active.outcome_delivered = false;
+                    self.notify();
+                    TransportFailureDecision::RunCleanup
+                }
+            }
+            _ => TransportFailureDecision::NotInterruptRequested,
+        }
+    }
+
     /// Wait until a claimed private cleanup settles, bounded by the configured
     /// cleanup timeouts plus a small scheduler margin.
     pub(super) async fn wait_for_cleanup_outcome(
@@ -701,9 +744,6 @@ impl InterruptCoordinator {
         turn_handle: &str,
     ) -> bool {
         let inner = self.lock();
-        if inner.retired {
-            return true;
-        }
         inner.active.as_ref().is_some_and(|active| {
             active.adapter_id == self.adapter_id
                 && active.generation == generation
@@ -971,9 +1011,14 @@ fn capture_snapshot(
 fn merge_descendants(snapshot: &mut ProcessSnapshot, entries: &HashMap<u32, ProcEntry>) {
     let self_pid = std::process::id();
     let self_pgid = current_self_pgid();
-    let leader_alive = entries
-        .get(&snapshot.leader_pid)
+    let leader_entry = entries.get(&snapshot.leader_pid);
+    let leader_alive = leader_entry
         .is_some_and(|leader| leader.start_time == snapshot.leader_start_time && leader.alive());
+    // A live process holding `leader_pid` with a different start_time means the
+    // PID was reused; neither its isolated pgid nor its ppid tree may be
+    // attributed to this turn.
+    let leader_pid_reused = leader_entry
+        .is_some_and(|leader| leader.start_time != snapshot.leader_start_time && leader.alive());
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for entry in entries.values() {
         if entry.pid == snapshot.leader_pid || entry.pid == self_pid {
@@ -1008,6 +1053,32 @@ fn merge_descendants(snapshot: &mut ProcessSnapshot, entries: &HashMap<u32, Proc
             stack.push(pid);
         }
     }
+    // Re-parent/re-exec hardening: `owned_roots` catches controlled-env
+    // orphans on any pgid; the isolated leader pgid is attributed only when it
+    // is genuinely its own group (pgid == leader pid, > 1, not ours, and the
+    // leader PID was not reused by another live process). Newly discovered
+    // seeds share the same BFS pass so their children/grandchildren are
+    // expanded in a single call.
+    let isolated_leader_pgid = !leader_pid_reused
+        && snapshot.leader_pgid == snapshot.leader_pid
+        && snapshot.leader_pgid > 1
+        && snapshot.leader_pgid != self_pgid;
+    for (&pid, entry) in entries {
+        if pid == snapshot.leader_pid || pid == self_pid || !entry.alive() {
+            continue;
+        }
+        let same_isolated_pgid = isolated_leader_pgid
+            && entry.pgid == snapshot.leader_pgid
+            && entry.start_time >= snapshot.leader_start_time;
+        if same_isolated_pgid || proc_has_controlled_env(pid, &snapshot.owned_roots) {
+            snapshot.tracked.entry(pid).or_insert(TrackedProcess {
+                start_time: entry.start_time,
+            });
+            if visited.insert(pid) {
+                stack.push(pid);
+            }
+        }
+    }
     while let Some(parent) = stack.pop() {
         let Some(next) = children.get(&parent) else {
             continue;
@@ -1024,23 +1095,6 @@ fn merge_descendants(snapshot: &mut ProcessSnapshot, entries: &HashMap<u32, Proc
                     start_time: entry.start_time,
                 });
             }
-        }
-    }
-    // Re-parent/re-exec hardening: `owned_roots` catches controlled-env
-    // orphans on any pgid; the isolated leader pgid is attributed only when it
-    // is genuinely its own group (pgid == leader pid, > 1, and not ours).
-    let isolated_leader_pgid = snapshot.leader_pgid == snapshot.leader_pid
-        && snapshot.leader_pgid > 1
-        && snapshot.leader_pgid != self_pgid;
-    for entry in entries.values() {
-        if entry.pid == snapshot.leader_pid || entry.pid == self_pid || !entry.alive() {
-            continue;
-        }
-        let same_isolated_pgid = isolated_leader_pgid && entry.pgid == snapshot.leader_pgid;
-        if same_isolated_pgid || proc_has_controlled_env(entry.pid, &snapshot.owned_roots) {
-            snapshot.tracked.entry(entry.pid).or_insert(TrackedProcess {
-                start_time: entry.start_time,
-            });
         }
     }
 }
@@ -1483,6 +1537,99 @@ mod tests {
         assert!(snapshot.tracked.contains_key(&4_000_031));
         assert!(snapshot.tracked.contains_key(&4_000_032));
         assert!(!snapshot.tracked.contains_key(&4_000_034));
+    }
+
+    #[test]
+    fn merge_descendants_ignores_isolated_pgid_when_leader_pid_reused_with_different_start_time() {
+        let self_pid = std::process::id();
+        let self_pgid = current_self_pgid();
+        let leader_pid = 4_000_070u32;
+        assert_ne!(leader_pid, self_pgid);
+        let mut entries = HashMap::new();
+        // A live process reused the recorded leader PID (different start_time)
+        // and created its own same-pgid group with a child.
+        entries.insert(leader_pid, test_entry(leader_pid, 1, leader_pid, 'S', 999));
+        entries.insert(
+            4_000_071,
+            test_entry(4_000_071, leader_pid, leader_pid, 'S', 1000),
+        );
+        entries.insert(4_000_072, test_entry(4_000_072, 1, leader_pid, 'S', 1001));
+        entries.insert(self_pid, test_entry(self_pid, 1, self_pgid, 'S', 1));
+        let mut snapshot = test_snapshot(leader_pid, leader_pid);
+        merge_descendants(&mut snapshot, &entries);
+        assert!(!snapshot.tracked.contains_key(&leader_pid));
+        assert!(
+            !snapshot.tracked.contains_key(&4_000_071),
+            "reused leader ppid child must not be attributed"
+        );
+        assert!(
+            !snapshot.tracked.contains_key(&4_000_072),
+            "reused leader isolated pgid member must not be attributed"
+        );
+
+        // Even without PID reuse, a process started before the leader cannot
+        // belong to the leader's isolated pgid attribution.
+        let leader_pid = 4_000_080u32;
+        assert_ne!(leader_pid, self_pgid);
+        let mut entries = HashMap::new();
+        entries.insert(leader_pid, test_entry(leader_pid, 1, leader_pid, 'S', 100));
+        entries.insert(4_000_081, test_entry(4_000_081, 1, leader_pid, 'S', 50));
+        entries.insert(4_000_082, test_entry(4_000_082, 1, leader_pid, 'S', 120));
+        entries.insert(self_pid, test_entry(self_pid, 1, self_pgid, 'S', 1));
+        let mut snapshot = test_snapshot(leader_pid, leader_pid);
+        merge_descendants(&mut snapshot, &entries);
+        assert!(
+            !snapshot.tracked.contains_key(&4_000_081),
+            "older same-pgid process must not be attributed"
+        );
+        assert!(snapshot.tracked.contains_key(&4_000_082));
+    }
+
+    #[test]
+    fn merge_descendants_expands_children_of_pgid_discovered_seed_in_single_pass() {
+        let self_pid = std::process::id();
+        let self_pgid = current_self_pgid();
+        let leader_pid = 4_000_090u32;
+        assert_ne!(leader_pid, self_pgid);
+        let mut entries = HashMap::new();
+        entries.insert(leader_pid, test_entry(leader_pid, 1, leader_pid, 'S', 100));
+        // Orphan A is reparented to pid 1 but keeps the isolated leader pgid.
+        entries.insert(4_000_091, test_entry(4_000_091, 1, leader_pid, 'S', 101));
+        // Its child B moved to its own pgid; single-pass BFS must find it.
+        entries.insert(
+            4_000_092,
+            test_entry(4_000_092, 4_000_091, 4_000_092, 'S', 102),
+        );
+        entries.insert(self_pid, test_entry(self_pid, 1, self_pgid, 'S', 1));
+        let mut snapshot = test_snapshot(leader_pid, leader_pid);
+        merge_descendants(&mut snapshot, &entries);
+        assert!(snapshot.tracked.contains_key(&4_000_091));
+        assert!(snapshot.tracked.contains_key(&4_000_092));
+    }
+
+    #[test]
+    fn turn_timeout_cleanup_only_routes_interrupt_requested_and_cleaning() {
+        let (coordinator, generation) = test_coordinator();
+        assert_eq!(
+            coordinator.begin_turn_timeout_cleanup(generation, "session-test", "turn-test"),
+            TransportFailureDecision::NotInterruptRequested
+        );
+        assert!(matches!(
+            coordinator.gate_interrupt("session-test", "turn-test"),
+            InterruptGate::AcceptedNew { .. }
+        ));
+        assert_eq!(
+            coordinator.begin_turn_timeout_cleanup(generation, "session-test", "turn-test"),
+            TransportFailureDecision::RunCleanup
+        );
+        assert_eq!(
+            coordinator.begin_turn_timeout_cleanup(generation, "session-test", "turn-test"),
+            TransportFailureDecision::WaitCleanup
+        );
+        assert_eq!(
+            coordinator.turn_directive(generation, "session-test", "turn-test"),
+            TurnDirective::WaitCleanup
+        );
     }
 
     #[test]
