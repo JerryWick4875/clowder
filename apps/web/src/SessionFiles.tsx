@@ -14,7 +14,7 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react'
-import type { ChatReference, ReferenceObservation } from './Chat'
+import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -129,9 +129,15 @@ export interface SessionFilesProps {
 }
 
 /**
- * Verdicts that prove a previously referenced file is no longer usable as
- * sent. Everything else (network, timeout, concurrency, binding/protocol
- * mismatches, offline) says nothing about the content and is not reported.
+ * Verdicts that make a previously referenced file unusable as sent and are
+ * reported to the composer fail-closed. Besides content verdicts (unreadable,
+ * missing, non-regular, invalid UTF-8, truncated tree, response too large,
+ * forbidden or invalid paths) this deliberately includes binding and
+ * environment verdicts (session / generation / account mismatch, protocol
+ * mismatch, offline, revoked, unavailable): a reference that cannot be
+ * re-verified against the current binding is not safe to send either. Only
+ * transient failures (network, timeout, concurrency) and cancellations say
+ * nothing about the content and are not reported.
  */
 const REFERENCE_BREAKING_CODES = new Set([
   'forbidden',
@@ -163,8 +169,6 @@ const REFERENCE_BREAKING_CODES = new Set([
   'execution_account_unavailable',
   'not_found',
 ])
-
-const REFERENCE_SHA256 = /^[0-9a-f]{64}$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)

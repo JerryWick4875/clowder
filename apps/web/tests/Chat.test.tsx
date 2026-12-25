@@ -1,7 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
-import { Chat, type ChatEventMessage } from '../src/Chat'
+import {
+  Chat,
+  MAX_REFERENCE_OBSERVATIONS,
+  applyReferenceObservation,
+  type ChatEventMessage,
+  type ReferenceObservation,
+} from '../src/Chat'
 import type { ChatTarget, TargetEnvironment } from '../src/TargetSelection'
 
 afterEach(() => {
@@ -3406,6 +3412,10 @@ test('刷新后内容截断或失去权限立即把草稿引用标失效并阻�
   const list = screen.getByRole('list', { name: '草稿引用' })
   const stale = within(list).getByText('已失效 · 内容已变化')
   expect(stale.closest('li')?.getAttribute('data-stale')).toBe('true')
+  // The concrete reason is text inside the list item and linked to the badge,
+  // so screen readers announce it instead of only the tooltip.
+  const staleDetail = within(list).getByText('文件或差异内容已截断，不再是完整结果。')
+  expect(stale.closest('[aria-describedby]')?.getAttribute('aria-describedby')).toBe(staleDetail.id)
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
   expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
@@ -3772,6 +3782,229 @@ test.each([
     expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
   },
 )
+
+test.each([
+  { code: 'forbidden', status: 403, reason: '当前登录或 Token 没有提交此请求所需的权限。' },
+  { code: 'invalid_request', status: 400, reason: '请求内容无效。' },
+])(
+  '无引用提交遇到 $code：文案不提及引用，历史里无引用字段的失败请求同样用通用文案，保留草稿且不自动发送',
+  async ({ code, status, reason }) => {
+    const user = userEvent.setup()
+    const posts: Record<string, unknown>[] = []
+    const detailWithFailed = {
+      ...detailA,
+      // Newest last: `requests[0]` is the session's first message, which must
+      // stay accepted for the composer to allow sending.
+      requests: [
+        ...detailA.requests,
+        {
+          request_id: 'req_a_failed_norefs',
+          session_id: 'clw_ses_a',
+          text: '无引用的失败消息',
+          state: 'failed',
+          error: code,
+          created_at: 2,
+          updated_at: 2,
+          references: null,
+        },
+      ],
+    }
+    const fetchMock = referenceFetchMock(
+      (_init, body) => {
+        posts.push(body)
+        return json(status, { error: code, state: 'failed' })
+      },
+      {},
+      { clw_ses_a: detailWithFailed, clw_ses_b: detailB },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+    // History: the failed request without references gets the plain wording.
+    expect(screen.getByText(`消息未提交：${reason}`)).toBeTruthy()
+
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.type(textbox, '无引用的错误码测试')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(`上一次提交：${reason} 消息未提交，请保留输入后重试。`)
+    expect(alert.textContent).not.toContain('引用')
+    expect(textbox).toHaveProperty('value', '无引用的错误码测试')
+    expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+    // Never auto-sent: nothing leaves without an explicit user action.
+    await new Promise((done) => setTimeout(done, 300))
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).not.toHaveProperty('references')
+  },
+)
+
+test('历史中带引用的失败请求仍用引用相关文案', async () => {
+  const user = userEvent.setup()
+  const detailWithFailed = {
+    ...detailA,
+    requests: [
+      ...detailA.requests,
+      {
+        request_id: 'req_a_failed_refs',
+        session_id: 'clw_ses_a',
+        text: '带引用的失败消息',
+        state: 'failed',
+        error: 'invalid_request',
+        created_at: 2,
+        updated_at: 2,
+        references: [fileReference('a.txt', DIGEST_A)],
+      },
+    ],
+  }
+  const fetchMock = referenceFetchMock(() => {}, {}, { clw_ses_a: detailWithFailed, clw_ses_b: detailB })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(
+    await screen.findByText('消息未提交：请求内容无效，或引用不完整（可能已截断、为二进制、不是常规文件或无读取权限）。'),
+  ).toBeTruthy()
+})
+
+test('手动重试旧请求的 Server 判定只覆盖摘要一致的引用：摘要未更新的草稿引用标失效，更新摘要后不再被旧请求的 request_conflict 误标失效', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const persisted = fileReference('a.txt', DIGEST_A)
+  const detailWithUncertain = {
+    ...detailA,
+    requests: [
+      {
+        request_id: 'req_a_uncertain_00001',
+        session_id: 'clw_ses_a',
+        text: '带旧引用的原消息',
+        state: 'uncertain',
+        error: 'request_timeout',
+        created_at: 1,
+        updated_at: 2,
+        references: [persisted],
+      },
+    ],
+    events: [],
+  }
+  let aReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {},
+    { clw_ses_a: detailWithUncertain, clw_ses_b: detailB },
+  )
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      if (aReads >= 2) {
+        return json(
+          200,
+          fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: 'CHANGED', digest: DIGEST_B }),
+        )
+      }
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('带旧引用的原消息')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  // The draft carries the digest the old request persisted (DIGEST_A).
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '当前草稿')
+
+  // Retrying the old request replays DIGEST_A. The Server verdict covers the
+  // draft reference that still carries DIGEST_A: fail-closed, stale at once.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([persisted])
+  expect(await screen.findByText(/请求标识与已有内容不一致/)).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // The panel re-reads a changed file and the draft reference is updated to DIGEST_B.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CHANGED')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.getByText('已更新草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.queryByText(/已失效/)).toBeNull()
+
+  // Retrying the old request again replays DIGEST_A once more; that verdict
+  // must not touch the draft reference that now carries DIGEST_B.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([persisted])
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+  const list = screen.getByRole('list', { name: '草稿引用' })
+  expect(within(list).getByText('文件 a.txt')).toBeTruthy()
+  expect(within(list).getByText('随消息提交')).toBeTruthy()
+  expect(within(list).queryByText(/已失效/)).toBeNull()
+  expect(textbox).toHaveProperty('value', '当前草稿')
+})
+
+test('引用观察表有上限：相同判定不新建对象，判定变化刷新新鲜度，超出上限时淘汰最久未观察的目标', () => {
+  function usable(path: string, digest = DIGEST_A): ReferenceObservation {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file',
+      path,
+      diffScope: null,
+      status: 'usable',
+      digest,
+    }
+  }
+  let table: Record<string, ReferenceObservation> = {}
+  table = applyReferenceObservation(table, usable('a.txt'))
+  expect(applyReferenceObservation(table, usable('a.txt'))).toBe(table)
+
+  // Fill the table: a.txt plus 63 newer targets.
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, usable(`f${index}.txt`))
+  }
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+
+  // A changed verdict for a.txt moves it to the front of the eviction order,
+  // so the next overflow drops the oldest target (f1) instead of it.
+  table = applyReferenceObservation(table, usable('a.txt', DIGEST_B))
+  table = applyReferenceObservation(table, usable('overflow.txt'))
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  const paths = Object.values(table).map((observation) => observation.path)
+  expect(paths).toContain('a.txt')
+  expect(paths).toContain('overflow.txt')
+  expect(paths).not.toContain('f1.txt')
+
+  // Without that refresh the oldest target is the one evicted.
+  table = applyReferenceObservation(table, usable('another.txt'))
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(Object.values(table).map((observation) => observation.path)).not.toContain('f2.txt')
+
+  // A digest-bearing Server verdict replaces the panel verdict in place (no
+  // growth) and stays distinguishable from a digest-less panel verdict.
+  table = applyReferenceObservation(table, {
+    sessionId: 'clw_ses_a',
+    kind: 'file',
+    path: 'another.txt',
+    diffScope: null,
+    status: 'unusable',
+    reason: 'request_conflict',
+    digest: DIGEST_A,
+  })
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(table[Object.keys(table).at(-1)!]).toMatchObject({
+    path: 'another.txt',
+    status: 'unusable',
+    reason: 'request_conflict',
+    digest: DIGEST_A,
+  })
+})
 
 test('切换会话后旧会话面板的迟到预览响应不会把当前引用标失效，也不会改动其他会话的草稿引用', async () => {
   const user = userEvent.setup()
