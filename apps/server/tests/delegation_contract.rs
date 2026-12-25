@@ -122,6 +122,76 @@ async fn pair_daemon(
     )
 }
 
+static LAST_CONNECTED_GEN: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
+
+fn record_connected_generation(env_id: &str, generation: u64) {
+    LAST_CONNECTED_GEN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(env_id.to_owned(), generation);
+}
+
+fn last_connected_generation(env_id: &str) -> u64 {
+    LAST_CONNECTED_GEN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(env_id)
+        .copied()
+        .unwrap_or(1)
+}
+
+fn default_test_models() -> Vec<clowder_protocol::TargetModelView> {
+    vec![
+        clowder_protocol::TargetModelView {
+            provider_id: "anthropic".into(),
+            id: "claude-sonnet".into(),
+            name: "Claude Sonnet".into(),
+            variants: Vec::new(),
+            tools: true,
+        },
+        clowder_protocol::TargetModelView {
+            provider_id: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            variants: vec!["default".into(), "high".into()],
+            tools: true,
+        },
+    ]
+}
+
+fn default_test_capability_projection(
+    instance_id: &str,
+    generation: u64,
+    supports_interrupt: bool,
+) -> clowder_protocol::TargetCapabilityProjection {
+    use clowder_protocol::{
+        CapabilityEntry, CapabilitySource, InteractionCapabilityEntries, TargetCapabilityProjection,
+    };
+    TargetCapabilityProjection {
+        tool: "opencode".into(),
+        instance_id: instance_id.to_owned(),
+        connection_generation: generation.max(1),
+        interactions: InteractionCapabilityEntries {
+            permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            question: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+        },
+        supports_interrupt: CapabilityEntry::confirmed(supports_interrupt, CapabilitySource::Probe),
+        supports_history_replay: CapabilityEntry::confirmed(
+            true,
+            CapabilitySource::AdapterProjection,
+        ),
+        supports_permission_reject_message: CapabilityEntry::BLOCKED,
+        supports_steer: CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection),
+        supports_tool_injection: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+        supports_config_options: CapabilityEntry::BLOCKED,
+        config_options: Vec::new(),
+    }
+}
+
 async fn connect_daemon(
     server: &TestServer,
     fixture: &Fixture,
@@ -153,6 +223,9 @@ async fn connect_daemon(
         .expect("daemon_ready ok");
     let text = first.into_text().expect("daemon_ready text");
     let ready: DaemonReady = serde_json::from_str(&text).expect("parse daemon_ready");
+    if let Some(generation) = ready.connection_generation {
+        record_connected_generation(&ready.environment_id, generation);
+    }
     (ws, ready)
 }
 
@@ -294,11 +367,17 @@ fn spawn_fake_target_daemon(
                             directory: req.directory,
                             canonical_directory: (account_ok && env_ok)
                                 .then(|| cfg.canonical_directory.clone()),
-                            models: Vec::new(),
+                            models: default_test_models(),
                             interactions: vec!["permission".into()],
                             supports_interrupt: true,
                             supports_delegation: cfg.supports_delegation,
-                            capabilities: None,
+                            capabilities: (account_ok && env_ok).then(|| {
+                                default_test_capability_projection(
+                                    &cfg.instance_id,
+                                    last_connected_generation(&cfg.env_id),
+                                    true,
+                                )
+                            }),
                             error: if !env_ok {
                                 Some("environment_mismatch".into())
                             } else if !account_ok {
@@ -546,6 +625,7 @@ fn delegation_protocol_all_11_frames_and_nested_dtos_roundtrip_and_bounds() {
         request_key: None,
         delegation_id: None,
         target: None,
+        target_handle: None,
         task_text: None,
         wait_timeout_secs: None,
         references: None,
@@ -1996,6 +2076,7 @@ async fn delegation_call_rejects_forged_parent_session_binding() {
         request_key: None,
         delegation_id: None,
         target: None,
+        target_handle: None,
         task_text: None,
         wait_timeout_secs: None,
         references: None,
@@ -2801,11 +2882,15 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                             instance_id: req.instance_id,
                             directory: req.directory,
                             canonical_directory: Some("/workspace".into()),
-                            models: Vec::new(),
+                            models: default_test_models(),
                             interactions: vec!["permission".into()],
                             supports_interrupt: true,
                             supports_delegation: true,
-                            capabilities: None,
+                            capabilities: Some(default_test_capability_projection(
+                                "opencode-work",
+                                last_connected_generation(&env_clone),
+                                true,
+                            )),
                             error: None,
                         }
                     };
@@ -4140,6 +4225,7 @@ async fn delegation_sync_wait_timeout_returns_bounded_uncertain_handle() {
             model_id: "claude-sonnet".into(),
             variant: "".into(),
         }),
+        target_handle: None,
         task_text: Some("Long running child".into()),
         wait_timeout_secs: Some(1),
         references: None,
@@ -5061,6 +5147,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
             request_key: None,
             delegation_id: None,
             target: None,
+            target_handle: None,
             task_text: None,
             wait_timeout_secs: None,
             references: None,
@@ -5250,6 +5337,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
             request_key: None,
             delegation_id: None,
             target: None,
+            target_handle: None,
             task_text: None,
             wait_timeout_secs: None,
             references: None,
@@ -5396,27 +5484,34 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
                     .send(WsMessage::Text(resp.to_string().into()))
                     .await;
             } else if req.action == TARGET_ACTION_CHECK_DIRECTORY {
-                let resp = TargetResponse {
-                    message_type: TARGET_RESPONSE_TYPE.into(),
-                    request_id: req.request_id,
-                    environment_id: target_env_clone.clone(),
-                    action: TARGET_ACTION_CHECK_DIRECTORY.into(),
-                    ok: true,
-                    instances: Vec::new(),
-                    instance_id: req.instance_id,
-                    directory: req.directory,
-                    canonical_directory: Some("/workspace".into()),
-                    models: Vec::new(),
-                    interactions: vec!["permission".into()],
-                    supports_interrupt: true,
-                    supports_delegation: current_mode == 0,
-                    capabilities: None,
-                    error: None,
-                };
+                let mut obj = json!({
+                    "type": TARGET_RESPONSE_TYPE,
+                    "request_id": req.request_id,
+                    "environment_id": target_env_clone,
+                    "action": TARGET_ACTION_CHECK_DIRECTORY,
+                    "ok": true,
+                    "instances": [],
+                    "instance_id": req.instance_id,
+                    "directory": req.directory,
+                    "canonical_directory": "/workspace",
+                    "models": [{
+                        "provider_id": "anthropic",
+                        "id": "claude-sonnet",
+                        "name": "Claude Sonnet",
+                        "variants": [],
+                        "tools": true
+                    }],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                });
+                if current_mode == 0 {
+                    obj["supports_delegation"] = json!(true);
+                } else if current_mode == 1 {
+                    obj["supports_delegation"] = json!(false);
+                }
+                // current_mode == 2 intentionally omits supports_delegation (legacy default false).
                 let _ = target_ws
-                    .send(WsMessage::Text(
-                        serde_json::to_string(&resp).unwrap().into(),
-                    ))
+                    .send(WsMessage::Text(obj.to_string().into()))
                     .await;
             }
         }
@@ -5439,6 +5534,7 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
             request_key: None,
             delegation_id: None,
             target: None,
+            target_handle: None,
             task_text: None,
             wait_timeout_secs: None,
             references: None,
@@ -5498,7 +5594,49 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
         panic!("timed out waiting for delegation_result for {call_id}");
     }
 
-    // 1. Initial directory on generation G reports supports_delegation: true -> projected true.
+    let resolve_workspace = || {
+        client
+            .post(server.url("/api/delegations/target/resolve"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({
+                "parent_session_id": "ses_parent_capflip_01234567",
+                "target": target_body(&target_env, "dev_os", "/workspace"),
+            }))
+            .send()
+    };
+
+    // 1. Before any `check_directory` snapshot exists on generation G, even when
+    //    `list_instances` declares `supports_delegation: true`, `list_targets` MUST
+    //    fail closed (`supports_delegation: false`). `list_instances` only updates
+    //    the `(env, gen, instance)` tool cache and NEVER grants delegation capability.
+    let res0 = run_list_targets(
+        &mut parent_ws,
+        "call_flip_pre_snap_0123456",
+        &parent_env,
+        parent_gen,
+    )
+    .await;
+    assert!(res0.ok);
+    let t0 = res0
+        .targets
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
+        .expect("target instance present");
+    assert_eq!(t0.status, DelegationTargetStatus::Online);
+    assert!(
+        !t0.supports_delegation,
+        "list_instances alone MUST NOT grant supports_delegation without a check_directory snapshot"
+    );
+
+    // 2. Authoritative `check_directory` via resolve on generation G reports
+    //    `supports_delegation: true` -> publishes valid directory snapshot ->
+    //    `list_targets` now projects `supports_delegation: true`.
+    let r_true1 = resolve_workspace().await.unwrap();
+    assert_eq!(r_true1.status(), 200);
     let res1 = run_list_targets(
         &mut parent_ws,
         "call_flip_true_0123456789a",
@@ -5515,10 +5653,21 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
         .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
         .expect("target instance present");
     assert_eq!(t1.status, DelegationTargetStatus::Online);
-    assert!(t1.supports_delegation);
+    assert!(
+        t1.supports_delegation,
+        "valid same-generation check_directory snapshot drives supports_delegation: true"
+    );
 
-    // 2. Same generation G flips to explicit false -> MUST clear stale true immediately!
+    // 3. Same generation G flips `check_directory` to explicit false -> resolve fails
+    //    422 capability_unsupported AND clears directory snapshot immediately so
+    //    `list_targets` projects false!
     mode.store(1, Ordering::SeqCst);
+    let r_false = resolve_workspace().await.unwrap();
+    assert_eq!(r_false.status(), 422);
+    assert_eq!(
+        r_false.json::<Value>().await.unwrap(),
+        json!({"error": "capability_unsupported"})
+    );
     let res2 = run_list_targets(
         &mut parent_ws,
         "call_flip_false_0123456789",
@@ -5537,11 +5686,13 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
     assert_eq!(t2.status, DelegationTargetStatus::Online);
     assert!(
         !t2.supports_delegation,
-        "same-generation true -> false must overwrite cached true and project false"
+        "same-generation check_directory true -> false must overwrite cached snapshot and project false"
     );
 
-    // 3. Flip back to true, then omit supports_delegation (legacy default false) -> MUST clear true!
+    // 4. Flip back to true via check_directory, then omit supports_delegation
+    //    (legacy default false) -> MUST clear true fail-closed!
     mode.store(0, Ordering::SeqCst);
+    assert_eq!(resolve_workspace().await.unwrap().status(), 200);
     let res3 = run_list_targets(
         &mut parent_ws,
         "call_flip_true2_0123456789",
@@ -5559,6 +5710,12 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
             .supports_delegation
     );
     mode.store(2, Ordering::SeqCst);
+    let r_omit = resolve_workspace().await.unwrap();
+    assert_eq!(r_omit.status(), 422);
+    assert_eq!(
+        r_omit.json::<Value>().await.unwrap(),
+        json!({"error": "capability_unsupported"})
+    );
     let res4 = run_list_targets(
         &mut parent_ws,
         "call_flip_omit_0123456789a",
@@ -5575,7 +5732,7 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
             .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
             .unwrap()
             .supports_delegation,
-        "same-generation true -> omitted must clear cached true fail-closed"
+        "same-generation check_directory true -> omitted must clear cached snapshot fail-closed"
     );
 
     // 4. Confirm target generation never changed (still target_gen) and POST /api/delegations fails closed.
@@ -5723,6 +5880,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             model_id: "claude-sonnet".into(),
             variant: "".into(),
         }),
+        target_handle: None,
         task_text: Some("Run task for env B".into()),
         wait_timeout_secs: Some(5),
         references: None,
@@ -5772,6 +5930,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             model_id: "claude-sonnet".into(),
             variant: "".into(),
         }),
+        target_handle: None,
         task_text: Some("Run task for env A".into()),
         wait_timeout_secs: Some(5),
         references: None,
@@ -6015,6 +6174,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             request_key: None,
             delegation_id: Some(target_dlg_id.into()),
             target: None,
+            target_handle: None,
             task_text: None,
             wait_timeout_secs: None,
             references: None,
@@ -6036,6 +6196,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         request_key: None,
         delegation_id: Some(dlg_b_wss.clone()),
         target: None,
+        target_handle: None,
         task_text: None,
         wait_timeout_secs: None,
         references: None,
@@ -6055,6 +6216,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         request_key: None,
         delegation_id: Some(dlg_a_wss.clone()),
         target: None,
+        target_handle: None,
         task_text: None,
         wait_timeout_secs: None,
         references: None,
@@ -6102,6 +6264,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             request_key: None,
             delegation_id: Some(dlg_id.into()),
             target: None,
+            target_handle: None,
             task_text: None,
             wait_timeout_secs: None,
             references: None,
@@ -6143,6 +6306,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             request_key: None,
             delegation_id: Some(dlg_id.into()),
             target: None,
+            target_handle: None,
             task_text: None,
             wait_timeout_secs: None,
             references: None,
@@ -6192,6 +6356,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         request_key: None,
         delegation_id: Some(dlg_b_wss.clone()),
         target: None,
+        target_handle: None,
         task_text: None,
         wait_timeout_secs: None,
         references: None,
@@ -10301,7 +10466,11 @@ fn spawn_interactive_daemon(
                             interactions: vec!["permission".into(), "question".into()],
                             supports_interrupt: true,
                             supports_delegation: true,
-                            capabilities: None,
+                            capabilities: Some(default_test_capability_projection(
+                                &instance_id,
+                                last_connected_generation(&env_id),
+                                true,
+                            )),
                             error: None,
                         }
                     };
@@ -13672,18 +13841,22 @@ impl CancelFakeDaemon {
                                     TargetResponse {
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
-                                        environment_id: env_id,
+                                        environment_id: env_id.clone(),
                                         action: TARGET_ACTION_CHECK_DIRECTORY.into(),
                                         ok: true,
                                         instances: Vec::new(),
                                         instance_id: req.instance_id,
                                         directory: req.directory,
                                         canonical_directory: Some(dir),
-                                        models: Vec::new(),
+                                        models: default_test_models(),
                                         interactions: vec!["permission".into()],
                                         supports_interrupt: sup_int,
                                         supports_delegation: sup_del,
-                                        capabilities: None,
+                                        capabilities: Some(default_test_capability_projection(
+                                            &inst_id,
+                                            last_connected_generation(&env_id),
+                                            sup_int,
+                                        )),
                                         error: None,
                                     }
                                 };
@@ -19476,18 +19649,24 @@ impl QueueFakeDaemon {
                                     TargetResponse {
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
-                                        environment_id: env_id,
+                                        environment_id: env_id.clone(),
                                         action: TARGET_ACTION_CHECK_DIRECTORY.into(),
                                         ok: true,
                                         instances: Vec::new(),
                                         instance_id: req.instance_id,
                                         directory: req.directory,
                                         canonical_directory: Some(dir),
-                                        models: Vec::new(),
+                                        models: default_test_models(),
                                         interactions: vec!["permission".into()],
                                         supports_interrupt: sup_int,
                                         supports_delegation: sup_del,
-                                        capabilities: cap_proj,
+                                        capabilities: cap_proj.or_else(|| {
+                                            Some(default_test_capability_projection(
+                                                &inst_id,
+                                                last_connected_generation(&env_id),
+                                                sup_int,
+                                            ))
+                                        }),
                                         error: None,
                                     }
                                 };

@@ -26,16 +26,17 @@ use clowder_protocol::{
     ChatSyncSessionState, DAEMON_CAPABILITIES_HEADER, DAEMON_CAPABILITY_CHAT_REFERENCES,
     DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CALL_TYPE, DELEGATION_CANCEL_ACK_TYPE,
     DELEGATION_EVENT_TYPE, DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SYNC_BATCH_TYPE,
-    DELEGATION_SYNC_DONE_TYPE, DelegationCall, DelegationCancelAck, DelegationEventFrame,
-    DelegationSubmitAck, DelegationSyncBatch, DelegationSyncDone, FILE_ACTION_READ,
-    FILE_ACTION_TREE, FILE_REQUEST_TYPE, FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope,
-    FileRequest, FileResponse, FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS,
-    GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE, GitDiffScope, GitEnvelope, GitRequest, GitResponse,
-    InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
-    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_SESSIONS, MAX_DELEGATION_HTTP_BODY_BYTES,
-    PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references,
-    is_delegation_frame_type, is_valid_daemon_event_identity, is_valid_instance_id,
-    parse_chat_references_json, validate_chat_sync_batch, validate_chat_sync_done,
+    DELEGATION_SYNC_DONE_TYPE, DELEGATION_TARGET_RESOLVE_TYPE, DelegationCall, DelegationCancelAck,
+    DelegationEventFrame, DelegationSubmitAck, DelegationSyncBatch, DelegationSyncDone,
+    DelegationTargetResolve, FILE_ACTION_READ, FILE_ACTION_TREE, FILE_REQUEST_TYPE,
+    FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope, FileRequest, FileResponse,
+    FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS, GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE,
+    GitDiffScope, GitEnvelope, GitRequest, GitResponse, InteractionAnswerValue,
+    InteractionDecision, InteractionKind, InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES,
+    MAX_CHAT_SYNC_SESSIONS, MAX_DELEGATION_HTTP_BODY_BYTES, PROTOCOL_VERSION, StopOutcome,
+    TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references, is_delegation_frame_type,
+    is_valid_daemon_event_identity, is_valid_instance_id, parse_chat_references_json,
+    parse_target_response, validate_chat_sync_batch, validate_chat_sync_done,
     validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
     validate_target_capability_projection,
 };
@@ -105,6 +106,7 @@ pub struct AppState {
     pub targets: Arc<TargetBroker>,
     pub chat_events: broadcast::Sender<ChatBroadcast>,
     pub delegation_updates: broadcast::Sender<String>,
+    pub delegation_handles: Arc<crate::delegation::DelegationHandleManager>,
     pub chat_attempts: Arc<ChatAttemptTracker>,
 }
 
@@ -296,6 +298,13 @@ pub fn build_router(state: AppState) -> Router {
             )),
         )
         .route(
+            "/api/delegations/target/resolve",
+            post(
+                crate::delegation::resolve_delegation_target_http
+                    .layer(DefaultBodyLimit::max(MAX_DELEGATION_HTTP_BODY_BYTES + 4096)),
+            ),
+        )
+        .route(
             "/api/delegations",
             post(
                 crate::delegation::create_delegation_http
@@ -391,9 +400,14 @@ async fn api_guard(
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
             }
         };
-        let Some(required) =
+        let required = if request.method() == axum::http::Method::POST
+            && request.uri().path() == "/api/delegations/target/resolve"
+        {
+            Some(crate::token::Capability::Delegation)
+        } else {
             crate::token::required_capability(request.method().as_str(), request.uri().path())
-        else {
+        };
+        let Some(required) = required else {
             return error_response(StatusCode::FORBIDDEN, "forbidden");
         };
         if !bearer.effective_scope.contains(&required) {
@@ -2137,10 +2151,22 @@ async fn probe_target_common(
             .clear_instance_capabilities(&record.id, generation, input.instance_id);
         return Err(target_error_failure(error));
     }
+    if capabilities_rejected {
+        // Capabilities were present but failed validation (regardless of
+        // `response.ok`): fail the whole instance record closed instead of
+        // preserving stale capabilities on `invalid_directory` or clearing
+        // the `blocked` flag on other `!ok` responses.
+        state
+            .targets
+            .set_instance_capabilities_blocked(&record.id, generation, input.instance_id);
+    }
     if !response.ok {
-        // An invalid directory says nothing about capabilities; every other
-        // probe failure clears the cached capabilities fail-closed.
-        if classify_target_error(response.error.as_deref()) != "invalid_directory" {
+        // An invalid directory with absent/valid capabilities says nothing
+        // about instance capabilities; every other probe failure clears the
+        // cached capabilities fail-closed (unless already blocked above).
+        if !capabilities_rejected
+            && classify_target_error(response.error.as_deref()) != "invalid_directory"
+        {
             state
                 .targets
                 .clear_instance_capabilities(&record.id, generation, input.instance_id);
@@ -2392,13 +2418,16 @@ async fn list_environment_instances(
             return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
         }
     };
-    // Remember each instance's tool for this generation so capability
-    // projections can name it even while still all `blocked`.
-    for instance in &instances {
-        state
-            .targets
-            .set_instance_tool(&record.id, generation, &instance.id, &instance.tool);
-    }
+    // Remember and reconcile each instance's tool for this generation so
+    // `list_instances` tool caches stay bound to the live generation and
+    // removed/re-registered instances invalidate old directory snapshots.
+    let catalog_entries: Vec<(String, String)> = instances
+        .iter()
+        .map(|inst| (inst.id.clone(), inst.tool.clone()))
+        .collect();
+    state
+        .targets
+        .reconcile_instance_tool_catalog(&record.id, generation, &catalog_entries);
     Json(json!({
         "environment": {
             "id": record.id,
@@ -4207,6 +4236,13 @@ async fn reply_chat_interaction(
             &interaction.state,
         );
     }
+    #[cfg(test)]
+    crate::delegation::run_async_redeem_hook_for_test(
+        &state.delegation_handles,
+        &state.targets,
+        crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+    )
+    .await;
     let claimed = match state.targets.with_generation_current(
         &interaction.environment_id,
         interaction.connection_generation,
@@ -7810,10 +7846,10 @@ async fn run_daemon_reader<St>(
                             if control.send(DaemonSocketControl::Send(pong)).is_err() {
                                 break;
                             }
-                        } else if let Ok(response) = serde_json::from_str::<TargetResponse>(text.as_str())
-                            && response.message_type == TARGET_RESPONSE_TYPE
+                        } else if let Ok(wire) = parse_target_response(text.as_str())
+                            && wire.response.message_type == TARGET_RESPONSE_TYPE
                         {
-                            state.targets.complete(&target_pending, response);
+                            state.targets.complete_wire(&target_pending, wire);
                         } else if let Ok(ack) = serde_json::from_str::<ChatAck>(text.as_str())
                             && ack.message_type == CHAT_ACK_TYPE
                         {
@@ -7900,6 +7936,23 @@ async fn run_daemon_reader<St>(
                                         tracing::warn!(
                                             environment_id = %environment_id,
                                             "delegation_call rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_TARGET_RESOLVE_TYPE => {
+                                    if let Ok(req) = serde_json::from_str::<DelegationTargetResolve>(text.as_str()) {
+                                        tokio::spawn(crate::delegation::handle_delegation_target_resolve(
+                                            state.clone(),
+                                            environment_id.clone(),
+                                            system_account.clone(),
+                                            generation,
+                                            req,
+                                            control.clone(),
+                                        ));
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_target_resolve rejected: strict schema violation"
                                         );
                                     }
                                 }
@@ -9322,8 +9375,20 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         targets: Arc::new(TargetBroker::new(presence)),
         chat_events,
         delegation_updates,
+        delegation_handles: Arc::new(crate::delegation::DelegationHandleManager::new()),
         chat_attempts: Arc::new(ChatAttemptTracker::default()),
     };
+    let cleanup_handles = Arc::clone(&state.delegation_handles);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            crate::delegation::DELEGATION_HANDLE_CLEANUP_INTERVAL_SECS,
+        ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            cleanup_handles.cleanup_now();
+        }
+    });
     crate::delegation::schedule_recovered_delivery_materializations(&state, recovered_followup_ids);
     let app = build_router(state);
     let handle = Handle::new();
@@ -11180,6 +11245,7 @@ mod daemon_connection_tests {
             targets: Arc::clone(&targets),
             chat_events,
             delegation_updates,
+            delegation_handles: Arc::new(crate::delegation::DelegationHandleManager::new()),
             chat_attempts: Arc::new(ChatAttemptTracker::default()),
         };
         ConnectionFixture {
@@ -13501,6 +13567,12 @@ mod daemon_connection_tests {
             "opencode-work",
             vec!["permission".into()],
         );
+        fixture.targets.set_instance_tool(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            "opencode",
+        );
         fixture.targets.set_delegation_capability(
             &fixture.environment_id,
             fixture.generation,
@@ -13638,16 +13710,18 @@ mod daemon_connection_tests {
         }
 
         // 3. reply_chat_interaction handler race (epoch 4 vs takeover 4 -> 5)
+        //    Under ADR-0030/B2, `takeover_delegation_http` commits inside `generation_gate`,
+        //    so pausing strictly before `with_generation_current` linearizes takeover -> reply.
         {
             let pending = seed_permission_for_session(&fixture, child_id, child_req, "per_h8_race");
-            let mut guard =
-                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
-            let gate = guard.gate();
-            let (_sig, mark) = guard.attach_worker();
+            let pre_gate = crate::delegation::TestRedeemHookHandle::install(
+                &fixture.state.delegation_handles,
+                crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+                crate::delegation::TestRedeemHookAction::Pause,
+            );
             let state = fixture.state.clone();
             let interaction_id = pending.interaction_id.clone();
             let handle = spawn_control(async move {
-                let _mark = mark;
                 reply_chat_interaction(
                     State(state),
                     Extension(browser_context()),
@@ -13664,12 +13738,14 @@ mod daemon_connection_tests {
                 )
                 .await
             });
-            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            tokio::time::timeout(HOOK_ENTER_TIMEOUT, pre_gate.wait_entered())
+                .await
+                .expect("reply_chat_interaction must enter pre-gate hook");
             let (ts, tb) =
                 call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 4).await;
             assert_eq!(ts, StatusCode::OK);
             assert_eq!(tb["controller_epoch"], 5);
-            guard.release();
+            pre_gate.release();
             let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
                 .await
                 .expect("reply_chat_interaction must finish")
@@ -13686,9 +13762,6 @@ mod daemon_connection_tests {
                 .unwrap();
             assert_eq!(after.state, "pending");
             assert_eq!(after.decision, None);
-            assert_eq!(gate.enter_count(), 1);
-            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
-            assert_eq!(guard.finish(), (true, true));
         }
 
         let p_wss = "dlg_h8_wss_0123456789abcdef0";
@@ -13720,10 +13793,11 @@ mod daemon_connection_tests {
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
-            let mut guard =
-                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
-            let gate = guard.gate();
-            let (_sig, mark) = guard.attach_worker();
+            let pre_gate = crate::delegation::TestRedeemHookHandle::install(
+                &fixture.state.delegation_handles,
+                crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+                crate::delegation::TestRedeemHookAction::Pause,
+            );
             let state = fixture.state.clone();
             let env_id = fixture.environment_id.clone();
             let mut headers = browser_mutation_headers(Some(5));
@@ -13747,7 +13821,6 @@ mod daemon_connection_tests {
             })
             .to_string();
             let handle = spawn_control(async move {
-                let _mark = mark;
                 crate::delegation::create_delegation_http(
                     State(state),
                     Extension(browser_context()),
@@ -13757,12 +13830,14 @@ mod daemon_connection_tests {
                 )
                 .await
             });
-            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            tokio::time::timeout(HOOK_ENTER_TIMEOUT, pre_gate.wait_entered())
+                .await
+                .expect("create_delegation_http must enter pre-gate hook");
             let (ts, tb) =
                 call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 5).await;
             assert_eq!(ts, StatusCode::OK);
             assert_eq!(tb["controller_epoch"], 6);
-            guard.release();
+            pre_gate.release();
             let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
                 .await
                 .expect("create_delegation_http must finish")
@@ -13786,9 +13861,6 @@ mod daemon_connection_tests {
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(after_dlgs, before_dlgs);
-            assert_eq!(gate.enter_count(), 1);
-            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
-            assert_eq!(guard.finish(), (true, true));
         }
 
         // 5. handle_delegation_call(DelegateTask) WSS nested handler race (un-taken-over P_wss epoch 1 vs takeover 1 -> 2)
@@ -13801,10 +13873,11 @@ mod daemon_connection_tests {
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
-            let mut guard =
-                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
-            let gate = guard.gate();
-            let (_sig, mark) = guard.attach_worker();
+            let pre_gate = crate::delegation::TestRedeemHookHandle::install(
+                &fixture.state.delegation_handles,
+                crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+                crate::delegation::TestRedeemHookAction::Pause,
+            );
             let (control_tx, mut control_rx) = mpsc::unbounded_channel();
             let call = clowder_protocol::DelegationCall {
                 message_type: clowder_protocol::DELEGATION_CALL_TYPE.to_owned(),
@@ -13824,6 +13897,7 @@ mod daemon_connection_tests {
                     model_id: "gpt-5".to_owned(),
                     variant: "default".to_owned(),
                 }),
+                target_handle: None,
                 task_text: Some("nested wss task".to_owned()),
                 references: Some(Vec::new()),
                 wait_timeout_secs: Some(5),
@@ -13834,7 +13908,6 @@ mod daemon_connection_tests {
             let generation = fixture.generation;
             let handle = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
-                    let _mark = mark;
                     crate::delegation::handle_delegation_call(
                         state,
                         env_id,
@@ -13846,12 +13919,14 @@ mod daemon_connection_tests {
                     .await;
                 })
             });
-            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            tokio::time::timeout(HOOK_ENTER_TIMEOUT, pre_gate.wait_entered())
+                .await
+                .expect("handle_delegation_call must enter pre-gate hook");
             let (ts, tb) =
                 call_takeover_http(fixture.state.clone(), browser_context(), p_wss, 1).await;
             assert_eq!(ts, StatusCode::OK);
             assert_eq!(tb["controller_epoch"], 2);
-            guard.release();
+            pre_gate.release();
             tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
                 .await
                 .expect("handle_delegation_call must finish")
@@ -13882,9 +13957,6 @@ mod daemon_connection_tests {
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(after_dlgs, before_dlgs);
-            assert_eq!(gate.enter_count(), 1);
-            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
-            assert_eq!(guard.finish(), (true, true));
         }
 
         responder.abort();
@@ -14510,6 +14582,12 @@ mod daemon_connection_tests {
             "opencode-work",
             true,
         );
+        fixture.targets.set_instance_tool(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            "opencode",
+        );
         fixture.targets.set_delegation_capability(
             &fixture.environment_id,
             fixture.generation,
@@ -14772,6 +14850,12 @@ mod daemon_connection_tests {
     #[tokio::test]
     async fn handler_cancel_settlement_write_failure_returns_500_without_stale_state() {
         let mut fixture = connection_fixture();
+        fixture.targets.set_instance_tool(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            "opencode",
+        );
         fixture.targets.set_delegation_capability(
             &fixture.environment_id,
             fixture.generation,

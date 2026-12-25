@@ -10,21 +10,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clowder_protocol::{
-    CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, CapabilityState,
-    ChatAck, ChatInteractionAck, ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit,
-    DelegationCancel, DelegationCancelAck, DelegationSubmit, DelegationSubmitAck,
-    FILE_MAX_CONCURRENT_PER_SESSION, FILE_REQUEST_TIMEOUT_SECS, FILE_REQUEST_TYPE,
-    FILE_RESPONSE_MAX_BYTES, FILE_RESPONSE_TYPE, FileRequest, FileResponse,
-    GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS, GIT_REQUEST_TYPE,
-    GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GitRequest, GitResponse,
-    TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
-    TARGET_RESPONSE_TYPE, TargetCapabilityProjection, TargetRequest, TargetResponse,
-    validate_chat_stop, validate_chat_stop_ack, validate_delegation_cancel,
+    CHAT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
+    CapabilityParseErrorKind, CapabilityProjectionInvalid, CapabilityState,
+    CatalogCapabilitiesPresence, CatalogModelMember, ChatAck, ChatInteractionAck,
+    ChatInteractionReply, ChatStop, ChatStopAck, ChatSubmit, DelegationCancel, DelegationCancelAck,
+    DelegationSubmit, DelegationSubmitAck, FILE_MAX_CONCURRENT_PER_SESSION,
+    FILE_REQUEST_TIMEOUT_SECS, FILE_REQUEST_TYPE, FILE_RESPONSE_MAX_BYTES, FILE_RESPONSE_TYPE,
+    FileRequest, FileResponse, GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS,
+    GIT_REQUEST_TYPE, GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GitRequest, GitResponse,
+    ResolvedTargetCapabilities, ResolvedTargetToolSource, TARGET_ACTION_CHECK_DIRECTORY,
+    TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE,
+    TargetCapabilitiesWire, TargetCapabilityProjection, TargetRequest, TargetResponse,
+    TargetResponseWire, validate_chat_stop, validate_chat_stop_ack, validate_delegation_cancel,
     validate_delegation_cancel_ack, validate_delegation_submit, validate_delegation_submit_ack,
     validate_file_request, validate_file_response, validate_git_request, validate_git_response,
     validate_interaction_ack, validate_interaction_reply, validate_target_capability_projection,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::auth;
 use crate::presence::Presence;
@@ -33,7 +35,260 @@ const TARGET_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const INTERACTION_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(FILE_REQUEST_TIMEOUT_SECS);
 const GIT_REQUEST_TIMEOUT: Duration = Duration::from_secs(GIT_REQUEST_TIMEOUT_SECS);
+pub const MAX_CATALOG_MODELS_PER_SNAPSHOT: usize = 256;
+pub const MAX_CATALOG_VARIANTS_PER_MODEL: usize = 32;
+pub const MAX_CATALOG_SNAPSHOT_BYTES: usize = 64 * 1024;
+pub const MAX_CATALOG_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CONCURRENT_DELEGATION_PROBES: usize = 64;
 static REGISTRATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Logical directory catalog key (v0.5 §5.2). Canonical directory is stored in
+/// the pointer/value, never in the key, so canonical changes overwrite the
+/// single current pointer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DirectoryCatalogKey {
+    pub(crate) environment_id: String,
+    pub(crate) connection_generation: u64,
+    pub(crate) instance_id: String,
+    pub(crate) requested_directory: String,
+}
+
+/// Validated directory catalog snapshot value for one `DirectoryCatalogKey`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectoryCatalogSnapshot {
+    pub(crate) canonical_directory: String,
+    pub(crate) revision: u64,
+    pub(crate) digest: [u8; 32],
+    pub(crate) digest_hex: String,
+    pub(crate) tool: String,
+    pub(crate) tool_source: ResolvedTargetToolSource,
+    pub(crate) supports_delegation: bool,
+    pub(crate) capabilities_presence: CatalogCapabilitiesPresence,
+    pub(crate) capabilities: ResolvedTargetCapabilities,
+    /// Sorted and deduplicated verified `(provider_id, model_id, variant)` tuples.
+    pub(crate) members: Vec<CatalogModelMember>,
+    pub(crate) estimated_bytes: usize,
+}
+
+impl DirectoryCatalogSnapshot {
+    pub(crate) fn estimate_bytes(
+        key: &DirectoryCatalogKey,
+        canonical_directory: &str,
+        tool: &str,
+        members: &[CatalogModelMember],
+    ) -> usize {
+        let mut total = 256usize
+            .saturating_add(key.environment_id.len())
+            .saturating_add(key.instance_id.len())
+            .saturating_add(key.requested_directory.len())
+            .saturating_add(canonical_directory.len())
+            .saturating_add(tool.len());
+        for member in members {
+            total = total
+                .saturating_add(member.provider_id.len())
+                .saturating_add(member.model_id.len())
+                .saturating_add(member.variant.len())
+                .saturating_add(24);
+        }
+        total
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DirectoryCatalogPointer {
+    canonical_directory: Option<String>,
+    revision: u64,
+    value: Option<DirectoryCatalogSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogPublishError {
+    GenerationMismatch,
+    LimitExceeded,
+    CapabilityUnsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryCatalogVerifyError {
+    GenerationMismatch,
+    CapabilityUnsupported,
+    ModelUnavailable,
+}
+
+const MAX_INVALID_DIRECTORY_POINTERS: usize = 4096;
+
+struct DirectoryCatalogStore {
+    pointers: HashMap<DirectoryCatalogKey, DirectoryCatalogPointer>,
+    total_bytes: usize,
+    max_total_bytes: usize,
+    next_revision: u64,
+}
+
+impl DirectoryCatalogStore {
+    fn new(max_total_bytes: usize) -> Self {
+        Self {
+            pointers: HashMap::new(),
+            total_bytes: 0,
+            max_total_bytes,
+            next_revision: 1,
+        }
+    }
+
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1).max(1);
+        rev
+    }
+
+    fn clear_existing_value(&mut self, key: &DirectoryCatalogKey) {
+        if let Some(existing) = self.pointers.get_mut(key) {
+            if let Some(old) = existing.value.take() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes);
+            }
+            existing.canonical_directory = None;
+        }
+    }
+
+    fn prune_excess_invalid_pointers(&mut self) {
+        let invalid_count = self
+            .pointers
+            .values()
+            .filter(|pointer| pointer.value.is_none())
+            .count();
+        if invalid_count <= MAX_INVALID_DIRECTORY_POINTERS {
+            return;
+        }
+        let excess = invalid_count - MAX_INVALID_DIRECTORY_POINTERS;
+        let mut invalid_by_rev: Vec<(u64, DirectoryCatalogKey)> = self
+            .pointers
+            .iter()
+            .filter(|(_, pointer)| pointer.value.is_none())
+            .map(|(key, pointer)| (pointer.revision, key.clone()))
+            .collect();
+        invalid_by_rev.sort_unstable_by_key(|(rev, _)| *rev);
+        for (_, key) in invalid_by_rev.into_iter().take(excess) {
+            self.pointers.remove(&key);
+        }
+    }
+
+    fn publish_valid(
+        &mut self,
+        key: DirectoryCatalogKey,
+        mut snapshot: DirectoryCatalogSnapshot,
+    ) -> Result<u64, CatalogPublishError> {
+        let revision = self.alloc_revision();
+        self.clear_existing_value(&key);
+        if snapshot.estimated_bytes > MAX_CATALOG_SNAPSHOT_BYTES
+            || self.total_bytes.saturating_add(snapshot.estimated_bytes) > self.max_total_bytes
+        {
+            self.pointers.insert(
+                key,
+                DirectoryCatalogPointer {
+                    canonical_directory: None,
+                    revision,
+                    value: None,
+                },
+            );
+            self.prune_excess_invalid_pointers();
+            return Err(CatalogPublishError::LimitExceeded);
+        }
+        snapshot.revision = revision;
+        let canonical = snapshot.canonical_directory.clone();
+        self.total_bytes = self.total_bytes.saturating_add(snapshot.estimated_bytes);
+        self.pointers.insert(
+            key,
+            DirectoryCatalogPointer {
+                canonical_directory: Some(canonical),
+                revision,
+                value: Some(snapshot),
+            },
+        );
+        Ok(revision)
+    }
+
+    fn publish_invalid(&mut self, key: DirectoryCatalogKey) -> u64 {
+        let revision = self.alloc_revision();
+        self.clear_existing_value(&key);
+        self.pointers.insert(
+            key,
+            DirectoryCatalogPointer {
+                canonical_directory: None,
+                revision,
+                value: None,
+            },
+        );
+        self.prune_excess_invalid_pointers();
+        revision
+    }
+
+    fn invalidate_instance(&mut self, environment_id: &str, generation: u64, instance_id: &str) {
+        let matching_keys: Vec<DirectoryCatalogKey> = self
+            .pointers
+            .keys()
+            .filter(|k| {
+                k.environment_id == environment_id
+                    && k.connection_generation == generation
+                    && k.instance_id == instance_id
+            })
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            self.publish_invalid(key);
+        }
+    }
+
+    fn purge_environment_generation(&mut self, environment_id: &str, generation: u64) {
+        self.pointers.retain(|k, pointer| {
+            let remove =
+                k.environment_id == environment_id && k.connection_generation == generation;
+            if remove && let Some(val) = &pointer.value {
+                self.total_bytes = self.total_bytes.saturating_sub(val.estimated_bytes);
+            }
+            !remove
+        });
+    }
+
+    fn purge_environment(&mut self, environment_id: &str) {
+        self.pointers.retain(|k, pointer| {
+            let remove = k.environment_id == environment_id;
+            if remove && let Some(val) = &pointer.value {
+                self.total_bytes = self.total_bytes.saturating_sub(val.estimated_bytes);
+            }
+            !remove
+        });
+    }
+}
+
+/// Synchronous drop guard that publishes an invalid directory catalog pointer
+/// (advancing revision and clearing any cached value) if a probe future is
+/// cancelled or unwinds before publishing its outcome (v0.5 §5.2).
+pub(crate) struct DirectoryProbeInvalidationGuard {
+    targets: Arc<TargetBroker>,
+    key: DirectoryCatalogKey,
+    armed: bool,
+}
+
+impl DirectoryProbeInvalidationGuard {
+    pub(crate) fn new(targets: Arc<TargetBroker>, key: DirectoryCatalogKey) -> Self {
+        Self {
+            targets,
+            key,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DirectoryProbeInvalidationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.targets.publish_directory_catalog_invalid(&self.key);
+        }
+    }
+}
 
 fn next_registration_id() -> String {
     format!("reg_{}", REGISTRATION_SEQ.fetch_add(1, Ordering::Relaxed))
@@ -79,7 +334,7 @@ pub enum TargetError {
 
 pub struct PendingRequest {
     registration_id: String,
-    sender: oneshot::Sender<TargetResponse>,
+    sender: oneshot::Sender<TargetResponseWire>,
     cancel: watch::Sender<bool>,
 }
 
@@ -338,6 +593,10 @@ struct InstanceCapabilities {
     supports_interrupt: Option<bool>,
     supports_delegation: Option<bool>,
     tool: Option<String>,
+    /// Verified tool from `list_instances` for this exact `(env, generation, instance)`.
+    /// Separate from projection-derived `tool` so `absent` legacy Daemons only
+    /// trust confirmed `list_instances` entries and lose trust on eviction/re-registration.
+    catalog_tool: Option<String>,
     projection: Option<TargetCapabilityProjection>,
     blocked: bool,
 }
@@ -563,6 +822,8 @@ struct ConnectionEntry {
 
 pub struct TargetBroker {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
+    directory_catalog: Mutex<DirectoryCatalogStore>,
+    delegation_probe_semaphore: Arc<Semaphore>,
     timeout: Duration,
     interaction_timeout: Duration,
     file_timeout: Duration,
@@ -584,6 +845,8 @@ impl TargetBroker {
     pub fn with_timeout(timeout: Duration, presence: Arc<Presence>) -> Self {
         Self {
             connections: Mutex::new(HashMap::new()),
+            directory_catalog: Mutex::new(DirectoryCatalogStore::new(MAX_CATALOG_TOTAL_BYTES)),
+            delegation_probe_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DELEGATION_PROBES)),
             timeout,
             interaction_timeout: INTERACTION_ACK_TIMEOUT,
             file_timeout: FILE_REQUEST_TIMEOUT,
@@ -738,6 +1001,10 @@ impl TargetBroker {
             Self::clear_git_pending(&previous.git_pending);
             Self::clear_delegation_submit_pending(&previous.delegation_submit_pending);
             Self::clear_delegation_cancel_pending(&previous.delegation_cancel_pending);
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .purge_environment_generation(environment_id, previous.generation);
         }
         let (outbound, receiver) = mpsc::unbounded_channel();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -894,6 +1161,10 @@ impl TargetBroker {
             Self::clear_git_pending(&entry.git_pending);
             Self::clear_delegation_submit_pending(&entry.delegation_submit_pending);
             Self::clear_delegation_cancel_pending(&entry.delegation_cancel_pending);
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .purge_environment_generation(environment_id, generation);
         }
     }
 
@@ -916,6 +1187,10 @@ impl TargetBroker {
             Self::clear_delegation_submit_pending(&entry.delegation_submit_pending);
             Self::clear_delegation_cancel_pending(&entry.delegation_cancel_pending);
         }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .purge_environment(environment_id);
         self.presence.revoke(environment_id);
     }
 
@@ -981,16 +1256,16 @@ impl TargetBroker {
         self.with_generation_gate(|| self.is_active_locked(environment_id, generation, request_id))
     }
 
-    /// Route a response frame from a Daemon connection to its waiting caller.
-    /// Acquires the generation gate first so cancellation/completion/send can
-    /// never interleave on the pending table.
-    pub fn complete(&self, pending: &PendingMap, response: TargetResponse) -> bool {
+    /// Route a tri-state parsed response frame from a Daemon connection to its
+    /// waiting caller. Acquires the generation gate first so cancellation,
+    /// completion, and send can never interleave on the pending table.
+    pub fn complete_wire(&self, pending: &PendingMap, response: TargetResponseWire) -> bool {
         let _gate = self.lock_gate();
         let waiter = {
             let mut guard = pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&response.request_id)
+            guard.remove(&response.response.request_id)
         };
         match waiter {
             Some(entry) => entry.sender.send(response).is_ok(),
@@ -998,13 +1273,18 @@ impl TargetBroker {
         }
     }
 
+    /// Compatibility wrapper for callers that already hold a `TargetResponse`.
+    pub fn complete(&self, pending: &PendingMap, response: TargetResponse) -> bool {
+        self.complete_wire(pending, TargetResponseWire::from_response(response))
+    }
+
     pub async fn request_instances(
         &self,
         environment_id: &str,
         expected_system_account: &str,
     ) -> Result<(u64, TargetResponse), TargetError> {
-        let (generation, response) = self
-            .request(
+        let (generation, wire) = self
+            .request_wire(
                 environment_id,
                 TARGET_ACTION_LIST_INSTANCES,
                 None,
@@ -1013,6 +1293,7 @@ impl TargetBroker {
                 expected_system_account.to_owned(),
             )
             .await?;
+        let response = wire.response;
         if response.action != TARGET_ACTION_LIST_INSTANCES
             || response.instance_id.is_some()
             || response.directory.is_some()
@@ -1027,22 +1308,19 @@ impl TargetBroker {
         Ok((generation, response))
     }
 
-    /// Send `check_directory` and normalize the response capabilities:
-    /// - `ok` + valid projection for this exact instance/generation: kept;
-    /// - `ok` + capabilities present but invalid/cross-bound: the whole frame
-    ///   fails closed (`interactions`/`supports_interrupt` cleared, projection
-    ///   dropped) and the returned flag tells the caller to record `blocked`;
-    /// - capabilities omitted (legacy Daemon): compat fields are kept as-is.
-    pub async fn check_directory(
+    /// Send `check_directory` and return the response together with the exact
+    /// tri-state `TargetCapabilitiesWire` (`Absent`, `PresentValid`, or
+    /// `PresentInvalid`) and fail-closed `capabilities_rejected` flag.
+    pub async fn check_directory_wire(
         &self,
         environment_id: &str,
         instance_id: &str,
         directory: &str,
         expected_generation: u64,
         expected_system_account: &str,
-    ) -> Result<(u64, TargetResponse, bool), TargetError> {
-        let (generation, response) = self
-            .request(
+    ) -> Result<(u64, TargetResponse, TargetCapabilitiesWire, bool), TargetError> {
+        let (generation, wire) = self
+            .request_wire(
                 environment_id,
                 TARGET_ACTION_CHECK_DIRECTORY,
                 Some(instance_id.to_owned()),
@@ -1051,6 +1329,7 @@ impl TargetBroker {
                 expected_system_account.to_owned(),
             )
             .await?;
+        let mut response = wire.response;
         let valid_capabilities = valid_interaction_capabilities(&response.interactions);
         if response.action != TARGET_ACTION_CHECK_DIRECTORY
             || response.instance_id.as_deref() != Some(instance_id)
@@ -1066,37 +1345,88 @@ impl TargetBroker {
             );
             return Err(TargetError::Mismatch);
         }
-        let mut response = response;
         let mut capabilities_rejected = false;
-        let raw_capabilities = response.capabilities.take();
-        if response.ok {
-            match raw_capabilities {
-                Some(projection)
-                    if validate_target_capability_projection(
-                        &projection,
-                        instance_id,
-                        generation,
-                    ) =>
-                {
-                    response.capabilities = Some(projection);
-                }
-                Some(_) => {
-                    tracing::warn!(
-                        environment_id,
-                        request_id = %response.request_id,
-                        instance_id,
-                        "target capability projection rejected: fail-closed frame"
-                    );
-                    response.interactions.clear();
-                    response.supports_interrupt = false;
-                    response.supports_delegation = false;
-                    response.capabilities = None;
-                    capabilities_rejected = true;
-                }
-                None => {}
+        let capabilities_wire = match wire.capabilities_wire {
+            TargetCapabilitiesWire::PresentValid(projection)
+                if validate_target_capability_projection(&projection, instance_id, generation) =>
+            {
+                response.capabilities = if response.ok {
+                    Some(projection.clone())
+                } else {
+                    None
+                };
+                TargetCapabilitiesWire::PresentValid(projection)
             }
-        }
-        Ok((generation, response, capabilities_rejected))
+            TargetCapabilitiesWire::PresentValid(_) => {
+                tracing::warn!(
+                    environment_id,
+                    request_id = %response.request_id,
+                    instance_id,
+                    "target capability projection rejected: validation failed"
+                );
+                response.interactions.clear();
+                response.supports_interrupt = false;
+                response.supports_delegation = false;
+                response.capabilities = None;
+                capabilities_rejected = true;
+                TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+                    raw_present: true,
+                    parse_error_kind: CapabilityParseErrorKind::ValidationFailed,
+                    request_id: Some(response.request_id.clone()),
+                })
+            }
+            TargetCapabilitiesWire::PresentInvalid(invalid) => {
+                tracing::warn!(
+                    environment_id,
+                    request_id = %response.request_id,
+                    instance_id,
+                    parse_error_kind = ?invalid.parse_error_kind,
+                    "target capability projection rejected: malformed wire payload"
+                );
+                response.interactions.clear();
+                response.supports_interrupt = false;
+                response.supports_delegation = false;
+                response.capabilities = None;
+                capabilities_rejected = true;
+                TargetCapabilitiesWire::PresentInvalid(invalid)
+            }
+            TargetCapabilitiesWire::Absent => {
+                response.capabilities = None;
+                TargetCapabilitiesWire::Absent
+            }
+        };
+        Ok((
+            generation,
+            response,
+            capabilities_wire,
+            capabilities_rejected,
+        ))
+    }
+
+    /// Send `check_directory` and normalize the response capabilities:
+    /// - `ok` + valid projection for this exact instance/generation: kept;
+    /// - capabilities present but invalid/malformed/cross-bound (regardless of
+    ///   `response.ok`): the whole frame fails closed and the returned flag is
+    ///   `true`;
+    /// - capabilities omitted (legacy Daemon): compat fields are kept as-is.
+    pub async fn check_directory(
+        &self,
+        environment_id: &str,
+        instance_id: &str,
+        directory: &str,
+        expected_generation: u64,
+        expected_system_account: &str,
+    ) -> Result<(u64, TargetResponse, bool), TargetError> {
+        let (generation, response, _wire, rejected) = self
+            .check_directory_wire(
+                environment_id,
+                instance_id,
+                directory,
+                expected_generation,
+                expected_system_account,
+            )
+            .await?;
+        Ok((generation, response, rejected))
     }
 
     /// Replace the compat fields for one instance in the exact generation
@@ -1130,9 +1460,10 @@ impl TargetBroker {
         }
     }
 
-    /// Record the tool declared for an instance by the validated catalog so a
-    /// blocked projection can still name it and projections can be
-    /// cross-checked against the catalog.
+    /// Record the tool declared for an instance by a validated `list_instances`
+    /// catalog so `absent` legacy Daemons can confirm the tool and projections
+    /// can be cross-checked. If an instance is re-registered with a different
+    /// tool, all directory snapshots for that instance are invalidated.
     pub fn set_instance_tool(
         &self,
         environment_id: &str,
@@ -1144,19 +1475,693 @@ impl TargetBroker {
             return;
         }
         let _gate = self.lock_gate();
-        let mut connections = self
+        let mut invalidate_dirs = false;
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                let record = entry
+                    .capabilities
+                    .entry(instance_id.to_owned())
+                    .or_default();
+                if record
+                    .catalog_tool
+                    .as_deref()
+                    .is_some_and(|existing| existing != tool)
+                {
+                    invalidate_dirs = true;
+                }
+                record.tool = Some(tool.to_owned());
+                record.catalog_tool = Some(tool.to_owned());
+            }
+        }
+        if invalidate_dirs {
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .invalidate_instance(environment_id, generation, instance_id);
+        }
+    }
+
+    /// Reconcile the `(environment_id, generation, instance_id)` tool cache
+    /// from a full validated `list_instances` response. Removed or re-registered
+    /// instances invalidate their cached tool and directory catalog snapshots.
+    pub fn reconcile_instance_tool_catalog(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instances: &[(String, String)],
+    ) {
+        let _gate = self.lock_gate();
+        let mut invalidated_instances: Vec<String> = Vec::new();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                let incoming: HashMap<&str, &str> = instances
+                    .iter()
+                    .filter(|(_, tool)| clowder_protocol::is_known_tool(tool))
+                    .map(|(id, tool)| (id.as_str(), tool.as_str()))
+                    .collect();
+                for (inst_id, record) in entry.capabilities.iter_mut() {
+                    match incoming.get(inst_id.as_str()) {
+                        Some(&new_tool) => {
+                            if record
+                                .catalog_tool
+                                .as_deref()
+                                .is_some_and(|old| old != new_tool)
+                            {
+                                invalidated_instances.push(inst_id.clone());
+                            }
+                            record.tool = Some(new_tool.to_owned());
+                            record.catalog_tool = Some(new_tool.to_owned());
+                        }
+                        None => {
+                            if record.catalog_tool.take().is_some() {
+                                invalidated_instances.push(inst_id.clone());
+                            }
+                        }
+                    }
+                }
+                for (inst_id, tool) in incoming {
+                    let record = entry.capabilities.entry(inst_id.to_owned()).or_default();
+                    record.tool = Some(tool.to_owned());
+                    record.catalog_tool = Some(tool.to_owned());
+                }
+            }
+        }
+        if !invalidated_instances.is_empty() {
+            let mut catalog = self
+                .directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for inst_id in invalidated_instances {
+                catalog.invalidate_instance(environment_id, generation, &inst_id);
+            }
+        }
+    }
+
+    /// Evict the `list_instances` tool cache for one instance and invalidate
+    /// any directory catalog pointers bound to it.
+    pub fn evict_instance_tool_cache(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+                && let Some(record) = entry.capabilities.get_mut(instance_id)
+            {
+                record.catalog_tool = None;
+            }
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate_instance(environment_id, generation, instance_id);
+    }
+
+    /// Lookup the verified `list_instances` tool cache for `(env, generation, instance)`
+    /// while caller already holds `generation_gate`.
+    pub(crate) fn catalog_tool_for_instance_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> Option<String> {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return None;
+        }
+        let connections = self
             .connections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = connections.get_mut(environment_id)
-            && entry.generation == generation
-        {
-            entry
-                .capabilities
-                .entry(instance_id.to_owned())
-                .or_default()
-                .tool = Some(tool.to_owned());
+        let entry = connections
+            .get(environment_id)
+            .filter(|entry| entry.generation == generation)?;
+        let record = entry.capabilities.get(instance_id)?;
+        if record.blocked {
+            return None;
         }
+        record.catalog_tool.clone()
+    }
+
+    /// Lookup the verified `list_instances` tool cache for `(env, generation, instance)`.
+    pub(crate) fn catalog_tool_for_instance(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> Option<String> {
+        self.with_generation_gate(|| {
+            self.catalog_tool_for_instance_locked(environment_id, generation, instance_id)
+        })
+    }
+
+    /// Check whether a projection's tool conflicts with the registered/catalog
+    /// tool recorded for `(env, generation, instance)` (even if the instance
+    /// record is currently `blocked`).
+    pub(crate) fn instance_tool_mismatches_projection(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        projection_tool: &str,
+    ) -> bool {
+        self.with_generation_gate(|| {
+            if self.presence.current_generation(environment_id) != Some(generation) {
+                return false;
+            }
+            let connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(record) = connections
+                .get(environment_id)
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| entry.capabilities.get(instance_id))
+            else {
+                return false;
+            };
+            record
+                .catalog_tool
+                .as_deref()
+                .is_some_and(|tool| tool != projection_tool)
+                || record
+                    .tool
+                    .as_deref()
+                    .is_some_and(|tool| tool != projection_tool)
+        })
+    }
+
+    /// Try to acquire one of the 64 global delegation probe concurrency permits.
+    pub(crate) fn try_acquire_delegation_probe_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.delegation_probe_semaphore)
+            .try_acquire_owned()
+            .ok()
+    }
+
+    /// Publish a validated directory catalog snapshot under `generation_gate`,
+    /// advancing the monotonic revision. Fails closed (and writes an invalid
+    /// pointer) if the connection generation changed or the snapshot/total budget
+    /// is exceeded.
+    #[cfg(test)]
+    pub(crate) fn publish_directory_catalog_valid(
+        &self,
+        key: DirectoryCatalogKey,
+        snapshot: DirectoryCatalogSnapshot,
+    ) -> Result<u64, CatalogPublishError> {
+        let _gate = self.lock_gate();
+        if !self.is_generation_current_locked(&key.environment_id, key.connection_generation) {
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .publish_invalid(key);
+            return Err(CatalogPublishError::GenerationMismatch);
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_valid(key, snapshot)
+    }
+
+    /// Atomically publish a validated directory catalog snapshot AND update the
+    /// same-generation instance capability record (`supports_delegation = true`)
+    /// inside a single `generation_gate` critical section. Fails closed (writing
+    /// an invalid pointer and never widening instance capabilities) if the
+    /// generation changed, the projection/catalog tool mismatches, a
+    /// `catalog_cache` tool was evicted/blocked concurrently, or the snapshot /
+    /// total budget is exceeded.
+    pub(crate) fn publish_directory_catalog_valid_with_capabilities(
+        &self,
+        key: DirectoryCatalogKey,
+        snapshot: DirectoryCatalogSnapshot,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+        projection: Option<TargetCapabilityProjection>,
+    ) -> Result<u64, CatalogPublishError> {
+        let projection_present = projection.is_some();
+        let validated =
+            validated_projection(projection, &key.instance_id, key.connection_generation);
+        let _gate = self.lock_gate();
+        if !self.is_generation_current_locked(&key.environment_id, key.connection_generation) {
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .publish_invalid(key);
+            return Err(CatalogPublishError::GenerationMismatch);
+        }
+        let capability_err = {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = connections
+                .get_mut(&key.environment_id)
+                .filter(|entry| entry.generation == key.connection_generation)
+            else {
+                drop(connections);
+                self.directory_catalog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .publish_invalid(key);
+                return Err(CatalogPublishError::GenerationMismatch);
+            };
+            if projection_present && validated.is_none() {
+                let record = entry
+                    .capabilities
+                    .entry(key.instance_id.clone())
+                    .or_default();
+                record.interactions.clear();
+                record.supports_interrupt = Some(false);
+                record.supports_delegation = Some(false);
+                record.projection = None;
+                record.blocked = true;
+                true
+            } else if let Some(proj) = validated.as_ref() {
+                let tool_mismatch = entry.capabilities.get(&key.instance_id).is_some_and(|rec| {
+                    rec.tool.as_deref().is_some_and(|tool| tool != proj.tool)
+                        || rec
+                            .catalog_tool
+                            .as_deref()
+                            .is_some_and(|tool| tool != proj.tool)
+                });
+                if tool_mismatch {
+                    tracing::warn!(
+                        environment_id = %key.environment_id,
+                        instance_id = %key.instance_id,
+                        "capability projection tool mismatches catalog instance tool"
+                    );
+                    let record = entry
+                        .capabilities
+                        .entry(key.instance_id.clone())
+                        .or_default();
+                    record.interactions.clear();
+                    record.supports_interrupt = Some(false);
+                    record.supports_delegation = Some(false);
+                    record.projection = None;
+                    record.blocked = true;
+                    true
+                } else {
+                    false
+                }
+            } else if snapshot.tool_source == ResolvedTargetToolSource::CatalogCache {
+                !entry.capabilities.get(&key.instance_id).is_some_and(|rec| {
+                    !rec.blocked && rec.catalog_tool.as_deref() == Some(snapshot.tool.as_str())
+                })
+            } else {
+                false
+            }
+        };
+        if capability_err {
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .publish_invalid(key);
+            return Err(CatalogPublishError::CapabilityUnsupported);
+        }
+
+        let revision = self
+            .directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_valid(key.clone(), snapshot)?;
+
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections
+                .get_mut(&key.environment_id)
+                .filter(|entry| entry.generation == key.connection_generation)
+            {
+                let record = entry
+                    .capabilities
+                    .entry(key.instance_id.clone())
+                    .or_default();
+                record.interactions = interactions;
+                record.supports_interrupt = Some(supports_interrupt);
+                record.supports_delegation = Some(true);
+                record.blocked = false;
+                if let Some(tool) = validated.as_ref().map(|proj| proj.tool.clone())
+                    && record.tool.is_none()
+                {
+                    record.tool = Some(tool);
+                }
+                record.projection = validated;
+            }
+        }
+        Ok(revision)
+    }
+
+    /// Publish an invalid directory catalog pointer under `generation_gate`,
+    /// advancing revision and clearing any cached value.
+    pub(crate) fn publish_directory_catalog_invalid(&self, key: &DirectoryCatalogKey) -> u64 {
+        let _gate = self.lock_gate();
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically block the instance's capabilities AND publish an invalid
+    /// directory catalog pointer inside a single `generation_gate` critical
+    /// section (used for `PresentInvalid` and cross-tool projection rejection).
+    pub(crate) fn publish_directory_catalog_invalid_and_block_instance(
+        &self,
+        key: &DirectoryCatalogKey,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> u64 {
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                let record = entry
+                    .capabilities
+                    .entry(instance_id.to_owned())
+                    .or_default();
+                record.interactions.clear();
+                record.supports_interrupt = Some(false);
+                record.supports_delegation = Some(false);
+                record.projection = None;
+                record.blocked = true;
+            }
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically clear the instance's capabilities (preserving its registered
+    /// `list_instances` tool cache) AND publish an invalid directory catalog
+    /// pointer inside a single `generation_gate` critical section (used for
+    /// failed probes such as `ModelUnavailable`, bad catalog, or transport
+    /// mismatch).
+    pub(crate) fn publish_directory_catalog_invalid_and_clear_instance(
+        &self,
+        key: &DirectoryCatalogKey,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> u64 {
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                if let Some(record) = entry.capabilities.get_mut(instance_id) {
+                    record.interactions.clear();
+                    record.supports_interrupt = None;
+                    record.supports_delegation = None;
+                    record.projection = None;
+                    record.blocked = false;
+                }
+                entry
+                    .session_capabilities
+                    .retain(|(session_instance, _), _| session_instance != instance_id);
+            }
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically update instance capabilities with `supports_delegation = false`
+    /// AND publish an invalid directory catalog pointer inside a single
+    /// `generation_gate` critical section.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_directory_catalog_invalid_and_set_delegation_false(
+        &self,
+        key: &DirectoryCatalogKey,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+        projection: Option<TargetCapabilityProjection>,
+    ) -> u64 {
+        let projection_present = projection.is_some();
+        let validated = validated_projection(projection, instance_id, generation);
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                let record = entry
+                    .capabilities
+                    .entry(instance_id.to_owned())
+                    .or_default();
+                let tool_mismatch = validated.as_ref().is_some_and(|proj| {
+                    record.tool.as_deref().is_some_and(|tool| tool != proj.tool)
+                        || record
+                            .catalog_tool
+                            .as_deref()
+                            .is_some_and(|tool| tool != proj.tool)
+                });
+                if (projection_present && validated.is_none())
+                    || tool_mismatch
+                    || (!projection_present && record.blocked)
+                {
+                    record.interactions.clear();
+                    record.supports_interrupt = Some(false);
+                    record.supports_delegation = Some(false);
+                    record.projection = None;
+                    record.blocked = true;
+                } else {
+                    record.interactions = interactions;
+                    record.supports_interrupt = Some(supports_interrupt);
+                    record.supports_delegation = Some(false);
+                    record.blocked = false;
+                    if let Some(tool) = validated.as_ref().map(|proj| proj.tool.clone())
+                        && record.tool.is_none()
+                    {
+                        record.tool = Some(tool);
+                    }
+                    record.projection = validated;
+                }
+            }
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically verify inside `generation_gate` that the current directory
+    /// catalog pointer matches the probe outcome's key, revision, canonical
+    /// directory, digest, selected member, tool, `supports_delegation`, all 8
+    /// capability entries, and live generation/instance state (v0.5 §5.2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_directory_catalog_locked(
+        &self,
+        key: &DirectoryCatalogKey,
+        expected_revision: u64,
+        expected_canonical: &str,
+        expected_digest: &[u8; 32],
+        selected_member: &CatalogModelMember,
+        expected_tool: &str,
+        expected_tool_source: ResolvedTargetToolSource,
+        expected_capabilities: &ResolvedTargetCapabilities,
+    ) -> Result<(), DirectoryCatalogVerifyError> {
+        if !self.is_generation_current_locked(&key.environment_id, key.connection_generation) {
+            return Err(DirectoryCatalogVerifyError::GenerationMismatch);
+        }
+        let (instance_blocked, instance_supports_delegation, catalog_tool) = {
+            let connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = connections
+                .get(&key.environment_id)
+                .filter(|entry| entry.generation == key.connection_generation)
+            else {
+                return Err(DirectoryCatalogVerifyError::GenerationMismatch);
+            };
+            let Some(record) = entry.capabilities.get(&key.instance_id) else {
+                return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
+            };
+            (
+                record.blocked,
+                record.supports_delegation == Some(true),
+                record.catalog_tool.clone(),
+            )
+        };
+        if instance_blocked || !instance_supports_delegation {
+            return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
+        }
+        match expected_tool_source {
+            ResolvedTargetToolSource::CatalogCache => {
+                if catalog_tool.as_deref() != Some(expected_tool) {
+                    return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
+                }
+            }
+            ResolvedTargetToolSource::Projection => {
+                if catalog_tool
+                    .as_deref()
+                    .is_some_and(|cached| cached != expected_tool)
+                {
+                    return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
+                }
+            }
+        }
+        let catalog = self
+            .directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(pointer) = catalog.pointers.get(key) else {
+            return Err(DirectoryCatalogVerifyError::GenerationMismatch);
+        };
+        if pointer.revision != expected_revision
+            || pointer.canonical_directory.as_deref() != Some(expected_canonical)
+        {
+            return Err(DirectoryCatalogVerifyError::GenerationMismatch);
+        }
+        let Some(snapshot) = pointer.value.as_ref() else {
+            return Err(DirectoryCatalogVerifyError::GenerationMismatch);
+        };
+        if snapshot.revision != expected_revision
+            || snapshot.canonical_directory != expected_canonical
+            || snapshot.digest != *expected_digest
+        {
+            return Err(DirectoryCatalogVerifyError::GenerationMismatch);
+        }
+        if !snapshot.supports_delegation
+            || snapshot.tool != expected_tool
+            || snapshot.tool_source != expected_tool_source
+            || snapshot.capabilities != *expected_capabilities
+        {
+            return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
+        }
+        if snapshot.members.binary_search(selected_member).is_err() {
+            return Err(DirectoryCatalogVerifyError::ModelUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Fail-closed delegation capability projection driven ONLY by live
+    /// same-generation `check_directory` snapshots (never by `list_instances`).
+    /// Returns `true` only when the generation is current, the instance is
+    /// unblocked with `supports_delegation == Some(true)`, and at least one
+    /// valid directory snapshot exists for `(environment_id, generation, instance_id)`
+    /// with `supports_delegation == true`.
+    pub(crate) fn instance_supports_delegation_from_directory_snapshots(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> bool {
+        let _gate = self.lock_gate();
+        if !self.is_generation_current_locked(environment_id, generation) {
+            return false;
+        }
+        let instance_ok = {
+            let connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            connections
+                .get(environment_id)
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| entry.capabilities.get(instance_id))
+                .is_some_and(|record| !record.blocked && record.supports_delegation == Some(true))
+        };
+        if !instance_ok {
+            return false;
+        }
+        let catalog = self
+            .directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalog.pointers.iter().any(|(key, pointer)| {
+            key.environment_id == environment_id
+                && key.connection_generation == generation
+                && key.instance_id == instance_id
+                && pointer
+                    .value
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.supports_delegation)
+        })
+    }
+
+    /// Non-blocking probe used by lock-order tests to prove `generation_gate`
+    /// is continuously held while SQLite `IMMEDIATE` executes.
+    #[cfg(test)]
+    pub(crate) fn is_generation_gate_locked(&self) -> bool {
+        match self.generation_gate.try_lock() {
+            Ok(_guard) => false,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn directory_catalog_total_bytes(&self) -> usize {
+        let _gate = self.lock_gate();
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn directory_catalog_pointer_state(
+        &self,
+        key: &DirectoryCatalogKey,
+    ) -> Option<(u64, Option<String>, bool)> {
+        let _gate = self.lock_gate();
+        let catalog = self
+            .directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalog.pointers.get(key).map(|ptr| {
+            (
+                ptr.revision,
+                ptr.canonical_directory.clone(),
+                ptr.value.is_some(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_directory_catalog_total_budget_for_test(&self, max_bytes: usize) {
+        let _gate = self.lock_gate();
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .max_total_bytes = max_bytes;
     }
 
     /// Full instance-level update from a `target_response` in the exact
@@ -1603,6 +2608,7 @@ impl TargetBroker {
 
     /// Variant of [`Self::supports_delegation`] for callers already holding
     /// `generation_gate` via [`Self::with_generation_gate`].
+    #[cfg(test)]
     pub(crate) fn supports_delegation_locked(
         &self,
         environment_id: &str,
@@ -2140,7 +3146,7 @@ impl TargetBroker {
         self.session_capabilities_view(environment_id, generation, instance_id, None)
     }
 
-    async fn request(
+    async fn request_wire(
         &self,
         environment_id: &str,
         action: &str,
@@ -2148,7 +3154,7 @@ impl TargetBroker {
         directory: Option<String>,
         expected_generation: Option<u64>,
         expected_system_account: String,
-    ) -> Result<(u64, TargetResponse), TargetError> {
+    ) -> Result<(u64, TargetResponseWire), TargetError> {
         let request_id = format!("tgt_{}", &auth::generate_token()[..20]);
         let request = TargetRequest {
             message_type: TARGET_REQUEST_TYPE.to_owned(),
@@ -2247,8 +3253,8 @@ impl TargetBroker {
         );
         // Borrow the receiver so cancellation cleanup and receiver lifetime stay
         // ordered around the same guard/gate critical section.
-        let response = match tokio::time::timeout(self.timeout, &mut receiver).await {
-            Ok(Ok(response)) => response,
+        let wire = match tokio::time::timeout(self.timeout, &mut receiver).await {
+            Ok(Ok(wire)) => wire,
             Ok(Err(_)) => {
                 tracing::info!(
                     request_id = %request_id,
@@ -2268,6 +3274,7 @@ impl TargetBroker {
                 return Err(TargetError::Timeout);
             }
         };
+        let response = &wire.response;
         if response.message_type != TARGET_RESPONSE_TYPE
             || response.request_id != request_id
             || response.environment_id != environment_id
@@ -2313,7 +3320,7 @@ impl TargetBroker {
             error = safe_error,
             "target response received"
         );
-        Ok((generation, response))
+        Ok((generation, wire))
     }
 
     fn is_generation_current_locked(&self, environment_id: &str, generation: u64) -> bool {
@@ -4415,5 +5422,528 @@ mod chat_reference_capability_tests {
             broker.supports_chat_references("env_caps", second.generation),
             Err(TargetError::GenerationMismatch)
         );
+    }
+
+    #[test]
+    fn directory_catalog_pointer_handles_c1_c2_failures_overlimit_drop_guard_and_tool_cache() {
+        use clowder_protocol::{
+            CatalogCapabilitiesPresence, CatalogDigestInput, CatalogModelMember,
+            ResolvedTargetCapabilities, ResolvedTargetToolSource, compute_catalog_digest_bytes,
+            encode_hex_lower,
+        };
+
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_cat").expect("connect");
+        let generation = conn.generation;
+        broker.set_instance_tool("env_cat", generation, "oc-1", "opencode");
+        broker.set_delegation_capability("env_cat", generation, "oc-1", true);
+        assert!(broker.with_generation_gate(|| {
+            broker.supports_delegation_locked("env_cat", generation, "oc-1")
+        }));
+
+        let key = DirectoryCatalogKey {
+            environment_id: "env_cat".into(),
+            connection_generation: generation,
+            instance_id: "oc-1".into(),
+            requested_directory: "/work/link".into(),
+        };
+        let member = CatalogModelMember {
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: String::new(),
+        };
+        let caps = ResolvedTargetCapabilities::all_blocked_catalog_cache();
+        let make_snap = |canonical: &str, members: Vec<CatalogModelMember>| {
+            let digest = compute_catalog_digest_bytes(CatalogDigestInput {
+                environment_id: "env_cat",
+                connection_generation: generation,
+                instance_id: "oc-1",
+                requested_directory: "/work/link",
+                canonical_directory: canonical,
+                tool: "opencode",
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                capabilities: &caps,
+                members: &members,
+            })
+            .unwrap();
+            let est =
+                DirectoryCatalogSnapshot::estimate_bytes(&key, canonical, "opencode", &members);
+            DirectoryCatalogSnapshot {
+                canonical_directory: canonical.to_owned(),
+                revision: 0,
+                digest,
+                digest_hex: encode_hex_lower(&digest),
+                tool: "opencode".into(),
+                tool_source: ResolvedTargetToolSource::CatalogCache,
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                capabilities: caps,
+                members,
+                estimated_bytes: est,
+            }
+        };
+
+        // Publish C1 -> rev1.
+        let snap_c1 = make_snap("/real/c1", vec![member.clone()]);
+        let rev1 = broker
+            .publish_directory_catalog_valid(key.clone(), snap_c1.clone())
+            .expect("publish c1");
+        assert!(broker.directory_catalog_total_bytes() > 0);
+        assert_eq!(
+            broker.directory_catalog_pointer_state(&key),
+            Some((rev1, Some("/real/c1".into()), true))
+        );
+
+        // Concurrent probe finishes with C2 on same requested_directory -> rev2 > rev1.
+        let snap_c2 = make_snap("/real/c2", vec![member.clone()]);
+        let rev2 = broker
+            .publish_directory_catalog_valid(key.clone(), snap_c2.clone())
+            .expect("publish c2");
+        assert!(rev2 > rev1);
+        assert_eq!(
+            broker.directory_catalog_pointer_state(&key),
+            Some((rev2, Some("/real/c2".into()), true))
+        );
+
+        // Gate holding old C1 outcome MUST be rejected (revision/canonical mismatch).
+        let old_c1_check = broker.with_generation_gate(|| {
+            broker.verify_directory_catalog_locked(
+                &key,
+                rev1,
+                "/real/c1",
+                &snap_c1.digest,
+                &member,
+                "opencode",
+                ResolvedTargetToolSource::CatalogCache,
+                &caps,
+            )
+        });
+        assert_eq!(
+            old_c1_check,
+            Err(DirectoryCatalogVerifyError::GenerationMismatch)
+        );
+
+        // Gate holding C2 outcome succeeds.
+        let c2_check = broker.with_generation_gate(|| {
+            broker.verify_directory_catalog_locked(
+                &key,
+                rev2,
+                "/real/c2",
+                &snap_c2.digest,
+                &member,
+                "opencode",
+                ResolvedTargetToolSource::CatalogCache,
+                &caps,
+            )
+        });
+        assert_eq!(c2_check, Ok(()));
+
+        // Synchronous drop guard (cancelled probe) immediately advances revision
+        // and writes invalid pointer; old C2 gate is rejected.
+        {
+            let _guard = DirectoryProbeInvalidationGuard::new(Arc::clone(&broker), key.clone());
+        }
+        let (rev3, canonical3, valid3) = broker
+            .directory_catalog_pointer_state(&key)
+            .expect("pointer exists");
+        assert!(rev3 > rev2);
+        assert_eq!(canonical3, None);
+        assert!(!valid3);
+        assert_eq!(broker.directory_catalog_total_bytes(), 0);
+        let stale_after_cancel = broker.with_generation_gate(|| {
+            broker.verify_directory_catalog_locked(
+                &key,
+                rev2,
+                "/real/c2",
+                &snap_c2.digest,
+                &member,
+                "opencode",
+                ResolvedTargetToolSource::CatalogCache,
+                &caps,
+            )
+        });
+        assert_eq!(
+            stale_after_cancel,
+            Err(DirectoryCatalogVerifyError::GenerationMismatch)
+        );
+
+        // Re-publish valid snapshot, then exceed total budget -> writes invalid pointer and clears old snapshot.
+        let rev4 = broker
+            .publish_directory_catalog_valid(key.clone(), snap_c2.clone())
+            .expect("publish c2 again");
+        assert!(rev4 > rev3);
+        broker.set_directory_catalog_total_budget_for_test(100);
+        assert_eq!(
+            broker.publish_directory_catalog_valid(key.clone(), snap_c2.clone()),
+            Err(CatalogPublishError::LimitExceeded)
+        );
+        let (rev5, _, valid5) = broker.directory_catalog_pointer_state(&key).unwrap();
+        assert!(rev5 > rev4);
+        assert!(!valid5);
+        assert_eq!(broker.directory_catalog_total_bytes(), 0);
+
+        // Restore budget, publish, then evict list_instances tool cache -> gate fails closed.
+        broker.set_directory_catalog_total_budget_for_test(MAX_CATALOG_TOTAL_BYTES);
+        let rev6 = broker
+            .publish_directory_catalog_valid(key.clone(), snap_c2.clone())
+            .expect("publish after budget restore");
+        broker.evict_instance_tool_cache("env_cat", generation, "oc-1");
+        let after_evict = broker.with_generation_gate(|| {
+            broker.verify_directory_catalog_locked(
+                &key,
+                rev6,
+                "/real/c2",
+                &snap_c2.digest,
+                &member,
+                "opencode",
+                ResolvedTargetToolSource::CatalogCache,
+                &caps,
+            )
+        });
+        assert_eq!(
+            after_evict,
+            Err(DirectoryCatalogVerifyError::CapabilityUnsupported)
+        );
+
+        // Global concurrent delegation probe limit is exactly 64.
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DELEGATION_PROBES {
+            permits.push(
+                broker
+                    .try_acquire_delegation_probe_permit()
+                    .expect("permit within 64"),
+            );
+        }
+        assert!(broker.try_acquire_delegation_probe_permit().is_none());
+        drop(permits);
+        assert!(broker.try_acquire_delegation_probe_permit().is_some());
+    }
+
+    #[test]
+    fn directory_catalog_real_constants_64kib_snapshot_8mib_total_and_invalid_pointer_cap() {
+        use clowder_protocol::{
+            CatalogCapabilitiesPresence, CatalogDigestInput, CatalogModelMember,
+            ResolvedTargetCapabilities, ResolvedTargetToolSource, compute_catalog_digest_bytes,
+            encode_hex_lower,
+        };
+
+        let presence = Arc::new(Presence::new());
+        // Use REAL default constants: MAX_CATALOG_SNAPSHOT_BYTES (64 KiB) and MAX_CATALOG_TOTAL_BYTES (8 MiB).
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_budget").expect("connect");
+        let generation = conn.generation;
+        broker.set_instance_tool("env_budget", generation, "oc-1", "opencode");
+        broker.set_delegation_capability("env_budget", generation, "oc-1", true);
+
+        let caps = ResolvedTargetCapabilities::all_blocked_catalog_cache();
+        let make_member_snap = |req_dir: &str, members: Vec<CatalogModelMember>| {
+            let key = DirectoryCatalogKey {
+                environment_id: "env_budget".into(),
+                connection_generation: generation,
+                instance_id: "oc-1".into(),
+                requested_directory: req_dir.to_owned(),
+            };
+            let canonical = format!("/real{req_dir}");
+            let digest = compute_catalog_digest_bytes(CatalogDigestInput {
+                environment_id: "env_budget",
+                connection_generation: generation,
+                instance_id: "oc-1",
+                requested_directory: req_dir,
+                canonical_directory: &canonical,
+                tool: "opencode",
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                capabilities: &caps,
+                members: &members,
+            })
+            .unwrap();
+            let est =
+                DirectoryCatalogSnapshot::estimate_bytes(&key, &canonical, "opencode", &members);
+            (
+                key,
+                DirectoryCatalogSnapshot {
+                    canonical_directory: canonical,
+                    revision: 0,
+                    digest,
+                    digest_hex: encode_hex_lower(&digest),
+                    tool: "opencode".into(),
+                    tool_source: ResolvedTargetToolSource::CatalogCache,
+                    supports_delegation: true,
+                    capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                    capabilities: caps,
+                    members,
+                    estimated_bytes: est,
+                },
+            )
+        };
+
+        // 1. Single snapshot > real MAX_CATALOG_SNAPSHOT_BYTES (64 KiB) fails closed with LimitExceeded.
+        let mut oversized_members: Vec<CatalogModelMember> = (0..220)
+            .map(|i| CatalogModelMember {
+                provider_id: format!("prov_{:0>120}", i),
+                model_id: format!("model_{:0>120}", i),
+                variant: format!("var_{:0>60}", i),
+            })
+            .collect();
+        oversized_members.sort_unstable();
+        let (over_key, over_snap) = make_member_snap("/over64k", oversized_members);
+        assert!(over_snap.estimated_bytes > MAX_CATALOG_SNAPSHOT_BYTES);
+        assert_eq!(
+            broker.publish_directory_catalog_valid(over_key.clone(), over_snap),
+            Err(CatalogPublishError::LimitExceeded)
+        );
+        assert_eq!(broker.directory_catalog_total_bytes(), 0);
+        let (_, over_canon, over_valid) = broker
+            .directory_catalog_pointer_state(&over_key)
+            .expect("invalid pointer recorded");
+        assert_eq!(over_canon, None);
+        assert!(!over_valid);
+
+        // 2. Real MAX_CATALOG_TOTAL_BYTES (8 MiB) without altering budget:
+        //    each valid snapshot is ~63 KiB (<= 64 KiB). Publishing distinct requested_directories
+        //    fills right up to 8 MiB and the very next snapshot hits LimitExceeded!
+        let mut big_valid_members: Vec<CatalogModelMember> = (0..200)
+            .map(|i| CatalogModelMember {
+                provider_id: format!("prov_{:0>120}", i),
+                model_id: format!("model_{:0>120}", i),
+                variant: format!("var_{:0>40}", i),
+            })
+            .collect();
+        big_valid_members.sort_unstable();
+        let (_, probe_snap) = make_member_snap("/d/0000", big_valid_members.clone());
+        assert!(
+            probe_snap.estimated_bytes > 60 * 1024
+                && probe_snap.estimated_bytes <= MAX_CATALOG_SNAPSHOT_BYTES,
+            "snapshot size {} must be in (60KiB, 64KiB]",
+            probe_snap.estimated_bytes
+        );
+
+        let mut published_count = 0usize;
+        let mut hit_8mib_limit = false;
+        for idx in 0..200 {
+            let dir = format!("/d/{idx:04}");
+            let (key, snap) = make_member_snap(&dir, big_valid_members.clone());
+            match broker.publish_directory_catalog_valid(key.clone(), snap) {
+                Ok(_) => published_count += 1,
+                Err(CatalogPublishError::LimitExceeded) => {
+                    hit_8mib_limit = true;
+                    assert!(
+                        broker.directory_catalog_total_bytes() + probe_snap.estimated_bytes
+                            > MAX_CATALOG_TOTAL_BYTES
+                    );
+                    assert!(broker.directory_catalog_total_bytes() <= MAX_CATALOG_TOTAL_BYTES);
+                    let (_, canon, valid) = broker.directory_catalog_pointer_state(&key).unwrap();
+                    assert_eq!(canon, None);
+                    assert!(!valid);
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            hit_8mib_limit,
+            "real 8 MiB catalog total budget must reject overflow"
+        );
+        assert!(
+            published_count >= 120,
+            "expected >=120 ~63KiB snapshots in 8MiB, got {published_count}"
+        );
+        assert!(
+            broker.instance_supports_delegation_from_directory_snapshots(
+                "env_budget",
+                generation,
+                "oc-1"
+            )
+        );
+
+        // 3. Invalid-only pointer map stays bounded (<= MAX_INVALID_DIRECTORY_POINTERS).
+        for idx in 0..(MAX_INVALID_DIRECTORY_POINTERS + 64) {
+            let key = DirectoryCatalogKey {
+                environment_id: "env_budget".into(),
+                connection_generation: generation,
+                instance_id: "oc-1".into(),
+                requested_directory: format!("/invalid_probe/{idx}"),
+            };
+            broker.publish_directory_catalog_invalid(&key);
+        }
+        let invalid_count = {
+            let _gate = broker.lock_gate();
+            broker
+                .directory_catalog
+                .lock()
+                .unwrap()
+                .pointers
+                .values()
+                .filter(|p| p.value.is_none())
+                .count()
+        };
+        assert!(invalid_count <= MAX_INVALID_DIRECTORY_POINTERS);
+    }
+
+    #[tokio::test]
+    async fn check_directory_wire_rejects_present_invalid_even_when_ok_false_and_preserves_absent_or_valid()
+     {
+        use clowder_protocol::{
+            CapabilityEntry, CapabilitySource, InteractionCapabilityEntries, parse_target_response,
+        };
+
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(presence));
+        let mut conn = broker.connect("env_h01_wire").unwrap();
+        let generation = conn.generation;
+        let pending = Arc::clone(&conn.pending);
+
+        let valid_proj = TargetCapabilityProjection {
+            tool: "opencode".into(),
+            instance_id: "oc-1".into(),
+            connection_generation: generation,
+            interactions: InteractionCapabilityEntries {
+                permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+            },
+            supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_history_replay: CapabilityEntry::BLOCKED,
+            supports_permission_reject_message: CapabilityEntry::BLOCKED,
+            supports_steer: CapabilityEntry::BLOCKED,
+            supports_tool_injection: CapabilityEntry::BLOCKED,
+            supports_config_options: CapabilityEntry::BLOCKED,
+            config_options: Vec::new(),
+        };
+        let mut wrong_gen_proj = valid_proj.clone();
+        wrong_gen_proj.connection_generation = generation + 99;
+        let mut wrong_inst_proj = valid_proj.clone();
+        wrong_inst_proj.instance_id = "other-inst".into();
+
+        let invalid_cases: Vec<(&str, serde_json::Value, CapabilityParseErrorKind)> = vec![
+            (
+                "null",
+                serde_json::Value::Null,
+                CapabilityParseErrorKind::NullValue,
+            ),
+            (
+                "wrong_type_str",
+                serde_json::json!("not-an-object"),
+                CapabilityParseErrorKind::WrongType,
+            ),
+            (
+                "wrong_type_num",
+                serde_json::json!(42),
+                CapabilityParseErrorKind::WrongType,
+            ),
+            (
+                "malformed_shape",
+                serde_json::json!({"tool": "opencode", "bad": true}),
+                CapabilityParseErrorKind::MalformedShape,
+            ),
+            (
+                "wrong_generation_projection",
+                serde_json::to_value(&wrong_gen_proj).unwrap(),
+                CapabilityParseErrorKind::ValidationFailed,
+            ),
+            (
+                "wrong_instance_projection",
+                serde_json::to_value(&wrong_inst_proj).unwrap(),
+                CapabilityParseErrorKind::ValidationFailed,
+            ),
+        ];
+
+        for (label, bad_caps, expected_kind) in invalid_cases {
+            let broker_c = Arc::clone(&broker);
+            let check_fut = tokio::spawn(async move {
+                broker_c
+                    .check_directory_wire("env_h01_wire", "oc-1", "/work", generation, "alice")
+                    .await
+            });
+            let req = conn.outbound.recv().await.expect("check request");
+            let parsed: serde_json::Value = serde_json::from_str(&req.payload).unwrap();
+            let raw = serde_json::json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": parsed["request_id"],
+                "environment_id": "env_h01_wire",
+                "action": TARGET_ACTION_CHECK_DIRECTORY,
+                "ok": false,
+                "instance_id": "oc-1",
+                "directory": "/work",
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "supports_delegation": true,
+                "capabilities": bad_caps,
+                "error": "invalid_directory",
+            })
+            .to_string();
+            let wire = parse_target_response(&raw).expect("parse wire");
+            assert!(broker.complete_wire(&pending, wire));
+
+            let (res_gen, response, cap_wire, rejected) = check_fut
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{label}: unexpected err {e:?}"));
+            assert_eq!(res_gen, generation, "{label}");
+            assert!(!response.ok, "{label}");
+            assert!(rejected, "{label}: capabilities_rejected must be true");
+            assert!(response.interactions.is_empty(), "{label}");
+            assert!(!response.supports_interrupt, "{label}");
+            assert!(!response.supports_delegation, "{label}");
+            assert!(response.capabilities.is_none(), "{label}");
+            match cap_wire {
+                TargetCapabilitiesWire::PresentInvalid(inv) => {
+                    assert!(inv.raw_present, "{label}");
+                    assert_eq!(inv.parse_error_kind, expected_kind, "{label}");
+                }
+                other => panic!("{label}: expected PresentInvalid, got {other:?}"),
+            }
+        }
+
+        // Negative checks: ok=false with Absent or valid PresentValid must NOT set capabilities_rejected
+        // and must keep response.capabilities = None.
+        for (label, maybe_caps) in [
+            ("ok_false_absent", None),
+            (
+                "ok_false_valid_projection",
+                Some(serde_json::to_value(&valid_proj).unwrap()),
+            ),
+        ] {
+            let broker_c = Arc::clone(&broker);
+            let check_fut = tokio::spawn(async move {
+                broker_c
+                    .check_directory_wire("env_h01_wire", "oc-1", "/work", generation, "alice")
+                    .await
+            });
+            let req = conn.outbound.recv().await.expect("check request");
+            let parsed: serde_json::Value = serde_json::from_str(&req.payload).unwrap();
+            let mut obj = serde_json::json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": parsed["request_id"],
+                "environment_id": "env_h01_wire",
+                "action": TARGET_ACTION_CHECK_DIRECTORY,
+                "ok": false,
+                "instance_id": "oc-1",
+                "directory": "/work",
+                "error": "invalid_directory",
+            });
+            if let Some(caps) = maybe_caps.clone() {
+                obj["capabilities"] = caps;
+            }
+            let wire = parse_target_response(&obj.to_string()).expect("parse wire");
+            assert!(broker.complete_wire(&pending, wire));
+
+            let (_, response, cap_wire, rejected) = check_fut.await.unwrap().unwrap();
+            assert!(!response.ok, "{label}");
+            assert!(!rejected, "{label}: must NOT reject absent/valid");
+            assert!(response.capabilities.is_none(), "{label}");
+            if maybe_caps.is_some() {
+                assert!(
+                    matches!(cap_wire, TargetCapabilitiesWire::PresentValid(_)),
+                    "{label}"
+                );
+            } else {
+                assert!(
+                    matches!(cap_wire, TargetCapabilitiesWire::Absent),
+                    "{label}"
+                );
+            }
+        }
     }
 }
