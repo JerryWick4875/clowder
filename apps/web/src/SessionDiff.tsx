@@ -937,7 +937,7 @@ export function SessionDiff({
         diffScope: scopeAtRequest,
       }) ?? null
     diffRead.current = read
-    void (async () => {
+    async function settleDiff() {
       const result = await fetchGitEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/git/diff?expected_generation=${generationAtRequest}&scope=${scopeAtRequest}${pathQuery}`,
         {
@@ -1068,6 +1068,18 @@ export function SessionDiff({
             errorCode: 'protocol_error',
           }),
         )
+      }
+    }
+    void (async () => {
+      try {
+        await settleDiff()
+      } finally {
+        // A read that ended without reporting a verdict (cancelled, transient
+        // failure, protocol error, superseded) leaves the composer's registry
+        // now instead of at the panel's next read. `end` is identity-checked,
+        // so a read whose verdict was delivered, or one a newer read of the
+        // same target already replaced, is untouched.
+        read?.end()
       }
     })()
     return () => {

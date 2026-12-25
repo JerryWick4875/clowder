@@ -810,7 +810,7 @@ export function SessionFiles({
     const generationAtRequest = generation
     const read = beginReferenceRead?.({ sessionId, kind: 'file', path, diffScope: null }) ?? null
     previewRead.current = read
-    void (async () => {
+    async function settlePreview() {
       const result = await fetchFileEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/files/read?expected_generation=${generationAtRequest}&path=${encodeURIComponent(path)}`,
         {
@@ -897,6 +897,18 @@ export function SessionFiles({
             requestId: envelope.request_id,
           }),
         )
+      }
+    }
+    void (async () => {
+      try {
+        await settlePreview()
+      } finally {
+        // A read that ended without reporting a verdict (cancelled, transient
+        // failure, protocol error, superseded) leaves the composer's registry
+        // now instead of at the panel's next read. `end` is identity-checked,
+        // so a read whose verdict was delivered, or one a newer read of the
+        // same target already replaced, is untouched.
+        read?.end()
       }
     })()
   }
