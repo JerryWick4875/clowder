@@ -7810,6 +7810,7 @@ async fn run_daemon_reader<St>(
         delegation_cancel: delegation_cancel_pending,
         mut delegation_sync_round,
     } = pending;
+    let resolve_limiter = crate::delegation::ResolveLimiterConnectionGuard::new();
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
         tokio::pin!(idle);
@@ -7924,13 +7925,14 @@ async fn run_daemon_reader<St>(
                             match frame_type {
                                 DELEGATION_CALL_TYPE => {
                                     if let Ok(call) = serde_json::from_str::<DelegationCall>(text.as_str()) {
-                                        tokio::spawn(crate::delegation::handle_delegation_call(
+                                        tokio::spawn(crate::delegation::handle_delegation_call_with_limiter(
                                             state.clone(),
                                             environment_id.clone(),
                                             system_account.clone(),
                                             generation,
                                             call,
                                             control.clone(),
+                                            resolve_limiter.limiter(),
                                         ));
                                     } else {
                                         tracing::warn!(
@@ -13888,6 +13890,7 @@ mod daemon_connection_tests {
                 parent_session_id: s_wss.to_owned(),
                 action: clowder_protocol::DelegationCallAction::DelegateTask,
                 request_key: Some("rk-h8-wss-nested".to_owned()),
+                fingerprint: None,
                 target: Some(clowder_protocol::DelegationTargetSpec {
                     environment_id: fixture.environment_id.clone(),
                     instance_id: "opencode-work".to_owned(),

@@ -51,8 +51,8 @@ use crate::delegation_db::{
     CancelTargetSettlementInput, CancelTransportFailure, ControllerExpectation, ControllerIdentity,
     CurrentTurnKind, DelegationCancelOperationRecord, DelegationDbError, DelegationEventCursor,
     DelegationEventsQueryResult, DelegationQueuedSupplementRecord, DelegationReadNode,
-    DelegationRecord, EnqueueSupplementError, EnqueueSupplementParams, NewDelegation,
-    StartDelegationResult, map_chat_ack_error_to_delegation_code,
+    DelegationRecord, DelegationResolveLookup, EnqueueSupplementError, EnqueueSupplementParams,
+    NewDelegation, StartDelegationResult, map_chat_ack_error_to_delegation_code,
 };
 use crate::server::{
     AppState, AuthContext, AuthMethod, ChatAttemptTracker, ChatReferenceHttp, DaemonSocketControl,
@@ -80,6 +80,251 @@ pub const DELEGATION_RESOLVE_RATE_WINDOW_SECS: i64 = 60;
 pub const DELEGATION_RESOLVE_MAX_PER_ACCOUNT_PER_WINDOW: usize = 30;
 pub const DELEGATION_RESOLVE_MAX_PER_PARENT_PER_WINDOW: usize = 8;
 const MAX_RESOLVE_HTTP_BODY_BYTES: usize = 16_384;
+pub(crate) const RESOLVE_DELEGATION_MAX_CONCURRENT_PER_CONN: usize = 4;
+pub(crate) const RESOLVE_DELEGATION_MAX_PER_SEC_PER_CONN: usize = 30;
+pub(crate) const RESOLVE_DELEGATION_WINDOW: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+struct ResolveLimiterInner {
+    in_flight: usize,
+    timestamps: VecDeque<std::time::Instant>,
+    closed: bool,
+    #[cfg(test)]
+    pause_hook: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+}
+
+/// Per-WSS-connection concurrency & rate budget for `resolve_delegation`
+/// (max 4 concurrent, max 30 per 1-second sliding window). Never shared across
+/// connections or generations; cleared when the WSS reader exits.
+#[derive(Clone)]
+pub(crate) struct ResolveConnectionLimiter {
+    inner: Arc<Mutex<ResolveLimiterInner>>,
+    #[cfg(test)]
+    clock: Option<Arc<dyn Fn() -> std::time::Instant + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ResolveConnectionLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveConnectionLimiter").finish()
+    }
+}
+
+pub(crate) struct ResolvePermit {
+    limiter: ResolveConnectionLimiter,
+}
+
+impl Drop for ResolvePermit {
+    fn drop(&mut self) {
+        let mut inner = self
+            .limiter
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.in_flight = inner.in_flight.saturating_sub(1);
+    }
+}
+
+/// RAII guard owned by a single WSS connection reader; clears window state and
+/// closes the limiter on disconnect or reader abort so budgets are never reused
+/// across generations.
+pub(crate) struct ResolveLimiterConnectionGuard {
+    limiter: ResolveConnectionLimiter,
+}
+
+impl ResolveLimiterConnectionGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            limiter: ResolveConnectionLimiter::new(),
+        }
+    }
+
+    pub(crate) fn limiter(&self) -> ResolveConnectionLimiter {
+        self.limiter.clone()
+    }
+}
+
+impl Drop for ResolveLimiterConnectionGuard {
+    fn drop(&mut self) {
+        self.limiter.close_and_clear();
+    }
+}
+
+impl ResolveConnectionLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ResolveLimiterInner {
+                in_flight: 0,
+                timestamps: VecDeque::new(),
+                closed: false,
+                #[cfg(test)]
+                pause_hook: None,
+            })),
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ResolveLimiterInner {
+                in_flight: 0,
+                timestamps: VecDeque::new(),
+                closed: false,
+                pause_hook: None,
+            })),
+            clock: Some(clock),
+        }
+    }
+
+    fn now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.clock.as_ref() {
+            return clock();
+        }
+        std::time::Instant::now()
+    }
+
+    pub(crate) fn try_acquire(&self) -> Option<ResolvePermit> {
+        let now = self.now();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.closed {
+            return None;
+        }
+        while inner
+            .timestamps
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= RESOLVE_DELEGATION_WINDOW)
+        {
+            inner.timestamps.pop_front();
+        }
+        if inner.in_flight >= RESOLVE_DELEGATION_MAX_CONCURRENT_PER_CONN
+            || inner.timestamps.len() >= RESOLVE_DELEGATION_MAX_PER_SEC_PER_CONN
+        {
+            return None;
+        }
+        inner.in_flight += 1;
+        inner.timestamps.push_back(now);
+        Some(ResolvePermit {
+            limiter: self.clone(),
+        })
+    }
+
+    pub(crate) fn close_and_clear(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.closed = true;
+        inner.timestamps.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_pause_hook(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pause_hook = Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_pause_hook(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pause_hook = None;
+    }
+
+    #[cfg(test)]
+    async fn maybe_pause_for_test(&self) {
+        let hook = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.pause_hook.clone()
+        };
+        if let Some((entered, release)) = hook {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .timestamps
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+}
+
+fn resolve_digest_prefix(value: &str) -> String {
+    let hex = encode_hex_lower(&sha256_bytes(value.as_bytes()));
+    hex[..12].to_owned()
+}
+
+fn resolve_latency_bucket(elapsed: Duration) -> &'static str {
+    let ms = elapsed.as_millis();
+    if ms < 1 {
+        "lt_1ms"
+    } else if ms < 5 {
+        "1_5ms"
+    } else if ms < 25 {
+        "5_25ms"
+    } else if ms < 100 {
+        "25_100ms"
+    } else {
+        "ge_100ms"
+    }
+}
+
+fn log_resolve_audit(
+    call_id: &str,
+    parent_session_id: &str,
+    generation: u64,
+    outcome: &'static str,
+    elapsed: Duration,
+) {
+    let call_digest = resolve_digest_prefix(call_id);
+    let parent_digest = resolve_digest_prefix(parent_session_id);
+    let latency_bucket = resolve_latency_bucket(elapsed);
+    tracing::info!(
+        call_digest = %call_digest,
+        parent_digest = %parent_digest,
+        generation,
+        outcome,
+        latency_bucket,
+        "delegation resolve_delegation completed"
+    );
+}
 
 /// Caller binding verified on every handle peek and redemption.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4892,7 +5137,8 @@ pub(crate) async fn handle_delegation_target_resolve(
     );
 }
 
-/// Branch A: Parent Daemon WSS `delegation_call` handler.
+/// Branch A: Parent Daemon WSS `delegation_call` handler (standalone test entry point).
+#[cfg(test)]
 pub(crate) async fn handle_delegation_call(
     state: AppState,
     conn_environment_id: String,
@@ -4901,11 +5147,50 @@ pub(crate) async fn handle_delegation_call(
     call: DelegationCall,
     control: mpsc::UnboundedSender<DaemonSocketControl>,
 ) {
-    // 1. Dual-end generation & identity fencing.
-    if call.connection_generation != conn_generation {
+    handle_delegation_call_with_limiter(
+        state,
+        conn_environment_id,
+        conn_system_account,
+        conn_generation,
+        call,
+        control,
+        ResolveConnectionLimiter::new(),
+    )
+    .await;
+}
+
+/// Branch A: Parent Daemon WSS `delegation_call` handler with per-connection
+/// `resolve_delegation` concurrency/rate limiter (S5 #210).
+pub(crate) async fn handle_delegation_call_with_limiter(
+    state: AppState,
+    conn_environment_id: String,
+    conn_system_account: String,
+    conn_generation: u64,
+    call: DelegationCall,
+    control: mpsc::UnboundedSender<DaemonSocketControl>,
+    resolve_limiter: ResolveConnectionLimiter,
+) {
+    let started_at = std::time::Instant::now();
+    let is_resolve = call.action == DelegationCallAction::ResolveDelegation;
+
+    // 1. Read-only generation fencing FIRST (N1: stale generation is always
+    //    silently dropped before acquiring any Resolve rate/concurrency budget
+    //    or touching owner/session/DB).
+    if call.connection_generation != conn_generation
+        || state.presence.current_generation(&conn_environment_id) != Some(conn_generation)
+    {
         return;
     }
     let reply_err = |code: &'static str| {
+        if is_resolve {
+            log_resolve_audit(
+                &call.call_id,
+                &call.parent_session_id,
+                conn_generation,
+                code,
+                started_at.elapsed(),
+            );
+        }
         let frame = compact_delegation_result_error(
             call.call_id.clone(),
             conn_environment_id.clone(),
@@ -4922,6 +5207,31 @@ pub(crate) async fn handle_delegation_call(
         );
     };
 
+    // 2. For `resolve_delegation`, acquire connection-scoped budget (max 4
+    //    concurrent, max 30/sec) BEFORE any owner/session/Store/DB access.
+    //    RAII `_resolve_permit` releases concurrency slot on every exit path.
+    let _resolve_permit = if is_resolve {
+        match resolve_limiter.try_acquire() {
+            Some(permit) => Some(permit),
+            None => {
+                reply_err("limit_exceeded");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(test)]
+    if is_resolve {
+        resolve_limiter.maybe_pause_for_test().await;
+    }
+
+    // Re-check live generation while permit guard is active (guard releases on drop).
+    if state.presence.current_generation(&conn_environment_id) != Some(conn_generation) {
+        return;
+    }
+
     if call.environment_id != conn_environment_id {
         reply_err("environment_mismatch");
         return;
@@ -4935,7 +5245,7 @@ pub(crate) async fn handle_delegation_call(
         return;
     }
 
-    // 2. Owner account & parent_session binding to current parent WSS environment.
+    // 3. Owner account & parent_session binding to current parent WSS environment.
     let (account_id, username, parent_env_record) =
         match state.store.find_environment_owner(&conn_environment_id) {
             Ok(Some(owner)) => owner,
@@ -4977,7 +5287,11 @@ pub(crate) async fn handle_delegation_call(
         }
     };
     if parent_session.environment_id != conn_environment_id {
-        reply_err("binding_mismatch");
+        if is_resolve {
+            reply_err("not_found");
+        } else {
+            reply_err("binding_mismatch");
+        }
         return;
     }
 
@@ -5080,6 +5394,77 @@ pub(crate) async fn handle_delegation_call(
                 conn_generation,
                 frame,
             );
+        }
+        DelegationCallAction::ResolveDelegation => {
+            let (Some(request_key), Some(fingerprint)) =
+                (call.request_key.as_deref(), call.fingerprint.as_deref())
+            else {
+                reply_err("invalid_request");
+                return;
+            };
+            // Lock order: read-only generation check -> Store database mutex -> SQLite read tx.
+            if state.presence.current_generation(&conn_environment_id) != Some(conn_generation) {
+                return;
+            }
+            match state.store.find_delegation_for_resolve(
+                account_id,
+                &call.parent_session_id,
+                &conn_environment_id,
+                request_key,
+                fingerprint,
+            ) {
+                Ok(DelegationResolveLookup::Match(record)) => {
+                    let summary = record
+                        .result_summary_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<DelegationResultSummary>(raw).ok());
+                    let next_action = if record.state == DelegationState::Uncertain
+                        || record.result_delivery_state == DelegationResultDeliveryState::Uncertain
+                    {
+                        Some("get_delegation".to_owned())
+                    } else {
+                        None
+                    };
+                    let frame = DelegationResult {
+                        message_type: DELEGATION_RESULT_TYPE.to_owned(),
+                        call_id: call.call_id.clone(),
+                        environment_id: conn_environment_id.clone(),
+                        connection_generation: conn_generation,
+                        parent_session_id: call.parent_session_id.clone(),
+                        ok: true,
+                        delegation_id: Some(record.id),
+                        state: Some(record.state),
+                        result_delivery_state: Some(record.result_delivery_state),
+                        summary,
+                        targets: None,
+                        next_action,
+                        error: None,
+                    };
+                    log_resolve_audit(
+                        &call.call_id,
+                        &call.parent_session_id,
+                        conn_generation,
+                        "match",
+                        started_at.elapsed(),
+                    );
+                    send_bounded_delegation_result(
+                        &state,
+                        &control,
+                        &conn_environment_id,
+                        conn_generation,
+                        frame,
+                    );
+                }
+                Ok(DelegationResolveLookup::Conflict) => {
+                    reply_err("idempotency_conflict");
+                }
+                Ok(DelegationResolveLookup::NoRow) => {
+                    reply_err("not_found");
+                }
+                Err(_) => {
+                    reply_err("internal_error");
+                }
+            }
         }
         DelegationCallAction::DelegateTask => {
             let (Some(request_key), Some(task_text)) =
@@ -7538,6 +7923,7 @@ mod target_handle_unit_tests {
                 expected_system_account: "alice".into(),
                 action: DelegationCallAction::DelegateTask,
                 request_key: Some("idem-api-exp-wss".into()),
+                fingerprint: None,
                 delegation_id: None,
                 target: None,
                 target_handle: Some(h_wss_exp.clone()),
@@ -8135,6 +8521,7 @@ mod target_handle_unit_tests {
             expected_system_account: "alice".into(),
             action: DelegationCallAction::DelegateTask,
             request_key: Some("idem-b4-wss-c2".into()),
+            fingerprint: None,
             delegation_id: None,
             target: Some(h.target_spec("/work/link")),
             target_handle: None,
@@ -8282,6 +8669,7 @@ mod target_handle_unit_tests {
             expected_system_account: "alice".into(),
             action: DelegationCallAction::DelegateTask,
             request_key: Some("idem-b4-cancel-wss".into()),
+            fingerprint: None,
             delegation_id: None,
             target: Some(h.target_spec("/work/link")),
             target_handle: None,
@@ -9228,6 +9616,7 @@ mod target_handle_unit_tests {
                     expected_system_account: "alice".into(),
                     action: DelegationCallAction::DelegateTask,
                     request_key: Some(format!("rk-h01-wss-leg-{idx}")),
+                    fingerprint: None,
                     delegation_id: None,
                     target: Some(h.target_spec("/work/link")),
                     target_handle: None,
@@ -9424,6 +9813,7 @@ mod target_handle_unit_tests {
                 expected_system_account: "alice".into(),
                 action: DelegationCallAction::DelegateTask,
                 request_key: Some("rk-h01-wss-hdl".into()),
+                fingerprint: None,
                 delegation_id: None,
                 target: None,
                 target_handle: Some(wss_handle),
@@ -9754,6 +10144,7 @@ mod target_handle_unit_tests {
             expected_system_account: "alice".into(),
             action: DelegationCallAction::DelegateTask,
             request_key: Some("rk-m03-old-wss".into()),
+            fingerprint: None,
             delegation_id: None,
             target: Some(h.target_spec("/work/link")),
             target_handle: None,
@@ -9823,5 +10214,615 @@ mod target_handle_unit_tests {
         );
         assert_eq!(h.delegation_row_count(), 0);
         assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn send_bounded_delegation_result_preserves_limit_and_frame_and_downgrades_other_errors()
+    {
+        let h = ProductionHarness::new(1_890_000_000);
+        let recv_result =
+            |rx: &mut mpsc::UnboundedReceiver<DaemonSocketControl>| -> DelegationResult {
+                match rx.try_recv().expect("expected outbound delegation_result") {
+                    DaemonSocketControl::Send(Message::Text(text)) => {
+                        serde_json::from_str(text.as_str()).unwrap()
+                    }
+                    _ => panic!("unexpected control message"),
+                }
+            };
+
+        // 1. Valid ok=true uncertain & failed projections with error=None pass through intact.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        send_bounded_delegation_result(
+            &h.state,
+            &tx,
+            &h.env_id,
+            h.generation,
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_ok_uncertain_0123".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: true,
+                delegation_id: Some("dlg_n2_ok_0123456789abcdef".into()),
+                state: Some(DelegationState::Uncertain),
+                result_delivery_state: Some(DelegationResultDeliveryState::Uncertain),
+                summary: None,
+                targets: None,
+                next_action: Some("get_delegation".into()),
+                error: None,
+            },
+        );
+        let ok_uncertain = recv_result(&mut rx);
+        assert!(ok_uncertain.ok);
+        assert_eq!(ok_uncertain.state, Some(DelegationState::Uncertain));
+        assert_eq!(ok_uncertain.next_action.as_deref(), Some("get_delegation"));
+        assert_eq!(ok_uncertain.error, None);
+
+        // 2. limit_exceeded (>64 targets and >16 KiB summary) is preserved verbatim.
+        let too_many_targets: Vec<DelegationTargetSummary> = (0..=MAX_DELEGATION_LIST_TARGETS)
+            .map(|i| DelegationTargetSummary {
+                environment_id: format!("env_lim_{i:02}"),
+                device_name: "dev".into(),
+                system_account: "alice".into(),
+                instance_id: "oc-1".into(),
+                tool: "opencode".into(),
+                status: DelegationTargetStatus::Online,
+                supports_delegation: true,
+            })
+            .collect();
+        send_bounded_delegation_result(
+            &h.state,
+            &tx,
+            &h.env_id,
+            h.generation,
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_limit_targets_01".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: true,
+                delegation_id: None,
+                state: None,
+                result_delivery_state: None,
+                summary: None,
+                targets: Some(too_many_targets),
+                next_action: None,
+                error: None,
+            },
+        );
+        let lim_targets = recv_result(&mut rx);
+        assert!(!lim_targets.ok);
+        assert_eq!(lim_targets.error.as_deref(), Some("limit_exceeded"));
+
+        send_bounded_delegation_result(
+            &h.state,
+            &tx,
+            &h.env_id,
+            h.generation,
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_limit_summary_01".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: true,
+                delegation_id: Some("dlg_n2_lim_0123456789abcde".into()),
+                state: Some(DelegationState::Succeeded),
+                result_delivery_state: Some(DelegationResultDeliveryState::Delivered),
+                summary: Some(DelegationResultSummary {
+                    text: "x".repeat(clowder_protocol::MAX_DELEGATION_RESULT_SUMMARY_BYTES + 1),
+                    truncated: false,
+                    error_code: None,
+                }),
+                targets: None,
+                next_action: None,
+                error: None,
+            },
+        );
+        let lim_summary = recv_result(&mut rx);
+        assert!(!lim_summary.ok);
+        assert_eq!(lim_summary.error.as_deref(), Some("limit_exceeded"));
+
+        // 3. frame_too_large (>32 KiB with valid <=64 targets + valid <=16 KiB summary) is preserved verbatim.
+        let huge_targets: Vec<DelegationTargetSummary> = (0..MAX_DELEGATION_LIST_TARGETS)
+            .map(|i| DelegationTargetSummary {
+                environment_id: format!("env_big_{i:02}_{}", "a".repeat(48)),
+                device_name: "d".repeat(120),
+                system_account: "s".repeat(60),
+                instance_id: format!("oc_{i:02}_{}", "b".repeat(50)),
+                tool: "t".repeat(60),
+                status: DelegationTargetStatus::Online,
+                supports_delegation: true,
+            })
+            .collect();
+        let big_frame = DelegationResult {
+            message_type: DELEGATION_RESULT_TYPE.into(),
+            call_id: "call_n2_frame_large_0123".into(),
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            parent_session_id: h.parent_ses.clone(),
+            ok: true,
+            delegation_id: None,
+            state: None,
+            result_delivery_state: None,
+            summary: Some(DelegationResultSummary {
+                text: "z".repeat(12_000),
+                truncated: false,
+                error_code: None,
+            }),
+            targets: Some(huge_targets),
+            next_action: None,
+            error: None,
+        };
+        assert_eq!(
+            validate_delegation_result(&big_frame).unwrap_err(),
+            "frame_too_large"
+        );
+        send_bounded_delegation_result(&h.state, &tx, &h.env_id, h.generation, big_frame);
+        let big_out = recv_result(&mut rx);
+        assert!(!big_out.ok);
+        assert_eq!(big_out.error.as_deref(), Some("frame_too_large"));
+
+        // 4. Other structural validation errors downgrade to `internal_error` (NOT frame_too_large).
+        let structural_cases = [
+            // ok=true with non-null error
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_struct_err_01234".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: true,
+                delegation_id: Some("dlg_n2_str_0123456789abcde".into()),
+                state: Some(DelegationState::Failed),
+                result_delivery_state: Some(DelegationResultDeliveryState::Delivered),
+                summary: None,
+                targets: None,
+                next_action: None,
+                error: Some("query_failed".into()),
+            },
+            // Invalid next_action
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_struct_next_0123".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: true,
+                delegation_id: Some("dlg_n2_str_0123456789abcde".into()),
+                state: Some(DelegationState::Uncertain),
+                result_delivery_state: Some(DelegationResultDeliveryState::None),
+                summary: None,
+                targets: None,
+                next_action: Some("unexpected_action".into()),
+                error: None,
+            },
+            // Invalid delegation_id
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_struct_id_012345".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: true,
+                delegation_id: Some("short".into()),
+                state: Some(DelegationState::Running),
+                result_delivery_state: Some(DelegationResultDeliveryState::None),
+                summary: None,
+                targets: None,
+                next_action: None,
+                error: None,
+            },
+            // Non-whitelisted error code on ok=false
+            DelegationResult {
+                message_type: DELEGATION_RESULT_TYPE.into(),
+                call_id: "call_n2_struct_code_0123".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                ok: false,
+                delegation_id: None,
+                state: None,
+                result_delivery_state: None,
+                summary: None,
+                targets: None,
+                next_action: None,
+                error: Some("not_a_real_error_code".into()),
+            },
+        ];
+        for bad in structural_cases {
+            send_bounded_delegation_result(&h.state, &tx, &h.env_id, h.generation, bad);
+            let out = recv_result(&mut rx);
+            assert!(!out.ok);
+            assert_eq!(out.error.as_deref(), Some("internal_error"));
+        }
+
+        // 5. Stale generation sends 0 frames.
+        send_bounded_delegation_result(
+            &h.state,
+            &tx,
+            &h.env_id,
+            h.generation + 99,
+            compact_delegation_result_error(
+                "call_n2_stale_gen_012345",
+                &h.env_id,
+                h.generation + 99,
+                &h.parent_ses,
+                "not_found",
+            ),
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_delegation_concurrency_4_rate_30_n1_generation_priority_and_permit_release() {
+        let h = ProductionHarness::new(1_891_000_000);
+        let fp = "a".repeat(64);
+        let rk = "rk-unit-resolve-1";
+        let dlg_id = "dlg_unit_res_0123456789abcde";
+        let new_dlg = NewDelegation {
+            id: dlg_id,
+            account_id: 1,
+            parent_session_id: &h.parent_ses,
+            caller_kind: DelegationPrincipalKind::ParentSession,
+            caller_id: &h.parent_ses,
+            parent_environment_id: Some(&h.env_id),
+            request_key: rk,
+            fingerprint: &fp,
+            target_environment_id: &h.env_id,
+            target_instance_id: "opencode-work",
+            target_system_account: "alice",
+            target_directory: "/work/link",
+            target_canonical_directory: "/real/c1",
+            target_provider_id: "openai",
+            target_model_id: "gpt-5",
+            target_variant: "default",
+            target_connection_generation: h.generation,
+            task_text: "resolve unit test",
+            references_json: "[]",
+            child_request_id: "creq_unit_res_0123456789abcd",
+            reserved_child_session_id: "ses_child_u_0123456789abcdef",
+        };
+        assert!(matches!(
+            h.state.store.create_delegation(new_dlg, None, 10).unwrap(),
+            StartDelegationResult::Created(_)
+        ));
+        // Transition row to uncertain with a non-null error_code to also verify ok=true, error=null.
+        {
+            let conn = h.state.store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE delegations SET state = 'uncertain', needs_verification = 1, uncertain_reason = 'sync_wait_timeout', result_delivery_state = 'none', error_code = 'sync_wait_timeout' WHERE id = ?1",
+                rusqlite::params![dlg_id],
+            )
+            .unwrap();
+        }
+
+        let make_resolve = |call_id: &str, gen_val: u64, key: &str, f: &str| DelegationCall {
+            message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.to_owned(),
+            environment_id: h.env_id.clone(),
+            connection_generation: gen_val,
+            parent_session_id: h.parent_ses.clone(),
+            expected_system_account: "alice".into(),
+            action: DelegationCallAction::ResolveDelegation,
+            request_key: Some(key.to_owned()),
+            fingerprint: Some(f.to_owned()),
+            delegation_id: None,
+            target: None,
+            target_handle: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+
+        // --- Part A: 4 concurrent permits, 5th returns limit_exceeded with 0 DB access,
+        //     N1 stale generation silently drops even when saturated, abort & finish release permits ---
+        let base_instant = std::time::Instant::now();
+        let offset_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock_offset = Arc::clone(&offset_ms);
+        let limiter = ResolveConnectionLimiter::with_clock(Arc::new(move || {
+            base_instant + Duration::from_millis(clock_offset.load(Ordering::SeqCst))
+        }));
+        let (entered, release) = limiter.install_pause_hook();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        for i in 0..RESOLVE_DELEGATION_MAX_CONCURRENT_PER_CONN {
+            let st = h.state.clone();
+            let env = h.env_id.clone();
+            let g = h.generation;
+            let tx_i = tx.clone();
+            let lim = limiter.clone();
+            let call = make_resolve(&format!("call_conc_{i:014}"), g, rk, &fp);
+            tasks.push(tokio::spawn(async move {
+                handle_delegation_call_with_limiter(st, env, "alice".into(), g, call, tx_i, lim)
+                    .await;
+            }));
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("concurrent resolve task entered pause hook");
+        }
+        assert_eq!(limiter.in_flight(), 4);
+
+        let hold_db_lock = |store: &Arc<Store>| {
+            let store = Arc::clone(store);
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let _guard = store.conn.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().unwrap();
+            (release_tx, thread)
+        };
+
+        // Hold Store database mutex on another OS thread to PROVE 5th over-limit call
+        // and N1 stale call do 0 DB access!
+        {
+            let (release_db, db_thread) = hold_db_lock(&h.state.store);
+            let (tx5, mut rx5) = mpsc::unbounded_channel();
+            handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                make_resolve("call_conc_5th_0123456789", h.generation, rk, &fp),
+                tx5,
+                limiter.clone(),
+            )
+            .await;
+            let DaemonSocketControl::Send(Message::Text(txt)) =
+                rx5.try_recv().expect("5th must reply limit_exceeded")
+            else {
+                panic!("expected text frame");
+            };
+            let res5: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
+            assert!(!res5.ok);
+            assert_eq!(res5.error.as_deref(), Some("limit_exceeded"));
+
+            // N1: stale call.connection_generation while saturated -> silently dropped (0 frames).
+            let (tx_stale, mut rx_stale) = mpsc::unbounded_channel();
+            handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                make_resolve("call_conc_stale_01234567", h.generation - 1, rk, &fp),
+                tx_stale,
+                limiter.clone(),
+            )
+            .await;
+            assert!(
+                rx_stale.try_recv().is_err(),
+                "N1: stale generation must be silently dropped even when concurrency is saturated"
+            );
+            let _ = release_db.send(());
+            db_thread.join().unwrap();
+        }
+
+        // Abort 1 paused task -> permit released immediately (in_flight 4 -> 3).
+        let aborted = tasks.pop().unwrap();
+        aborted.abort();
+        let _ = aborted.await;
+        assert_eq!(limiter.in_flight(), 3);
+
+        // Release remaining 3 tasks -> all succeed with ok=true, error=None, next_action=get_delegation!
+        limiter.clear_pause_hook();
+        release.notify_waiters();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(limiter.in_flight(), 0);
+        for _ in 0..3 {
+            let DaemonSocketControl::Send(Message::Text(txt)) =
+                rx.try_recv().expect("expected match result")
+            else {
+                panic!("expected text frame");
+            };
+            let res: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
+            assert!(res.ok);
+            assert_eq!(res.delegation_id.as_deref(), Some(dlg_id));
+            assert_eq!(res.state, Some(DelegationState::Uncertain));
+            assert_eq!(
+                res.result_delivery_state,
+                Some(DelegationResultDeliveryState::None)
+            );
+            assert_eq!(res.next_action.as_deref(), Some("get_delegation"));
+            assert_eq!(res.error, None);
+        }
+
+        // --- Part B: 30/sec sliding window + early-exit release + N1 live generation drop ---
+        offset_ms.store(2_000, Ordering::SeqCst);
+        let mut expected_ok = 0;
+        for i in 0..RESOLVE_DELEGATION_MAX_PER_SEC_PER_CONN {
+            let (tx_i, mut rx_i) = mpsc::unbounded_channel();
+            let call = match i % 5 {
+                0 => make_resolve(&format!("call_win_{i:015}"), h.generation, rk, &fp),
+                1 => make_resolve(&format!("call_win_{i:015}"), h.generation, "rk-none", &fp),
+                2 => make_resolve(
+                    &format!("call_win_{i:015}"),
+                    h.generation,
+                    rk,
+                    &"f".repeat(64),
+                ),
+                3 => {
+                    let mut c = make_resolve(&format!("call_win_{i:015}"), h.generation, rk, &fp);
+                    c.fingerprint = Some("bad".into());
+                    c
+                }
+                _ => {
+                    let mut c = make_resolve(&format!("call_win_{i:015}"), h.generation, rk, &fp);
+                    c.expected_system_account = "wrong".into();
+                    c
+                }
+            };
+            handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                call,
+                tx_i,
+                limiter.clone(),
+            )
+            .await;
+            let DaemonSocketControl::Send(Message::Text(txt)) = rx_i.try_recv().unwrap() else {
+                panic!("expected text frame");
+            };
+            let res: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
+            if i % 5 == 0 {
+                assert!(res.ok);
+                expected_ok += 1;
+            } else {
+                assert!(!res.ok);
+                assert_ne!(res.error.as_deref(), Some("limit_exceeded"));
+            }
+            assert_eq!(
+                limiter.in_flight(),
+                0,
+                "early exit/success must release permit"
+            );
+        }
+        assert_eq!(expected_ok, 6);
+
+        // 31st call at +500ms hits 30/sec limit -> limit_exceeded with 0 DB access!
+        offset_ms.store(2_500, Ordering::SeqCst);
+        {
+            let (release_db, db_thread) = hold_db_lock(&h.state.store);
+            let (tx31, mut rx31) = mpsc::unbounded_channel();
+            handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                make_resolve("call_win_31_0123456789ab", h.generation, rk, &fp),
+                tx31,
+                limiter.clone(),
+            )
+            .await;
+            let DaemonSocketControl::Send(Message::Text(txt)) = rx31.try_recv().unwrap() else {
+                panic!("expected text frame");
+            };
+            let res31: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
+            assert!(!res31.ok);
+            assert_eq!(res31.error.as_deref(), Some("limit_exceeded"));
+
+            // N1: live generation replaced/disconnected while 30/sec is exhausted -> silent drop!
+            let (tx_old_live, mut rx_old_live) = mpsc::unbounded_channel();
+            let old_gen = h.generation;
+            // Temporarily register a newer generation for h.env_id in targets/presence.
+            let _new_conn = h.state.targets.connect(&h.env_id).unwrap();
+            let new_gen = _new_conn.generation;
+            assert_ne!(new_gen, old_gen);
+            handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                old_gen,
+                make_resolve("call_win_n1_live_0123456", old_gen, rk, &fp),
+                tx_old_live,
+                limiter.clone(),
+            )
+            .await;
+            assert!(
+                rx_old_live.try_recv().is_err(),
+                "N1: replaced live generation must silently drop even when 30/sec is exhausted"
+            );
+
+            // Advance window by 1s (t0 + 1000ms) -> new generation call succeeds after DB lock released.
+            offset_ms.store(3_000, Ordering::SeqCst);
+            let _ = release_db.send(());
+            db_thread.join().unwrap();
+            let (tx_after, mut rx_after) = mpsc::unbounded_channel();
+            handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                new_gen,
+                make_resolve("call_win_after_012345678", new_gen, rk, &fp),
+                tx_after,
+                limiter.clone(),
+            )
+            .await;
+            let DaemonSocketControl::Send(Message::Text(txt)) = rx_after.try_recv().unwrap() else {
+                panic!("expected text frame");
+            };
+            let res_after: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
+            assert!(res_after.ok);
+            assert_eq!(res_after.delegation_id.as_deref(), Some(dlg_id));
+            assert_eq!(res_after.error, None);
+        }
+
+        // --- Part C: Failed row with error_code + summary still returns ok=true, error=None ---
+        {
+            let conn = h.state.store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE delegations SET state = 'failed', needs_verification = 0, uncertain_reason = NULL, result_delivery_state = 'delivered', result_event_id = id || ':result', result_delivered_at = 21, error_code = 'query_failed', result_summary_json = ?1, terminal_at = 20 WHERE id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&DelegationResultSummary {
+                        text: "child failed cleanly".into(),
+                        truncated: false,
+                        error_code: Some("query_failed".into()),
+                    })
+                    .unwrap(),
+                    dlg_id
+                ],
+            )
+            .unwrap();
+        }
+        let live_gen = h.state.presence.current_generation(&h.env_id).unwrap();
+        let (tx_fail, mut rx_fail) = mpsc::unbounded_channel();
+        handle_delegation_call_with_limiter(
+            h.state.clone(),
+            h.env_id.clone(),
+            "alice".into(),
+            live_gen,
+            make_resolve("call_failed_proj_0123456", live_gen, rk, &fp),
+            tx_fail,
+            limiter.clone(),
+        )
+        .await;
+        let DaemonSocketControl::Send(Message::Text(txt)) = rx_fail.try_recv().unwrap() else {
+            panic!("expected text frame");
+        };
+        let res_fail: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
+        assert!(res_fail.ok);
+        assert_eq!(res_fail.state, Some(DelegationState::Failed));
+        assert_eq!(
+            res_fail.result_delivery_state,
+            Some(DelegationResultDeliveryState::Delivered)
+        );
+        assert_eq!(res_fail.next_action, None);
+        assert_eq!(res_fail.error, None);
+        assert_eq!(
+            res_fail.summary.as_ref().map(|s| s.text.as_str()),
+            Some("child failed cleanly")
+        );
+
+        // --- Part D: Panic unwinding releases permit; disconnect guard clears window ---
+        let lim_panic = limiter.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _permit = lim_panic.try_acquire().expect("permit available");
+            assert_eq!(lim_panic.in_flight(), 1);
+            panic!("simulated task panic");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(limiter.in_flight(), 0);
+
+        let guard = ResolveLimiterConnectionGuard::new();
+        let guard_lim = guard.limiter();
+        {
+            let _p = guard_lim.try_acquire().unwrap();
+            assert_eq!(guard_lim.in_flight(), 1);
+            assert_eq!(guard_lim.window_len(), 1);
+        }
+        assert_eq!(guard_lim.in_flight(), 0);
+        drop(guard);
+        assert!(guard_lim.is_closed());
+        assert_eq!(guard_lim.window_len(), 0);
+        assert!(guard_lim.try_acquire().is_none());
     }
 }

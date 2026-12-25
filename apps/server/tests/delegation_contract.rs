@@ -11,14 +11,16 @@ use clowder_protocol::{
     DELEGATION_CANCEL_TYPE, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE,
     DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SUBMIT_TYPE,
     DELEGATION_SYNC_BATCH_TYPE, DELEGATION_SYNC_DONE_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
-    DaemonReady, DelegationAuthoritativeState, DelegationCall, DelegationCallAction,
-    DelegationCancel, DelegationCancelAck, DelegationCancelAckOutcome, DelegationCancelScope,
+    DELEGATION_TARGET_RESOLVE_TYPE, DELEGATION_TARGET_RESOLVED_TYPE, DaemonReady,
+    DelegationAuthoritativeState, DelegationCall, DelegationCallAction, DelegationCancel,
+    DelegationCancelAck, DelegationCancelAckOutcome, DelegationCancelScope,
     DelegationChatReferenceWire, DelegationDaemonStatus, DelegationEventAck, DelegationEventData,
     DelegationEventFrame, DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
     DelegationResultDeliveryState, DelegationResultSummary, DelegationState, DelegationSubmit,
     DelegationSubmitAck, DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone,
     DelegationSyncEvent, DelegationSyncRequest, DelegationSyncState, DelegationSyncStatus,
-    DelegationTargetSpec, DelegationTargetStatus, DelegationTargetSummary, DelegationTerminalState,
+    DelegationTargetResolve, DelegationTargetResolved, DelegationTargetSpec,
+    DelegationTargetStatus, DelegationTargetSummary, DelegationTerminalState,
     DelegationVerificationReason, FILE_ACTION_READ, FILE_RESPONSE_TYPE, FileContentKind,
     FileRequest, FileResponse, FileSessionBinding, GitDiffScope, MAX_DELEGATION_HTTP_BODY_BYTES,
     MAX_DELEGATION_LIST_TARGETS, MAX_DELEGATION_REFERENCE_JSON_BYTES, MAX_DELEGATION_REFERENCES,
@@ -623,6 +625,7 @@ fn delegation_protocol_all_11_frames_and_nested_dtos_roundtrip_and_bounds() {
         expected_system_account: "owneruser".into(),
         action: DelegationCallAction::ListTargets,
         request_key: None,
+        fingerprint: None,
         delegation_id: None,
         target: None,
         target_handle: None,
@@ -2074,6 +2077,7 @@ async fn delegation_call_rejects_forged_parent_session_binding() {
         expected_system_account: "user_a".into(),
         action: DelegationCallAction::ListTargets,
         request_key: None,
+        fingerprint: None,
         delegation_id: None,
         target: None,
         target_handle: None,
@@ -4215,6 +4219,7 @@ async fn delegation_sync_wait_timeout_returns_bounded_uncertain_handle() {
         expected_system_account: "owner_os".into(),
         action: DelegationCallAction::DelegateTask,
         request_key: Some("sync-timeout-key".into()),
+        fingerprint: None,
         delegation_id: None,
         target: Some(DelegationTargetSpec {
             environment_id: target_env.clone(),
@@ -5145,6 +5150,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
             expected_system_account: "owner_os".into(),
             action: DelegationCallAction::ListTargets,
             request_key: None,
+            fingerprint: None,
             delegation_id: None,
             target: None,
             target_handle: None,
@@ -5335,6 +5341,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
             expected_system_account: "owner_os".into(),
             action: DelegationCallAction::ListTargets,
             request_key: None,
+            fingerprint: None,
             delegation_id: None,
             target: None,
             target_handle: None,
@@ -5532,6 +5539,7 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
             expected_system_account: "owner_os".into(),
             action: DelegationCallAction::ListTargets,
             request_key: None,
+            fingerprint: None,
             delegation_id: None,
             target: None,
             target_handle: None,
@@ -5870,6 +5878,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         expected_system_account: "user_b".into(),
         action: DelegationCallAction::DelegateTask,
         request_key: Some("bsec06-wss-b".into()),
+        fingerprint: None,
         delegation_id: None,
         target: Some(DelegationTargetSpec {
             environment_id: target_env.clone(),
@@ -5920,6 +5929,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         expected_system_account: "user_a".into(),
         action: DelegationCallAction::DelegateTask,
         request_key: Some("bsec06-wss-a".into()),
+        fingerprint: None,
         delegation_id: None,
         target: Some(DelegationTargetSpec {
             environment_id: target_env.clone(),
@@ -6172,6 +6182,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             expected_system_account: "user_a".into(),
             action: DelegationCallAction::GetDelegation,
             request_key: None,
+            fingerprint: None,
             delegation_id: Some(target_dlg_id.into()),
             target: None,
             target_handle: None,
@@ -6194,6 +6205,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         expected_system_account: "user_a".into(),
         action: DelegationCallAction::GetDelegation,
         request_key: None,
+        fingerprint: None,
         delegation_id: Some(dlg_b_wss.clone()),
         target: None,
         target_handle: None,
@@ -6214,6 +6226,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         expected_system_account: "user_a".into(),
         action: DelegationCallAction::GetDelegation,
         request_key: None,
+        fingerprint: None,
         delegation_id: Some(dlg_a_wss.clone()),
         target: None,
         target_handle: None,
@@ -6262,6 +6275,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             expected_system_account: "user_b".into(),
             action: DelegationCallAction::GetDelegation,
             request_key: None,
+            fingerprint: None,
             delegation_id: Some(dlg_id.into()),
             target: None,
             target_handle: None,
@@ -6304,6 +6318,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
             expected_system_account: "user_b".into(),
             action: DelegationCallAction::GetDelegation,
             request_key: None,
+            fingerprint: None,
             delegation_id: Some(dlg_id.into()),
             target: None,
             target_handle: None,
@@ -6354,6 +6369,7 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         expected_system_account: "user_b".into(),
         action: DelegationCallAction::GetDelegation,
         request_key: None,
+        fingerprint: None,
         delegation_id: Some(dlg_b_wss.clone()),
         target: None,
         target_handle: None,
@@ -24920,4 +24936,1215 @@ async fn queue_duplicate_terminal_recovers_after_uncertain_convergence_crash_bef
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(daemon3.chat_submits().len(), 1);
     daemon3.handle.abort();
+}
+
+// =========================================================================
+// S5 #210: Authenticated `resolve_delegation` query contract (real Server,
+// real SQLite v8, real HTTP, real WSS protocol peer)
+// =========================================================================
+
+async fn recv_next_delegation_result(ws: &mut DaemonWs) -> (String, DelegationResult) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                if text.trim() == "ping" {
+                    let _ = ws
+                        .send(WsMessage::Text(json!({"type":"pong"}).to_string().into()))
+                        .await;
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("target_request")
+                        && let Ok(req) = serde_json::from_value::<TargetRequest>(v.clone())
+                    {
+                        let resp = TargetResponse {
+                            message_type: TARGET_RESPONSE_TYPE.into(),
+                            request_id: req.request_id,
+                            environment_id: req.environment_id,
+                            action: req.action,
+                            ok: true,
+                            instances: Vec::new(),
+                            instance_id: req.instance_id,
+                            directory: req.directory,
+                            canonical_directory: None,
+                            models: Vec::new(),
+                            interactions: Vec::new(),
+                            supports_interrupt: false,
+                            supports_delegation: false,
+                            capabilities: None,
+                            error: None,
+                        };
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                serde_json::to_string(&resp).unwrap().into(),
+                            ))
+                            .await;
+                        continue;
+                    }
+                    if v.get("type").and_then(|t| t.as_str()) == Some(DELEGATION_RESULT_TYPE) {
+                        let parsed: DelegationResult = serde_json::from_value(v).unwrap();
+                        validate_delegation_result(&parsed).unwrap();
+                        return (text.to_string(), parsed);
+                    }
+                }
+            }
+            Ok(Some(Ok(WsMessage::Ping(p)))) => {
+                let _ = ws.send(WsMessage::Pong(p)).await;
+            }
+            other => panic!("unexpected ws frame while waiting for delegation_result: {other:?}"),
+        }
+    }
+    panic!("timed out waiting for delegation_result");
+}
+
+async fn assert_no_delegation_result_and_conn_alive(ws: &mut DaemonWs, wait_ms: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                if text.trim() == "ping" {
+                    let _ = ws
+                        .send(WsMessage::Text(json!({"type":"pong"}).to_string().into()))
+                        .await;
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("pong") {
+                        continue;
+                    }
+                    assert_ne!(
+                        v.get("type").and_then(|t| t.as_str()),
+                        Some(DELEGATION_RESULT_TYPE),
+                        "expected no delegation_result (strict parse / stale gen silent drop), got: {text}"
+                    );
+                }
+            }
+            Ok(Some(Ok(WsMessage::Ping(p)))) => {
+                let _ = ws.send(WsMessage::Pong(p)).await;
+            }
+            Ok(Some(Ok(WsMessage::Close(frame)))) => {
+                panic!("expected connection to stay open, got Close({frame:?})");
+            }
+            Ok(None) | Ok(Some(Err(_))) => {
+                panic!("expected connection to stay open, stream ended");
+            }
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    // Verify connection is still alive via ping -> pong.
+    ws.send(WsMessage::Text("ping".into())).await.unwrap();
+    let pong_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < pong_deadline {
+        let rem = pong_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                if text.trim() == "ping" {
+                    let _ = ws
+                        .send(WsMessage::Text(json!({"type":"pong"}).to_string().into()))
+                        .await;
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(text.as_str())
+                    && v.get("type").and_then(|t| t.as_str()) == Some("pong")
+                {
+                    return;
+                }
+            }
+            other => panic!("expected pong proving WSS stayed open, got: {other:?}"),
+        }
+    }
+    panic!("timed out waiting for pong after strict-parse rejection");
+}
+
+fn db_table_counts(db: &Path) -> (i64, i64, i64, i64) {
+    let conn = Connection::open(db).unwrap();
+    let dlgs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    let dlg_events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM delegation_events", [], |r| r.get(0))
+        .unwrap();
+    let chat_events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_events", [], |r| r.get(0))
+        .unwrap();
+    let chat_sessions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))
+        .unwrap();
+    (dlgs, dlg_events, chat_events, chat_sessions)
+}
+
+#[tokio::test]
+async fn resolve_delegation_e2e_handle_fingerprint_strict_parse_null_matrix_and_legacy_compat() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "parent-210", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "target-210", "dev_os").await;
+
+    let (mut parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let parent_gen = parent_ready.connection_generation.unwrap();
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let (submit_count, target_handle_task) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/workspace".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: true,
+            terminal_summary: Some(DelegationResultSummary {
+                text: "done".into(),
+                truncated: false,
+                error_code: None,
+            }),
+        },
+    );
+
+    let parent_ses = "ses_210_e2e_parent_012345678";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        &parent_env,
+        "opencode-work",
+        "/workspace",
+    );
+
+    // 1. Resolve target handle via #195 WSS `delegation_target_resolve`, create delegation via
+    //    `delegate_task(target_handle)`, and verify R1 fingerprint computed from `resolved_target`
+    //    matches persisted fingerprint identically!
+    let target_spec = DelegationTargetSpec {
+        environment_id: target_env.clone(),
+        instance_id: "opencode-work".into(),
+        system_account: "dev_os".into(),
+        directory: "/workspace".into(),
+        provider_id: "anthropic".into(),
+        model_id: "claude-sonnet".into(),
+        variant: String::new(),
+    };
+    let resolve_target_req = DelegationTargetResolve {
+        message_type: DELEGATION_TARGET_RESOLVE_TYPE.into(),
+        call_id: "call_210_tr_0123456789abcd".into(),
+        parent_session_id: parent_ses.into(),
+        target: target_spec.clone(),
+    };
+    parent_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&resolve_target_req).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let resolved_frame: DelegationTargetResolved = loop {
+        match parent_ws.next().await.unwrap().unwrap() {
+            WsMessage::Text(txt) if txt.trim() == "ping" => {
+                let _ = parent_ws
+                    .send(WsMessage::Text(json!({"type":"pong"}).to_string().into()))
+                    .await;
+            }
+            WsMessage::Text(txt) => {
+                let v: Value = serde_json::from_str(txt.as_str()).unwrap();
+                if v.get("type").and_then(|t| t.as_str()) == Some(DELEGATION_TARGET_RESOLVED_TYPE) {
+                    break serde_json::from_value(v).unwrap();
+                }
+            }
+            _ => {}
+        }
+    };
+    assert!(resolved_frame.ok);
+    let target_handle = resolved_frame.target_handle.unwrap();
+    let rt = resolved_frame.resolved_target.unwrap();
+
+    let task_text = "Resolve delegation e2e task";
+    let request_key = "rk-210-e2e-001";
+    let expected_fp = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: parent_ses,
+        target_environment_id: &rt.environment_id,
+        target_instance_id: &rt.instance_id,
+        target_system_account: &rt.system_account,
+        target_directory: &rt.directory,
+        target_canonical_directory: &rt.canonical_directory,
+        target_provider_id: &rt.provider_id,
+        target_model_id: &rt.model_id,
+        target_variant: &rt.variant,
+        task_text,
+        references: &[],
+    })
+    .unwrap();
+
+    let create_call = DelegationCall {
+        message_type: DELEGATION_CALL_TYPE.into(),
+        call_id: "call_210_create_0123456789".into(),
+        environment_id: parent_env.clone(),
+        connection_generation: parent_gen,
+        parent_session_id: parent_ses.into(),
+        expected_system_account: "owner_os".into(),
+        action: DelegationCallAction::DelegateTask,
+        request_key: Some(request_key.into()),
+        fingerprint: None,
+        delegation_id: None,
+        target: None,
+        target_handle: Some(target_handle.clone()),
+        task_text: Some(task_text.into()),
+        wait_timeout_secs: Some(5),
+        references: None,
+    };
+    parent_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&create_call).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let (_, created) = recv_next_delegation_result(&mut parent_ws).await;
+    assert!(created.ok);
+    let created_dlg_id = created.delegation_id.unwrap();
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+
+    let counts_before = db_table_counts(&fixture.db);
+
+    // 2. Call `resolve_delegation` -> returns exact delegation_id, ok=true, error=null;
+    //    repeated Resolve returns identical delegation_id with 0 DB writes and 0 extra submits.
+    for i in 0..2 {
+        let resolve_msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_res_ok_{i:010}"),
+            "environment_id": parent_env,
+            "connection_generation": parent_gen,
+            "parent_session_id": parent_ses,
+            "expected_system_account": "owner_os",
+            "action": "resolve_delegation",
+            "request_key": request_key,
+            "fingerprint": expected_fp,
+            "wait_timeout_secs": null,
+            "target_handle": null,
+        });
+        parent_ws
+            .send(WsMessage::Text(resolve_msg.to_string().into()))
+            .await
+            .unwrap();
+        let (raw, res) = recv_next_delegation_result(&mut parent_ws).await;
+        assert!(res.ok, "raw={raw}");
+        assert_eq!(res.delegation_id.as_deref(), Some(created_dlg_id.as_str()));
+        assert_eq!(res.state, Some(DelegationState::Succeeded));
+        assert_eq!(res.error, None);
+    }
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(db_table_counts(&fixture.db), counts_before);
+
+    // 3. Explicit follow-up `get_delegation` using discovered ID succeeds!
+    let get_after_resolve = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_get_after_0123456",
+        "environment_id": parent_env,
+        "connection_generation": parent_gen,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "get_delegation",
+        "delegation_id": created_dlg_id,
+        "fingerprint": null,
+        "wait_timeout_secs": 60,
+    });
+    parent_ws
+        .send(WsMessage::Text(get_after_resolve.to_string().into()))
+        .await
+        .unwrap();
+    let (_, get_res) = recv_next_delegation_result(&mut parent_ws).await;
+    assert!(get_res.ok);
+    assert_eq!(
+        get_res.delegation_id.as_deref(),
+        Some(created_dlg_id.as_str())
+    );
+
+    // 4. Strict parsing layer matrix over REAL WSS: malformed JSON, unknown field,
+    //    duplicate fingerprint, duplicate identity, wrong JSON type, and unknown action
+    //    (legacy server compatibility) MUST yield NO delegation_result, keep connection open,
+    //    and perform 0 DB writes / 0 submits!
+    let strict_parse_frames = [
+        r#"{"type":"delegation_call","action":"resolve_delegation""#.to_owned(),
+        format!(
+            r#"{{"type":"delegation_call","call_id":"call_210_sp_unk_0123456789","environment_id":"{parent_env}","connection_generation":{parent_gen},"parent_session_id":"{parent_ses}","expected_system_account":"owner_os","action":"resolve_delegation","request_key":"{request_key}","fingerprint":"{expected_fp}","extra_unknown":1}}"#
+        ),
+        format!(
+            r#"{{"type":"delegation_call","call_id":"call_210_sp_dup_0123456789","environment_id":"{parent_env}","connection_generation":{parent_gen},"parent_session_id":"{parent_ses}","expected_system_account":"owner_os","action":"resolve_delegation","request_key":"{request_key}","fingerprint":"{expected_fp}","fingerprint":"{expected_fp}"}}"#
+        ),
+        format!(
+            r#"{{"type":"delegation_call","call_id":"call_210_sp_did_0123456789","call_id":"call_210_sp_did_0123456780","environment_id":"{parent_env}","connection_generation":{parent_gen},"parent_session_id":"{parent_ses}","expected_system_account":"owner_os","action":"resolve_delegation","request_key":"{request_key}","fingerprint":"{expected_fp}"}}"#
+        ),
+        format!(
+            r#"{{"type":"delegation_call","call_id":"call_210_sp_typ_0123456789","environment_id":"{parent_env}","connection_generation":{parent_gen},"parent_session_id":"{parent_ses}","expected_system_account":"owner_os","action":"resolve_delegation","request_key":"{request_key}","fingerprint":12345}}"#
+        ),
+        format!(
+            r#"{{"type":"delegation_call","call_id":"call_210_sp_act_0123456789","environment_id":"{parent_env}","connection_generation":{parent_gen},"parent_session_id":"{parent_ses}","expected_system_account":"owner_os","action":"legacy_unknown_action","request_key":"{request_key}","fingerprint":"{expected_fp}"}}"#
+        ),
+    ];
+    for frame in &strict_parse_frames {
+        parent_ws
+            .send(WsMessage::Text(frame.clone().into()))
+            .await
+            .unwrap();
+    }
+    assert_no_delegation_result_and_conn_alive(&mut parent_ws, 250).await;
+    assert_eq!(db_table_counts(&fixture.db), counts_before);
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+
+    // 5. Handler validation layer over REAL WSS: missing/null/empty/bad fingerprint,
+    //    bad request_key, and non-null forbidden business fields -> `invalid_request`.
+    let handler_invalid_cases = [
+        json!({ "request_key": request_key }),
+        json!({ "request_key": request_key, "fingerprint": null }),
+        json!({ "request_key": request_key, "fingerprint": "" }),
+        json!({ "request_key": request_key, "fingerprint": "A".repeat(64) }),
+        json!({ "request_key": "", "fingerprint": expected_fp }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "target_handle": target_handle }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "target": target_spec }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "delegation_id": created_dlg_id }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "task_text": "nope" }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "wait_timeout_secs": 0 }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "wait_timeout_secs": 30 }),
+        json!({ "request_key": request_key, "fingerprint": expected_fp, "references": [] }),
+    ];
+    for (idx, patch) in handler_invalid_cases.iter().enumerate() {
+        let mut msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_hv_{idx:014}"),
+            "environment_id": parent_env,
+            "connection_generation": parent_gen,
+            "parent_session_id": parent_ses,
+            "expected_system_account": "owner_os",
+            "action": "resolve_delegation",
+        });
+        for (k, v) in patch.as_object().unwrap() {
+            msg[k] = v.clone();
+        }
+        parent_ws
+            .send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let (_, res) = recv_next_delegation_result(&mut parent_ws).await;
+        assert!(!res.ok, "case {idx} should fail");
+        assert_eq!(
+            res.error.as_deref(),
+            Some("invalid_request"),
+            "case {idx} patch={patch}"
+        );
+    }
+
+    // 6. Legacy action compatibility over REAL WSS:
+    //    - list_targets with fingerprint:null + wait_timeout_secs:30 -> ok:true
+    //    - list_targets with fingerprint:"" / valid hex / wait_timeout_secs:61 -> invalid_request
+    //    - get_delegation with fingerprint:"" / valid hex / wait_timeout_secs:61 -> invalid_request
+    //    - delegate_task with non-null fingerprint -> invalid_request
+    let list_compat_ok = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_list_ok_012345678",
+        "environment_id": parent_env,
+        "connection_generation": parent_gen,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "list_targets",
+        "fingerprint": null,
+        "wait_timeout_secs": 30,
+    });
+    parent_ws
+        .send(WsMessage::Text(list_compat_ok.to_string().into()))
+        .await
+        .unwrap();
+    let (_, list_res) = recv_next_delegation_result(&mut parent_ws).await;
+    assert!(list_res.ok);
+
+    let legacy_reject_cases = [
+        json!({ "action": "list_targets", "fingerprint": "" }),
+        json!({ "action": "list_targets", "fingerprint": expected_fp }),
+        json!({ "action": "list_targets", "wait_timeout_secs": 61 }),
+        json!({ "action": "get_delegation", "delegation_id": created_dlg_id, "fingerprint": "" }),
+        json!({ "action": "get_delegation", "delegation_id": created_dlg_id, "fingerprint": expected_fp }),
+        json!({ "action": "get_delegation", "delegation_id": created_dlg_id, "wait_timeout_secs": 61 }),
+        json!({
+            "action": "delegate_task",
+            "request_key": "task-reject-fp",
+            "fingerprint": expected_fp,
+            "target": target_spec,
+            "task_text": "must reject",
+        }),
+    ];
+    for (idx, patch) in legacy_reject_cases.iter().enumerate() {
+        let mut msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_leg_{idx:013}"),
+            "environment_id": parent_env,
+            "connection_generation": parent_gen,
+            "parent_session_id": parent_ses,
+            "expected_system_account": "owner_os",
+        });
+        for (k, v) in patch.as_object().unwrap() {
+            msg[k] = v.clone();
+        }
+        parent_ws
+            .send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let (_, res) = recv_next_delegation_result(&mut parent_ws).await;
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("invalid_request"));
+    }
+
+    assert_eq!(db_table_counts(&fixture.db), counts_before);
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    target_handle_task.abort();
+}
+
+#[tokio::test]
+async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeover_revoke_and_restart()
+ {
+    let fixture = Fixture::new();
+    let mut server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (alice_cookie, alice_csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+
+    // Seed second account Bob with delegation capability and login.
+    let bob_password = "BobPassword123!";
+    let bob_hash = clowder_server::auth::hash_password(bob_password).unwrap();
+    let bob_id: i64 = {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (username, password_hash, capabilities, created_at)
+             VALUES ('bob', ?1, '[\"delegation\",\"write_sessions\",\"read_targets\",\"control_stop\",\"files\"]', 1)",
+            params![bob_hash],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let (bob_cookie, bob_csrf) = login_browser(&server, &client, "bob", bob_password).await;
+
+    let (env_a1, cred_a1) = pair_daemon(
+        &server,
+        &client,
+        &alice_cookie,
+        &alice_csrf,
+        "alice-p1",
+        "alice_os",
+    )
+    .await;
+    let (env_a2, cred_a2) = pair_daemon(
+        &server,
+        &client,
+        &alice_cookie,
+        &alice_csrf,
+        "alice-p2",
+        "alice_os",
+    )
+    .await;
+    let (env_target, cred_target) = pair_daemon(
+        &server,
+        &client,
+        &alice_cookie,
+        &alice_csrf,
+        "alice-tgt",
+        "dev_os",
+    )
+    .await;
+    let (env_bob, cred_bob) =
+        pair_daemon(&server, &client, &bob_cookie, &bob_csrf, "bob-p1", "bob_os").await;
+
+    let (mut ws_a1, ready_a1) = connect_daemon(&server, &fixture, &cred_a1).await;
+    let gen_a1 = ready_a1.connection_generation.unwrap();
+    let (mut ws_a2, ready_a2) = connect_daemon(&server, &fixture, &cred_a2).await;
+    let gen_a2 = ready_a2.connection_generation.unwrap();
+    let (mut ws_bob, ready_bob) = connect_daemon(&server, &fixture, &cred_bob).await;
+    let gen_bob = ready_bob.connection_generation.unwrap();
+    let (ws_tgt, _) = connect_daemon(&server, &fixture, &cred_target).await;
+    let (submit_count, target_task) = spawn_fake_target_daemon(
+        ws_tgt,
+        FakeTargetConfig {
+            env_id: env_target.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/work".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: true,
+            terminal_summary: Some(DelegationResultSummary {
+                text: "done".into(),
+                truncated: false,
+                error_code: None,
+            }),
+        },
+    );
+
+    let ses_a1 = "ses_210_iso_a1_0123456789abc";
+    let ses_a2 = "ses_210_iso_a2_0123456789abc";
+    let ses_bob = "ses_210_iso_bob_0123456789ab";
+    seed_parent_session(&fixture.db, ses_a1, 1, &env_a1, "opencode-work", "/work");
+    seed_parent_session(&fixture.db, ses_a2, 1, &env_a2, "opencode-work", "/work");
+    seed_parent_session(
+        &fixture.db,
+        ses_bob,
+        bob_id,
+        &env_bob,
+        "opencode-work",
+        "/work",
+    );
+
+    let fp_a1 = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: ses_a1,
+        target_environment_id: &env_target,
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/work",
+        target_canonical_directory: "/work",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "Alice env1 task",
+        references: &[],
+    })
+    .unwrap();
+    let fp_a2 = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: ses_a2,
+        target_environment_id: &env_target,
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/work",
+        target_canonical_directory: "/work",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "Alice env2 restart task",
+        references: &[],
+    })
+    .unwrap();
+
+    // Create WSS delegations on env_a1 and env_a2, plus an HTTP delegation on ses_a1.
+    let create_a1 = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_ca1_012345678",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "delegate_task",
+        "request_key": "rk-iso-a1",
+        "target": target_body(&env_target, "dev_os", "/work"),
+        "task_text": "Alice env1 task",
+        "wait_timeout_secs": 5,
+    });
+    ws_a1
+        .send(WsMessage::Text(create_a1.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_ca1) = recv_next_delegation_result(&mut ws_a1).await;
+    assert!(res_ca1.ok);
+    let dlg_a1 = res_ca1.delegation_id.unwrap();
+
+    let create_a2 = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_ca2_012345678",
+        "environment_id": env_a2,
+        "connection_generation": gen_a2,
+        "parent_session_id": ses_a2,
+        "expected_system_account": "alice_os",
+        "action": "delegate_task",
+        "request_key": "rk-iso-a2",
+        "target": target_body(&env_target, "dev_os", "/work"),
+        "task_text": "Alice env2 restart task",
+        "wait_timeout_secs": 5,
+    });
+    ws_a2
+        .send(WsMessage::Text(create_a2.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_ca2) = recv_next_delegation_result(&mut ws_a2).await;
+    assert!(res_ca2.ok);
+    let dlg_a2 = res_ca2.delegation_id.unwrap();
+
+    let http_resp = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &alice_cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &alice_csrf)
+        .header("Idempotency-Key", "rk-iso-http")
+        .json(&json!({
+            "parent_session_id": ses_a1,
+            "target": target_body(&env_target, "dev_os", "/work"),
+            "task_text": "Alice HTTP task",
+            "wait_timeout_secs": 5,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), 200);
+    let fp_http = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: ses_a1,
+        target_environment_id: &env_target,
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/work",
+        target_canonical_directory: "/work",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "Alice HTTP task",
+        references: &[],
+    })
+    .unwrap();
+    assert_eq!(submit_count.load(Ordering::SeqCst), 3);
+
+    // 1. Same scope, wrong fingerprint -> `idempotency_conflict`, zero ID/summary/fingerprint leak!
+    let wrong_fp = "f".repeat(64);
+    let conflict_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_conf_01234567",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": wrong_fp,
+    });
+    ws_a1
+        .send(WsMessage::Text(conflict_call.to_string().into()))
+        .await
+        .unwrap();
+    let (raw_conf, res_conf) = recv_next_delegation_result(&mut ws_a1).await;
+    assert!(!res_conf.ok);
+    assert_eq!(res_conf.error.as_deref(), Some("idempotency_conflict"));
+    assert_eq!(res_conf.delegation_id, None);
+    assert_eq!(res_conf.summary, None);
+    assert!(!raw_conf.contains(&dlg_a1));
+    assert!(!raw_conf.contains(&fp_a1));
+
+    // 2. Unknown request_key, HTTP-originated row (parent_environment_id IS NULL),
+    //    unknown parent_session_id -> uniform `not_found`.
+    for (idx, (ps, rk, fp)) in [
+        (ses_a1, "rk-does-not-exist", fp_a1.as_str()),
+        (ses_a1, "rk-iso-http", fp_http.as_str()),
+        ("ses_unknown_parent_01234567", "rk-iso-a1", fp_a1.as_str()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_iso_nf_{idx:010}"),
+            "environment_id": env_a1,
+            "connection_generation": gen_a1,
+            "parent_session_id": ps,
+            "expected_system_account": "alice_os",
+            "action": "resolve_delegation",
+            "request_key": rk,
+            "fingerprint": fp,
+        });
+        ws_a1
+            .send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let (raw, res) = recv_next_delegation_result(&mut ws_a1).await;
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("not_found"));
+        assert!(!raw.contains(&dlg_a1));
+    }
+
+    // 3. Same account, cross-environment: env_a2 querying ses_a1 -> `not_found` for Resolve
+    //    (while legacy GetDelegation on env_a2 for ses_a1 still returns `binding_mismatch`).
+    let cross_env_resolve = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_xenv_01234567",
+        "environment_id": env_a2,
+        "connection_generation": gen_a2,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a2
+        .send(WsMessage::Text(cross_env_resolve.to_string().into()))
+        .await
+        .unwrap();
+    let (raw_xe, res_xe) = recv_next_delegation_result(&mut ws_a2).await;
+    assert!(!res_xe.ok);
+    assert_eq!(res_xe.error.as_deref(), Some("not_found"));
+    assert!(!raw_xe.contains(&dlg_a1));
+
+    let cross_env_get = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_xget_01234567",
+        "environment_id": env_a2,
+        "connection_generation": gen_a2,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "get_delegation",
+        "delegation_id": dlg_a1,
+    });
+    ws_a2
+        .send(WsMessage::Text(cross_env_get.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_xget) = recv_next_delegation_result(&mut ws_a2).await;
+    assert!(!res_xget.ok);
+    assert_eq!(res_xget.error.as_deref(), Some("binding_mismatch"));
+
+    // 4. Cross-account (Bob querying Alice's session/key/fingerprint) -> uniform `not_found`.
+    for (idx, (ps, fp)) in [
+        (ses_a1, fp_a1.as_str()),
+        (ses_a1, wrong_fp.as_str()),
+        (ses_bob, fp_a1.as_str()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_iso_bob_{idx:09}"),
+            "environment_id": env_bob,
+            "connection_generation": gen_bob,
+            "parent_session_id": ps,
+            "expected_system_account": "bob_os",
+            "action": "resolve_delegation",
+            "request_key": "rk-iso-a1",
+            "fingerprint": fp,
+        });
+        ws_bob
+            .send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let (raw, res) = recv_next_delegation_result(&mut ws_bob).await;
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("not_found"));
+        assert!(!raw.contains(&dlg_a1));
+    }
+
+    // 5. Connection identity mismatch -> `environment_mismatch` / `execution_account_mismatch`.
+    let env_mis = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_emis_01234567",
+        "environment_id": env_a2,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a1
+        .send(WsMessage::Text(env_mis.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_em) = recv_next_delegation_result(&mut ws_a1).await;
+    assert_eq!(res_em.error.as_deref(), Some("environment_mismatch"));
+
+    let acc_mis = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_amis_01234567",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "wrong_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a1
+        .send(WsMessage::Text(acc_mis.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_am) = recv_next_delegation_result(&mut ws_a1).await;
+    assert_eq!(res_am.error.as_deref(), Some("execution_account_mismatch"));
+
+    // 6. Revoke Alice's `delegation` capability -> `forbidden`; restore -> succeeds.
+    set_owner_capabilities(&fixture.db, 1, &["read_targets", "write_sessions"]);
+    let cap_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_cap_012345678",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a1
+        .send(WsMessage::Text(cap_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_forb) = recv_next_delegation_result(&mut ws_a1).await;
+    assert_eq!(res_forb.error.as_deref(), Some("forbidden"));
+    set_owner_capabilities(
+        &fixture.db,
+        1,
+        &["delegation", "read_targets", "write_sessions", "files"],
+    );
+
+    // 7. Uncertain & Failed rows project ok=true with error=null (never downgraded to internal_error).
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations
+             SET state = 'uncertain', needs_verification = 1,
+                 uncertain_reason = 'sync_wait_timeout',
+                 result_delivery_state = 'none', result_event_id = NULL,
+                 result_delivered_at = NULL, terminal_at = NULL,
+                 error_code = 'sync_wait_timeout'
+             WHERE id = ?1",
+            params![dlg_a1],
+        )
+        .unwrap();
+    }
+    let unc_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_unc_012345678",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a1
+        .send(WsMessage::Text(unc_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_unc) = recv_next_delegation_result(&mut ws_a1).await;
+    assert!(res_unc.ok);
+    assert_eq!(res_unc.delegation_id.as_deref(), Some(dlg_a1.as_str()));
+    assert_eq!(res_unc.state, Some(DelegationState::Uncertain));
+    assert_eq!(res_unc.next_action.as_deref(), Some("get_delegation"));
+    assert_eq!(res_unc.error, None);
+
+    // Takeover (controller epoch 1 -> 2) on uncertain dlg_a1 does NOT break read-only Resolve
+    // or mutate controller_epoch.
+    let takeover_resp = client
+        .post(server.url(&format!("/api/delegations/{dlg_a1}/takeover")))
+        .header("Cookie", &alice_cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &alice_csrf)
+        .json(&json!({ "expected_controller_epoch": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(takeover_resp.status(), 200);
+    let after_to_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_ep2_012345678",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a1
+        .send(WsMessage::Text(after_to_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_ep2) = recv_next_delegation_result(&mut ws_a1).await;
+    assert!(res_ep2.ok);
+    assert_eq!(res_ep2.error, None);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT controller_epoch FROM delegations WHERE id = ?1",
+            &dlg_a1
+        ),
+        2
+    );
+
+    // Failed terminal row with error_code -> ok=true, state=failed, error=null.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE delegations
+             SET state = 'failed', needs_verification = 0, uncertain_reason = NULL,
+                 result_delivery_state = 'delivered',
+                 result_event_id = id || ':result',
+                 result_delivered_at = 21, terminal_at = 20,
+                 error_code = 'query_failed'
+             WHERE id = ?1",
+            params![dlg_a1],
+        )
+        .unwrap();
+    }
+    let fail_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_fail_01234567",
+        "environment_id": env_a1,
+        "connection_generation": gen_a1,
+        "parent_session_id": ses_a1,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a1",
+        "fingerprint": fp_a1,
+    });
+    ws_a1
+        .send(WsMessage::Text(fail_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_fail) = recv_next_delegation_result(&mut ws_a1).await;
+    assert!(res_fail.ok);
+    assert_eq!(res_fail.state, Some(DelegationState::Failed));
+    assert_eq!(res_fail.error, None);
+
+    // 8. Revoke env_a1 -> WSS closed with 4403.
+    let revoke_resp = client
+        .post(server.url(&format!("/api/environments/{env_a1}/revoke")))
+        .header("Cookie", &alice_cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &alice_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), 200);
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_4403 = false;
+    while tokio::time::Instant::now() < close_deadline {
+        match tokio::time::timeout(Duration::from_millis(500), ws_a1.next()).await {
+            Ok(Some(Ok(WsMessage::Close(Some(cf))))) => {
+                assert_eq!(u16::from(cf.code), 4403);
+                saw_4403 = true;
+                break;
+            }
+            Ok(Some(Ok(WsMessage::Text(_)))) => continue,
+            Ok(None) => {
+                saw_4403 = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_4403, "revoking parent env must close WSS with 4403");
+
+    // 9. Server restart across real SQLite v8: env_a2 reconnects on restarted Server and
+    //    resolves persisted `dlg_a2` cleanly with 0 submits and 0 DB writes!
+    target_task.abort();
+    drop(ws_a2);
+    drop(ws_bob);
+    server.stop();
+
+    let server2 = fixture.start();
+    let counts_after_restart = db_table_counts(&fixture.db);
+    let (mut ws_a2_restarted, ready_a2_restarted) =
+        connect_daemon(&server2, &fixture, &cred_a2).await;
+    let gen_a2_restarted = ready_a2_restarted.connection_generation.unwrap();
+
+    let restart_resolve = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_iso_rst_012345678",
+        "environment_id": env_a2,
+        "connection_generation": gen_a2_restarted,
+        "parent_session_id": ses_a2,
+        "expected_system_account": "alice_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-iso-a2",
+        "fingerprint": fp_a2,
+    });
+    ws_a2_restarted
+        .send(WsMessage::Text(restart_resolve.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_rst) = recv_next_delegation_result(&mut ws_a2_restarted).await;
+    assert!(res_rst.ok);
+    assert_eq!(res_rst.delegation_id.as_deref(), Some(dlg_a2.as_str()));
+    assert_eq!(res_rst.state, Some(DelegationState::Succeeded));
+    assert_eq!(res_rst.error, None);
+    assert_eq!(db_table_counts(&fixture.db), counts_after_restart);
+    assert_eq!(submit_count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn resolve_delegation_e2e_wss_rate_limit_30_n1_generation_and_disconnect_reset() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "rate-parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "rate-target", "dev_os").await;
+
+    let (mut ws1, ready1) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let gen1 = ready1.connection_generation.unwrap();
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let (_submit_count, target_task) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/work".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: true,
+            terminal_summary: Some(DelegationResultSummary {
+                text: "done".into(),
+                truncated: false,
+                error_code: None,
+            }),
+        },
+    );
+
+    let parent_ses = "ses_210_rate_parent_01234567";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        &parent_env,
+        "opencode-work",
+        "/work",
+    );
+
+    let fp = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: parent_ses,
+        target_environment_id: &target_env,
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/work",
+        target_canonical_directory: "/work",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "Rate test task",
+        references: &[],
+    })
+    .unwrap();
+
+    let create_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rl_create_0123456",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "delegate_task",
+        "request_key": "rk-rate-1",
+        "target": target_body(&target_env, "dev_os", "/work"),
+        "task_text": "Rate test task",
+        "wait_timeout_secs": 5,
+    });
+    ws1.send(WsMessage::Text(create_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, created) = recv_next_delegation_result(&mut ws1).await;
+    assert!(created.ok);
+    let dlg_id = created.delegation_id.unwrap();
+
+    // 1. Send 30 sequential resolve_delegation calls within <1s -> all 30 succeed.
+    for i in 0..30 {
+        let msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_rl_{i:014}"),
+            "environment_id": parent_env,
+            "connection_generation": gen1,
+            "parent_session_id": parent_ses,
+            "expected_system_account": "owner_os",
+            "action": "resolve_delegation",
+            "request_key": "rk-rate-1",
+            "fingerprint": fp,
+        });
+        ws1.send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let (_, res) = recv_next_delegation_result(&mut ws1).await;
+        assert!(res.ok, "call {i} must succeed");
+        assert_eq!(res.delegation_id.as_deref(), Some(dlg_id.as_str()));
+        assert_eq!(res.error, None);
+    }
+
+    // 2. 31st call immediately hits per-connection 30/sec limit -> `limit_exceeded`.
+    let msg31 = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rl_31st_012345678",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-rate-1",
+        "fingerprint": fp,
+    });
+    ws1.send(WsMessage::Text(msg31.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res31) = recv_next_delegation_result(&mut ws1).await;
+    assert!(!res31.ok);
+    assert_eq!(res31.error.as_deref(), Some("limit_exceeded"));
+
+    // 3. N1: Stale generation while rate limit is exhausted MUST be silently dropped (no frame)!
+    let stale_while_limited = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rl_stale_01234567",
+        "environment_id": parent_env,
+        "connection_generation": gen1 + 1,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-rate-1",
+        "fingerprint": fp,
+    });
+    ws1.send(WsMessage::Text(stale_while_limited.to_string().into()))
+        .await
+        .unwrap();
+    assert_no_delegation_result_and_conn_alive(&mut ws1, 200).await;
+
+    // 4. Replace connection (gen1 -> gen2): new WSS connection gets a clean per-connection
+    //    budget immediately (not reused from gen1!), and late gen1 frame on gen2 is silently dropped.
+    let (mut ws2, ready2) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let gen2 = ready2.connection_generation.unwrap();
+    assert!(gen2 > gen1);
+    drop(ws1);
+
+    let fresh_gen2 = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rl_gen2_012345678",
+        "environment_id": parent_env,
+        "connection_generation": gen2,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-rate-1",
+        "fingerprint": fp,
+    });
+    ws2.send(WsMessage::Text(fresh_gen2.to_string().into()))
+        .await
+        .unwrap();
+    let (_, res_g2) = recv_next_delegation_result(&mut ws2).await;
+    assert!(res_g2.ok);
+    assert_eq!(res_g2.delegation_id.as_deref(), Some(dlg_id.as_str()));
+
+    let stale_gen1_on_gen2 = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rl_late_012345678",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-rate-1",
+        "fingerprint": fp,
+    });
+    ws2.send(WsMessage::Text(stale_gen1_on_gen2.to_string().into()))
+        .await
+        .unwrap();
+    assert_no_delegation_result_and_conn_alive(&mut ws2, 200).await;
+
+    target_task.abort();
 }
