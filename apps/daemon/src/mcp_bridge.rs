@@ -75,6 +75,7 @@ pub const SWEEP_SIGKILL_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CLOSE_PASSES: usize = 1_024;
 const REAPER_CHANNEL_CAPACITY: usize = 128;
 const REAPER_FAST_POLL: Duration = Duration::from_millis(20);
+const REAPER_IDLE_STOP_POLL: Duration = Duration::from_millis(25);
 const REAPER_SLOW_POLL: Duration = Duration::from_millis(500);
 const REAPER_FAST_WINDOW: Duration = Duration::from_secs(5);
 const BEST_EFFORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -2619,69 +2620,235 @@ mod linux_impl {
         }
     }
 
-    /// Wait-free fallback ring for recording `(pid, ResidualReason)` from
-    /// strictly non-blocking `Drop` paths when the shared `residuals` mutex is
-    /// contended (`TryLockError::WouldBlock`).
-    const HANDOFF_FALLBACK_SLOTS: usize = 64;
+    /// Wait-free/lock-free fallback residual sink for strictly non-blocking
+    /// `Drop` paths when the shared `residuals` mutex is contended
+    /// (`TryLockError::WouldBlock`).
+    ///
+    /// - Fast path (first 64 distinct entries): wait-free `[AtomicU64; 64]` slab
+    ///   with zero heap allocation and zero overwriting of occupied slots.
+    /// - Overflow path (>64 distinct unconsumed entries): lock-free unbounded
+    ///   multi-block MPSC queue (`tokio::sync::mpsc::UnboundedSender<u64>`) with
+    ///   zero `Mutex::lock()` on the `record()` / `Drop` path and zero silent
+    ///   overwrites.
+    /// - Defensive `overflowed: AtomicBool`: set only if the overflow queue
+    ///   cannot accept an entry; ALWAYS read in `drain_into` and `snapshot_into`
+    ///   and surfaced as `ResidualReason::ReaperHandoffFailed`.
+    pub(super) const HANDOFF_FALLBACK_SLOTS: usize = 64;
+
+    struct OverflowReceiverState {
+        rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
+        retained: Vec<u64>,
+    }
 
     pub(super) struct LockFreeHandoffResiduals {
         entries: [AtomicU64; HANDOFF_FALLBACK_SLOTS],
         cursor: AtomicUsize,
+        overflow_tx: tokio::sync::mpsc::UnboundedSender<u64>,
+        overflow_rx: Mutex<OverflowReceiverState>,
+        overflow_pending: AtomicUsize,
         overflowed: AtomicBool,
     }
 
     impl LockFreeHandoffResiduals {
         pub(super) fn new() -> Self {
+            let (overflow_tx, overflow_rx) = tokio::sync::mpsc::unbounded_channel();
             Self {
                 entries: std::array::from_fn(|_| AtomicU64::new(0)),
                 cursor: AtomicUsize::new(0),
+                overflow_tx,
+                overflow_rx: Mutex::new(OverflowReceiverState {
+                    rx: overflow_rx,
+                    retained: Vec::new(),
+                }),
+                overflow_pending: AtomicUsize::new(0),
                 overflowed: AtomicBool::new(false),
             }
         }
 
+        fn pack(pid: u32, reason: ResidualReason) -> u64 {
+            ((reason.to_tag() as u64) << 32) | (pid as u64)
+        }
+
+        fn unpack(packed: u64) -> Option<ResidualProcess> {
+            if packed == 0 {
+                return None;
+            }
+            let tag = (packed >> 32) as u32;
+            let pid = (packed & 0xffff_ffff) as u32;
+            ResidualReason::from_tag(tag).map(|reason| ResidualProcess { pid, reason })
+        }
+
+        fn push_unique(out: &mut Vec<ResidualProcess>, item: ResidualProcess) {
+            if !out
+                .iter()
+                .any(|r| r.pid == item.pid && r.reason == item.reason)
+            {
+                out.push(item);
+            }
+        }
+
         pub(super) fn record(&self, pid: u32, reason: ResidualReason) {
-            let packed = ((reason.to_tag() as u64) << 32) | (pid as u64);
+            let packed = Self::pack(pid, reason);
             let start = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
             for offset in 0..HANDOFF_FALLBACK_SLOTS {
                 let idx = (start + offset) % HANDOFF_FALLBACK_SLOTS;
-                if self.entries[idx]
-                    .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return;
+                match self.entries[idx].compare_exchange(
+                    0,
+                    packed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(existing) if existing == packed => return,
+                    Err(_) => {}
                 }
             }
-            self.overflowed.store(true, Ordering::Release);
-            self.entries[start].store(packed, Ordering::Release);
+            // Fast-path slab is full of distinct unconsumed entries: NEVER
+            // overwrite any occupied slot. Push into the lock-free unbounded
+            // MPSC block queue (zero Mutex::lock on sender/Drop path).
+            self.overflow_pending.fetch_add(1, Ordering::Release);
+            if self.overflow_tx.send(packed).is_err() {
+                self.overflow_pending.fetch_sub(1, Ordering::AcqRel);
+                self.overflowed.store(true, Ordering::Release);
+            }
+        }
+
+        pub(super) fn has_any_nonblocking(&self) -> bool {
+            self.overflow_pending.load(Ordering::Acquire) > 0
+                || self.overflowed.load(Ordering::Acquire)
+                || self.entries.iter().any(|s| s.load(Ordering::Acquire) != 0)
         }
 
         pub(super) fn drain_into(&self, out: &mut Vec<ResidualProcess>) {
             for slot in &self.entries {
                 let packed = slot.swap(0, Ordering::AcqRel);
-                if packed != 0 {
-                    let tag = (packed >> 32) as u32;
-                    let pid = (packed & 0xffff_ffff) as u32;
-                    if let Some(reason) = ResidualReason::from_tag(tag)
-                        && !out.iter().any(|r| r.pid == pid && r.reason == reason)
-                    {
-                        out.push(ResidualProcess { pid, reason });
+                if let Some(item) = Self::unpack(packed) {
+                    Self::push_unique(out, item);
+                }
+            }
+            let mut drained_overflow = 0usize;
+            {
+                let mut state = self
+                    .overflow_rx
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                for packed in state.retained.drain(..) {
+                    drained_overflow += 1;
+                    if let Some(item) = Self::unpack(packed) {
+                        Self::push_unique(out, item);
                     }
                 }
+                while let Ok(packed) = state.rx.try_recv() {
+                    drained_overflow += 1;
+                    if let Some(item) = Self::unpack(packed) {
+                        Self::push_unique(out, item);
+                    }
+                }
+            }
+            if drained_overflow > 0 {
+                self.overflow_pending
+                    .fetch_sub(drained_overflow, Ordering::AcqRel);
+            }
+            if self.overflowed.swap(false, Ordering::AcqRel) {
+                Self::push_unique(
+                    out,
+                    ResidualProcess {
+                        pid: std::process::id(),
+                        reason: ResidualReason::ReaperHandoffFailed,
+                    },
+                );
             }
         }
 
         pub(super) fn snapshot_into(&self, out: &mut Vec<ResidualProcess>) {
             for slot in &self.entries {
                 let packed = slot.load(Ordering::Acquire);
-                if packed != 0 {
-                    let tag = (packed >> 32) as u32;
-                    let pid = (packed & 0xffff_ffff) as u32;
-                    if let Some(reason) = ResidualReason::from_tag(tag)
-                        && !out.iter().any(|r| r.pid == pid && r.reason == reason)
-                    {
-                        out.push(ResidualProcess { pid, reason });
+                if let Some(item) = Self::unpack(packed) {
+                    Self::push_unique(out, item);
+                }
+            }
+            {
+                let mut state = self
+                    .overflow_rx
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                while let Ok(packed) = state.rx.try_recv() {
+                    state.retained.push(packed);
+                }
+                for &packed in &state.retained {
+                    if let Some(item) = Self::unpack(packed) {
+                        Self::push_unique(out, item);
                     }
                 }
+            }
+            if self.overflowed.load(Ordering::Acquire) {
+                Self::push_unique(
+                    out,
+                    ResidualProcess {
+                        pid: std::process::id(),
+                        reason: ResidualReason::ReaperHandoffFailed,
+                    },
+                );
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn close_overflow_for_test(&self) {
+            let mut state = self
+                .overflow_rx
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.rx.close();
+        }
+    }
+
+    /// Wait-free out-of-band stop deadline shared between `McpBridgeHost` /
+    /// `BridgeRuntimeCleanupWorker` and `run_reaper_loop` (B3-2).
+    /// Guarantees a live reaper observes shutdown even if its bounded command
+    /// channel is 100% saturated with non-stopping commands and senders stay alive.
+    pub(super) struct ReaperStopSignal {
+        base: Instant,
+        /// `0` = not requested; non-zero = `(millis since base) + 1`.
+        deadline_ms_plus_one: AtomicU64,
+    }
+
+    impl ReaperStopSignal {
+        pub(super) fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                deadline_ms_plus_one: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn request_stop(&self, deadline: Instant) {
+            let delta_ms = deadline
+                .saturating_duration_since(self.base)
+                .as_millis()
+                .min((u64::MAX - 1) as u128) as u64;
+            let encoded = delta_ms + 1;
+            let mut current = self.deadline_ms_plus_one.load(Ordering::Acquire);
+            loop {
+                if current != 0 && current <= encoded {
+                    return;
+                }
+                match self.deadline_ms_plus_one.compare_exchange_weak(
+                    current,
+                    encoded,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+
+        pub(super) fn deadline(&self) -> Option<Instant> {
+            let encoded = self.deadline_ms_plus_one.load(Ordering::Acquire);
+            if encoded == 0 {
+                None
+            } else {
+                Some(self.base + Duration::from_millis(encoded - 1))
             }
         }
     }
@@ -3650,11 +3817,23 @@ mod linux_impl {
             final_name: &str,
             contents: &[u8],
         ) -> Result<(u64, u64), BridgeError> {
+            self.write_atomic_ledger_with_residuals(final_name, contents, None)
+        }
+
+        /// Production variant that forwards a real residual sink so any
+        /// post-rename `fstatat` cleanup failure records
+        /// `ResidualReason::RuntimeCleanupFailed` observably.
+        pub fn write_atomic_ledger_with_residuals(
+            &self,
+            final_name: &str,
+            contents: &[u8],
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<(u64, u64), BridgeError> {
             self.write_atomic_ledger_with_post_stat(
                 final_name,
                 contents,
                 fstatat_nofollow_raw,
-                None,
+                residuals,
             )
         }
 
@@ -3775,8 +3954,7 @@ mod linux_impl {
                     Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
                     Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
                         if let Some(res) = residuals {
-                            // SAFETY: `getpid` is always safe.
-                            let pid = unsafe { libc::getpid() as u32 };
+                            let pid = std::process::id();
                             let mut guard = res.lock().unwrap_or_else(|p| p.into_inner());
                             if !guard.iter().any(|r| {
                                 r.pid == pid && r.reason == ResidualReason::RuntimeCleanupFailed
@@ -4008,6 +4186,7 @@ mod linux_impl {
             inst_dir: &PinnedRuntimeDir,
             name: &str,
             bytes: &[u8],
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
         ) -> Result<(u64, u64), BridgeError>;
         fn post_owner_write_hook(&self, _inst_dir: &PinnedRuntimeDir) -> Result<(), BridgeError> {
             Ok(())
@@ -4059,8 +4238,9 @@ mod linux_impl {
             inst_dir: &PinnedRuntimeDir,
             name: &str,
             bytes: &[u8],
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
         ) -> Result<(u64, u64), BridgeError> {
-            inst_dir.write_atomic_ledger(name, bytes)
+            inst_dir.write_atomic_ledger_with_residuals(name, bytes, residuals)
         }
     }
 
@@ -4336,13 +4516,27 @@ mod linux_impl {
             environment_id: &str,
             locked_exe: &LockedBinary,
         ) -> Result<Self, BridgeError> {
+            Self::acquire_with_residuals(runtime_dir, state_dir, environment_id, locked_exe, None)
+        }
+
+        /// Production acquisition entry point that forwards a real residual sink
+        /// so `owner.json` post-rename cleanup failures and acquire rollback
+        /// failures are recorded observably (`RuntimeCleanupFailed` /
+        /// `AcquireRollbackFailed`).
+        pub fn acquire_with_residuals(
+            runtime_dir: Option<&Path>,
+            state_dir: Option<&Path>,
+            environment_id: &str,
+            locked_exe: &LockedBinary,
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<Self, BridgeError> {
             Self::acquire_with(
                 &LinuxAcquireBackend,
                 runtime_dir,
                 state_dir,
                 environment_id,
                 locked_exe.dev_ino(),
-                None,
+                residuals,
             )
         }
 
@@ -4427,7 +4621,7 @@ mod linux_impl {
                 let json_bytes = backend.serialize_owner_ledger(&owner_ledger)?;
                 let owner_ledger_dev_ino = {
                     let d = guard.inst_dir.as_ref().expect("inst_dir armed");
-                    backend.write_owner_ledger(d, "owner.json", &json_bytes)?
+                    backend.write_owner_ledger(d, "owner.json", &json_bytes, rollback_residuals)?
                 };
                 guard.owner_ledger_dev_ino = Some(owner_ledger_dev_ino);
 
@@ -4483,6 +4677,48 @@ mod linux_impl {
             child_starttime_ticks: u64,
             exe_dev_ino: (u64, u64),
         ) -> Result<(String, (u64, u64)), BridgeError> {
+            self.write_bridge_ledger_with_residuals(
+                bridge_id,
+                child_pid,
+                child_starttime_ticks,
+                exe_dev_ino,
+                None,
+            )
+        }
+
+        /// Production bridge ledger writer that forwards the host's residual
+        /// sink so any post-rename `fstatat` cleanup failure records
+        /// `ResidualReason::RuntimeCleanupFailed`.
+        pub fn write_bridge_ledger_with_residuals(
+            &self,
+            bridge_id: &str,
+            child_pid: u32,
+            child_starttime_ticks: u64,
+            exe_dev_ino: (u64, u64),
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<(String, (u64, u64)), BridgeError> {
+            self.write_bridge_ledger_with_post_stat(
+                bridge_id,
+                child_pid,
+                child_starttime_ticks,
+                exe_dev_ino,
+                fstatat_nofollow_raw,
+                residuals,
+            )
+        }
+
+        pub(super) fn write_bridge_ledger_with_post_stat<F>(
+            &self,
+            bridge_id: &str,
+            child_pid: u32,
+            child_starttime_ticks: u64,
+            exe_dev_ino: (u64, u64),
+            post_stat: F,
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<(String, (u64, u64)), BridgeError>
+        where
+            F: FnOnce(RawFd, &CStr) -> Result<libc::stat, i32>,
+        {
             let short = bridge_id.strip_prefix("brg_").unwrap_or(bridge_id);
             let b8: String = short.chars().take(8).collect();
             let ledger_name = format!("b{b8}.pid.json");
@@ -4502,7 +4738,12 @@ mod linux_impl {
                 },
             };
             let bytes = serde_json::to_vec(&ledger).map_err(|_| BridgeError::IoFailed)?;
-            let dev_ino = self.inst_dir.write_atomic_ledger(&ledger_name, &bytes)?;
+            let dev_ino = self.inst_dir.write_atomic_ledger_with_post_stat(
+                &ledger_name,
+                &bytes,
+                post_stat,
+                residuals,
+            )?;
             Ok((ledger_name, dev_ino))
         }
 
@@ -4581,9 +4822,47 @@ mod linux_impl {
         }
     }
 
+    /// Owns the dedicated `"bridge-runtime-reaper"` background thread spawned
+    /// for production connection-level `BridgeRuntimeInstance` cleanup handoff
+    /// (B3-1).
+    ///
+    /// - Normal exit: drop the paired `BridgeRuntimeCleanupHandoff` first, then
+    ///   call `stop_and_join()` (outside `Drop`) so the idle thread exits cleanly.
+    /// - Cancellation / `Drop` path: drop `BridgeRuntimeCleanupWorker` without
+    ///   joining (strictly non-blocking); the detached thread finishes the
+    ///   handed-off `ShutdownRuntime` command, observes channel disconnect, and
+    ///   exits on its own.
+    pub struct BridgeRuntimeCleanupWorker {
+        thread: Option<std::thread::JoinHandle<()>>,
+        residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        handoff_fallback: Arc<LockFreeHandoffResiduals>,
+        stop_signal: Arc<ReaperStopSignal>,
+    }
+
+    impl BridgeRuntimeCleanupWorker {
+        pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
+            let mut out = self
+                .residuals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            self.handoff_fallback.snapshot_into(&mut out);
+            out
+        }
+
+        /// Explicitly stops and joins the dedicated runtime-cleanup reaper on
+        /// normal (non-Drop) exit paths after the paired handoff has been dropped.
+        pub fn stop_and_join(&mut self) {
+            self.stop_signal.request_stop(Instant::now());
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     /// Lock-free handoff handle that transfers `BridgeRuntimeInstance::shutdown`
-    /// filesystem cleanup from `Drop` (e.g., `connection.rs`) onto the dedicated
-    /// `bridge-spawner-reaper` thread via a single bounded `try_send` (B3-1 / B3-2).
+    /// filesystem cleanup from `Drop` (e.g., `connection.rs`) onto a dedicated
+    /// reaper thread via a single bounded `try_send` (B3-1 / B3-2).
     #[derive(Clone)]
     pub struct BridgeRuntimeCleanupHandoff {
         reaper_tx: mpsc::SyncSender<SpawnerCommand>,
@@ -4602,6 +4881,55 @@ mod linux_impl {
                 residuals,
                 handoff_fallback,
             }
+        }
+
+        /// Spawns a dedicated `"bridge-runtime-reaper"` thread and returns the
+        /// paired `(BridgeRuntimeCleanupHandoff, BridgeRuntimeCleanupWorker)`
+        /// for production `BridgeRuntimeCleanupGuard` wiring in `connection.rs`.
+        pub fn spawn_dedicated() -> Result<(Self, BridgeRuntimeCleanupWorker), BridgeError> {
+            let (reaper_tx, reaper_rx) = mpsc::sync_channel(REAPER_CHANNEL_CAPACITY);
+            let residuals = Arc::new(Mutex::new(Vec::new()));
+            let handoff_fallback = Arc::new(LockFreeHandoffResiduals::new());
+            let stop_signal = Arc::new(ReaperStopSignal::new());
+            let residuals_for_thread = Arc::clone(&residuals);
+            let fallback_for_thread = Arc::clone(&handoff_fallback);
+            let stop_for_thread = Arc::clone(&stop_signal);
+
+            let thread = std::thread::Builder::new()
+                .name("bridge-runtime-reaper".to_owned())
+                .spawn(move || {
+                    run_reaper_loop(
+                        reaper_rx,
+                        LinuxReaperBackend,
+                        residuals_for_thread,
+                        fallback_for_thread,
+                        stop_for_thread,
+                    );
+                })
+                .map_err(|_| BridgeError::SystemCallFailed)?;
+
+            let handoff = Self::new(
+                reaper_tx,
+                Arc::clone(&residuals),
+                Arc::clone(&handoff_fallback),
+            );
+            let worker = BridgeRuntimeCleanupWorker {
+                thread: Some(thread),
+                residuals,
+                handoff_fallback,
+                stop_signal,
+            };
+            Ok((handoff, worker))
+        }
+
+        pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
+            let mut out = self
+                .residuals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            self.handoff_fallback.snapshot_into(&mut out);
+            out
         }
 
         /// Strictly O(1) non-blocking handoff of runtime directory cleanup.
@@ -5468,6 +5796,7 @@ mod linux_impl {
         backend: B,
         residuals: Arc<Mutex<Vec<ResidualProcess>>>,
         handoff_fallback: Arc<LockFreeHandoffResiduals>,
+        stop_signal: Arc<ReaperStopSignal>,
     ) {
         let mut pending: Vec<ReapTicket> = Vec::new();
         let mut drain_deadline: Option<Instant> = None;
@@ -5689,12 +6018,55 @@ mod linux_impl {
                 handoff_fallback.drain_into(&mut guard);
             }
 
+            if let Some(sig_deadline) = stop_signal.deadline() {
+                drain_deadline = Some(match drain_deadline {
+                    Some(existing) => existing.min(sig_deadline),
+                    None => sig_deadline,
+                });
+            }
+
+            // When draining with an empty pending list before deadline, first
+            // process up to one channel-capacity batch of already-queued
+            // commands so queued `CleanupGrant`/`ShutdownRuntime`/`Reap`/
+            // `DrainAndStop` items are not abandoned before exit.
+            if let Some(deadline) = drain_deadline
+                && pending.is_empty()
+                && Instant::now() < deadline
+            {
+                for _ in 0..REAPER_CHANNEL_CAPACITY {
+                    match rx.try_recv() {
+                        Ok(more) => {
+                            handle_cmd(
+                                more,
+                                &mut pending,
+                                &mut drain_deadline,
+                                &mut drain_reply,
+                                &mut deferred_runtime_shutdown,
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(sig_deadline) = stop_signal.deadline() {
+                    drain_deadline = Some(match drain_deadline {
+                        Some(existing) => existing.min(sig_deadline),
+                        None => sig_deadline,
+                    });
+                }
+            }
+
             // If draining and either empty or deadline reached, finish!
             if let Some(deadline) = drain_deadline
                 && (pending.is_empty() || Instant::now() >= deadline)
             {
                 for ticket in &pending {
                     record_residual(ticket.pid, ResidualReason::UnreapedAfterSigkill);
+                }
+                {
+                    let mut guard = residuals
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    handoff_fallback.drain_into(&mut guard);
                 }
                 if let Some(rt) = deferred_runtime_shutdown.take() {
                     let has_res = !residuals
@@ -5722,7 +6094,7 @@ mod linux_impl {
             }
 
             let wait_timeout = if pending.is_empty() && drain_deadline.is_none() {
-                None
+                REAPER_IDLE_STOP_POLL
             } else {
                 let all_slow = !pending.is_empty()
                     && pending
@@ -5737,30 +6109,25 @@ mod linux_impl {
                 if let Some(deadline) = drain_deadline {
                     wait = wait.min(deadline.saturating_duration_since(Instant::now()));
                 }
-                Some(wait)
+                wait
             };
 
-            let cmd_opt = match wait_timeout {
-                None => match rx.recv() {
-                    Ok(cmd) => Some(cmd),
-                    Err(_) => {
-                        if pending.is_empty() && deferred_runtime_shutdown.is_none() {
-                            return;
-                        }
+            let cmd_opt = match rx.recv_timeout(wait_timeout) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if pending.is_empty() && deferred_runtime_shutdown.is_none() {
+                        let mut guard = residuals
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        handoff_fallback.drain_into(&mut guard);
+                        return;
+                    }
+                    if drain_deadline.is_none() {
                         drain_deadline = Some(Instant::now() + Duration::from_millis(500));
-                        None
                     }
-                },
-                Some(dur) => match rx.recv_timeout(dur) {
-                    Ok(cmd) => Some(cmd),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        if drain_deadline.is_none() {
-                            drain_deadline = Some(Instant::now() + Duration::from_millis(500));
-                        }
-                        None
-                    }
-                },
+                    None
+                }
             };
 
             if let Some(cmd) = cmd_opt {
@@ -5771,15 +6138,22 @@ mod linux_impl {
                     &mut drain_reply,
                     &mut deferred_runtime_shutdown,
                 );
-                // Drain any immediately queued commands before polling.
-                while let Ok(more) = rx.try_recv() {
-                    handle_cmd(
-                        more,
-                        &mut pending,
-                        &mut drain_deadline,
-                        &mut drain_reply,
-                        &mut deferred_runtime_shutdown,
-                    );
+                // Drain up to one channel-capacity batch of immediately queued
+                // commands before polling so continuous floods cannot starve
+                // deadline or reaping checks.
+                for _ in 0..REAPER_CHANNEL_CAPACITY {
+                    match rx.try_recv() {
+                        Ok(more) => {
+                            handle_cmd(
+                                more,
+                                &mut pending,
+                                &mut drain_deadline,
+                                &mut drain_reply,
+                                &mut deferred_runtime_shutdown,
+                            );
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
 
@@ -6439,7 +6813,8 @@ mod linux_impl {
         pub(super) reaper_tx: mpsc::SyncSender<SpawnerCommand>,
         pub(super) reaper_residuals: Arc<Mutex<Vec<ResidualProcess>>>,
         pub(super) handoff_fallback: Arc<LockFreeHandoffResiduals>,
-        reaper_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        pub(super) reaper_stop_signal: Arc<ReaperStopSignal>,
+        pub(super) reaper_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
         closed: Arc<AtomicBool>,
         shutdown_completed: AtomicBool,
         pub(super) handoff_failed: Arc<AtomicBool>,
@@ -6454,24 +6829,27 @@ mod linux_impl {
             check_pidfd_self_support()?;
             let locked_binary = LockedBinary::lock(&config.bridge_binary)?;
 
+            let reaper_residuals = Arc::new(Mutex::new(Vec::new()));
             let (runtime_instance, owns_runtime_instance) = match &config.runtime_instance {
                 Some(inst) => (Arc::clone(inst), false),
                 None => (
-                    Arc::new(BridgeRuntimeInstance::acquire(
+                    Arc::new(BridgeRuntimeInstance::acquire_with_residuals(
                         config.runtime_dir.as_deref(),
                         config.state_dir.as_deref(),
                         &config.environment_id,
                         &locked_binary,
+                        Some(&reaper_residuals),
                     )?),
                     true,
                 ),
             };
 
             let (reaper_tx, reaper_rx) = mpsc::sync_channel(REAPER_CHANNEL_CAPACITY);
-            let reaper_residuals = Arc::new(Mutex::new(Vec::new()));
             let handoff_fallback = Arc::new(LockFreeHandoffResiduals::new());
+            let reaper_stop_signal = Arc::new(ReaperStopSignal::new());
             let residuals_for_thread = Arc::clone(&reaper_residuals);
             let fallback_for_thread = Arc::clone(&handoff_fallback);
+            let stop_for_thread = Arc::clone(&reaper_stop_signal);
 
             let reaper_handle = std::thread::Builder::new()
                 .name("bridge-spawner-reaper".to_owned())
@@ -6481,6 +6859,7 @@ mod linux_impl {
                         LinuxReaperBackend,
                         residuals_for_thread,
                         fallback_for_thread,
+                        stop_for_thread,
                     );
                 })
                 .map_err(|_| BridgeError::SystemCallFailed)?;
@@ -6500,11 +6879,36 @@ mod linux_impl {
                 reaper_tx,
                 reaper_residuals,
                 handoff_fallback,
+                reaper_stop_signal,
                 reaper_thread: Mutex::new(Some(reaper_handle)),
                 closed: Arc::new(AtomicBool::new(false)),
                 shutdown_completed: AtomicBool::new(false),
                 handoff_failed: Arc::new(AtomicBool::new(false)),
             })
+        }
+
+        /// Strictly O(1) non-blocking check used on cancellation paths before
+        /// `shutdown().await` could run: returns `true` if any active grant or
+        /// residual exists (or conservatively `true` when locks are contended).
+        pub fn has_pending_work_or_residuals_nonblocking(&self) -> bool {
+            if self.handoff_failed.load(Ordering::Acquire)
+                || self.handoff_fallback.has_any_nonblocking()
+            {
+                return true;
+            }
+            let grants_busy = match self.grants.try_lock() {
+                Ok(g) => !g.is_empty(),
+                Err(TryLockError::Poisoned(p)) => !p.into_inner().is_empty(),
+                Err(TryLockError::WouldBlock) => true,
+            };
+            if grants_busy {
+                return true;
+            }
+            match self.reaper_residuals.try_lock() {
+                Ok(r) => !r.is_empty(),
+                Err(TryLockError::Poisoned(p)) => !p.into_inner().is_empty(),
+                Err(TryLockError::WouldBlock) => true,
+            }
         }
 
         pub fn runtime_instance(&self) -> &Arc<BridgeRuntimeInstance> {
@@ -6830,20 +7234,24 @@ mod linux_impl {
                 }
             };
 
-            // Atomically write & inode-bind `b<b8>.pid.json`.
-            let (ledger_name, ledger_dev_ino) = match self.runtime_instance.write_bridge_ledger(
-                &bridge_id,
-                child_pid,
-                child_starttime,
-                self.locked_binary.dev_ino(),
-            ) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    wipe_bytes(&mut boot_payload);
-                    cleanup_spawned_on_err(None);
-                    return Err(e);
-                }
-            };
+            // Atomically write & inode-bind `b<b8>.pid.json` with production
+            // residual sink so post-rename cleanup failures record
+            // `ResidualReason::RuntimeCleanupFailed`.
+            let (ledger_name, ledger_dev_ino) =
+                match self.runtime_instance.write_bridge_ledger_with_residuals(
+                    &bridge_id,
+                    child_pid,
+                    child_starttime,
+                    self.locked_binary.dev_ino(),
+                    Some(&self.reaper_residuals),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        wipe_bytes(&mut boot_payload);
+                        cleanup_spawned_on_err(None);
+                        return Err(e);
+                    }
+                };
 
             // Write 6-segment NUL-terminated bootstrap payload and close `boot_write_fd` immediately.
             let write_res = write_all_fd(boot_write_fd.as_raw_fd(), &boot_payload);
@@ -7021,41 +7429,83 @@ mod linux_impl {
             let owner_pid = self.runtime_instance.owner_identity().pid;
             let deadline = Instant::now() + self.config.shutdown_policy.reap_drain;
             let (reply_tx, reply_rx) = oneshot::channel();
-            let mut report = if self
-                .reaper_tx
-                .try_send(SpawnerCommand::DrainAndStop { deadline, reply_tx })
-                .is_ok()
-            {
-                match tokio::time::timeout(
-                    self.config.shutdown_policy.reap_drain + Duration::from_millis(200),
-                    reply_rx,
-                )
-                .await
-                {
+
+            // Bounded delivery of `DrainAndStop` (B3-2): if the channel is
+            // transiently `Full`, retry briefly while the live reaper drains
+            // queued commands. If still `Full` after the retry budget or
+            // `Disconnected`, arm the wait-free out-of-band `reaper_stop_signal`
+            // and record `ReaperHandoffFailed` so the live reaper is guaranteed
+            // to stop even when the queue contains non-stopping commands and
+            // senders remain alive.
+            let send_deadline = Instant::now()
+                + (self.config.shutdown_policy.reap_drain / 2).min(Duration::from_millis(100));
+            let mut pending_cmd = Some(SpawnerCommand::DrainAndStop { deadline, reply_tx });
+            let mut drain_cmd_sent = false;
+            while let Some(cmd) = pending_cmd.take() {
+                match self.reaper_tx.try_send(cmd) {
+                    Ok(()) => {
+                        drain_cmd_sent = true;
+                    }
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        if Instant::now() >= send_deadline {
+                            self.reaper_stop_signal.request_stop(deadline);
+                            self.record_host_handoff_failed(owner_pid);
+                            break;
+                        }
+                        pending_cmd = Some(returned);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        self.reaper_stop_signal.request_stop(deadline);
+                        self.record_host_handoff_failed(owner_pid);
+                        break;
+                    }
+                }
+            }
+
+            let mut report = if drain_cmd_sent {
+                let wait_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .saturating_add(Duration::from_millis(200));
+                match tokio::time::timeout(wait_budget, reply_rx).await {
                     Ok(Ok(rep)) => rep,
                     _ => {
+                        self.reaper_stop_signal.request_stop(deadline);
                         self.record_host_handoff_failed(owner_pid);
-                        BridgeShutdownReport {
-                            residual_pids: self
-                                .reaper_residuals
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone(),
-                            runtime_cleanup_inconsistent: false,
-                        }
+                        BridgeShutdownReport::default()
                     }
                 }
             } else {
-                self.record_host_handoff_failed(owner_pid);
-                BridgeShutdownReport {
-                    residual_pids: self
-                        .reaper_residuals
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                    runtime_cleanup_inconsistent: false,
-                }
+                BridgeShutdownReport::default()
             };
+
+            // Always arm out-of-band stop signal before bounded join so the
+            // reaper thread cannot block forever waiting on `rx.recv()`.
+            self.reaper_stop_signal.request_stop(deadline);
+
+            let handle = self
+                .reaper_thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(handle) = handle {
+                let (done_tx, done_rx) = oneshot::channel::<()>();
+                let join_task = tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                    let _ = done_tx.send(());
+                });
+                drop(join_task);
+                let join_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .saturating_add(Duration::from_millis(250));
+                if tokio::time::timeout(join_budget, done_rx).await.is_err() {
+                    self.record_host_handoff_failed(owner_pid);
+                }
+            }
+
+            // Merge all residuals (including any recorded by the reaper during
+            // its final exit steps or by a bounded join timeout) BEFORE
+            // deciding whether `runtime_instance.shutdown(...)` retains ledgers.
             {
                 let mut guard = self
                     .reaper_residuals
@@ -7078,18 +7528,6 @@ mod linux_impl {
                     pid: owner_pid,
                     reason: ResidualReason::ReaperHandoffFailed,
                 });
-            }
-
-            let handle = self
-                .reaper_thread
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
-            if let Some(handle) = handle {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = handle.join();
-                })
-                .await;
             }
 
             if self.owns_runtime_instance
@@ -7186,6 +7624,7 @@ mod linux_impl {
                             // Release lock FD only; retain ledgers on disk for next startup sweep.
                             rt.release_locks_nonblocking();
                         }
+                        self.reaper_stop_signal.request_stop(deadline);
                         self.record_host_handoff_failed(owner_pid);
                     }
                 }
@@ -7207,6 +7646,7 @@ mod linux_impl {
                         {
                             rt.release_locks_nonblocking();
                         }
+                        self.reaper_stop_signal.request_stop(deadline);
                         self.record_host_handoff_failed(owner_pid);
                     }
                 }
@@ -8671,6 +9111,16 @@ mod non_linux_impl {
             Err(BridgeError::UnsupportedPlatform)
         }
 
+        pub fn acquire_with_residuals(
+            _runtime_dir: Option<&Path>,
+            _state_dir: Option<&Path>,
+            _environment_id: &str,
+            _locked_exe: &LockedBinary,
+            _residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
         pub fn shutdown(&self, _has_residuals: bool) -> Result<(), BridgeError> {
             Ok(())
         }
@@ -8678,10 +9128,28 @@ mod non_linux_impl {
         pub fn release_locks_nonblocking(&self) {}
     }
 
+    pub struct BridgeRuntimeCleanupWorker;
+
+    impl BridgeRuntimeCleanupWorker {
+        pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
+            Vec::new()
+        }
+
+        pub fn stop_and_join(&mut self) {}
+    }
+
     #[derive(Clone)]
     pub struct BridgeRuntimeCleanupHandoff;
 
     impl BridgeRuntimeCleanupHandoff {
+        pub fn spawn_dedicated() -> Result<(Self, BridgeRuntimeCleanupWorker), BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
+            Vec::new()
+        }
+
         pub fn try_handoff_shutdown(
             &self,
             _runtime: Arc<BridgeRuntimeInstance>,
@@ -8717,6 +9185,10 @@ mod non_linux_impl {
             BridgeRuntimeCleanupHandoff
         }
 
+        pub fn has_pending_work_or_residuals_nonblocking(&self) -> bool {
+            false
+        }
+
         pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
             Vec::new()
         }
@@ -8744,15 +9216,16 @@ mod non_linux_impl {
 
 #[cfg(target_os = "linux")]
 pub use linux_impl::{
-    BridgeGrantHandle, BridgeRuntimeCleanupHandoff, BridgeRuntimeInstance, LockedBinary,
-    McpBridgeHost, OwnedBridgeProcess, PinnedRuntimeDir, run_bridge_cli,
-    sweep_stale_bridge_runtimes,
+    BridgeGrantHandle, BridgeRuntimeCleanupHandoff, BridgeRuntimeCleanupWorker,
+    BridgeRuntimeInstance, LockedBinary, McpBridgeHost, OwnedBridgeProcess, PinnedRuntimeDir,
+    run_bridge_cli, sweep_stale_bridge_runtimes,
 };
 
 #[cfg(not(target_os = "linux"))]
 pub use non_linux_impl::{
-    BridgeGrantHandle, BridgeRuntimeCleanupHandoff, BridgeRuntimeInstance, LockedBinary,
-    McpBridgeHost, PinnedRuntimeDir, run_bridge_cli, sweep_stale_bridge_runtimes,
+    BridgeGrantHandle, BridgeRuntimeCleanupHandoff, BridgeRuntimeCleanupWorker,
+    BridgeRuntimeInstance, LockedBinary, McpBridgeHost, PinnedRuntimeDir, run_bridge_cli,
+    sweep_stale_bridge_runtimes,
 };
 
 // ---------------------------------------------------------------------------
@@ -9975,6 +10448,7 @@ mod tests {
             rb,
             Arc::clone(&residuals),
             Arc::clone(&handoff_fallback),
+            Arc::new(ReaperStopSignal::new()),
         );
         let report = reply_rx
             .try_recv()
@@ -11489,7 +11963,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(999_801, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
-            run_reaper_loop(reaper_rx, backend, reaper_res_clone, reaper_fb_clone);
+            run_reaper_loop(
+                reaper_rx,
+                backend,
+                reaper_res_clone,
+                reaper_fb_clone,
+                Arc::new(ReaperStopSignal::new()),
+            );
         });
 
         let l1 = inst_dir
@@ -12057,11 +12537,12 @@ mod tests {
             inst_dir: &PinnedRuntimeDir,
             name: &str,
             bytes: &[u8],
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
         ) -> Result<(u64, u64), BridgeError> {
             if self.fail_point == AcquireFailPoint::WriteOwnerErr {
                 return Err(BridgeError::IoFailed);
             }
-            inst_dir.write_atomic_ledger(name, bytes)
+            inst_dir.write_atomic_ledger_with_residuals(name, bytes, residuals)
         }
         fn post_owner_write_hook(&self, inst_dir: &PinnedRuntimeDir) -> Result<(), BridgeError> {
             match self.fail_point {
@@ -12342,7 +12823,13 @@ mod tests {
         .unwrap();
 
         let started = Instant::now();
-        run_reaper_loop(rx, rb, Arc::clone(&residuals), Arc::clone(&fallback));
+        run_reaper_loop(
+            rx,
+            rb,
+            Arc::clone(&residuals),
+            Arc::clone(&fallback),
+            Arc::new(ReaperStopSignal::new()),
+        );
         let elapsed = started.elapsed();
         let report = reply_rx.try_recv().unwrap();
 
@@ -12458,7 +12945,15 @@ mod tests {
         let reaper2 = std::thread::spawn({
             let r = Arc::clone(&res2);
             let f = Arc::clone(&fb2);
-            move || run_reaper_loop(rrx2, FakeReaperBackend::new(), r, f)
+            move || {
+                run_reaper_loop(
+                    rrx2,
+                    FakeReaperBackend::new(),
+                    r,
+                    f,
+                    Arc::new(ReaperStopSignal::new()),
+                )
+            }
         });
 
         let mut failed2 = false;
@@ -12613,6 +13108,7 @@ mod tests {
             FakeReaperBackend::new(),
             Arc::clone(&res4),
             Arc::clone(&fb4),
+            Arc::new(ReaperStopSignal::new()),
         );
         let rep4 = reply_rx4.await.unwrap();
         assert!(rep4.residual_pids.is_empty());
@@ -13248,5 +13744,581 @@ mod tests {
             1234,
             9999
         ));
+    }
+
+    /// B3-2 regression: `DrainAndStop` hitting `Full` against a LIVE reaper
+    /// whose channel holds non-stopping commands (`UnlinkLedger`/`Reap`) while
+    /// `reaper_tx` stays alive MUST NEVER deadlock `McpBridgeHost::shutdown()`.
+    /// Covers:
+    /// 1. Transient `Full` -> bounded retry delivers `DrainAndStop` cleanly.
+    /// 2. Persistent `Full` past retry budget -> out-of-band `ReaperStopSignal`
+    ///    stops the live reaper once unblocked (even with live `reaper_tx` and
+    ///    non-stopping commands), returning `ReaperHandoffFailed` + retained ledgers.
+    /// 3. Wedged reaper past join budget -> bounded join prevents permanent hang.
+    #[tokio::test]
+    async fn b3_2_drain_and_stop_full_live_reaper_never_deadlocks() {
+        struct GatedReaperBackend {
+            entered: Arc<std::sync::Barrier>,
+            release_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            gated_pid: u32,
+            entered_once: AtomicBool,
+        }
+
+        impl ReaperBackend for GatedReaperBackend {
+            fn kill_process_group(&self, _pgid: u32, _signal: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn kill_pid(&self, _pid: u32, _signal: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn waitpid_nohang(&self, pid: u32) -> Result<WaitOutcome, i32> {
+                if pid == self.gated_pid && !self.entered_once.swap(true, Ordering::AcqRel) {
+                    self.entered.wait();
+                    let (lock, cvar) = &*self.release_gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                }
+                Ok(WaitOutcome::Exited(0))
+            }
+            fn probe_alive(&self, _pid: u32, _expected_starttime: u64) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+        }
+
+        let tmp = make_secure_tempdir();
+
+        // Helper to build a real `McpBridgeHost` whose live reaper uses a small
+        // channel (capacity 4) + `GatedReaperBackend` so we can deterministically
+        // saturate the REAL live reaper's channel with non-stopping commands.
+        let build_gated_host = |name: &str, reap_drain: Duration, gated_pid: u32| {
+            let rt_dir = tmp.path().join(name);
+            let mut cfg = BridgeHostConfig::new(
+                name,
+                "acct",
+                1,
+                std::env::current_exe().expect("current_exe"),
+            );
+            cfg.runtime_dir = Some(rt_dir.clone());
+            cfg.shutdown_policy.reap_drain = reap_drain;
+            let mut host =
+                McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).expect("host");
+
+            // Stop and join the default reaper cleanly before replacing with the
+            // small-channel live gated reaper.
+            let orig_stop = Arc::clone(&host.reaper_stop_signal);
+            orig_stop.request_stop(Instant::now());
+            if let Some(h) = host.reaper_thread.lock().unwrap().take() {
+                let _ = h.join();
+            }
+
+            let (tx, rx) = mpsc::sync_channel(4);
+            let stop_sig = Arc::new(ReaperStopSignal::new());
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let backend = GatedReaperBackend {
+                entered: Arc::clone(&entered),
+                release_gate: Arc::clone(&release_gate),
+                gated_pid,
+                entered_once: AtomicBool::new(false),
+            };
+            let res_c = Arc::clone(&host.reaper_residuals);
+            let fb_c = Arc::clone(&host.handoff_fallback);
+            let stop_c = Arc::clone(&stop_sig);
+            let thread = std::thread::Builder::new()
+                .name(format!("gated-reaper-{name}"))
+                .spawn(move || {
+                    run_reaper_loop(rx, backend, res_c, fb_c, stop_c);
+                })
+                .expect("spawn gated reaper");
+
+            host.reaper_tx = tx;
+            host.reaper_stop_signal = stop_sig;
+            *host.reaper_thread.lock().unwrap() = Some(thread);
+            (host, rt_dir, entered, release_gate)
+        };
+
+        let make_noop_unlink =
+            |inst_dir: &Arc<PinnedRuntimeDir>, pid: u32| SpawnerCommand::UnlinkLedger {
+                pid,
+                inst_dir: Arc::clone(inst_dir),
+                ledger_name: format!("b{pid:08}.pid.json"),
+                ledger_dev_ino: (0, 0),
+                ledger_claimed: Arc::new(AtomicBool::new(true)),
+                retain_ledger: Arc::new(AtomicBool::new(true)),
+            };
+
+        // --- Sub-test 1: Transient `Full` -> retry delivers `DrainAndStop` cleanly ---
+        {
+            let (host, rt_dir, entered, gate) =
+                build_gated_host("env_das_transient", Duration::from_millis(200), 81001);
+            let inst_dir = host.runtime_instance().inst_dir();
+            let inst_name = host.runtime_instance().inst_dir_name().to_owned();
+            // Enqueue ticket that pauses the live reaper inside `waitpid_nohang`.
+            host.reaper_tx
+                .send(SpawnerCommand::Reap(ReapTicket {
+                    pid: 81001,
+                    expected_starttime_ticks: 1,
+                    inst_dir: Arc::clone(&inst_dir),
+                    ledger_name: String::new(),
+                    ledger_dev_ino: (0, 0),
+                    reaped_by_host: Arc::new(AtomicBool::new(false)),
+                    ledger_claimed: Arc::new(AtomicBool::new(true)),
+                    retain_ledger: Arc::new(AtomicBool::new(true)),
+                    enqueued_at: Instant::now(),
+                    consecutive_wait_errors: 0,
+                    slow_notified: false,
+                }))
+                .unwrap();
+            entered.wait();
+            // Fill all 4 channel slots with non-stopping commands!
+            for idx in 0..4u32 {
+                host.reaper_tx
+                    .try_send(make_noop_unlink(&inst_dir, 81100 + idx))
+                    .expect("fill channel slot");
+            }
+            assert!(
+                matches!(
+                    host.reaper_tx.try_send(make_noop_unlink(&inst_dir, 81199)),
+                    Err(mpsc::TrySendError::Full(_))
+                ),
+                "channel must be genuinely Full before shutdown()"
+            );
+
+            // Release the live reaper after 15ms (within the 100ms retry window).
+            let gate_c = Arc::clone(&gate);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                let (lock, cvar) = &*gate_c;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            });
+
+            let report = tokio::time::timeout(Duration::from_secs(2), host.shutdown())
+                .await
+                .expect("transient Full DrainAndStop must not deadlock");
+            releaser.join().unwrap();
+
+            assert!(
+                report.residual_pids.is_empty(),
+                "transient Full retry should deliver DrainAndStop cleanly: {:?}",
+                report.residual_pids
+            );
+            assert!(
+                !rt_dir
+                    .join(&sha256_hex(b"env_das_transient")[..12])
+                    .join(inst_name)
+                    .exists(),
+                "clean shutdown after transient Full should remove runtime dir"
+            );
+        }
+
+        // --- Sub-test 2: Persistent `Full` past retry budget + live reaper + non-stopping cmds ---
+        // Exact BLOCKER 2 deadlock scenario: `DrainAndStop` CANNOT be sent (`Full`),
+        // channel holds ONLY non-stopping commands, and `host.reaper_tx` stays ALIVE.
+        {
+            let (host, rt_dir, entered, gate) =
+                build_gated_host("env_das_persistent", Duration::from_millis(60), 82001);
+            let inst_dir = host.runtime_instance().inst_dir();
+            let inst_name = host.runtime_instance().inst_dir_name().to_owned();
+            let owner_pid = host.runtime_instance().owner_identity().pid;
+            host.reaper_tx
+                .send(SpawnerCommand::Reap(ReapTicket {
+                    pid: 82001,
+                    expected_starttime_ticks: 1,
+                    inst_dir: Arc::clone(&inst_dir),
+                    ledger_name: String::new(),
+                    ledger_dev_ino: (0, 0),
+                    reaped_by_host: Arc::new(AtomicBool::new(false)),
+                    ledger_claimed: Arc::new(AtomicBool::new(true)),
+                    retain_ledger: Arc::new(AtomicBool::new(true)),
+                    enqueued_at: Instant::now(),
+                    consecutive_wait_errors: 0,
+                    slow_notified: false,
+                }))
+                .unwrap();
+            entered.wait();
+            for idx in 0..4u32 {
+                host.reaper_tx
+                    .try_send(make_noop_unlink(&inst_dir, 82100 + idx))
+                    .expect("fill channel slot");
+            }
+            // Keep an extra live sender clone too (proving reaper exits even with live senders!).
+            let _extra_live_sender = host.reaper_tx.clone();
+
+            // Hold gate 60ms (> 30ms send_deadline) so DrainAndStop fails with Full!
+            let gate_c = Arc::clone(&gate);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let (lock, cvar) = &*gate_c;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            });
+
+            let report = tokio::time::timeout(Duration::from_secs(2), host.shutdown())
+                .await
+                .expect("persistent Full DrainAndStop with live reaper MUST NOT deadlock");
+            releaser.join().unwrap();
+
+            assert!(
+                report.residual_pids.contains(&ResidualProcess {
+                    pid: owner_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "persistent Full DrainAndStop must report ReaperHandoffFailed: {:?}",
+                report.residual_pids
+            );
+            assert!(
+                rt_dir
+                    .join(&sha256_hex(b"env_das_persistent")[..12])
+                    .join(inst_name)
+                    .join("owner.json")
+                    .exists(),
+                "persistent Full DrainAndStop must retain ledgers on disk"
+            );
+        }
+
+        // --- Sub-test 3: Reaper wedged past join budget -> bounded join prevents infinite wait ---
+        {
+            let (host, rt_dir, entered, gate) =
+                build_gated_host("env_das_wedged", Duration::from_millis(30), 83001);
+            let inst_dir = host.runtime_instance().inst_dir();
+            let inst_name = host.runtime_instance().inst_dir_name().to_owned();
+            let owner_pid = host.runtime_instance().owner_identity().pid;
+            host.reaper_tx
+                .send(SpawnerCommand::Reap(ReapTicket {
+                    pid: 83001,
+                    expected_starttime_ticks: 1,
+                    inst_dir: Arc::clone(&inst_dir),
+                    ledger_name: String::new(),
+                    ledger_dev_ino: (0, 0),
+                    reaped_by_host: Arc::new(AtomicBool::new(false)),
+                    ledger_claimed: Arc::new(AtomicBool::new(true)),
+                    retain_ledger: Arc::new(AtomicBool::new(true)),
+                    enqueued_at: Instant::now(),
+                    consecutive_wait_errors: 0,
+                    slow_notified: false,
+                }))
+                .unwrap();
+            entered.wait();
+            for idx in 0..4u32 {
+                host.reaper_tx
+                    .try_send(make_noop_unlink(&inst_dir, 83100 + idx))
+                    .expect("fill channel slot");
+            }
+
+            let report = tokio::time::timeout(Duration::from_secs(2), host.shutdown())
+                .await
+                .expect("wedged reaper must exit shutdown via bounded join");
+
+            // Unblock the wedged test thread so it cleans up cleanly before test return.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+
+            assert!(
+                report.residual_pids.contains(&ResidualProcess {
+                    pid: owner_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "bounded join timeout must record ReaperHandoffFailed"
+            );
+            assert!(
+                rt_dir
+                    .join(&sha256_hex(b"env_das_wedged")[..12])
+                    .join(inst_name)
+                    .join("owner.json")
+                    .exists(),
+                "bounded join timeout must retain ledgers on disk"
+            );
+        }
+    }
+
+    /// B3-2 regression: `LockFreeHandoffResiduals` MUST NEVER overwrite
+    /// unconsumed records when >64 distinct `(pid, reason)` entries arrive,
+    /// MUST preserve all entries across non-destructive `snapshot_into` and
+    /// `drain_into` (including under concurrent multi-threaded contention),
+    /// and MUST surface `overflowed` as an observable `ReaperHandoffFailed`
+    /// residual if overflow delivery ever fails.
+    #[test]
+    fn b3_2_lock_free_handoff_residuals_over_64_never_overwrites_and_overflowed_observable() {
+        let all_reasons = [
+            ResidualReason::UnreapedAfterSigkill,
+            ResidualReason::EchildStillAlive,
+            ResidualReason::WaitpidError,
+            ResidualReason::ReaperHandoffFailed,
+            ResidualReason::SignalFailed,
+            ResidualReason::AcquireRollbackFailed,
+            ResidualReason::RuntimeCleanupFailed,
+        ];
+
+        // --- Part 1: Single-threaded >64 (128 distinct `(pid, reason)`) ---
+        let fb = LockFreeHandoffResiduals::new();
+        assert!(!fb.has_any_nonblocking());
+        let mut expected = Vec::with_capacity(128);
+        for i in 0..128u32 {
+            let pid = 50_000 + i;
+            let reason = all_reasons[(i as usize) % all_reasons.len()];
+            fb.record(pid, reason);
+            expected.push(ResidualProcess { pid, reason });
+        }
+        assert!(fb.has_any_nonblocking());
+
+        // Non-destructive snapshot #1 and #2 MUST both return all 128 distinct entries.
+        for pass in 1..=2 {
+            let mut snap = Vec::new();
+            fb.snapshot_into(&mut snap);
+            assert_eq!(
+                snap.len(),
+                128,
+                "snapshot pass {pass} must preserve all 128 distinct residuals without overwrite"
+            );
+            for item in &expected {
+                assert!(
+                    snap.contains(item),
+                    "snapshot pass {pass} missing {:?}",
+                    item
+                );
+            }
+        }
+
+        // `drain_into` MUST return all 128 distinct entries and then leave empty.
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 128);
+        for item in &expected {
+            assert!(drained.contains(item), "drain missing {:?}", item);
+        }
+        assert!(!fb.has_any_nonblocking());
+        let mut second_drain = Vec::new();
+        fb.drain_into(&mut second_drain);
+        assert!(second_drain.is_empty());
+
+        // --- Part 2: Concurrent multi-threaded contention (>64 via `record_residual_nonblocking`) ---
+        let shared_res = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let shared_fb = Arc::new(LockFreeHandoffResiduals::new());
+        let lock_guard = shared_res.lock().unwrap();
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let r = Arc::clone(&shared_res);
+            let f = Arc::clone(&shared_fb);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..32u32 {
+                    let pid = 60_000 + t * 100 + j;
+                    let reason = all_reasons[((t + j) as usize) % all_reasons.len()];
+                    record_residual_nonblocking(&r, &f, pid, reason);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            lock_guard.is_empty(),
+            "held mutex must have forced all 128 recordings onto lock-free fallback"
+        );
+        drop(lock_guard);
+
+        let mut conc_snap = Vec::new();
+        shared_fb.snapshot_into(&mut conc_snap);
+        assert_eq!(conc_snap.len(), 128);
+        let mut conc_drain = Vec::new();
+        shared_fb.drain_into(&mut conc_drain);
+        assert_eq!(conc_drain.len(), 128);
+        for t in 0..4u32 {
+            for j in 0..32u32 {
+                let pid = 60_000 + t * 100 + j;
+                let reason = all_reasons[((t + j) as usize) % all_reasons.len()];
+                assert!(conc_drain.contains(&ResidualProcess { pid, reason }));
+            }
+        }
+
+        // --- Part 3: Defensive `overflowed` flag MUST be read and converted into a residual ---
+        let fb_ov = LockFreeHandoffResiduals::new();
+        for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+            fb_ov.record(70_000 + i, ResidualReason::UnreapedAfterSigkill);
+        }
+        fb_ov.close_overflow_for_test();
+        fb_ov.record(79_999, ResidualReason::WaitpidError);
+
+        let self_pid = std::process::id();
+        let mut ov_snap = Vec::new();
+        fb_ov.snapshot_into(&mut ov_snap);
+        assert_eq!(
+            ov_snap.len(),
+            HANDOFF_FALLBACK_SLOTS + 1,
+            "all 64 fast-path entries must remain un-overwritten plus overflowed residual"
+        );
+        for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+            assert!(ov_snap.contains(&ResidualProcess {
+                pid: 70_000 + i,
+                reason: ResidualReason::UnreapedAfterSigkill,
+            }));
+        }
+        assert!(ov_snap.contains(&ResidualProcess {
+            pid: self_pid,
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+
+        let mut ov_drain = Vec::new();
+        fb_ov.drain_into(&mut ov_drain);
+        assert_eq!(ov_drain.len(), HANDOFF_FALLBACK_SLOTS + 1);
+        assert!(ov_drain.contains(&ResidualProcess {
+            pid: self_pid,
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+    }
+
+    /// Non-blocking production residual sink regression:
+    /// verifies that BOTH production ledger paths (`BridgeRuntimeInstance::acquire_with`
+    /// `owner.json` write and `McpBridgeHost` `write_bridge_ledger_with_residuals`)
+    /// propagate real residual sinks so post-rename cleanup failures record
+    /// `ResidualReason::RuntimeCleanupFailed` observably in host snapshots & shutdown reports.
+    #[tokio::test]
+    async fn nonblocking_production_ledger_residual_sink_surfaces_runtime_cleanup_failed() {
+        let tmp = make_secure_tempdir();
+
+        // 1. Production `McpBridgeHost` residual sink wired through
+        //    `BridgeRuntimeInstance::write_bridge_ledger_with_post_stat(..., Some(&host.reaper_residuals))`.
+        let rt_dir = tmp.path().join("rt_prod_ledger_sink");
+        let mut cfg = BridgeHostConfig::new(
+            "env_prod_sink",
+            "acct",
+            1,
+            std::env::current_exe().expect("current_exe"),
+        );
+        cfg.runtime_dir = Some(rt_dir.clone());
+        let host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).expect("host");
+        let inst_name = host.runtime_instance().inst_dir_name().to_owned();
+        let inst_path = rt_dir
+            .join(&sha256_hex(b"env_prod_sink")[..12])
+            .join(&inst_name);
+        let foreign_tmp = inst_path.join("foreign_bridge.tmp");
+        let target_ledger = inst_path.join("bdeadbeef.pid.json");
+
+        let err = host
+            .runtime_instance()
+            .write_bridge_ledger_with_post_stat(
+                "brg_deadbeef01",
+                99901,
+                12345,
+                host.locked_binary_dev_ino(),
+                |_dir_fd, _cname| {
+                    std::fs::write(&foreign_tmp, b"foreign-bridge").unwrap();
+                    std::fs::rename(&foreign_tmp, &target_ledger).unwrap();
+                    Err(libc::EIO)
+                },
+                Some(&host.reaper_residuals),
+            )
+            .unwrap_err();
+        assert_eq!(err, BridgeError::LedgerInconsistent);
+        assert_eq!(std::fs::read(&target_ledger).unwrap(), b"foreign-bridge");
+
+        let expected_residual = ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::RuntimeCleanupFailed,
+        };
+        assert!(
+            host.residual_snapshot().contains(&expected_residual),
+            "host.residual_snapshot() must observe RuntimeCleanupFailed"
+        );
+        let report = host.shutdown().await;
+        assert!(
+            report.residual_pids.contains(&expected_residual),
+            "BridgeShutdownReport must include RuntimeCleanupFailed"
+        );
+        assert!(
+            inst_path.join("owner.json").exists(),
+            "RuntimeCleanupFailed residual must cause shutdown to retain owner.json"
+        );
+
+        // 2. Production `AcquireBackend::write_owner_ledger` forwards `rollback_residuals`
+        //    so post-rename cleanup failure during `acquire_with` records `RuntimeCleanupFailed`.
+        struct ForeignSwapOwnerAcquireBackend {
+            inst_path_out: Mutex<Option<PathBuf>>,
+        }
+        impl AcquireBackend for ForeignSwapOwnerAcquireBackend {
+            fn check_pidfd_supported(&self) -> Result<(), BridgeError> {
+                Ok(())
+            }
+            fn host_pid(&self) -> u32 {
+                std::process::id()
+            }
+            fn random_nonce(&self) -> Result<String, BridgeError> {
+                Ok("ab12cd34".to_owned())
+            }
+            fn try_flock_inst_dir(&self, inst_dir: &PinnedRuntimeDir) -> Result<bool, BridgeError> {
+                inst_dir.try_flock_exclusive()
+            }
+            fn create_lock_file(
+                &self,
+                inst_dir: &PinnedRuntimeDir,
+                name: &str,
+            ) -> Result<(OwnedFd, (u64, u64)), BridgeError> {
+                inst_dir.create_exclusive_lock_file(name)
+            }
+            fn read_host_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+                read_proc_stat_raw(pid)
+            }
+            fn read_boot_id(&self) -> Result<String, BridgeError> {
+                read_boot_id_raw()
+            }
+            fn serialize_owner_ledger(&self, ledger: &OwnerLedger) -> Result<Vec<u8>, BridgeError> {
+                serde_json::to_vec(ledger).map_err(|_| BridgeError::IoFailed)
+            }
+            fn write_owner_ledger(
+                &self,
+                inst_dir: &PinnedRuntimeDir,
+                name: &str,
+                bytes: &[u8],
+                residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+            ) -> Result<(u64, u64), BridgeError> {
+                let dir_path = self.inst_path_out.lock().unwrap().clone().unwrap();
+                let swap_src = dir_path.join("foreign_owner.tmp");
+                let owner_path = dir_path.join(name);
+                inst_dir.write_atomic_ledger_with_post_stat(
+                    name,
+                    bytes,
+                    |_dir_fd, _cname| {
+                        std::fs::write(&swap_src, b"foreign-owner").unwrap();
+                        std::fs::rename(&swap_src, &owner_path).unwrap();
+                        Err(libc::EIO)
+                    },
+                    residuals,
+                )
+            }
+        }
+
+        let rt_acq = tmp.path().join("rt_prod_acq_sink");
+        let env_hash = &sha256_hex(b"env_acq_sink")[..12];
+        let expected_inst_path = rt_acq
+            .join(env_hash)
+            .join(format!("d{}-ab12cd34", std::process::id()));
+        let backend = ForeignSwapOwnerAcquireBackend {
+            inst_path_out: Mutex::new(Some(expected_inst_path.clone())),
+        };
+        let acq_res = Mutex::new(Vec::new());
+        let acq_err = BridgeRuntimeInstance::acquire_with(
+            &backend,
+            Some(&rt_acq),
+            None,
+            "env_acq_sink",
+            (1, 2),
+            Some(&acq_res),
+        )
+        .err()
+        .expect("acquire_with must fail on foreign owner swap");
+        assert_eq!(acq_err, BridgeError::LedgerInconsistent);
+        assert!(
+            acq_res.lock().unwrap().contains(&expected_residual),
+            "acquire_with must record RuntimeCleanupFailed via production residual sink"
+        );
+        assert_eq!(
+            std::fs::read(expected_inst_path.join("owner.json")).unwrap(),
+            b"foreign-owner"
+        );
     }
 }
