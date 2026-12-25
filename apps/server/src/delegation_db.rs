@@ -3186,6 +3186,29 @@ pub(crate) fn ensure_nested_wss_parent_delegation_tx(
     verify_child_consistency_tx(tx, outer_delegation_id, account_id)
 }
 
+/// Outcome of read-only `resolve_delegation` lookup inside a single database
+/// Outcome of an atomic, read-only authorization + lookup for parent Daemon WSS
+/// `resolve_delegation` inside a single database mutex + SQLite read transaction (S5 #210).
+#[derive(Debug, Clone)]
+pub enum DelegationResolveLookup {
+    Match(Box<DelegationRecord>),
+    Conflict,
+    NoRow,
+    Forbidden,
+    EnvironmentRevoked,
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 impl Store {
     pub(crate) fn create_delegation_with_controller(
         &self,
@@ -3519,6 +3542,110 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Dedicated atomic, read-only authorization + lookup for parent Daemon WSS
+    /// `resolve_delegation` (S5 #210).
+    /// Runs inside a single database mutex acquisition and SQLite read transaction,
+    /// linearly combining:
+    /// 1. Environment owner/account derivation + active `environment_identities` check
+    /// 2. Owner `Capability::Delegation` check
+    /// 3. `parent_session_id` ownership & environment binding check
+    /// 4. Delegation lookup hitting `idx_delegations_idempotency(account_id,
+    ///    caller_kind, caller_id, parent_session_id, request_key)` with non-NULL
+    ///    `parent_environment_id = ?4`, `chat_sessions EXISTS`, and constant-time
+    ///    fingerprint comparison.
+    ///
+    /// Never writes any table and introduces no parent-session credential.
+    pub fn authorize_and_find_delegation_for_resolve(
+        &self,
+        parent_environment_id: &str,
+        parent_session_id: &str,
+        request_key: &str,
+        fingerprint: &str,
+    ) -> Result<DelegationResolveLookup, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let owner_row: Option<(i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT a.id, a.capabilities, i.status
+                 FROM pairing_invitations p
+                 JOIN accounts a ON a.id = p.created_by_account_id
+                 JOIN environments e ON e.id = p.environment_id
+                 LEFT JOIN environment_identities i ON i.environment_id = e.id
+                 WHERE p.environment_id = ?1 AND p.status = 'consumed'
+                 ORDER BY p.consumed_at DESC LIMIT 1",
+                params![parent_environment_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((account_id, capabilities_raw, identity_status)) = owner_row else {
+            tx.commit()?;
+            return Ok(DelegationResolveLookup::NoRow);
+        };
+        if identity_status.as_deref() != Some("active") {
+            tx.commit()?;
+            return Ok(DelegationResolveLookup::EnvironmentRevoked);
+        }
+        if !Self::parse_capabilities(&capabilities_raw)?.contains(&Capability::Delegation) {
+            tx.commit()?;
+            return Ok(DelegationResolveLookup::Forbidden);
+        }
+
+        let session_env: Option<String> = tx
+            .query_row(
+                "SELECT environment_id FROM chat_sessions
+                 WHERE id = ?1 AND account_id = ?2",
+                params![parent_session_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if session_env.as_deref() != Some(parent_environment_id) {
+            tx.commit()?;
+            return Ok(DelegationResolveLookup::NoRow);
+        }
+
+        let sql = format!(
+            "{DELEGATION_SELECT}
+             WHERE account_id = ?1
+               AND caller_kind = 'parent_session'
+               AND caller_id = ?2
+               AND parent_session_id = ?2
+               AND request_key = ?3
+               AND parent_environment_id IS NOT NULL
+               AND parent_environment_id = ?4
+               AND EXISTS (
+                   SELECT 1 FROM chat_sessions cs
+                   WHERE cs.id = delegations.parent_session_id
+                     AND cs.account_id = ?1
+                     AND cs.environment_id = ?4
+               )"
+        );
+        let row = tx
+            .query_row(
+                &sql,
+                params![
+                    account_id,
+                    parent_session_id,
+                    request_key,
+                    parent_environment_id
+                ],
+                read_delegation_row,
+            )
+            .optional()?;
+        let outcome = match row {
+            None => DelegationResolveLookup::NoRow,
+            Some(record) => {
+                if constant_time_eq_bytes(record.fingerprint.as_bytes(), fingerprint.as_bytes()) {
+                    DelegationResolveLookup::Match(Box::new(record))
+                } else {
+                    DelegationResolveLookup::Conflict
+                }
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
     }
 
     pub fn find_delegation_by_child_session(
@@ -10348,5 +10475,380 @@ mod tests {
             .unwrap();
         assert!(!conv_after.converged_to_materialized);
         assert!(!conv_after.should_schedule_followup);
+    }
+
+    #[test]
+    fn find_delegation_for_resolve_hits_unique_index_enforces_scope_null_env_and_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("resolve_helper.db");
+        let (store, _) = Store::open_for_init(&db_path).unwrap();
+        store
+            .create_initial_account("alice", "hash_alice", 1)
+            .unwrap();
+        // Add second account for cross-account isolation check.
+        let bob_id: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO accounts (username, password_hash, capabilities, created_at)
+                 VALUES ('bob', 'hash_bob', '[\"delegation\"]', 1)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        seed_env(&store, 1, "env_parent_a", "alice_os");
+        seed_env(&store, 1, "env_parent_b", "alice_os");
+        seed_env(&store, 1, "env_target_1", "alice_os");
+        seed_env(&store, bob_id, "env_bob_1", "bob_os");
+
+        let ses_a = "ses_resolve_parent_a0123456";
+        let ses_b = "ses_resolve_parent_b0123456";
+        let ses_bob = "ses_resolve_parent_bob12345";
+        seed_session(&store, ses_a, 1, "env_parent_a");
+        seed_session(&store, ses_b, 1, "env_parent_b");
+        seed_session(&store, ses_bob, bob_id, "env_bob_1");
+
+        let fp_ok = "a".repeat(64);
+        let fp_other = "b".repeat(64);
+        let fp_http = "c".repeat(64);
+
+        // 1. Insert parent_session delegation on env_parent_a.
+        let dlg_wss = "dlg_resolve_wss_0123456789ab";
+        let new_wss = make_new_delegation(
+            dlg_wss,
+            ses_a,
+            DelegationPrincipalKind::ParentSession,
+            ses_a,
+            Some("env_parent_a"),
+            "rk-resolve-1",
+            &fp_ok,
+            "env_target_1",
+            "creq_resolve_wss_0123456789a",
+            "ses_child_res_0123456789abcd",
+        );
+        assert!(matches!(
+            store.create_delegation(new_wss, None, 10).unwrap(),
+            StartDelegationResult::Created(_)
+        ));
+
+        // 2. Insert HTTP-originated delegation (caller_kind='http_browser', parent_environment_id=NULL)
+        //    on the same parent_session_id and request_key.
+        let dlg_http = "dlg_resolve_http_0123456789a";
+        let new_http = make_new_delegation(
+            dlg_http,
+            ses_a,
+            DelegationPrincipalKind::HttpBrowser,
+            "account:1",
+            None,
+            "rk-http-only",
+            &fp_http,
+            "env_target_1",
+            "creq_resolve_http_0123456789",
+            "ses_child_http_0123456789abc",
+        );
+        assert!(matches!(
+            store.create_delegation(new_http, None, 11).unwrap(),
+            StartDelegationResult::Created(_)
+        ));
+
+        // 3. Verify EXPLAIN QUERY PLAN hits existing `idx_delegations_idempotency` without new indexes.
+        {
+            let conn = store.conn.lock().unwrap();
+            let explain_sql = format!(
+                "EXPLAIN QUERY PLAN {}
+                 WHERE account_id = ?1
+                   AND caller_kind = 'parent_session'
+                   AND caller_id = ?2
+                   AND parent_session_id = ?2
+                   AND request_key = ?3
+                   AND parent_environment_id IS NOT NULL
+                   AND parent_environment_id = ?4
+                   AND EXISTS (
+                       SELECT 1 FROM chat_sessions cs
+                       WHERE cs.id = delegations.parent_session_id
+                         AND cs.account_id = ?1
+                         AND cs.environment_id = ?4
+                   )",
+                super::DELEGATION_SELECT
+            );
+            let mut stmt = conn.prepare(&explain_sql).unwrap();
+            let plan_lines: Vec<String> = stmt
+                .query_map(
+                    params![1i64, ses_a, "rk-resolve-1", "env_parent_a"],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                plan_lines
+                    .iter()
+                    .any(|line| line.contains("idx_delegations_idempotency")),
+                "expected query plan to use idx_delegations_idempotency, got: {plan_lines:?}"
+            );
+        }
+
+        // Snapshot table counts and SQLite total_changes before read-only resolve calls.
+        let before_dlgs = count_rows(&store, "SELECT COUNT(*) FROM delegations");
+        let before_events = count_rows(&store, "SELECT COUNT(*) FROM delegation_events");
+        let before_chat_events = count_rows(&store, "SELECT COUNT(*) FROM chat_events");
+        let before_sessions = count_rows(&store, "SELECT COUNT(*) FROM chat_sessions");
+        let before_changes: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.total_changes() as i64
+        };
+
+        // 4. Exact match -> Match(record)
+        let matched = store
+            .authorize_and_find_delegation_for_resolve(
+                "env_parent_a",
+                ses_a,
+                "rk-resolve-1",
+                &fp_ok,
+            )
+            .unwrap();
+        match matched {
+            super::DelegationResolveLookup::Match(record) => {
+                assert_eq!(record.id, dlg_wss);
+                assert_eq!(record.fingerprint, fp_ok);
+                assert_eq!(
+                    record.parent_environment_id.as_deref(),
+                    Some("env_parent_a")
+                );
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+
+        // 5. Same scope + wrong fingerprint -> Conflict (no record leaked)
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_other
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::Conflict
+        ));
+
+        // 6. Unknown request_key / unknown environment -> NoRow
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-missing",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_unknown",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+
+        // 7. Cross-account -> NoRow (never Conflict)
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_bob_1",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_bob_1",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_other
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+
+        // 8. Same account, wrong environment -> NoRow (never Conflict)
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_b",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_b",
+                    ses_b,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+
+        // 9. HTTP-originated row (caller_kind != parent_session, parent_environment_id IS NULL) -> NoRow
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-http-only",
+                    &fp_http
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+
+        // 10. Pure read: zero writes across all calls (total_changes and row counts unchanged).
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM delegations"),
+            before_dlgs
+        );
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM delegation_events"),
+            before_events
+        );
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM chat_events"),
+            before_chat_events
+        );
+        assert_eq!(
+            count_rows(&store, "SELECT COUNT(*) FROM chat_sessions"),
+            before_sessions
+        );
+        let after_changes: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.total_changes() as i64
+        };
+        assert_eq!(after_changes, before_changes);
+
+        // 11. Atomic capability revocation inside the same read tx -> Forbidden (no leak).
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE accounts SET capabilities = '[\"read_targets\"]' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::Forbidden
+        ));
+        // Restore capability.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE accounts SET capabilities = '[\"read_targets\",\"write_sessions\",\"delegation\"]' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 12. Atomic environment revocation inside the same read tx -> EnvironmentRevoked.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = 'env_parent_a'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::EnvironmentRevoked
+        ));
+        // Restore active status.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE environment_identities SET status = 'active' WHERE environment_id = 'env_parent_a'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 13. Verify chat_sessions environment drift rejects -> NoRow.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE chat_sessions SET environment_id = 'env_parent_b' WHERE id = ?1",
+                params![ses_a],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_b",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
+
+        // 14. Deleting parent session while delegation row stays present -> NoRow.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![ses_a])
+                .unwrap();
+        }
+        assert!(matches!(
+            store
+                .authorize_and_find_delegation_for_resolve(
+                    "env_parent_a",
+                    ses_a,
+                    "rk-resolve-1",
+                    &fp_ok
+                )
+                .unwrap(),
+            super::DelegationResolveLookup::NoRow
+        ));
     }
 }

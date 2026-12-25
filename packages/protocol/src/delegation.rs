@@ -11,7 +11,7 @@ use crate::{
     CapabilityEntry, CapabilitySource, CapabilityState, ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES,
     FileSessionBinding, GitDiffScope, ReferenceKind, TargetCapabilityProjection,
     canonical_chat_references, is_known_tool, is_valid_chat_request_id, is_valid_instance_id,
-    validate_chat_reference,
+    is_valid_sha256_hex, validate_chat_reference,
 };
 
 /// Top-level WSS frame `type` tags for delegation (13 frames total including
@@ -235,6 +235,7 @@ pub enum DelegationCallAction {
     ListTargets,
     DelegateTask,
     GetDelegation,
+    ResolveDelegation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1310,6 +1311,8 @@ pub struct DelegationCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<DelegationTargetSpec>,
@@ -1856,6 +1859,7 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
     match call.action {
         DelegationCallAction::ListTargets => {
             if call.request_key.is_some()
+                || call.fingerprint.is_some()
                 || call.delegation_id.is_some()
                 || call.target.is_some()
                 || call.target_handle.is_some()
@@ -1866,7 +1870,7 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
             }
         }
         DelegationCallAction::DelegateTask => {
-            if call.delegation_id.is_some() {
+            if call.delegation_id.is_some() || call.fingerprint.is_some() {
                 return Err("invalid_request");
             }
             let Some(request_key) = call.request_key.as_deref() else {
@@ -1903,6 +1907,7 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
         }
         DelegationCallAction::GetDelegation => {
             if call.request_key.is_some()
+                || call.fingerprint.is_some()
                 || call.target.is_some()
                 || call.target_handle.is_some()
                 || call.task_text.is_some()
@@ -1915,6 +1920,29 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
             };
             if !is_valid_delegation_id(delegation_id) {
                 return Err("invalid_delegation");
+            }
+        }
+        DelegationCallAction::ResolveDelegation => {
+            if call.delegation_id.is_some()
+                || call.target.is_some()
+                || call.target_handle.is_some()
+                || call.task_text.is_some()
+                || call.wait_timeout_secs.is_some()
+                || call.references.is_some()
+            {
+                return Err("invalid_request");
+            }
+            let Some(request_key) = call.request_key.as_deref() else {
+                return Err("invalid_request");
+            };
+            if !is_valid_request_key(request_key) {
+                return Err("invalid_request");
+            }
+            let Some(fingerprint) = call.fingerprint.as_deref() else {
+                return Err("invalid_request");
+            };
+            if !is_valid_sha256_hex(fingerprint) {
+                return Err("invalid_request");
             }
         }
     }
@@ -2455,6 +2483,7 @@ mod tests {
             expected_system_account: "owneruser".into(),
             action: DelegationCallAction::DelegateTask,
             request_key: Some("biz-task-2026-001".into()),
+            fingerprint: None,
             delegation_id: None,
             target: Some(target_spec),
             target_handle: None,
@@ -2964,6 +2993,7 @@ mod tests {
             expected_system_account: "owneruser".into(),
             action: DelegationCallAction::DelegateTask,
             request_key: Some("rk-handle-1".into()),
+            fingerprint: None,
             delegation_id: None,
             target: None,
             target_handle: Some(valid_handle.clone()),
@@ -3267,5 +3297,425 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_delegation_roundtrip_and_strict_parsing_layer_matrix() {
+        let valid_fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let wire_json = format!(
+            r#"{{
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "resolve_delegation",
+                "request_key": "task-2026-001",
+                "fingerprint": "{valid_fp}"
+            }}"#
+        );
+        let parsed: DelegationCall = serde_json::from_str(&wire_json).unwrap();
+        assert_eq!(parsed.action, DelegationCallAction::ResolveDelegation);
+        assert_eq!(parsed.request_key.as_deref(), Some("task-2026-001"));
+        assert_eq!(parsed.fingerprint.as_deref(), Some(valid_fp));
+        validate_delegation_call(&parsed).unwrap();
+
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(reserialized["action"], "resolve_delegation");
+        assert_eq!(reserialized["request_key"], "task-2026-001");
+        assert_eq!(reserialized["fingerprint"], valid_fp);
+        assert!(reserialized.get("target").is_none());
+        assert!(reserialized.get("target_handle").is_none());
+        assert!(reserialized.get("delegation_id").is_none());
+        assert!(reserialized.get("task_text").is_none());
+        assert!(reserialized.get("wait_timeout_secs").is_none());
+        assert!(reserialized.get("references").is_none());
+
+        // Strict parsing layer failures MUST fail serde_json::from_str::<DelegationCall>
+        // (never reach validate_delegation_call).
+        let strict_parse_rejects = [
+            // Malformed JSON
+            r#"{"type":"delegation_call","action":"resolve_delegation""#.to_owned(),
+            // Unknown field
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}","unknown_field":true}}"#
+            ),
+            // Duplicate fingerprint
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}","fingerprint":"{valid_fp}"}}"#
+            ),
+            // Duplicate request_key
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","request_key":"rk-2","fingerprint":"{valid_fp}"}}"#
+            ),
+            // Duplicate identity fields
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","call_id":"call_0123456789abcde0","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}"}}"#
+            ),
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","environment_id":"env_parent02","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}"}}"#
+            ),
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","parent_session_id":"ses_parent0123456780","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}"}}"#
+            ),
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"connection_generation":8,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}"}}"#
+            ),
+            // Wrong JSON types for fingerprint / request_key / wait_timeout_secs
+            r#"{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":123}"#.to_owned(),
+            r#"{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":true}"#.to_owned(),
+            r#"{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":[]}"#.to_owned(),
+            r#"{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":{}}"#.to_owned(),
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":999,"fingerprint":"{valid_fp}"}}"#
+            ),
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"resolve_delegation","request_key":"rk-1","fingerprint":"{valid_fp}","wait_timeout_secs":"30"}}"#
+            ),
+            // Unknown action (mirrors legacy server receiving unrecognized action)
+            format!(
+                r#"{{"type":"delegation_call","call_id":"call_0123456789abcdef","environment_id":"env_parent01","connection_generation":7,"parent_session_id":"ses_parent0123456789","expected_system_account":"owner","action":"unknown_future_action","request_key":"rk-1","fingerprint":"{valid_fp}"}}"#
+            ),
+        ];
+        for raw in &strict_parse_rejects {
+            assert!(
+                serde_json::from_str::<DelegationCall>(raw).is_err(),
+                "expected strict parse rejection for: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_delegation_handler_validation_and_null_equivalence_matrix() {
+        let valid_fp = "a".repeat(64);
+        let valid_handle = format!("th_{}", "b".repeat(43));
+
+        // JSON null for all forbidden Option fields is equivalent to absent -> accepted.
+        let with_all_nulls = json!({
+            "type": "delegation_call",
+            "call_id": "call_0123456789abcdef",
+            "environment_id": "env_parent01",
+            "connection_generation": 7,
+            "parent_session_id": "ses_parent0123456789",
+            "expected_system_account": "owner",
+            "action": "resolve_delegation",
+            "request_key": "task-2026-001",
+            "fingerprint": valid_fp,
+            "delegation_id": null,
+            "target": null,
+            "target_handle": null,
+            "task_text": null,
+            "wait_timeout_secs": null,
+            "references": null
+        });
+        let call: DelegationCall = serde_json::from_value(with_all_nulls).unwrap();
+        validate_delegation_call(&call).unwrap();
+
+        // Missing or null or empty or invalid fingerprint -> invalid_request at handler layer.
+        for bad_fp in [
+            json!(null),
+            json!(""),
+            json!("a".repeat(63)),
+            json!("a".repeat(65)),
+            json!("A".repeat(64)),
+            json!(format!("{}g", "a".repeat(63))),
+            json!(format!(" {}", "a".repeat(63))),
+        ] {
+            let v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "resolve_delegation",
+                "request_key": "task-2026-001",
+                "fingerprint": bad_fp
+            });
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            assert_eq!(
+                validate_delegation_call(&c).unwrap_err(),
+                "invalid_request",
+                "bad fingerprint must return invalid_request: {bad_fp}"
+            );
+        }
+
+        // Absent fingerprint field entirely -> invalid_request.
+        let mut missing_fp = call.clone();
+        missing_fp.fingerprint = None;
+        assert_eq!(
+            validate_delegation_call(&missing_fp).unwrap_err(),
+            "invalid_request"
+        );
+
+        // Missing / null / empty / whitespace / control / >200 request_key -> invalid_request.
+        for bad_rk in [
+            json!(null),
+            json!(""),
+            json!(" leading"),
+            json!("trailing "),
+            json!("ctrl\nkey"),
+            json!("k".repeat(MAX_REQUEST_KEY_CHARS + 1)),
+        ] {
+            let v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "resolve_delegation",
+                "request_key": bad_rk,
+                "fingerprint": valid_fp
+            });
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            assert_eq!(
+                validate_delegation_call(&c).unwrap_err(),
+                "invalid_request",
+                "bad request_key must return invalid_request: {bad_rk}"
+            );
+        }
+
+        // Non-null forbidden known business fields on Resolve -> invalid_request.
+        let forbidden_patches = [
+            json!({ "target_handle": valid_handle }),
+            json!({
+                "target": {
+                    "environment_id": "env_0123456789abcdef",
+                    "instance_id": "opencode-work",
+                    "system_account": "devuser",
+                    "directory": "/workspace/repo",
+                    "provider_id": "anthropic",
+                    "model_id": "claude-sonnet",
+                    "variant": ""
+                }
+            }),
+            json!({ "delegation_id": "dlg_0123456789abcdef01234567" }),
+            json!({ "task_text": "hello" }),
+            json!({ "wait_timeout_secs": 0 }),
+            json!({ "wait_timeout_secs": 30 }),
+            json!({ "references": [] }),
+        ];
+        for patch in forbidden_patches {
+            let mut v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "resolve_delegation",
+                "request_key": "task-2026-001",
+                "fingerprint": valid_fp
+            });
+            for (k, val) in patch.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            assert_eq!(
+                validate_delegation_call(&c).unwrap_err(),
+                "invalid_request",
+                "forbidden field on resolve must return invalid_request: {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_actions_fingerprint_null_nonnull_and_wait_timeout_compat_matrix() {
+        let valid_fp = "c".repeat(64);
+        let valid_handle = format!("th_{}", "d".repeat(43));
+
+        // 1. ListTargets: fingerprint:null accepted; wait_timeout_secs <= 60 accepted;
+        //    wait_timeout_secs > 60 rejected; non-null fingerprint/target_handle rejected.
+        for wait_val in [json!(null), json!(0), json!(30), json!(60)] {
+            let v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "list_targets",
+                "fingerprint": null,
+                "target_handle": null,
+                "wait_timeout_secs": wait_val
+            });
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            validate_delegation_call(&c).unwrap();
+        }
+        for bad_patch in [
+            json!({ "wait_timeout_secs": 61 }),
+            json!({ "fingerprint": "" }),
+            json!({ "fingerprint": valid_fp }),
+            json!({ "target_handle": valid_handle }),
+            json!({ "request_key": "rk-1" }),
+        ] {
+            let mut v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "list_targets"
+            });
+            for (k, val) in bad_patch.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            assert_eq!(
+                validate_delegation_call(&c).unwrap_err(),
+                "invalid_request",
+                "list_targets must reject: {bad_patch}"
+            );
+        }
+
+        // 2. GetDelegation: fingerprint:null accepted; wait_timeout_secs <= 60 accepted;
+        //    wait_timeout_secs > 60 rejected; non-null fingerprint/target_handle rejected.
+        for wait_val in [json!(null), json!(0), json!(30), json!(60)] {
+            let v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "get_delegation",
+                "delegation_id": "dlg_0123456789abcdef01234567",
+                "fingerprint": null,
+                "target_handle": null,
+                "wait_timeout_secs": wait_val
+            });
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            validate_delegation_call(&c).unwrap();
+        }
+        for bad_patch in [
+            json!({ "wait_timeout_secs": 61 }),
+            json!({ "fingerprint": "" }),
+            json!({ "fingerprint": valid_fp }),
+            json!({ "target_handle": valid_handle }),
+            json!({ "request_key": "rk-1" }),
+        ] {
+            let mut v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "get_delegation",
+                "delegation_id": "dlg_0123456789abcdef01234567"
+            });
+            for (k, val) in bad_patch.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let c: DelegationCall = serde_json::from_value(v).unwrap();
+            assert_eq!(
+                validate_delegation_call(&c).unwrap_err(),
+                "invalid_request",
+                "get_delegation must reject: {bad_patch}"
+            );
+        }
+
+        // 3. DelegateTask: fingerprint:null accepted with target or target_handle;
+        //    non-null fingerprint rejected; #195 target/target_handle exclusivity intact.
+        for selector in [
+            json!({
+                "target": {
+                    "environment_id": "env_0123456789abcdef",
+                    "instance_id": "opencode-work",
+                    "system_account": "devuser",
+                    "directory": "/workspace/repo",
+                    "provider_id": "anthropic",
+                    "model_id": "claude-sonnet",
+                    "variant": ""
+                },
+                "target_handle": null
+            }),
+            json!({
+                "target": null,
+                "target_handle": valid_handle
+            }),
+        ] {
+            let mut v = json!({
+                "type": "delegation_call",
+                "call_id": "call_0123456789abcdef",
+                "environment_id": "env_parent01",
+                "connection_generation": 7,
+                "parent_session_id": "ses_parent0123456789",
+                "expected_system_account": "owner",
+                "action": "delegate_task",
+                "request_key": "rk-delegate-1",
+                "fingerprint": null,
+                "task_text": "Run unit tests",
+                "wait_timeout_secs": 30
+            });
+            for (k, val) in selector.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let ok_call: DelegationCall = serde_json::from_value(v.clone()).unwrap();
+            validate_delegation_call(&ok_call).unwrap();
+
+            for bad_fp in ["", valid_fp.as_str()] {
+                let mut bad_v = v.clone();
+                bad_v["fingerprint"] = json!(bad_fp);
+                let bad_call: DelegationCall = serde_json::from_value(bad_v).unwrap();
+                assert_eq!(
+                    validate_delegation_call(&bad_call).unwrap_err(),
+                    "invalid_request"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolved_target_fields_match_r1_fingerprint_golden_vector() {
+        const EXPECTED_SHA: &str =
+            "1faf4613fb6ea79951a4ecde9cd081503f341bfa1e2de3dc35e5e507bbbfd406";
+
+        let make_resolved = |connection_generation: u64| ResolvedTarget {
+            environment_id: "env_0123456789abcdef".into(),
+            instance_id: "opencode-work".into(),
+            system_account: "devuser".into(),
+            directory: "/workspace/repo".into(),
+            canonical_directory: "/workspace/repo".into(),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: String::new(),
+            tool: "opencode".into(),
+            status: ResolvedTargetStatus::Online,
+            connection_generation,
+            catalog_digest: "e".repeat(64),
+            supports_delegation: true,
+            capabilities: ResolvedTargetCapabilities::all_blocked_catalog_cache(),
+        };
+
+        let refs = vec![sample_ref_file(7), sample_ref_diff(19)];
+        let rt_gen3 = make_resolved(3);
+        let rt_gen99 = make_resolved(99);
+        validate_resolved_target(&rt_gen3).unwrap();
+        validate_resolved_target(&rt_gen99).unwrap();
+
+        let fp_from_resolved = |rt: &ResolvedTarget, refs: &[ChatReference]| {
+            compute_delegation_fingerprint(DelegationFingerprintParams {
+                parent_session_id: "ses_parent0123456789abcdef01",
+                target_environment_id: &rt.environment_id,
+                target_instance_id: &rt.instance_id,
+                target_system_account: &rt.system_account,
+                target_directory: &rt.directory,
+                target_canonical_directory: &rt.canonical_directory,
+                target_provider_id: &rt.provider_id,
+                target_model_id: &rt.model_id,
+                target_variant: &rt.variant,
+                task_text: "Inspect the failing test",
+                references: refs,
+            })
+            .unwrap()
+        };
+
+        assert_eq!(fp_from_resolved(&rt_gen3, &refs), EXPECTED_SHA);
+        assert_eq!(fp_from_resolved(&rt_gen99, &refs), EXPECTED_SHA);
+        assert!(is_valid_sha256_hex(EXPECTED_SHA));
     }
 }
