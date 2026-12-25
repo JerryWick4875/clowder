@@ -32,8 +32,8 @@ use clowder_daemon::delegation::{
 use clowder_daemon::files::FileService;
 use clowder_daemon::git::GitService;
 use clowder_daemon::mcp_bridge::{
-    BridgeError, BridgeHostConfig, BridgeRuntimeInstance, FailClosedBridgeHandler, LockedBinary,
-    McpBridgeHost, sweep_stale_bridge_runtimes,
+    BridgeError, BridgeHostConfig, BridgeRuntimeCleanupHandoff, BridgeRuntimeInstance,
+    FailClosedBridgeHandler, LockedBinary, McpBridgeHost, sweep_stale_bridge_runtimes,
 };
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
@@ -107,13 +107,37 @@ struct ConnectOnceRequest<'a, F> {
 struct BridgeRuntimeCleanupGuard {
     runtime: Option<Arc<BridgeRuntimeInstance>>,
     has_residuals: Arc<AtomicBool>,
+    handoff: Option<BridgeRuntimeCleanupHandoff>,
 }
 
 impl BridgeRuntimeCleanupGuard {
+    fn new(runtime: Option<Arc<BridgeRuntimeInstance>>, has_residuals: Arc<AtomicBool>) -> Self {
+        Self {
+            runtime,
+            has_residuals,
+            handoff: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_handoff(
+        runtime: Option<Arc<BridgeRuntimeInstance>>,
+        has_residuals: Arc<AtomicBool>,
+        handoff: BridgeRuntimeCleanupHandoff,
+    ) -> Self {
+        Self {
+            runtime,
+            has_residuals,
+            handoff: Some(handoff),
+        }
+    }
+
+    /// Explicit non-Drop cleanup invoked on normal `run_connect` exit paths.
     fn shutdown_now(&mut self) {
         if let Some(rt) = self.runtime.take()
             && let Err(error) = rt.shutdown(self.has_residuals.load(Ordering::Acquire))
         {
+            self.has_residuals.store(true, Ordering::Release);
             eprintln!(
                 "警告：本地 MCP bridge 运行目录清理未完全完成（{}）。",
                 error
@@ -124,7 +148,22 @@ impl BridgeRuntimeCleanupGuard {
 
 impl Drop for BridgeRuntimeCleanupGuard {
     fn drop(&mut self) {
-        self.shutdown_now();
+        // Strictly O(1) non-blocking Drop (B3-1): NEVER call synchronous
+        // `BridgeRuntimeInstance::shutdown`, unlink/rmdir I/O, Mutex::lock(),
+        // or stderr writes inside Drop.
+        if let Some(rt) = self.runtime.take() {
+            let has_residuals = self.has_residuals.load(Ordering::Acquire);
+            if let Some(handoff) = self.handoff.take() {
+                if handoff.try_handoff_shutdown(rt, has_residuals).is_err() {
+                    self.has_residuals.store(true, Ordering::Release);
+                }
+            } else {
+                // No reaper handoff attached: release lock FD atomically and
+                // conservatively retain ledgers on disk for next startup sweep.
+                self.has_residuals.store(true, Ordering::Release);
+                rt.release_locks_nonblocking();
+            }
+        }
     }
 }
 
@@ -709,10 +748,8 @@ pub async fn run_connect(
             None
         }
     };
-    let mut bridge_runtime_guard = BridgeRuntimeCleanupGuard {
-        runtime: bridge_runtime.clone(),
-        has_residuals: Arc::clone(&bridge_has_residuals),
-    };
+    let mut bridge_runtime_guard =
+        BridgeRuntimeCleanupGuard::new(bridge_runtime.clone(), Arc::clone(&bridge_has_residuals));
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -829,5 +866,156 @@ mod chat_reference_tests {
             Some(clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES)
         );
         assert!(request.headers().contains_key("authorization"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod bridge_runtime_cleanup_guard_tests {
+    use super::*;
+    use clowder_daemon::mcp_bridge::{ResidualProcess, ResidualReason};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_secure_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("create 0700 tempdir in /tmp");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        dir
+    }
+
+    #[tokio::test]
+    async fn b3_1_connection_cleanup_guard_drop_never_runs_sync_shutdown_and_supports_handoff() {
+        let tmp = make_secure_tempdir();
+        let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+
+        // 1. Detached guard Drop: strictly non-blocking, NEVER unlinks files synchronously,
+        //    sets `has_residuals = true`, and releases lock FD so next sweep can lock & clean.
+        let rt1 = tmp.path().join("conn_guard_detached");
+        let inst1 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt1), None, "env_conn_1", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst1_dir_name = inst1.inst_dir_name().to_owned();
+        let has_res1 = Arc::new(AtomicBool::new(false));
+        let started1 = std::time::Instant::now();
+        {
+            let guard = BridgeRuntimeCleanupGuard::new(Some(inst1), Arc::clone(&has_res1));
+            drop(guard);
+        }
+        assert!(started1.elapsed() < Duration::from_millis(50));
+        assert!(
+            has_res1.load(Ordering::Acquire),
+            "detached Drop must conservatively mark has_residuals"
+        );
+        let env1_entries: Vec<_> = std::fs::read_dir(&rt1)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(env1_entries.len(), 1);
+        let inst1_path = env1_entries[0].join(&inst1_dir_name);
+        assert!(
+            inst1_path.join("owner.json").exists(),
+            "BridgeRuntimeCleanupGuard::drop MUST NOT synchronously unlink owner.json"
+        );
+        assert!(
+            inst1_path.join("instance.lock").exists(),
+            "BridgeRuntimeCleanupGuard::drop MUST NOT synchronously unlink instance.lock"
+        );
+
+        // 2. Guard with live `BridgeRuntimeCleanupHandoff`: Drop hands off `ShutdownRuntime`
+        //    non-blockingly and the reaper cleans up owner.json / instance.lock / dir off-thread!
+        let rt2_host = tmp.path().join("conn_guard_host");
+        let mut host_cfg =
+            BridgeHostConfig::new("env_conn_host", "acct", 1, std::env::current_exe().unwrap());
+        host_cfg.runtime_dir = Some(rt2_host);
+        let host = McpBridgeHost::new(host_cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let handoff_live = host.runtime_cleanup_handoff();
+
+        let rt2 = tmp.path().join("conn_guard_handoff_ok");
+        let inst2 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt2), None, "env_conn_2", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst2_dir_name = inst2.inst_dir_name().to_owned();
+        let has_res2 = Arc::new(AtomicBool::new(false));
+        let started2 = std::time::Instant::now();
+        {
+            let guard = BridgeRuntimeCleanupGuard::with_handoff(
+                Some(inst2),
+                Arc::clone(&has_res2),
+                handoff_live,
+            );
+            drop(guard);
+        }
+        assert!(started2.elapsed() < Duration::from_millis(50));
+        assert!(!has_res2.load(Ordering::Acquire));
+
+        let host_rep = host.shutdown().await;
+        assert!(host_rep.residual_pids.is_empty());
+        let env2_entries: Vec<_> = std::fs::read_dir(&rt2)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(env2_entries.len(), 1);
+        assert!(
+            !env2_entries[0].join(&inst2_dir_name).exists(),
+            "reaper must clean up handed-off BridgeRuntimeInstance off-thread"
+        );
+
+        // 3. Guard with DISCONNECTED `BridgeRuntimeCleanupHandoff` (host already shut down):
+        //    Drop stays non-blocking, sets `has_residuals = true`, retains files on disk,
+        //    and records `ResidualReason::ReaperHandoffFailed` in host residuals!
+        let handoff_dead = host.runtime_cleanup_handoff();
+        let rt3 = tmp.path().join("conn_guard_handoff_dead");
+        let inst3 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt3), None, "env_conn_3", &locked_exe)
+                .expect("acquire"),
+        );
+        let owner_pid3 = inst3.owner_identity().pid;
+        let inst3_dir_name = inst3.inst_dir_name().to_owned();
+        let has_res3 = Arc::new(AtomicBool::new(false));
+        {
+            let guard = BridgeRuntimeCleanupGuard::with_handoff(
+                Some(inst3),
+                Arc::clone(&has_res3),
+                handoff_dead,
+            );
+            drop(guard);
+        }
+        assert!(has_res3.load(Ordering::Acquire));
+        assert!(host.residual_snapshot().contains(&ResidualProcess {
+            pid: owner_pid3,
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+        let env3_entries: Vec<_> = std::fs::read_dir(&rt3)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(
+            env3_entries[0]
+                .join(&inst3_dir_name)
+                .join("owner.json")
+                .exists()
+        );
+
+        // 4. Explicit `shutdown_now()` (non-Drop normal exit) cleans up files & dir cleanly.
+        let rt4 = tmp.path().join("conn_guard_explicit");
+        let inst4 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt4), None, "env_conn_4", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst4_dir_name = inst4.inst_dir_name().to_owned();
+        let has_res4 = Arc::new(AtomicBool::new(false));
+        let mut guard4 = BridgeRuntimeCleanupGuard::new(Some(inst4), Arc::clone(&has_res4));
+        guard4.shutdown_now();
+        drop(guard4);
+        assert!(!has_res4.load(Ordering::Acquire));
+        let env4_entries: Vec<_> = std::fs::read_dir(&rt4)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(!env4_entries[0].join(&inst4_dir_name).exists());
     }
 }

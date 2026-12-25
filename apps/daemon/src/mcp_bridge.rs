@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -442,6 +442,35 @@ pub enum ResidualReason {
     SignalFailed,
     AcquireRollbackFailed,
     RuntimeCleanupFailed,
+}
+
+impl ResidualReason {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn to_tag(self) -> u32 {
+        match self {
+            Self::UnreapedAfterSigkill => 1,
+            Self::EchildStillAlive => 2,
+            Self::WaitpidError => 3,
+            Self::ReaperHandoffFailed => 4,
+            Self::SignalFailed => 5,
+            Self::AcquireRollbackFailed => 6,
+            Self::RuntimeCleanupFailed => 7,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_tag(tag: u32) -> Option<Self> {
+        match tag {
+            1 => Some(Self::UnreapedAfterSigkill),
+            2 => Some(Self::EchildStillAlive),
+            3 => Some(Self::WaitpidError),
+            4 => Some(Self::ReaperHandoffFailed),
+            5 => Some(Self::SignalFailed),
+            6 => Some(Self::AcquireRollbackFailed),
+            7 => Some(Self::RuntimeCleanupFailed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2590,45 +2619,97 @@ mod linux_impl {
         }
     }
 
-    /// Wait-free fallback ring for recording `ReaperHandoffFailed` PIDs from
+    /// Wait-free fallback ring for recording `(pid, ResidualReason)` from
     /// strictly non-blocking `Drop` paths when the shared `residuals` mutex is
     /// contended (`TryLockError::WouldBlock`).
     const HANDOFF_FALLBACK_SLOTS: usize = 64;
 
     pub(super) struct LockFreeHandoffResiduals {
-        pids: [AtomicU32; HANDOFF_FALLBACK_SLOTS],
+        entries: [AtomicU64; HANDOFF_FALLBACK_SLOTS],
         cursor: AtomicUsize,
+        overflowed: AtomicBool,
     }
 
     impl LockFreeHandoffResiduals {
         pub(super) fn new() -> Self {
             Self {
-                pids: std::array::from_fn(|_| AtomicU32::new(0)),
+                entries: std::array::from_fn(|_| AtomicU64::new(0)),
                 cursor: AtomicUsize::new(0),
+                overflowed: AtomicBool::new(false),
             }
         }
 
-        pub(super) fn record(&self, pid: u32) {
-            if pid == 0 {
-                return;
+        pub(super) fn record(&self, pid: u32, reason: ResidualReason) {
+            let packed = ((reason.to_tag() as u64) << 32) | (pid as u64);
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
+            for offset in 0..HANDOFF_FALLBACK_SLOTS {
+                let idx = (start + offset) % HANDOFF_FALLBACK_SLOTS;
+                if self.entries[idx]
+                    .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
             }
-            let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
-            self.pids[idx].store(pid, Ordering::Release);
+            self.overflowed.store(true, Ordering::Release);
+            self.entries[start].store(packed, Ordering::Release);
         }
 
         pub(super) fn drain_into(&self, out: &mut Vec<ResidualProcess>) {
-            for slot in &self.pids {
-                let pid = slot.swap(0, Ordering::AcqRel);
-                if pid != 0
-                    && !out
-                        .iter()
-                        .any(|r| r.pid == pid && r.reason == ResidualReason::ReaperHandoffFailed)
-                {
-                    out.push(ResidualProcess {
-                        pid,
-                        reason: ResidualReason::ReaperHandoffFailed,
-                    });
+            for slot in &self.entries {
+                let packed = slot.swap(0, Ordering::AcqRel);
+                if packed != 0 {
+                    let tag = (packed >> 32) as u32;
+                    let pid = (packed & 0xffff_ffff) as u32;
+                    if let Some(reason) = ResidualReason::from_tag(tag)
+                        && !out.iter().any(|r| r.pid == pid && r.reason == reason)
+                    {
+                        out.push(ResidualProcess { pid, reason });
+                    }
                 }
+            }
+        }
+
+        pub(super) fn snapshot_into(&self, out: &mut Vec<ResidualProcess>) {
+            for slot in &self.entries {
+                let packed = slot.load(Ordering::Acquire);
+                if packed != 0 {
+                    let tag = (packed >> 32) as u32;
+                    let pid = (packed & 0xffff_ffff) as u32;
+                    if let Some(reason) = ResidualReason::from_tag(tag)
+                        && !out.iter().any(|r| r.pid == pid && r.reason == reason)
+                    {
+                        out.push(ResidualProcess { pid, reason });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Strictly non-blocking O(1) residual recording for `Drop` paths (B3-1 / B3-2):
+    /// NEVER calls `Mutex::lock()`. Uses `try_lock()`, recovers poisoned mutexes
+    /// without blocking or panicking, and falls back to wait-free
+    /// `LockFreeHandoffResiduals` on `WouldBlock`.
+    pub(super) fn record_residual_nonblocking(
+        residuals: &Mutex<Vec<ResidualProcess>>,
+        fallback: &LockFreeHandoffResiduals,
+        pid: u32,
+        reason: ResidualReason,
+    ) {
+        match residuals.try_lock() {
+            Ok(mut guard) => {
+                if !guard.iter().any(|r| r.pid == pid && r.reason == reason) {
+                    guard.push(ResidualProcess { pid, reason });
+                }
+            }
+            Err(TryLockError::Poisoned(poison)) => {
+                let mut guard = poison.into_inner();
+                if !guard.iter().any(|r| r.pid == pid && r.reason == reason) {
+                    guard.push(ResidualProcess { pid, reason });
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                fallback.record(pid, reason);
             }
         }
     }
@@ -3038,7 +3119,7 @@ mod linux_impl {
         if rc == 0 { Ok(st) } else { Err(last_errno()) }
     }
 
-    fn fstatat_nofollow_raw(dir_fd: RawFd, name: &CStr) -> Result<libc::stat, i32> {
+    pub(super) fn fstatat_nofollow_raw(dir_fd: RawFd, name: &CStr) -> Result<libc::stat, i32> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: Valid dirfd, NUL-terminated name, and stat pointer.
         let rc =
@@ -3569,6 +3650,29 @@ mod linux_impl {
             final_name: &str,
             contents: &[u8],
         ) -> Result<(u64, u64), BridgeError> {
+            self.write_atomic_ledger_with_post_stat(
+                final_name,
+                contents,
+                fstatat_nofollow_raw,
+                None,
+            )
+        }
+
+        /// Internal implementation with injectable post-rename `fstatat` hook.
+        /// If post-rename verification fails, attempts verified cleanup of the
+        /// final file by our known `dev_ino` (never unlinking a foreign inode),
+        /// and records `ResidualReason::RuntimeCleanupFailed` if cleanup cannot
+        /// safely remove or confirm absence of the final file.
+        pub(super) fn write_atomic_ledger_with_post_stat<F>(
+            &self,
+            final_name: &str,
+            contents: &[u8],
+            post_stat: F,
+            residuals: Option<&Mutex<Vec<ResidualProcess>>>,
+        ) -> Result<(u64, u64), BridgeError>
+        where
+            F: FnOnce(RawFd, &CStr) -> Result<libc::stat, i32>,
+        {
             let cfinal = validate_c_segment(final_name)?;
             let nonce = bytes_to_hex(&getrandom_bytes::<8>()?);
             let tmp_name = format!(".tmp-{nonce}");
@@ -3658,12 +3762,33 @@ mod linux_impl {
                 return Err(BridgeError::IoFailed);
             }
 
-            let post = fstatat_nofollow_raw(self.fd.as_raw_fd(), &cfinal)
-                .map_err(|_| BridgeError::LedgerInconsistent)?;
-            if (post.st_dev, post.st_ino) != dev_ino
-                || (post.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || post.st_nlink != 1
-            {
+            let post_ok = match post_stat(self.fd.as_raw_fd(), &cfinal) {
+                Ok(post) => {
+                    (post.st_dev, post.st_ino) == dev_ino
+                        && (post.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && post.st_nlink == 1
+                }
+                Err(_) => false,
+            };
+            if !post_ok {
+                match self.safe_unlinkat(final_name, dev_ino) {
+                    Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                    Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                        if let Some(res) = residuals {
+                            // SAFETY: `getpid` is always safe.
+                            let pid = unsafe { libc::getpid() as u32 };
+                            let mut guard = res.lock().unwrap_or_else(|p| p.into_inner());
+                            if !guard.iter().any(|r| {
+                                r.pid == pid && r.reason == ResidualReason::RuntimeCleanupFailed
+                            }) {
+                                guard.push(ResidualProcess {
+                                    pid,
+                                    reason: ResidualReason::RuntimeCleanupFailed,
+                                });
+                            }
+                        }
+                    }
+                }
                 return Err(BridgeError::LedgerInconsistent);
             }
             Ok(dev_ino)
@@ -3939,66 +4064,99 @@ mod linux_impl {
         }
     }
 
-    /// RAII rollback guard for `BridgeRuntimeInstance::acquire` (B5).
-    /// Ensures any failure after creating the instance directory safely unlinks
-    /// any bound `owner.json` / `instance.lock` by `(st_dev, st_ino)`, releases
-    /// both `flock` FDs, and removes the empty instance directory. Any rollback
-    /// failure records `ResidualReason::AcquireRollbackFailed` and is surfaced.
-    struct InstanceAcquireRollbackGuard<'a> {
+    /// Executes synchronous acquire rollback (unlink verified `owner.json` /
+    /// `instance.lock`, release both `flock` FDs, remove empty instance dir).
+    /// ONLY invoked from explicit non-Drop error handling or off-thread on the
+    /// `bridge-spawner-reaper` thread — NEVER from any `Drop` impl (B3-1 / B5).
+    fn execute_acquire_rollback(
         env_dir: Option<PinnedRuntimeDir>,
-        inst_dir_name: String,
+        inst_dir_name: &str,
         inst_dir: Option<Arc<PinnedRuntimeDir>>,
         lock_fd: Option<OwnedFd>,
         lock_dev_ino: Option<(u64, u64)>,
         owner_ledger_dev_ino: Option<(u64, u64)>,
-        host_pid: u32,
-        rollback_residuals: Option<&'a Mutex<Vec<ResidualProcess>>>,
-        rollback_failed: &'a mut bool,
-        committed: bool,
-    }
+    ) -> bool {
+        let mut inconsistent = false;
 
-    impl<'a> InstanceAcquireRollbackGuard<'a> {
-        fn rollback_now(&mut self) {
-            if self.committed {
-                return;
-            }
-            self.committed = true;
-
-            let mut inconsistent = false;
-
-            if let Some(inst_dir) = self.inst_dir.as_ref() {
-                if let Some(owner_di) = self.owner_ledger_dev_ino.take() {
-                    match inst_dir.safe_unlinkat("owner.json", owner_di) {
-                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
-                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
-                            inconsistent = true;
-                        }
-                    }
-                }
-                if let Some(lock_di) = self.lock_dev_ino.take() {
-                    match inst_dir.safe_unlinkat("instance.lock", lock_di) {
-                        Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
-                        Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
-                            inconsistent = true;
-                        }
-                    }
-                }
-            }
-
-            // Release `instance.lock` flock and close FD before dropping `inst_dir`.
-            let _ = self.lock_fd.take();
-
-            // Record `(dev, ino)` and drop `inst_dir` to release `inst_dirfd` flock.
-            let inst_dir_dev_ino = self.inst_dir.take().map(|d| d.dev_ino());
-
-            if let (Some(env_dir), Some(dir_di)) = (self.env_dir.take(), inst_dir_dev_ino) {
-                match env_dir.safe_rmdir_child(&self.inst_dir_name, dir_di) {
+        if let Some(dir) = inst_dir.as_ref() {
+            if let Some(owner_di) = owner_ledger_dev_ino {
+                match dir.safe_unlinkat("owner.json", owner_di) {
                     Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
                     Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
                         inconsistent = true;
                     }
                 }
             }
+            if let Some(lock_di) = lock_dev_ino {
+                match dir.safe_unlinkat("instance.lock", lock_di) {
+                    Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                    Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                        inconsistent = true;
+                    }
+                }
+            }
+        }
+
+        // Release `instance.lock` flock and close FD before dropping `inst_dir`.
+        drop(lock_fd);
+
+        // Record `(dev, ino)` and drop `inst_dir` to release `inst_dirfd` flock.
+        let inst_dir_dev_ino = inst_dir.map(|d| d.dev_ino());
+
+        if let (Some(env_dir), Some(dir_di)) = (env_dir, inst_dir_dev_ino) {
+            match env_dir.safe_rmdir_child(inst_dir_name, dir_di) {
+                Ok(SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent) => {}
+                Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                    inconsistent = true;
+                }
+            }
+        }
+
+        inconsistent
+    }
+
+    /// Rollback guard for `BridgeRuntimeInstance::acquire` (B3-1 / B5).
+    /// - On normal `acquire_with` error paths, `acquire_with` explicitly calls
+    ///   `rollback_now()` (outside `Drop`) to clean up verified inodes and
+    ///   surface `ResidualReason::AcquireRollbackFailed`.
+    /// - `Drop` is STRICTLY O(1) non-blocking (B3-1): ZERO `Mutex::lock()`,
+    ///   ZERO `safe_unlinkat`, ZERO `safe_rmdir_child`. If dropped without
+    ///   `commit()` or explicit `rollback_now()` (e.g., unwind), it either
+    ///   hands off cleanup via `try_send(SpawnerCommand::RollbackAcquire)` or
+    ///   releases FDs lock-free and records residuals without blocking.
+    pub(super) struct InstanceAcquireRollbackGuard<'a> {
+        pub(super) env_dir: Option<PinnedRuntimeDir>,
+        pub(super) inst_dir_name: String,
+        pub(super) inst_dir: Option<Arc<PinnedRuntimeDir>>,
+        pub(super) lock_fd: Option<OwnedFd>,
+        pub(super) lock_dev_ino: Option<(u64, u64)>,
+        pub(super) owner_ledger_dev_ino: Option<(u64, u64)>,
+        pub(super) host_pid: u32,
+        pub(super) rollback_residuals: Option<&'a Mutex<Vec<ResidualProcess>>>,
+        pub(super) handoff_residuals: Option<Arc<Mutex<Vec<ResidualProcess>>>>,
+        pub(super) handoff_fallback: Option<Arc<LockFreeHandoffResiduals>>,
+        pub(super) reaper_tx: Option<mpsc::SyncSender<SpawnerCommand>>,
+        pub(super) rollback_failed: &'a mut bool,
+        pub(super) committed: bool,
+    }
+
+    impl<'a> InstanceAcquireRollbackGuard<'a> {
+        /// Explicit non-Drop synchronous rollback called on normal `acquire_with`
+        /// error returns (B5).
+        pub(super) fn rollback_now(&mut self) {
+            if self.committed {
+                return;
+            }
+            self.committed = true;
+
+            let inconsistent = execute_acquire_rollback(
+                self.env_dir.take(),
+                &self.inst_dir_name,
+                self.inst_dir.take(),
+                self.lock_fd.take(),
+                self.lock_dev_ino.take(),
+                self.owner_ledger_dev_ino.take(),
+            );
 
             if inconsistent {
                 *self.rollback_failed = true;
@@ -4013,6 +4171,72 @@ mod linux_impl {
                         });
                     }
                 }
+            }
+        }
+
+        fn record_drop_residual_nonblocking(&self, reason: ResidualReason) {
+            let mut recorded_in_mutex = false;
+            if let Some(residuals) = self.rollback_residuals {
+                match residuals.try_lock() {
+                    Ok(mut guard) => {
+                        if !guard
+                            .iter()
+                            .any(|r| r.pid == self.host_pid && r.reason == reason)
+                        {
+                            guard.push(ResidualProcess {
+                                pid: self.host_pid,
+                                reason,
+                            });
+                        }
+                        recorded_in_mutex = true;
+                    }
+                    Err(TryLockError::Poisoned(poison)) => {
+                        let mut guard = poison.into_inner();
+                        if !guard
+                            .iter()
+                            .any(|r| r.pid == self.host_pid && r.reason == reason)
+                        {
+                            guard.push(ResidualProcess {
+                                pid: self.host_pid,
+                                reason,
+                            });
+                        }
+                        recorded_in_mutex = true;
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                }
+            } else if let Some(residuals) = self.handoff_residuals.as_ref() {
+                match residuals.try_lock() {
+                    Ok(mut guard) => {
+                        if !guard
+                            .iter()
+                            .any(|r| r.pid == self.host_pid && r.reason == reason)
+                        {
+                            guard.push(ResidualProcess {
+                                pid: self.host_pid,
+                                reason,
+                            });
+                        }
+                        recorded_in_mutex = true;
+                    }
+                    Err(TryLockError::Poisoned(poison)) => {
+                        let mut guard = poison.into_inner();
+                        if !guard
+                            .iter()
+                            .any(|r| r.pid == self.host_pid && r.reason == reason)
+                        {
+                            guard.push(ResidualProcess {
+                                pid: self.host_pid,
+                                reason,
+                            });
+                        }
+                        recorded_in_mutex = true;
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                }
+            }
+            if !recorded_in_mutex && let Some(fallback) = self.handoff_fallback.as_ref() {
+                fallback.record(self.host_pid, reason);
             }
         }
 
@@ -4048,7 +4272,49 @@ mod linux_impl {
 
     impl Drop for InstanceAcquireRollbackGuard<'_> {
         fn drop(&mut self) {
-            self.rollback_now();
+            // Strictly O(1) non-blocking Drop (B3-1): NEVER call `Mutex::lock()`,
+            // `safe_unlinkat`, or `safe_rmdir_child` inside Drop.
+            if self.committed {
+                return;
+            }
+            self.committed = true;
+
+            let env_dir = self.env_dir.take();
+            let inst_dir = self.inst_dir.take();
+            let lock_fd = self.lock_fd.take();
+            let lock_dev_ino = self.lock_dev_ino.take();
+            let owner_ledger_dev_ino = self.owner_ledger_dev_ino.take();
+
+            if let Some(tx) = self.reaper_tx.take() {
+                let cmd = SpawnerCommand::RollbackAcquire {
+                    env_dir,
+                    inst_dir_name: std::mem::take(&mut self.inst_dir_name),
+                    inst_dir,
+                    lock_fd,
+                    lock_dev_ino,
+                    owner_ledger_dev_ino,
+                    host_pid: self.host_pid,
+                    rollback_residuals: self.handoff_residuals.clone(),
+                };
+                if let Err(mpsc::TrySendError::Full(cmd) | mpsc::TrySendError::Disconnected(cmd)) =
+                    tx.try_send(cmd)
+                {
+                    // Drop `cmd` (releases FDs only; retains ledgers on disk for startup sweep).
+                    drop(cmd);
+                    *self.rollback_failed = true;
+                    self.record_drop_residual_nonblocking(ResidualReason::ReaperHandoffFailed);
+                    self.record_drop_residual_nonblocking(ResidualReason::AcquireRollbackFailed);
+                }
+            } else {
+                // No reaper handoff attached: release FDs only (zero unlink/rmdir I/O),
+                // retain files conservatively for next startup sweep, and record
+                // residual strictly lock-free.
+                drop(lock_fd);
+                drop(inst_dir);
+                drop(env_dir);
+                *self.rollback_failed = true;
+                self.record_drop_residual_nonblocking(ResidualReason::AcquireRollbackFailed);
+            }
         }
     }
 
@@ -4102,20 +4368,23 @@ mod linux_impl {
             let inst_dir = Arc::new(env_dir.create_exclusive_subdir_0700(&inst_dir_name)?);
 
             let mut rollback_failed = false;
-            let res = (|| -> Result<BridgeRuntimeInstance, BridgeError> {
-                let mut guard = InstanceAcquireRollbackGuard {
-                    env_dir: Some(env_dir),
-                    inst_dir_name,
-                    inst_dir: Some(inst_dir),
-                    lock_fd: None,
-                    lock_dev_ino: None,
-                    owner_ledger_dev_ino: None,
-                    host_pid,
-                    rollback_residuals,
-                    rollback_failed: &mut rollback_failed,
-                    committed: false,
-                };
+            let mut guard = InstanceAcquireRollbackGuard {
+                env_dir: Some(env_dir),
+                inst_dir_name,
+                inst_dir: Some(inst_dir),
+                lock_fd: None,
+                lock_dev_ino: None,
+                owner_ledger_dev_ino: None,
+                host_pid,
+                rollback_residuals,
+                handoff_residuals: None,
+                handoff_fallback: None,
+                reaper_tx: None,
+                rollback_failed: &mut rollback_failed,
+                committed: false,
+            };
 
+            let setup_res = (|guard: &mut InstanceAcquireRollbackGuard<'_>| -> Result<ProcessIdentity, BridgeError> {
                 // Dual lock #1: flock on `inst_dirfd`.
                 let dir_locked = {
                     let d = guard.inst_dir.as_ref().expect("inst_dir armed");
@@ -4167,13 +4436,21 @@ mod linux_impl {
                     backend.post_owner_write_hook(d)?;
                 }
 
-                guard.commit(owner_identity)
-            })();
+                Ok(owner_identity)
+            })(&mut guard);
 
-            match res {
-                Ok(inst) => Ok(inst),
-                Err(_) if rollback_failed => Err(BridgeError::LedgerInconsistent),
-                Err(err) => Err(err),
+            match setup_res {
+                Ok(owner_identity) => guard.commit(owner_identity),
+                Err(err) => {
+                    // Explicit non-Drop rollback on normal acquire failure (B3-1 / B5).
+                    guard.rollback_now();
+                    drop(guard);
+                    if rollback_failed {
+                        Err(BridgeError::LedgerInconsistent)
+                    } else {
+                        Err(err)
+                    }
+                }
             }
         }
 
@@ -4284,16 +4561,79 @@ mod linux_impl {
                 Ok(())
             }
         }
+        /// Strictly O(1) non-blocking lock release for `Drop` paths (B3-1):
+        /// marks shutdown done and closes `lock_fd` atomically without any
+        /// Mutex locks or unlink/rmdir filesystem I/O. Ledgers stay intact on
+        /// disk for the next startup sweep once locks release.
+        pub fn release_locks_nonblocking(&self) {
+            self.shutdown_done.store(true, Ordering::Release);
+            self.release_lock_fd();
+        }
     }
 
     impl Drop for BridgeRuntimeInstance {
         fn drop(&mut self) {
-            // Strictly O(1) non-blocking Drop (B3): release lock FD lock-free
+            // Strictly O(1) non-blocking Drop (B3-1): release lock FD lock-free
             // without Mutex locks or directory scanning/unlink I/O. If explicit
             // `shutdown()` was never called, ledgers are conservatively retained
             // for the next startup sweep once locks close.
-            self.shutdown_done.store(true, Ordering::Release);
-            self.release_lock_fd();
+            self.release_locks_nonblocking();
+        }
+    }
+
+    /// Lock-free handoff handle that transfers `BridgeRuntimeInstance::shutdown`
+    /// filesystem cleanup from `Drop` (e.g., `connection.rs`) onto the dedicated
+    /// `bridge-spawner-reaper` thread via a single bounded `try_send` (B3-1 / B3-2).
+    #[derive(Clone)]
+    pub struct BridgeRuntimeCleanupHandoff {
+        reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+        residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        handoff_fallback: Arc<LockFreeHandoffResiduals>,
+    }
+
+    impl BridgeRuntimeCleanupHandoff {
+        pub(super) fn new(
+            reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+            residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+            handoff_fallback: Arc<LockFreeHandoffResiduals>,
+        ) -> Self {
+            Self {
+                reaper_tx,
+                residuals,
+                handoff_fallback,
+            }
+        }
+
+        /// Strictly O(1) non-blocking handoff of runtime directory cleanup.
+        /// Never locks any `Mutex` or performs unlink/rmdir I/O on the calling
+        /// thread. On channel `Full` or `Disconnected`, releases `lock_fd`
+        /// lock-free (retaining ledgers on disk for the next startup sweep),
+        /// records `ResidualReason::ReaperHandoffFailed` lock-free, and returns
+        /// `Err(BridgeError::IoFailed)`.
+        pub fn try_handoff_shutdown(
+            &self,
+            runtime: Arc<BridgeRuntimeInstance>,
+            has_residuals: bool,
+        ) -> Result<(), BridgeError> {
+            let owner_pid = runtime.owner_identity().pid;
+            match self.reaper_tx.try_send(SpawnerCommand::ShutdownRuntime {
+                runtime,
+                has_residuals,
+            }) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(cmd) | mpsc::TrySendError::Disconnected(cmd)) => {
+                    if let SpawnerCommand::ShutdownRuntime { runtime, .. } = cmd {
+                        runtime.release_locks_nonblocking();
+                    }
+                    record_residual_nonblocking(
+                        &self.residuals,
+                        &self.handoff_fallback,
+                        owner_pid,
+                        ResidualReason::ReaperHandoffFailed,
+                    );
+                    Err(BridgeError::IoFailed)
+                }
+            }
         }
     }
 
@@ -4993,6 +5333,7 @@ mod linux_impl {
         pub(super) ledger_dev_ino: (u64, u64),
         pub(super) reaped_by_host: Arc<AtomicBool>,
         pub(super) ledger_claimed: Arc<AtomicBool>,
+        pub(super) retain_ledger: Arc<AtomicBool>,
         pub(super) enqueued_at: Instant,
         pub(super) consecutive_wait_errors: u8,
         pub(super) slow_notified: bool,
@@ -5006,6 +5347,14 @@ mod linux_impl {
             reply_tx: mpsc::SyncSender<Result<Child, io::Error>>,
         },
         Reap(ReapTicket),
+        UnlinkLedger {
+            pid: u32,
+            inst_dir: Arc<PinnedRuntimeDir>,
+            ledger_name: String,
+            ledger_dev_ino: (u64, u64),
+            ledger_claimed: Arc<AtomicBool>,
+            retain_ledger: Arc<AtomicBool>,
+        },
         CleanupGrant {
             grant: Arc<BridgeGrantState>,
             grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
@@ -5015,6 +5364,21 @@ mod linux_impl {
             grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
             quotas: Arc<Mutex<HostQuotaState>>,
             deadline: Instant,
+            owned_runtime: Option<Arc<BridgeRuntimeInstance>>,
+        },
+        ShutdownRuntime {
+            runtime: Arc<BridgeRuntimeInstance>,
+            has_residuals: bool,
+        },
+        RollbackAcquire {
+            env_dir: Option<PinnedRuntimeDir>,
+            inst_dir_name: String,
+            inst_dir: Option<Arc<PinnedRuntimeDir>>,
+            lock_fd: Option<OwnedFd>,
+            lock_dev_ino: Option<(u64, u64)>,
+            owner_ledger_dev_ino: Option<(u64, u64)>,
+            host_pid: u32,
+            rollback_residuals: Option<Arc<Mutex<Vec<ResidualProcess>>>>,
         },
         DrainAndStop {
             deadline: Instant,
@@ -5022,6 +5386,7 @@ mod linux_impl {
         },
         StopNonBlocking {
             deadline: Instant,
+            owned_runtime: Option<Arc<BridgeRuntimeInstance>>,
         },
     }
 
@@ -5107,6 +5472,7 @@ mod linux_impl {
         let mut pending: Vec<ReapTicket> = Vec::new();
         let mut drain_deadline: Option<Instant> = None;
         let mut drain_reply: Option<oneshot::Sender<BridgeShutdownReport>> = None;
+        let mut deferred_runtime_shutdown: Option<Arc<BridgeRuntimeInstance>> = None;
 
         let record_residual = |pid: u32, reason: ResidualReason| {
             let mut guard = residuals
@@ -5126,7 +5492,8 @@ mod linux_impl {
             |cmd: SpawnerCommand,
              pending: &mut Vec<ReapTicket>,
              drain_deadline: &mut Option<Instant>,
-             drain_reply: &mut Option<oneshot::Sender<BridgeShutdownReport>>| {
+             drain_reply: &mut Option<oneshot::Sender<BridgeShutdownReport>>,
+             deferred_runtime_shutdown: &mut Option<Arc<BridgeRuntimeInstance>>| {
                 match cmd {
                     SpawnerCommand::Spawn {
                         binary_path,
@@ -5143,6 +5510,29 @@ mod linux_impl {
                     }
                     SpawnerCommand::Reap(ticket) => {
                         pending.push(ticket);
+                    }
+                    SpawnerCommand::UnlinkLedger {
+                        pid,
+                        inst_dir,
+                        ledger_name,
+                        ledger_dev_ino,
+                        ledger_claimed,
+                        retain_ledger,
+                    } => {
+                        if !retain_ledger.load(Ordering::Acquire)
+                            && !ledger_claimed.swap(true, Ordering::AcqRel)
+                        {
+                            match inst_dir.safe_unlinkat(&ledger_name, ledger_dev_ino) {
+                                Ok(
+                                    SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent,
+                                ) => {
+                                    remove_residual(pid);
+                                }
+                                Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                                    record_residual(pid, ResidualReason::RuntimeCleanupFailed);
+                                }
+                            }
+                        }
                     }
                     SpawnerCommand::CleanupGrant {
                         grant,
@@ -5165,6 +5555,7 @@ mod linux_impl {
                         grants_map,
                         quotas,
                         deadline,
+                        owned_runtime,
                     } => {
                         let remaining: Vec<Arc<BridgeGrantState>> = {
                             let mut map = grants_map.lock().unwrap_or_else(|p| p.into_inner());
@@ -5188,18 +5579,98 @@ mod linux_impl {
                             let _ = backend.kill_pid(grant.process.pid, libc::SIGKILL);
                             if !grant.process.reaped_by_host.load(Ordering::Acquire) {
                                 pending.push(grant.process.make_reap_ticket());
+                            } else if !grant.process.retain_ledger.load(Ordering::Acquire)
+                                && !grant.process.ledger_name.is_empty()
+                                && !grant.process.ledger_claimed.swap(true, Ordering::AcqRel)
+                            {
+                                match grant.process.inst_dir.safe_unlinkat(
+                                    &grant.process.ledger_name,
+                                    grant.process.ledger_dev_ino,
+                                ) {
+                                    Ok(
+                                        SafeUnlinkOutcome::Removed
+                                        | SafeUnlinkOutcome::AlreadyAbsent,
+                                    ) => {}
+                                    Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                                        record_residual(
+                                            grant.process.pid,
+                                            ResidualReason::RuntimeCleanupFailed,
+                                        );
+                                    }
+                                }
                             }
                             grant.release_active_quota(&quotas);
                         }
+                        if owned_runtime.is_some() {
+                            *deferred_runtime_shutdown = owned_runtime;
+                        }
                         if drain_deadline.is_none() {
                             *drain_deadline = Some(deadline);
+                        }
+                    }
+                    SpawnerCommand::ShutdownRuntime {
+                        runtime,
+                        has_residuals,
+                    } => {
+                        let effective_has_residuals = {
+                            let mut guard = residuals
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            handoff_fallback.drain_into(&mut guard);
+                            has_residuals || !guard.is_empty()
+                        };
+                        if runtime.shutdown(effective_has_residuals).is_err() {
+                            record_residual(
+                                runtime.owner_identity().pid,
+                                ResidualReason::RuntimeCleanupFailed,
+                            );
+                        }
+                    }
+                    SpawnerCommand::RollbackAcquire {
+                        env_dir,
+                        inst_dir_name,
+                        inst_dir,
+                        lock_fd,
+                        lock_dev_ino,
+                        owner_ledger_dev_ino,
+                        host_pid,
+                        rollback_residuals,
+                    } => {
+                        let inconsistent = execute_acquire_rollback(
+                            env_dir,
+                            &inst_dir_name,
+                            inst_dir,
+                            lock_fd,
+                            lock_dev_ino,
+                            owner_ledger_dev_ino,
+                        );
+                        if inconsistent {
+                            record_residual(host_pid, ResidualReason::AcquireRollbackFailed);
+                            if let Some(extra) = rollback_residuals {
+                                let mut guard = extra.lock().unwrap_or_else(|p| p.into_inner());
+                                if !guard.iter().any(|r| {
+                                    r.pid == host_pid
+                                        && r.reason == ResidualReason::AcquireRollbackFailed
+                                }) {
+                                    guard.push(ResidualProcess {
+                                        pid: host_pid,
+                                        reason: ResidualReason::AcquireRollbackFailed,
+                                    });
+                                }
+                            }
                         }
                     }
                     SpawnerCommand::DrainAndStop { deadline, reply_tx } => {
                         *drain_deadline = Some(deadline);
                         *drain_reply = Some(reply_tx);
                     }
-                    SpawnerCommand::StopNonBlocking { deadline } => {
+                    SpawnerCommand::StopNonBlocking {
+                        deadline,
+                        owned_runtime,
+                    } => {
+                        if owned_runtime.is_some() {
+                            *deferred_runtime_shutdown = owned_runtime;
+                        }
                         if drain_deadline.is_none() {
                             *drain_deadline = Some(deadline);
                         }
@@ -5224,6 +5695,18 @@ mod linux_impl {
             {
                 for ticket in &pending {
                     record_residual(ticket.pid, ResidualReason::UnreapedAfterSigkill);
+                }
+                if let Some(rt) = deferred_runtime_shutdown.take() {
+                    let has_res = !residuals
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .is_empty();
+                    if rt.shutdown(has_res).is_err() {
+                        record_residual(
+                            rt.owner_identity().pid,
+                            ResidualReason::RuntimeCleanupFailed,
+                        );
+                    }
                 }
                 let report = BridgeShutdownReport {
                     residual_pids: residuals
@@ -5261,7 +5744,7 @@ mod linux_impl {
                 None => match rx.recv() {
                     Ok(cmd) => Some(cmd),
                     Err(_) => {
-                        if pending.is_empty() {
+                        if pending.is_empty() && deferred_runtime_shutdown.is_none() {
                             return;
                         }
                         drain_deadline = Some(Instant::now() + Duration::from_millis(500));
@@ -5281,10 +5764,22 @@ mod linux_impl {
             };
 
             if let Some(cmd) = cmd_opt {
-                handle_cmd(cmd, &mut pending, &mut drain_deadline, &mut drain_reply);
+                handle_cmd(
+                    cmd,
+                    &mut pending,
+                    &mut drain_deadline,
+                    &mut drain_reply,
+                    &mut deferred_runtime_shutdown,
+                );
                 // Drain any immediately queued commands before polling.
                 while let Ok(more) = rx.try_recv() {
-                    handle_cmd(more, &mut pending, &mut drain_deadline, &mut drain_reply);
+                    handle_cmd(
+                        more,
+                        &mut pending,
+                        &mut drain_deadline,
+                        &mut drain_reply,
+                        &mut deferred_runtime_shutdown,
+                    );
                 }
             }
 
@@ -5306,12 +5801,26 @@ mod linux_impl {
                 match wait_res {
                     Ok(WaitOutcome::Exited(_)) => {
                         ticket.reaped_by_host.store(true, Ordering::Release);
-                        if !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
-                            let _ = ticket
+                        let retain = ticket.retain_ledger.load(Ordering::Acquire);
+                        if !retain && !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
+                            match ticket
                                 .inst_dir
-                                .safe_unlinkat(&ticket.ledger_name, ticket.ledger_dev_ino);
+                                .safe_unlinkat(&ticket.ledger_name, ticket.ledger_dev_ino)
+                            {
+                                Ok(
+                                    SafeUnlinkOutcome::Removed | SafeUnlinkOutcome::AlreadyAbsent,
+                                ) => {}
+                                Ok(SafeUnlinkOutcome::InodeMismatch) | Err(_) => {
+                                    record_residual(
+                                        ticket.pid,
+                                        ResidualReason::RuntimeCleanupFailed,
+                                    );
+                                }
+                            }
                         }
-                        remove_residual(ticket.pid);
+                        if !retain {
+                            remove_residual(ticket.pid);
+                        }
                         pending.swap_remove(idx);
                     }
                     Ok(WaitOutcome::StillRunning) => {
@@ -5329,24 +5838,32 @@ mod linux_impl {
                     }
                     Err(libc::ECHILD) => {
                         if ticket.reaped_by_host.load(Ordering::Acquire) {
-                            if !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
+                            let retain = ticket.retain_ledger.load(Ordering::Acquire);
+                            if !retain && !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
                                 let _ = ticket
                                     .inst_dir
                                     .safe_unlinkat(&ticket.ledger_name, ticket.ledger_dev_ino);
                             }
-                            remove_residual(ticket.pid);
+                            if !retain {
+                                remove_residual(ticket.pid);
+                            }
                             pending.swap_remove(idx);
                         } else {
                             match backend.probe_alive(ticket.pid, ticket.expected_starttime_ticks) {
                                 ProbeOutcome::Absent => {
                                     ticket.reaped_by_host.store(true, Ordering::Release);
-                                    if !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
+                                    let retain = ticket.retain_ledger.load(Ordering::Acquire);
+                                    if !retain
+                                        && !ticket.ledger_claimed.swap(true, Ordering::AcqRel)
+                                    {
                                         let _ = ticket.inst_dir.safe_unlinkat(
                                             &ticket.ledger_name,
                                             ticket.ledger_dev_ino,
                                         );
                                     }
-                                    remove_residual(ticket.pid);
+                                    if !retain {
+                                        remove_residual(ticket.pid);
+                                    }
                                     pending.swap_remove(idx);
                                 }
                                 ProbeOutcome::Alive => {
@@ -5382,6 +5899,9 @@ mod linux_impl {
         ledger_dev_ino: (u64, u64),
         reaped_by_host: Arc<AtomicBool>,
         ledger_claimed: Arc<AtomicBool>,
+        retain_ledger: Arc<AtomicBool>,
+        unlink_handoff_sent: AtomicBool,
+        reap_handoff_sent: AtomicBool,
         pub(super) reaper_tx: mpsc::SyncSender<SpawnerCommand>,
         residuals: Arc<Mutex<Vec<ResidualProcess>>>,
         handoff_fallback: Arc<LockFreeHandoffResiduals>,
@@ -5420,6 +5940,9 @@ mod linux_impl {
                 ledger_dev_ino,
                 reaped_by_host: Arc::new(AtomicBool::new(false)),
                 ledger_claimed: Arc::new(AtomicBool::new(false)),
+                retain_ledger: Arc::new(AtomicBool::new(false)),
+                unlink_handoff_sent: AtomicBool::new(false),
+                reap_handoff_sent: AtomicBool::new(false),
                 reaper_tx,
                 residuals,
                 handoff_fallback,
@@ -5494,42 +6017,58 @@ mod linux_impl {
                 ledger_dev_ino: self.ledger_dev_ino,
                 reaped_by_host: Arc::clone(&self.reaped_by_host),
                 ledger_claimed: Arc::clone(&self.ledger_claimed),
+                retain_ledger: Arc::clone(&self.retain_ledger),
                 enqueued_at: Instant::now(),
                 consecutive_wait_errors: 0,
                 slow_notified: false,
             }
         }
 
-        /// Strictly non-blocking O(1) residual recording (B3):
+        pub(super) fn mark_retain_ledger(&self) {
+            self.retain_ledger.store(true, Ordering::Release);
+        }
+
+        /// Strictly non-blocking O(1) residual recording (B3-1 / B3-2):
         /// NEVER calls `Mutex::lock()`. Uses `try_lock()`, recovers poisoned
         /// locks without blocking or panicking, and falls back to the wait-free
         /// `LockFreeHandoffResiduals` ring on `WouldBlock`.
-        fn record_handoff_failed(&self) {
-            match self.residuals.try_lock() {
-                Ok(mut guard) => {
-                    if !guard.iter().any(|r| {
-                        r.pid == self.pid && r.reason == ResidualReason::ReaperHandoffFailed
-                    }) {
-                        guard.push(ResidualProcess {
-                            pid: self.pid,
-                            reason: ResidualReason::ReaperHandoffFailed,
-                        });
-                    }
-                }
-                Err(TryLockError::Poisoned(poison)) => {
-                    let mut guard = poison.into_inner();
-                    if !guard.iter().any(|r| {
-                        r.pid == self.pid && r.reason == ResidualReason::ReaperHandoffFailed
-                    }) {
-                        guard.push(ResidualProcess {
-                            pid: self.pid,
-                            reason: ResidualReason::ReaperHandoffFailed,
-                        });
-                    }
-                }
-                Err(TryLockError::WouldBlock) => {
-                    self.handoff_fallback.record(self.pid);
-                }
+        pub(super) fn record_handoff_failed(&self) {
+            record_residual_nonblocking(
+                &self.residuals,
+                &self.handoff_fallback,
+                self.pid,
+                ResidualReason::ReaperHandoffFailed,
+            );
+        }
+
+        /// Hands off ledger `safe_unlinkat` to `bridge-spawner-reaper` via a
+        /// single non-blocking `try_send` so `Drop` / `emergency_teardown_with`
+        /// NEVER performs synchronous filesystem unlink I/O (B3-1 / B3-2).
+        fn try_handoff_unlink_ledger(&self) {
+            if self.retain_ledger.load(Ordering::Acquire)
+                || self.ledger_claimed.load(Ordering::Acquire)
+                || self.ledger_name.is_empty()
+            {
+                return;
+            }
+            if self.unlink_handoff_sent.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if self
+                .reaper_tx
+                .try_send(SpawnerCommand::UnlinkLedger {
+                    pid: self.pid,
+                    inst_dir: Arc::clone(&self.inst_dir),
+                    ledger_name: self.ledger_name.clone(),
+                    ledger_dev_ino: self.ledger_dev_ino,
+                    ledger_claimed: Arc::clone(&self.ledger_claimed),
+                    retain_ledger: Arc::clone(&self.retain_ledger),
+                })
+                .is_err()
+            {
+                self.unlink_handoff_sent.store(false, Ordering::Release);
+                self.mark_retain_ledger();
+                self.record_handoff_failed();
             }
         }
 
@@ -5559,9 +6098,15 @@ mod linux_impl {
             // Step 3: Escalate to SIGKILL on `-pgid` and `pid`, hand off to reaper if needed.
             self.close_stdio();
             self.emergency_teardown_with(&LinuxReaperBackend);
-            // Give reaper a brief non-blocking window to collect fast SIGKILL exits.
+            // Give reaper a brief non-blocking window to collect fast SIGKILL exits
+            // and finish off-thread ledger unlinking.
             let deadline = Instant::now() + policy.reap_drain;
-            while !self.reaped_by_host.load(Ordering::Acquire) && Instant::now() < deadline {
+            while (!self.reaped_by_host.load(Ordering::Acquire)
+                || (!self.ledger_claimed.load(Ordering::Acquire)
+                    && !self.retain_ledger.load(Ordering::Acquire)
+                    && !self.ledger_name.is_empty()))
+                && Instant::now() < deadline
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
@@ -5575,7 +6120,9 @@ mod linux_impl {
                 match backend.waitpid_nohang(self.pid) {
                     Ok(WaitOutcome::Exited(_)) => {
                         self.reaped_by_host.store(true, Ordering::Release);
-                        if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
+                        if !self.retain_ledger.load(Ordering::Acquire)
+                            && !self.ledger_claimed.swap(true, Ordering::AcqRel)
+                        {
                             let _ = self
                                 .inst_dir
                                 .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
@@ -5583,7 +6130,9 @@ mod linux_impl {
                         return true;
                     }
                     Err(libc::ECHILD) if self.reaped_by_host.load(Ordering::Acquire) => {
-                        if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
+                        if !self.retain_ledger.load(Ordering::Acquire)
+                            && !self.ledger_claimed.swap(true, Ordering::AcqRel)
+                        {
                             let _ = self
                                 .inst_dir
                                 .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
@@ -5599,10 +6148,13 @@ mod linux_impl {
             }
         }
 
-        /// Path C strict O(1) non-blocking teardown (§3.6(2), B9):
+        /// Path C strict O(1) non-blocking teardown (§3.6(2), B3-1, B9):
         /// closes stdio, sends SIGKILL(-pgid/pid), runs AT MOST ONE
-        /// `waitpid(WNOHANG)` (NEVER retries EINTR synchronously), and hands
-        /// off to `bridge-spawner-reaper` if exit is not yet confirmed.
+        /// `waitpid(WNOHANG)` (NEVER retries EINTR synchronously and NEVER
+        /// performs synchronous `safe_unlinkat` I/O in Drop!), and hands off
+        /// ledger unlink (`UnlinkLedger`) or process reaping (`Reap`) to
+        /// `bridge-spawner-reaper` via `try_send`. Any handoff failure records
+        /// `ResidualReason::ReaperHandoffFailed` lock-free and retains ledger.
         pub(super) fn emergency_teardown_with<B: ReaperBackend>(&self, backend: &B) {
             if self.reaped_by_host.load(Ordering::Acquire) {
                 return;
@@ -5615,29 +6167,25 @@ mod linux_impl {
             match backend.waitpid_nohang(self.pid) {
                 Ok(WaitOutcome::Exited(_)) => {
                     self.reaped_by_host.store(true, Ordering::Release);
-                    if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
-                        let _ = self
-                            .inst_dir
-                            .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
-                    }
+                    self.try_handoff_unlink_ledger();
                 }
                 Err(libc::ECHILD) if self.reaped_by_host.load(Ordering::Acquire) => {
-                    if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
-                        let _ = self
-                            .inst_dir
-                            .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
-                    }
+                    self.try_handoff_unlink_ledger();
                 }
                 // StillRunning, EINTR (do NOT retry in Drop!), unknown ECHILD, or other errno:
                 // NEVER unlink ledger; hand off to permanent reaper.
                 Ok(WaitOutcome::StillRunning) | Err(_) => {
-                    let ticket = self.make_reap_ticket();
-                    if self
-                        .reaper_tx
-                        .try_send(SpawnerCommand::Reap(ticket))
-                        .is_err()
-                    {
-                        self.record_handoff_failed();
+                    if !self.reap_handoff_sent.swap(true, Ordering::AcqRel) {
+                        let ticket = self.make_reap_ticket();
+                        if self
+                            .reaper_tx
+                            .try_send(SpawnerCommand::Reap(ticket))
+                            .is_err()
+                        {
+                            self.reap_handoff_sent.store(false, Ordering::Release);
+                            self.mark_retain_ledger();
+                            self.record_handoff_failed();
+                        }
                     }
                 }
             }
@@ -5681,6 +6229,7 @@ mod linux_impl {
         pub(super) phase: AtomicU8,
         pub(super) pending_quota_released: AtomicBool,
         pub(super) active_quota_released: AtomicBool,
+        pub(super) cleanup_handoff_failed: AtomicBool,
         pub(super) revoke_tx: watch::Sender<Option<BridgeRevokeReason>>,
         pub(super) process: Arc<OwnedBridgeProcess>,
         pub(super) session_abort: OnceLock<tokio::task::AbortHandle>,
@@ -5843,21 +6392,18 @@ mod linux_impl {
 
     impl Drop for BridgeGrantHandle {
         fn drop(&mut self) {
-            // Strict O(1) non-blocking emergency teardown (B3):
-            // ZERO `Mutex::lock()`, ZERO `watch::Sender::send()`, ZERO blocking wait.
+            // Strict O(1) non-blocking emergency teardown (B3-1 / B3-2):
+            // ZERO `Mutex::lock()`, ZERO `watch::Sender::send()`, ZERO blocking
+            // wait, ZERO synchronous unlink I/O, ZERO silent handoff drops.
             let prev = self.grant.phase.swap(PHASE_CLOSED, Ordering::AcqRel);
             if prev != PHASE_CLOSED {
                 if let Some(ah) = self.grant.session_abort.get() {
                     ah.abort();
                 }
-                self.grant
-                    .process
-                    .emergency_teardown_with(&LinuxReaperBackend);
                 if !self
                     .grant
                     .try_cleanup_nonblocking(&self.grants_map, &self.quotas)
-                {
-                    let _ = self
+                    && self
                         .grant
                         .process
                         .reaper_tx
@@ -5865,8 +6411,18 @@ mod linux_impl {
                             grant: Arc::clone(&self.grant),
                             grants_map: Arc::clone(&self.grants_map),
                             quotas: Arc::clone(&self.quotas),
-                        });
+                        })
+                        .is_err()
+                {
+                    self.grant
+                        .cleanup_handoff_failed
+                        .store(true, Ordering::Release);
+                    self.grant.process.mark_retain_ledger();
+                    self.grant.process.record_handoff_failed();
                 }
+                self.grant
+                    .process
+                    .emergency_teardown_with(&LinuxReaperBackend);
             }
         }
     }
@@ -5880,11 +6436,13 @@ mod linux_impl {
         pub(super) grants: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
         pub(super) quotas: Arc<Mutex<HostQuotaState>>,
         host_in_flight_sem: Arc<Semaphore>,
-        reaper_tx: mpsc::SyncSender<SpawnerCommand>,
-        reaper_residuals: Arc<Mutex<Vec<ResidualProcess>>>,
-        handoff_fallback: Arc<LockFreeHandoffResiduals>,
+        pub(super) reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+        pub(super) reaper_residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        pub(super) handoff_fallback: Arc<LockFreeHandoffResiduals>,
         reaper_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
         closed: Arc<AtomicBool>,
+        shutdown_completed: AtomicBool,
+        pub(super) handoff_failed: Arc<AtomicBool>,
     }
 
     impl McpBridgeHost {
@@ -5944,6 +6502,8 @@ mod linux_impl {
                 handoff_fallback,
                 reaper_thread: Mutex::new(Some(reaper_handle)),
                 closed: Arc::new(AtomicBool::new(false)),
+                shutdown_completed: AtomicBool::new(false),
+                handoff_failed: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -5951,8 +6511,91 @@ mod linux_impl {
             &self.runtime_instance
         }
 
+        pub fn runtime_cleanup_handoff(&self) -> BridgeRuntimeCleanupHandoff {
+            BridgeRuntimeCleanupHandoff::new(
+                self.reaper_tx.clone(),
+                Arc::clone(&self.reaper_residuals),
+                Arc::clone(&self.handoff_fallback),
+            )
+        }
+
+        /// Returns a non-destructive snapshot of all currently recorded
+        /// residuals (merging the lock-free Drop fallback ring).
+        pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
+            let mut out = self
+                .reaper_residuals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            self.handoff_fallback.snapshot_into(&mut out);
+            out
+        }
+
         pub fn locked_binary_dev_ino(&self) -> (u64, u64) {
             self.locked_binary.dev_ino()
+        }
+
+        fn record_host_handoff_failed(&self, pid: u32) {
+            self.handoff_failed.store(true, Ordering::Release);
+            record_residual_nonblocking(
+                &self.reaper_residuals,
+                &self.handoff_fallback,
+                pid,
+                ResidualReason::ReaperHandoffFailed,
+            );
+        }
+
+        /// Reconciles any `PHASE_CLOSED` grants that remained in `self.grants`
+        /// after a failed non-blocking `CleanupGrant` handoff (B3-2), ensuring
+        /// neither `grants` nor `quotas` can silently leak entries and every
+        /// handoff failure remains observable in `reaper_residuals`.
+        pub(super) fn reconcile_closed_grants(&self) {
+            let stale: Vec<Arc<BridgeGrantState>> = {
+                let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+                let closed_ids: Vec<String> = map
+                    .iter()
+                    .filter(|(_, grant)| grant.phase.load(Ordering::Acquire) == PHASE_CLOSED)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let mut removed = Vec::with_capacity(closed_ids.len());
+                for id in closed_ids {
+                    if let Some(grant) = map.remove(&id) {
+                        removed.push(grant);
+                    }
+                }
+                removed
+            };
+            for grant in stale {
+                if let Some(task) = grant
+                    .session_task
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    task.abort();
+                }
+                grant.release_active_quota(&self.quotas);
+                if grant.cleanup_handoff_failed.load(Ordering::Acquire) {
+                    let mut guard = self
+                        .reaper_residuals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if !guard.iter().any(|r| {
+                        r.pid == grant.expected_pid
+                            && r.reason == ResidualReason::ReaperHandoffFailed
+                    }) {
+                        guard.push(ResidualProcess {
+                            pid: grant.expected_pid,
+                            reason: ResidualReason::ReaperHandoffFailed,
+                        });
+                    }
+                }
+            }
+            let mut guard = self
+                .reaper_residuals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.handoff_fallback.drain_into(&mut guard);
         }
 
         /// Mode A: spawns a Clowder-owned `clowder-daemon mcp-bridge --ipc-fd 3 --bootstrap-fd 4`
@@ -5970,6 +6613,7 @@ mod linux_impl {
             // Fail closed if `grants` or `quotas` mutex was poisoned.
             let _check_grants = self.grants.lock().map_err(|_| BridgeError::HostClosed)?;
             drop(_check_grants);
+            self.reconcile_closed_grants();
 
             // Reserve quotas & rate limits atomically (never held across I/O or `.await`).
             {
@@ -6153,6 +6797,7 @@ mod linux_impl {
                             ledger_dev_ino: ldi,
                             reaped_by_host: reaped,
                             ledger_claimed: claimed,
+                            retain_ledger: Arc::new(AtomicBool::new(false)),
                             enqueued_at: Instant::now(),
                             consecutive_wait_errors: 0,
                             slow_notified: false,
@@ -6240,6 +6885,7 @@ mod linux_impl {
                 phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
                 pending_quota_released: AtomicBool::new(false),
                 active_quota_released: AtomicBool::new(false),
+                cleanup_handoff_failed: AtomicBool::new(false),
                 revoke_tx,
                 process,
                 session_abort: OnceLock::new(),
@@ -6329,6 +6975,13 @@ mod linux_impl {
         /// owned `BridgeRuntimeInstance` (retaining ledgers if any residuals).
         pub async fn shutdown(&self) -> BridgeShutdownReport {
             self.closed.store(true, Ordering::Release);
+            if self.shutdown_completed.swap(true, Ordering::AcqRel) {
+                return BridgeShutdownReport {
+                    residual_pids: self.residual_snapshot(),
+                    runtime_cleanup_inconsistent: false,
+                };
+            }
+            self.reconcile_closed_grants();
             let active_grants: Vec<Arc<BridgeGrantState>> = {
                 let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
                 map.drain().map(|(_, v)| v).collect()
@@ -6365,6 +7018,7 @@ mod linux_impl {
             }
             while join_set.join_next().await.is_some() {}
 
+            let owner_pid = self.runtime_instance.owner_identity().pid;
             let deadline = Instant::now() + self.config.shutdown_policy.reap_drain;
             let (reply_tx, reply_rx) = oneshot::channel();
             let mut report = if self
@@ -6379,16 +7033,20 @@ mod linux_impl {
                 .await
                 {
                     Ok(Ok(rep)) => rep,
-                    _ => BridgeShutdownReport {
-                        residual_pids: self
-                            .reaper_residuals
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone(),
-                        runtime_cleanup_inconsistent: false,
-                    },
+                    _ => {
+                        self.record_host_handoff_failed(owner_pid);
+                        BridgeShutdownReport {
+                            residual_pids: self
+                                .reaper_residuals
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone(),
+                            runtime_cleanup_inconsistent: false,
+                        }
+                    }
                 }
             } else {
+                self.record_host_handoff_failed(owner_pid);
                 BridgeShutdownReport {
                     residual_pids: self
                         .reaper_residuals
@@ -6398,7 +7056,29 @@ mod linux_impl {
                     runtime_cleanup_inconsistent: false,
                 }
             };
-            self.handoff_fallback.drain_into(&mut report.residual_pids);
+            {
+                let mut guard = self
+                    .reaper_residuals
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                self.handoff_fallback.drain_into(&mut guard);
+                for item in guard.iter() {
+                    if !report.residual_pids.contains(item) {
+                        report.residual_pids.push(item.clone());
+                    }
+                }
+            }
+            if self.handoff_failed.load(Ordering::Acquire)
+                && !report
+                    .residual_pids
+                    .iter()
+                    .any(|r| r.reason == ResidualReason::ReaperHandoffFailed)
+            {
+                report.residual_pids.push(ResidualProcess {
+                    pid: owner_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                });
+            }
 
             let handle = self
                 .reaper_thread
@@ -6419,7 +7099,6 @@ mod linux_impl {
                     .is_err()
             {
                 report.runtime_cleanup_inconsistent = true;
-                let owner_pid = self.runtime_instance.owner_identity().pid;
                 if !report
                     .residual_pids
                     .iter()
@@ -6437,9 +7116,23 @@ mod linux_impl {
 
     impl Drop for McpBridgeHost {
         fn drop(&mut self) {
-            // Strict O(1) non-blocking Drop (B3): ZERO `Mutex::lock()`, ZERO `join()`.
+            // Strict O(1) non-blocking Drop (B3-1 / B3-2): ZERO `Mutex::lock()`,
+            // ZERO `join()`, ZERO synchronous unlink/rmdir I/O, ZERO silent
+            // handoff drops.
             self.closed.store(true, Ordering::Release);
+            if self.shutdown_completed.load(Ordering::Acquire) {
+                let _ = self
+                    .reaper_thread
+                    .get_mut()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                return;
+            }
             let deadline = Instant::now() + self.config.shutdown_policy.reap_drain;
+            let owner_pid = self.runtime_instance.owner_identity().pid;
+            let owned_runtime = self
+                .owns_runtime_instance
+                .then(|| Arc::clone(&self.runtime_instance));
 
             let drained = match self.grants.try_lock() {
                 Ok(mut map) => Some(map.drain().map(|(_, v)| v).collect::<Vec<_>>()),
@@ -6460,28 +7153,62 @@ mod linux_impl {
                         if let Some(ah) = grant.session_abort.get() {
                             ah.abort();
                         }
-                        grant.process.emergency_teardown_with(&LinuxReaperBackend);
-                        if !grant.try_cleanup_nonblocking(&self.grants, &self.quotas) {
-                            let _ = self.reaper_tx.try_send(SpawnerCommand::CleanupGrant {
-                                grant,
-                                grants_map: Arc::clone(&self.grants),
-                                quotas: Arc::clone(&self.quotas),
-                            });
+                        if !grant.try_cleanup_nonblocking(&self.grants, &self.quotas)
+                            && self
+                                .reaper_tx
+                                .try_send(SpawnerCommand::CleanupGrant {
+                                    grant: Arc::clone(&grant),
+                                    grants_map: Arc::clone(&self.grants),
+                                    quotas: Arc::clone(&self.quotas),
+                                })
+                                .is_err()
+                        {
+                            grant.cleanup_handoff_failed.store(true, Ordering::Release);
+                            grant.process.mark_retain_ledger();
+                            grant.process.record_handoff_failed();
+                            self.record_host_handoff_failed(grant.expected_pid);
                         }
+                        grant.process.emergency_teardown_with(&LinuxReaperBackend);
                     }
-                    // Non-blocking handoff: instruct reaper thread to drain & exit on its own.
-                    let _ = self
-                        .reaper_tx
-                        .try_send(SpawnerCommand::StopNonBlocking { deadline });
+                    // Non-blocking handoff: instruct reaper thread to drain, shut down
+                    // owned runtime off-thread, and exit on its own.
+                    if let Err(
+                        mpsc::TrySendError::Full(cmd) | mpsc::TrySendError::Disconnected(cmd),
+                    ) = self.reaper_tx.try_send(SpawnerCommand::StopNonBlocking {
+                        deadline,
+                        owned_runtime,
+                    }) {
+                        if let SpawnerCommand::StopNonBlocking {
+                            owned_runtime: Some(rt),
+                            ..
+                        } = cmd
+                        {
+                            // Release lock FD only; retain ledgers on disk for next startup sweep.
+                            rt.release_locks_nonblocking();
+                        }
+                        self.record_host_handoff_failed(owner_pid);
+                    }
                 }
                 None => {
-                    // `self.grants` is contended: offload draining, teardown, and drain-stop
-                    // to the dedicated reaper thread without blocking Drop!
-                    let _ = self.reaper_tx.try_send(SpawnerCommand::CleanupHost {
+                    // `self.grants` is contended: offload draining, teardown, owned runtime
+                    // shutdown, and drain-stop to the dedicated reaper thread without blocking Drop!
+                    if let Err(
+                        mpsc::TrySendError::Full(cmd) | mpsc::TrySendError::Disconnected(cmd),
+                    ) = self.reaper_tx.try_send(SpawnerCommand::CleanupHost {
                         grants_map: Arc::clone(&self.grants),
                         quotas: Arc::clone(&self.quotas),
                         deadline,
-                    });
+                        owned_runtime,
+                    }) {
+                        if let SpawnerCommand::CleanupHost {
+                            owned_runtime: Some(rt),
+                            ..
+                        } = cmd
+                        {
+                            rt.release_locks_nonblocking();
+                        }
+                        self.record_host_handoff_failed(owner_pid);
+                    }
                 }
             }
 
@@ -6520,6 +7247,30 @@ mod linux_impl {
         tokio::time::timeout(timeout, socket.send_packet(&bytes))
             .await
             .map_err(|_| BridgeError::IoFailed)?
+    }
+
+    /// Handshake-path `/proc` identity verification (§3.3(4)).
+    /// Both `.ok().flatten()` conversions below are strictly fail-closed handshake
+    /// rejections (any `/proc` read error, `ENOENT`, zombie state, or identity
+    /// mismatch returns `false`, closing the socket silently with zero `HelloAck`
+    /// and NEVER deleting an unconfirmed process ledger — unlike stale-sweep
+    /// deletion paths where `/proc` errors must not be conflated with absence).
+    pub(super) fn verify_handshake_peer_proc_identity(
+        exe_res: Result<Option<(u64, u64)>, BridgeError>,
+        stat_res: Result<Option<LiveProcStat>, BridgeError>,
+        expected_exe: (u64, u64),
+        expected_ppid: u32,
+        expected_starttime_ticks: u64,
+    ) -> bool {
+        if exe_res.ok().flatten() != Some(expected_exe) {
+            return false;
+        }
+        let Some(peer_stat) = stat_res.ok().flatten() else {
+            return false;
+        };
+        peer_stat.state != b'Z'
+            && peer_stat.ppid == expected_ppid
+            && peer_stat.starttime_ticks == expected_starttime_ticks
     }
 
     pub(super) async fn run_host_ipc_session(mut params: HostSessionParams) {
@@ -6577,20 +7328,13 @@ mod linux_impl {
             cleanup_session_exit(&params, None).await;
             return;
         }
-        if read_proc_exe_dev_ino_raw(peer_pid).ok().flatten() != Some(params.locked_exe_dev_ino) {
-            drop(raw_bytes);
-            cleanup_session_exit(&params, None).await;
-            return;
-        }
-        let Some(peer_stat) = read_proc_stat_raw(peer_pid).ok().flatten() else {
-            drop(raw_bytes);
-            cleanup_session_exit(&params, None).await;
-            return;
-        };
-        if peer_stat.state == b'Z'
-            || peer_stat.ppid != host_pid
-            || peer_stat.starttime_ticks != params.grant.expected_starttime_ticks
-        {
+        if !verify_handshake_peer_proc_identity(
+            read_proc_exe_dev_ino_raw(peer_pid),
+            read_proc_stat_raw(peer_pid),
+            params.locked_exe_dev_ino,
+            host_pid,
+            params.grant.expected_starttime_ticks,
+        ) {
             drop(raw_bytes);
             cleanup_session_exit(&params, None).await;
             return;
@@ -7930,6 +8674,21 @@ mod non_linux_impl {
         pub fn shutdown(&self, _has_residuals: bool) -> Result<(), BridgeError> {
             Ok(())
         }
+
+        pub fn release_locks_nonblocking(&self) {}
+    }
+
+    #[derive(Clone)]
+    pub struct BridgeRuntimeCleanupHandoff;
+
+    impl BridgeRuntimeCleanupHandoff {
+        pub fn try_handoff_shutdown(
+            &self,
+            _runtime: Arc<BridgeRuntimeInstance>,
+            _has_residuals: bool,
+        ) -> Result<(), BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
     }
 
     pub fn sweep_stale_bridge_runtimes(
@@ -7952,6 +8711,14 @@ mod non_linux_impl {
             _handler: Arc<dyn BridgeRequestHandler>,
         ) -> Result<Self, BridgeError> {
             Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn runtime_cleanup_handoff(&self) -> BridgeRuntimeCleanupHandoff {
+            BridgeRuntimeCleanupHandoff
+        }
+
+        pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
+            Vec::new()
         }
 
         pub fn spawn_owned_bridge(
@@ -7977,14 +8744,15 @@ mod non_linux_impl {
 
 #[cfg(target_os = "linux")]
 pub use linux_impl::{
-    BridgeGrantHandle, BridgeRuntimeInstance, LockedBinary, McpBridgeHost, OwnedBridgeProcess,
-    PinnedRuntimeDir, run_bridge_cli, sweep_stale_bridge_runtimes,
+    BridgeGrantHandle, BridgeRuntimeCleanupHandoff, BridgeRuntimeInstance, LockedBinary,
+    McpBridgeHost, OwnedBridgeProcess, PinnedRuntimeDir, run_bridge_cli,
+    sweep_stale_bridge_runtimes,
 };
 
 #[cfg(not(target_os = "linux"))]
 pub use non_linux_impl::{
-    BridgeGrantHandle, BridgeRuntimeInstance, LockedBinary, McpBridgeHost, PinnedRuntimeDir,
-    run_bridge_cli, sweep_stale_bridge_runtimes,
+    BridgeGrantHandle, BridgeRuntimeCleanupHandoff, BridgeRuntimeInstance, LockedBinary,
+    McpBridgeHost, PinnedRuntimeDir, run_bridge_cli, sweep_stale_bridge_runtimes,
 };
 
 // ---------------------------------------------------------------------------
@@ -9147,6 +9915,7 @@ mod tests {
             ledger_dev_ino: di,
             reaped_by_host: Arc::new(AtomicBool::new(reaped)),
             ledger_claimed: Arc::new(AtomicBool::new(false)),
+            retain_ledger: Arc::new(AtomicBool::new(false)),
             enqueued_at: Instant::now(),
             consecutive_wait_errors: 0,
             slow_notified: false,
@@ -9580,6 +10349,7 @@ mod tests {
                 phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
                 pending_quota_released: AtomicBool::new(true),
                 active_quota_released: AtomicBool::new(true),
+                cleanup_handoff_failed: AtomicBool::new(false),
                 revoke_tx,
                 process: proc,
                 session_abort: OnceLock::new(),
@@ -9659,6 +10429,7 @@ mod tests {
                 phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
                 pending_quota_released: AtomicBool::new(true),
                 active_quota_released: AtomicBool::new(true),
+                cleanup_handoff_failed: AtomicBool::new(false),
                 revoke_tx,
                 process: proc,
                 session_abort: OnceLock::new(),
@@ -9737,6 +10508,7 @@ mod tests {
                 phase: AtomicU8::new(PHASE_REVOKING),
                 pending_quota_released: AtomicBool::new(true),
                 active_quota_released: AtomicBool::new(true),
+                cleanup_handoff_failed: AtomicBool::new(false),
                 revoke_tx,
                 process: proc,
                 session_abort: OnceLock::new(),
@@ -9919,6 +10691,7 @@ mod tests {
                 phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
                 pending_quota_released: AtomicBool::new(true),
                 active_quota_released: AtomicBool::new(true),
+                cleanup_handoff_failed: AtomicBool::new(false),
                 revoke_tx,
                 process: proc,
                 session_abort: OnceLock::new(),
@@ -10777,6 +11550,7 @@ mod tests {
             phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
             pending_quota_released: AtomicBool::new(false),
             active_quota_released: AtomicBool::new(false),
+            cleanup_handoff_failed: AtomicBool::new(false),
             revoke_tx,
             process: Arc::clone(&proc1),
             session_abort: OnceLock::new(),
@@ -10912,6 +11686,7 @@ mod tests {
             phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
             pending_quota_released: AtomicBool::new(false),
             active_quota_released: AtomicBool::new(false),
+            cleanup_handoff_failed: AtomicBool::new(false),
             revoke_tx: rtx_p,
             process: Arc::clone(&poison_proc),
             session_abort: OnceLock::new(),
@@ -11542,6 +12317,7 @@ mod tests {
             ledger_dev_ino: di,
             reaped_by_host: Arc::new(AtomicBool::new(false)),
             ledger_claimed: Arc::new(AtomicBool::new(false)),
+            retain_ledger: Arc::new(AtomicBool::new(false)),
             enqueued_at: Instant::now(),
             consecutive_wait_errors: 0,
             slow_notified: false,
@@ -11593,5 +12369,884 @@ mod tests {
         wipe_bytes(&mut guard.0);
         assert!(guard.as_slice().iter().all(|&b| b == 0));
         drop(guard);
+    }
+
+    /// B3-1 regression: ALL `Drop` chains (`InstanceAcquireRollbackGuard::drop`,
+    /// `OwnedBridgeProcess::drop` / `emergency_teardown_with` on `Exited`) MUST
+    /// NEVER acquire blocking `Mutex::lock()` or perform synchronous `safe_unlinkat`
+    /// / `safe_rmdir_child` I/O. Everything requiring locks or filesystem unlink
+    /// is handed off to the reaper via `try_send`, and fallback residual recording
+    /// is strictly lock-free.
+    #[tokio::test]
+    async fn b3_1_drop_rollback_guard_and_exited_process_strictly_nonblocking_and_handoff() {
+        let tmp = make_secure_tempdir();
+        let host_pid = unsafe { libc::getpid() as u32 };
+
+        // --- Part 1: `InstanceAcquireRollbackGuard::drop` under held `residuals` mutex (no reaper) ---
+        let rt1 = tmp.path().join("rt_b3_1_nomux");
+        let root1 = PinnedRuntimeDir::open_or_create_0700(&rt1).unwrap();
+        let env1 = root1.open_or_create_subdir_0700("env1").unwrap();
+        let inst1 = Arc::new(env1.create_exclusive_subdir_0700("d1-drop01").unwrap());
+        let (lock1_fd, lock1_di) = inst1.create_exclusive_lock_file("instance.lock").unwrap();
+        let owner1_di = inst1.write_atomic_ledger("owner.json", b"{}").unwrap();
+        let res1 = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let fb1 = Arc::new(LockFreeHandoffResiduals::new());
+
+        let lb1 = Arc::new(std::sync::Barrier::new(2));
+        let rb1 = Arc::new(std::sync::Barrier::new(2));
+        let holder1 = std::thread::spawn({
+            let m = Arc::clone(&res1);
+            let lb = Arc::clone(&lb1);
+            let rb = Arc::clone(&rb1);
+            move || {
+                let _g = m.lock().unwrap();
+                lb.wait();
+                rb.wait();
+            }
+        });
+        lb1.wait();
+
+        let mut failed1 = false;
+        let started1 = Instant::now();
+        {
+            let guard = InstanceAcquireRollbackGuard {
+                env_dir: Some(env1),
+                inst_dir_name: "d1-drop01".into(),
+                inst_dir: Some(Arc::clone(&inst1)),
+                lock_fd: Some(lock1_fd),
+                lock_dev_ino: Some(lock1_di),
+                owner_ledger_dev_ino: Some(owner1_di),
+                host_pid,
+                rollback_residuals: Some(res1.as_ref()),
+                handoff_residuals: None,
+                handoff_fallback: Some(Arc::clone(&fb1)),
+                reaper_tx: None,
+                rollback_failed: &mut failed1,
+                committed: false,
+            };
+            drop(guard);
+        }
+        let elapsed1 = started1.elapsed();
+        rb1.wait();
+        holder1.join().unwrap();
+
+        assert!(
+            elapsed1 < Duration::from_millis(50),
+            "InstanceAcquireRollbackGuard::drop MUST NOT block on contended residuals mutex (took {elapsed1:?})"
+        );
+        assert!(failed1);
+        // Zero synchronous unlink/rmdir in Drop: files remain conservatively for startup sweep.
+        assert!(rt1.join("env1/d1-drop01/owner.json").exists());
+        assert!(rt1.join("env1/d1-drop01/instance.lock").exists());
+        let mut drained1 = Vec::new();
+        fb1.drain_into(&mut drained1);
+        assert!(drained1.contains(&ResidualProcess {
+            pid: host_pid,
+            reason: ResidualReason::AcquireRollbackFailed,
+        }));
+
+        // --- Part 2: `InstanceAcquireRollbackGuard::drop` with live reaper channel ---
+        let rt2 = tmp.path().join("rt_b3_1_reaper");
+        let root2 = PinnedRuntimeDir::open_or_create_0700(&rt2).unwrap();
+        let env2 = root2.open_or_create_subdir_0700("env2").unwrap();
+        let inst2 = Arc::new(env2.create_exclusive_subdir_0700("d2-drop02").unwrap());
+        let (lock2_fd, lock2_di) = inst2.create_exclusive_lock_file("instance.lock").unwrap();
+        let owner2_di = inst2.write_atomic_ledger("owner.json", b"{}").unwrap();
+        let res2 = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let fb2 = Arc::new(LockFreeHandoffResiduals::new());
+        let (rtx2, rrx2) = mpsc::sync_channel(8);
+        let reaper2 = std::thread::spawn({
+            let r = Arc::clone(&res2);
+            let f = Arc::clone(&fb2);
+            move || run_reaper_loop(rrx2, FakeReaperBackend::new(), r, f)
+        });
+
+        let mut failed2 = false;
+        let started2 = Instant::now();
+        {
+            let guard = InstanceAcquireRollbackGuard {
+                env_dir: Some(env2),
+                inst_dir_name: "d2-drop02".into(),
+                inst_dir: Some(inst2),
+                lock_fd: Some(lock2_fd),
+                lock_dev_ino: Some(lock2_di),
+                owner_ledger_dev_ino: Some(owner2_di),
+                host_pid,
+                rollback_residuals: None,
+                handoff_residuals: Some(Arc::clone(&res2)),
+                handoff_fallback: Some(Arc::clone(&fb2)),
+                reaper_tx: Some(rtx2.clone()),
+                rollback_failed: &mut failed2,
+                committed: false,
+            };
+            drop(guard);
+        }
+        let elapsed2 = started2.elapsed();
+        assert!(elapsed2 < Duration::from_millis(50));
+        assert!(!failed2);
+
+        let (reply_tx2, reply_rx2) = oneshot::channel();
+        rtx2.send(SpawnerCommand::DrainAndStop {
+            deadline: Instant::now() + Duration::from_millis(200),
+            reply_tx: reply_tx2,
+        })
+        .unwrap();
+        let rep2 = reply_rx2.await.unwrap();
+        reaper2.join().unwrap();
+        assert!(rep2.residual_pids.is_empty());
+        assert!(
+            !rt2.join("env2/d2-drop02").exists(),
+            "reaper RollbackAcquire must unlink owner.json/instance.lock and rmdir dir off-thread"
+        );
+
+        // --- Part 3: `InstanceAcquireRollbackGuard::drop` with FULL and DISCONNECTED channels ---
+        for (label, disconnect) in [("full", false), ("disconnected", true)] {
+            let rt3 = tmp.path().join(format!("rt_b3_1_{label}"));
+            let root3 = PinnedRuntimeDir::open_or_create_0700(&rt3).unwrap();
+            let env3 = root3.open_or_create_subdir_0700("env3").unwrap();
+            let inst3 = Arc::new(env3.create_exclusive_subdir_0700("d3-drop03").unwrap());
+            let (lock3_fd, lock3_di) = inst3.create_exclusive_lock_file("instance.lock").unwrap();
+            let owner3_di = inst3.write_atomic_ledger("owner.json", b"{}").unwrap();
+            let res3 = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+            let fb3 = Arc::new(LockFreeHandoffResiduals::new());
+
+            let (tx3, rx3) = mpsc::sync_channel(1);
+            let _keep_rx3 = if disconnect {
+                drop(rx3);
+                None
+            } else {
+                tx3.try_send(SpawnerCommand::StopNonBlocking {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    owned_runtime: None,
+                })
+                .unwrap();
+                Some(rx3)
+            };
+
+            let mut failed3 = false;
+            {
+                let guard = InstanceAcquireRollbackGuard {
+                    env_dir: Some(env3),
+                    inst_dir_name: "d3-drop03".into(),
+                    inst_dir: Some(inst3),
+                    lock_fd: Some(lock3_fd),
+                    lock_dev_ino: Some(lock3_di),
+                    owner_ledger_dev_ino: Some(owner3_di),
+                    host_pid,
+                    rollback_residuals: None,
+                    handoff_residuals: Some(Arc::clone(&res3)),
+                    handoff_fallback: Some(Arc::clone(&fb3)),
+                    reaper_tx: Some(tx3),
+                    rollback_failed: &mut failed3,
+                    committed: false,
+                };
+                drop(guard);
+            }
+            assert!(failed3, "{label}: rollback_failed must be true");
+            assert!(
+                rt3.join("env3/d3-drop03/owner.json").exists(),
+                "{label}: ledger must stay intact on handoff failure"
+            );
+            let mut got = res3.lock().unwrap().clone();
+            fb3.drain_into(&mut got);
+            assert!(
+                got.contains(&ResidualProcess {
+                    pid: host_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "{label}: must record ReaperHandoffFailed"
+            );
+            assert!(
+                got.contains(&ResidualProcess {
+                    pid: host_pid,
+                    reason: ResidualReason::AcquireRollbackFailed,
+                }),
+                "{label}: must record AcquireRollbackFailed"
+            );
+        }
+
+        // --- Part 4: `OwnedBridgeProcess::emergency_teardown_with` on `waitpid(WNOHANG) == Exited` ---
+        // MUST NOT unlink synchronously in Drop; hands off `UnlinkLedger` to reaper!
+        let rt4 = tmp.path().join("rt_b3_1_exited");
+        let root4 = PinnedRuntimeDir::open_or_create_0700(&rt4).unwrap();
+        let inst4 = Arc::new(root4.create_exclusive_subdir_0700("d4-exit").unwrap());
+        let l4_di = inst4
+            .write_atomic_ledger("b40000001.pid.json", b"{}")
+            .unwrap();
+        let res4 = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let fb4 = Arc::new(LockFreeHandoffResiduals::new());
+        let (tx4, rx4) = mpsc::sync_channel(4);
+
+        let exited_backend = FakeReaperBackend::new();
+        exited_backend
+            .wait_script
+            .lock()
+            .unwrap()
+            .insert(4001, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
+        let proc4 = OwnedBridgeProcess::new(
+            4001,
+            11,
+            Arc::clone(&inst4),
+            "b40000001.pid.json".into(),
+            l4_di,
+            tx4.clone(),
+            Arc::clone(&res4),
+            Arc::clone(&fb4),
+            None,
+            None,
+        );
+        proc4.emergency_teardown_with(&exited_backend);
+        assert!(
+            rt4.join("d4-exit/b40000001.pid.json").exists(),
+            "Drop/emergency_teardown_with on Exited MUST NOT unlink ledger synchronously!"
+        );
+
+        // Now let reaper consume the queued `UnlinkLedger` and remove it off-thread.
+        let (reply_tx4, reply_rx4) = oneshot::channel();
+        tx4.send(SpawnerCommand::DrainAndStop {
+            deadline: Instant::now() + Duration::from_millis(200),
+            reply_tx: reply_tx4,
+        })
+        .unwrap();
+        run_reaper_loop(
+            rx4,
+            FakeReaperBackend::new(),
+            Arc::clone(&res4),
+            Arc::clone(&fb4),
+        );
+        let rep4 = reply_rx4.await.unwrap();
+        assert!(rep4.residual_pids.is_empty());
+        assert!(
+            !rt4.join("d4-exit/b40000001.pid.json").exists(),
+            "reaper must unlink ledger off-thread on UnlinkLedger"
+        );
+
+        // On FULL or DISCONNECTED channel when `waitpid == Exited` AND `residuals` mutex held:
+        // Drop MUST NOT block, MUST retain ledger, and MUST record `ReaperHandoffFailed` lock-free!
+        for (label, disconnect) in [("full", false), ("disconnected", true)] {
+            let lname = format!("b4000000_{label}.pid.json");
+            let ldi = inst4.write_atomic_ledger(&lname, b"{}").unwrap();
+            let res_c = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+            let fb_c = Arc::new(LockFreeHandoffResiduals::new());
+            let (tx_c, rx_c) = mpsc::sync_channel(1);
+            let _keep_rx = if disconnect {
+                drop(rx_c);
+                None
+            } else {
+                tx_c.try_send(SpawnerCommand::StopNonBlocking {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    owned_runtime: None,
+                })
+                .unwrap();
+                Some(rx_c)
+            };
+
+            let backend_c = FakeReaperBackend::new();
+            let pid_c = if disconnect { 4003 } else { 4002 };
+            backend_c
+                .wait_script
+                .lock()
+                .unwrap()
+                .insert(pid_c, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
+            let proc_c = OwnedBridgeProcess::new(
+                pid_c,
+                12,
+                Arc::clone(&inst4),
+                lname.clone(),
+                ldi,
+                tx_c,
+                Arc::clone(&res_c),
+                Arc::clone(&fb_c),
+                None,
+                None,
+            );
+
+            let lb = Arc::new(std::sync::Barrier::new(2));
+            let rb = Arc::new(std::sync::Barrier::new(2));
+            let holder = std::thread::spawn({
+                let m = Arc::clone(&res_c);
+                let lb = Arc::clone(&lb);
+                let rb = Arc::clone(&rb);
+                move || {
+                    let _g = m.lock().unwrap();
+                    lb.wait();
+                    rb.wait();
+                }
+            });
+            lb.wait();
+            let started = Instant::now();
+            proc_c.emergency_teardown_with(&backend_c);
+            let elapsed = started.elapsed();
+            rb.wait();
+            holder.join().unwrap();
+
+            assert!(elapsed < Duration::from_millis(50));
+            assert!(
+                rt4.join("d4-exit").join(&lname).exists(),
+                "{label}: ledger must stay on disk when UnlinkLedger handoff fails"
+            );
+            let mut got = res_c.lock().unwrap().clone();
+            fb_c.drain_into(&mut got);
+            assert!(
+                got.contains(&ResidualProcess {
+                    pid: pid_c,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "{label}: Exited UnlinkLedger failure must record ReaperHandoffFailed"
+            );
+        }
+    }
+
+    /// B3-2 regression: `CleanupGrant`, `CleanupHost`, `StopNonBlocking`,
+    /// `DrainAndStop`, and `BridgeRuntimeCleanupHandoff::try_handoff_shutdown`
+    /// MUST NEVER silently discard `Full` or `Disconnected` `try_send` errors.
+    /// Every failure records `ResidualReason::ReaperHandoffFailed` lock-free,
+    /// retains ledgers on disk, and reconciles stale grants/quotas cleanly.
+    #[tokio::test]
+    async fn b3_2_handoff_full_and_disconnected_never_silently_dropped() {
+        let tmp = make_secure_tempdir();
+
+        // --- Part 1: `CleanupGrant` Full & Disconnected (contended grants/quotas + residuals) ---
+        for (label, disconnect) in [("full", false), ("disconnected", true)] {
+            let rt_dir = tmp.path().join(format!("rt_b3_2_cg_{label}"));
+            let mut cfg =
+                BridgeHostConfig::new("env_b3_2_cg", "acct", 1, std::env::current_exe().unwrap());
+            cfg.runtime_dir = Some(rt_dir.clone());
+            let host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _keep_rx = if disconnect {
+                drop(rx);
+                None
+            } else {
+                tx.try_send(SpawnerCommand::StopNonBlocking {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    owned_runtime: None,
+                })
+                .unwrap();
+                Some(rx)
+            };
+
+            let inst_dir = host.runtime_instance().inst_dir();
+            let lname = format!("b5000001_{label}.pid.json");
+            let ldi = inst_dir.write_atomic_ledger(&lname, b"{}").unwrap();
+            let pid = if disconnect { 999_502 } else { 999_501 };
+            let proc = Arc::new(OwnedBridgeProcess::new(
+                pid,
+                55,
+                Arc::clone(&inst_dir),
+                lname.clone(),
+                ldi,
+                tx,
+                Arc::clone(&host.reaper_residuals),
+                Arc::clone(&host.handoff_fallback),
+                None,
+                None,
+            ));
+
+            {
+                let mut q = host.quotas.lock().unwrap();
+                q.active_total = 1;
+                q.pending_total = 1;
+                q.active_per_parent.insert("ses_cg".into(), 1);
+                q.pending_per_parent.insert("ses_cg".into(), 1);
+            }
+            let (revoke_tx, _revoke_rx) = watch::channel(None);
+            let grant = Arc::new(BridgeGrantState {
+                context: BridgeSessionContext {
+                    bridge_id: format!("brg_cg_{label}"),
+                    parent_session_id: "ses_cg".into(),
+                    environment_id: "env_b3_2_cg".into(),
+                    system_account: "acct".into(),
+                    connection_generation: 1,
+                },
+                expected_pid: pid,
+                expected_starttime_ticks: 55,
+                capability_hash: [0u8; 32],
+                handshake_deadline: Instant::now() + Duration::from_secs(5),
+                phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+                pending_quota_released: AtomicBool::new(false),
+                active_quota_released: AtomicBool::new(false),
+                cleanup_handoff_failed: AtomicBool::new(false),
+                revoke_tx,
+                process: Arc::clone(&proc),
+                session_abort: OnceLock::new(),
+                session_task: Mutex::new(None),
+            });
+            host.grants
+                .lock()
+                .unwrap()
+                .insert(format!("brg_cg_{label}"), Arc::clone(&grant));
+
+            let handle = BridgeGrantHandle {
+                grant: Arc::clone(&grant),
+                grants_map: Arc::clone(&host.grants),
+                quotas: Arc::clone(&host.quotas),
+            };
+
+            let lb = Arc::new(std::sync::Barrier::new(2));
+            let rb = Arc::new(std::sync::Barrier::new(2));
+            let holder = std::thread::spawn({
+                let gm = Arc::clone(&host.grants);
+                let qm = Arc::clone(&host.quotas);
+                let rm = Arc::clone(&host.reaper_residuals);
+                let lb = Arc::clone(&lb);
+                let rb = Arc::clone(&rb);
+                move || {
+                    let _g1 = gm.lock().unwrap();
+                    let _g2 = qm.lock().unwrap();
+                    let _g3 = rm.lock().unwrap();
+                    lb.wait();
+                    rb.wait();
+                }
+            });
+            lb.wait();
+            let started = Instant::now();
+            drop(handle);
+            let elapsed = started.elapsed();
+            rb.wait();
+            holder.join().unwrap();
+
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "CleanupGrant {label}: Drop must stay non-blocking (took {elapsed:?})"
+            );
+            assert!(
+                grant.cleanup_handoff_failed.load(Ordering::Acquire),
+                "CleanupGrant {label}: must flag cleanup_handoff_failed"
+            );
+            assert!(
+                host.residual_snapshot().contains(&ResidualProcess {
+                    pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "CleanupGrant {label}: must record ReaperHandoffFailed lock-free"
+            );
+
+            // Reconciling / shutting down host must clean up stale grant & quotas cleanly
+            // WITHOUT losing the `ReaperHandoffFailed` residual AND retaining ledgers!
+            let report = host.shutdown().await;
+            assert!(
+                host.grants.lock().unwrap().is_empty(),
+                "CleanupGrant {label}: reconcile must remove stale closed grant"
+            );
+            assert_eq!(host.quotas.lock().unwrap().active_total, 0);
+            assert_eq!(host.quotas.lock().unwrap().pending_total, 0);
+            assert!(
+                report.residual_pids.contains(&ResidualProcess {
+                    pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "CleanupGrant {label}: shutdown report must surface ReaperHandoffFailed"
+            );
+            let inst_path = rt_dir
+                .join(&sha256_hex(b"env_b3_2_cg")[..12])
+                .join(host.runtime_instance().inst_dir_name());
+            assert!(
+                inst_path.join(&lname).exists(),
+                "CleanupGrant {label}: bridge ledger must be retained on handoff failure"
+            );
+            assert!(
+                inst_path.join("owner.json").exists(),
+                "CleanupGrant {label}: owner.json must be retained when residuals exist"
+            );
+        }
+
+        // --- Part 2: `CleanupHost` Full & Disconnected (contended `host.grants` during `McpBridgeHost::drop`) ---
+        for (label, disconnect) in [("full", false), ("disconnected", true)] {
+            let rt_dir = tmp.path().join(format!("rt_b3_2_ch_{label}"));
+            let mut cfg =
+                BridgeHostConfig::new("env_b3_2_ch", "acct", 1, std::env::current_exe().unwrap());
+            cfg.runtime_dir = Some(rt_dir.clone());
+            let mut host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+            let owner_pid = host.runtime_instance().owner_identity().pid;
+            let inst_dir_name = host.runtime_instance().inst_dir_name().to_owned();
+            let grants_arc = Arc::clone(&host.grants);
+            let residuals_arc = Arc::clone(&host.reaper_residuals);
+            let fallback_arc = Arc::clone(&host.handoff_fallback);
+            let handoff_failed_arc = Arc::clone(&host.handoff_failed);
+
+            // Replace `reaper_tx` with a genuinely Full or Disconnected channel.
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _keep_rx = if disconnect {
+                drop(rx);
+                None
+            } else {
+                tx.try_send(SpawnerCommand::StopNonBlocking {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    owned_runtime: None,
+                })
+                .unwrap();
+                Some(rx)
+            };
+            let orig_tx = std::mem::replace(&mut host.reaper_tx, tx);
+            let _ = orig_tx.try_send(SpawnerCommand::StopNonBlocking {
+                deadline: Instant::now() + Duration::from_millis(10),
+                owned_runtime: None,
+            });
+            drop(orig_tx);
+
+            let lb = Arc::new(std::sync::Barrier::new(2));
+            let rb = Arc::new(std::sync::Barrier::new(2));
+            let holder = std::thread::spawn({
+                let gm = Arc::clone(&grants_arc);
+                let rm = Arc::clone(&residuals_arc);
+                let lb = Arc::clone(&lb);
+                let rb = Arc::clone(&rb);
+                move || {
+                    let _g1 = gm.lock().unwrap();
+                    let _g2 = rm.lock().unwrap();
+                    lb.wait();
+                    rb.wait();
+                }
+            });
+            lb.wait();
+            let started = Instant::now();
+            drop(host);
+            let elapsed = started.elapsed();
+            rb.wait();
+            holder.join().unwrap();
+
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "CleanupHost {label}: Drop must not block (took {elapsed:?})"
+            );
+            assert!(
+                handoff_failed_arc.load(Ordering::Acquire),
+                "CleanupHost {label}: handoff_failed flag must be set"
+            );
+            let mut got = residuals_arc.lock().unwrap().clone();
+            fallback_arc.drain_into(&mut got);
+            assert!(
+                got.contains(&ResidualProcess {
+                    pid: owner_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "CleanupHost {label}: must record ReaperHandoffFailed for owner_pid"
+            );
+            let inst_path = rt_dir
+                .join(&sha256_hex(b"env_b3_2_ch")[..12])
+                .join(inst_dir_name);
+            assert!(
+                inst_path.join("owner.json").exists(),
+                "CleanupHost {label}: owned runtime ledgers must be retained on handoff failure"
+            );
+        }
+
+        // --- Part 3: `StopNonBlocking` Full & Disconnected (uncontended `grants` during `McpBridgeHost::drop`) ---
+        for (label, disconnect) in [("full", false), ("disconnected", true)] {
+            let rt_dir = tmp.path().join(format!("rt_b3_2_snb_{label}"));
+            let mut cfg =
+                BridgeHostConfig::new("env_b3_2_snb", "acct", 1, std::env::current_exe().unwrap());
+            cfg.runtime_dir = Some(rt_dir.clone());
+            let mut host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+            let owner_pid = host.runtime_instance().owner_identity().pid;
+            let inst_dir_name = host.runtime_instance().inst_dir_name().to_owned();
+            let residuals_arc = Arc::clone(&host.reaper_residuals);
+            let fallback_arc = Arc::clone(&host.handoff_fallback);
+            let handoff_failed_arc = Arc::clone(&host.handoff_failed);
+
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _keep_rx = if disconnect {
+                drop(rx);
+                None
+            } else {
+                tx.try_send(SpawnerCommand::StopNonBlocking {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    owned_runtime: None,
+                })
+                .unwrap();
+                Some(rx)
+            };
+            let orig_tx = std::mem::replace(&mut host.reaper_tx, tx);
+            let _ = orig_tx.try_send(SpawnerCommand::StopNonBlocking {
+                deadline: Instant::now() + Duration::from_millis(10),
+                owned_runtime: None,
+            });
+            drop(orig_tx);
+
+            let started = Instant::now();
+            drop(host);
+            let elapsed = started.elapsed();
+
+            assert!(elapsed < Duration::from_millis(50));
+            assert!(handoff_failed_arc.load(Ordering::Acquire));
+            let mut got = residuals_arc.lock().unwrap().clone();
+            fallback_arc.drain_into(&mut got);
+            assert!(
+                got.contains(&ResidualProcess {
+                    pid: owner_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "StopNonBlocking {label}: must record ReaperHandoffFailed"
+            );
+            let inst_path = rt_dir
+                .join(&sha256_hex(b"env_b3_2_snb")[..12])
+                .join(inst_dir_name);
+            assert!(
+                inst_path.join("owner.json").exists(),
+                "StopNonBlocking {label}: owned runtime ledgers must be retained on handoff failure"
+            );
+        }
+
+        // --- Part 4: Normal `McpBridgeHost::shutdown().await` + `drop(host)` MUST NOT false-positive,
+        // and `shutdown().await` when `DrainAndStop` fails MUST record `ReaperHandoffFailed` ---
+        let rt_ok = tmp.path().join("rt_b3_2_ok_shut");
+        let mut cfg_ok =
+            BridgeHostConfig::new("env_b3_2_ok", "acct", 1, std::env::current_exe().unwrap());
+        cfg_ok.runtime_dir = Some(rt_ok);
+        let host_ok = McpBridgeHost::new(cfg_ok, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let res_ok = Arc::clone(&host_ok.reaper_residuals);
+        let fb_ok = Arc::clone(&host_ok.handoff_fallback);
+        let hf_ok = Arc::clone(&host_ok.handoff_failed);
+        let rep_ok = host_ok.shutdown().await;
+        assert!(rep_ok.residual_pids.is_empty());
+        drop(host_ok);
+        assert!(
+            !hf_ok.load(Ordering::Acquire),
+            "post-shutdown Drop must NOT falsely flag handoff_failed"
+        );
+        let mut after_drop_ok = res_ok.lock().unwrap().clone();
+        fb_ok.drain_into(&mut after_drop_ok);
+        assert!(after_drop_ok.is_empty());
+
+        let rt_das = tmp.path().join("rt_b3_2_das_fail");
+        let mut cfg_das =
+            BridgeHostConfig::new("env_b3_2_das", "acct", 1, std::env::current_exe().unwrap());
+        cfg_das.runtime_dir = Some(rt_das.clone());
+        let mut host_das = McpBridgeHost::new(cfg_das, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let owner_das = host_das.runtime_instance().owner_identity().pid;
+        let dir_das = host_das.runtime_instance().inst_dir_name().to_owned();
+        let (dead_tx, dead_rx) = mpsc::sync_channel(1);
+        drop(dead_rx);
+        let orig_das = std::mem::replace(&mut host_das.reaper_tx, dead_tx);
+        let _ = orig_das.try_send(SpawnerCommand::StopNonBlocking {
+            deadline: Instant::now() + Duration::from_millis(10),
+            owned_runtime: None,
+        });
+        drop(orig_das);
+        let rep_das = host_das.shutdown().await;
+        assert!(
+            rep_das.residual_pids.contains(&ResidualProcess {
+                pid: owner_das,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "DrainAndStop handoff failure must be reported in BridgeShutdownReport"
+        );
+        assert!(
+            rt_das
+                .join(&sha256_hex(b"env_b3_2_das")[..12])
+                .join(dir_das)
+                .join("owner.json")
+                .exists(),
+            "DrainAndStop failure must retain runtime ledgers"
+        );
+
+        // --- Part 5: `BridgeRuntimeCleanupHandoff::try_handoff_shutdown` Full, Disconnected, and Live ---
+        let locked_exe = LockedBinary::current_exe().unwrap();
+        for (label, disconnect) in [("full", false), ("disconnected", true)] {
+            let rt_h = tmp.path().join(format!("rt_b3_2_ho_{label}"));
+            let inst = Arc::new(
+                BridgeRuntimeInstance::acquire(Some(&rt_h), None, "env_ho", &locked_exe).unwrap(),
+            );
+            let inst_name = inst.inst_dir_name().to_owned();
+            let owner_pid = inst.owner_identity().pid;
+            let res_h = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+            let fb_h = Arc::new(LockFreeHandoffResiduals::new());
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _keep_rx = if disconnect {
+                drop(rx);
+                None
+            } else {
+                tx.try_send(SpawnerCommand::StopNonBlocking {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    owned_runtime: None,
+                })
+                .unwrap();
+                Some(rx)
+            };
+            let handoff =
+                BridgeRuntimeCleanupHandoff::new(tx, Arc::clone(&res_h), Arc::clone(&fb_h));
+            assert_eq!(
+                handoff.try_handoff_shutdown(inst, false).unwrap_err(),
+                BridgeError::IoFailed
+            );
+            let mut got = res_h.lock().unwrap().clone();
+            fb_h.drain_into(&mut got);
+            assert!(got.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }));
+            assert!(
+                rt_h.join(&sha256_hex(b"env_ho")[..12])
+                    .join(inst_name)
+                    .join("owner.json")
+                    .exists()
+            );
+        }
+    }
+
+    /// Non-blocking regressions:
+    /// 1. `write_atomic_ledger` post-rename `fstatat` failure attempts verified
+    ///    cleanup by known `dev_ino`, refuses foreign inodes, and records
+    ///    `ResidualReason::RuntimeCleanupFailed` when cleanup cannot proceed.
+    /// 2. Handshake path's two `.ok().flatten()` (`verify_handshake_peer_proc_identity`)
+    ///    are strictly fail-closed handshake rejections (never stale-sweep deletions).
+    #[test]
+    fn nonblocking_write_atomic_ledger_post_stat_failure_and_handshake_flatten_audit() {
+        let tmp = make_secure_tempdir();
+        let dir_path = tmp.path().join("ledger_post_stat");
+        let pinned = PinnedRuntimeDir::open_or_create_0700(&dir_path).unwrap();
+
+        // 1a. Post-rename `fstatat` fails with `EIO` while our own inode is intact:
+        //     cleaned up by known `dev_ino`, returns `LedgerInconsistent`, 0 residuals.
+        let res_a = Mutex::new(Vec::new());
+        let err_a = pinned
+            .write_atomic_ledger_with_post_stat(
+                "owner.json",
+                b"{\"ok\":1}",
+                |_dir_fd, _cname| Err(libc::EIO),
+                Some(&res_a),
+            )
+            .unwrap_err();
+        assert_eq!(err_a, BridgeError::LedgerInconsistent);
+        assert!(
+            !dir_path.join("owner.json").exists(),
+            "post-rename fstatat failure must clean up our own inode"
+        );
+        assert!(res_a.lock().unwrap().is_empty());
+
+        // 1b. Post-rename `fstatat` fails after a foreign inode swaps `owner.json`:
+        //     must NOT delete foreign inode, must record `RuntimeCleanupFailed`.
+        let res_b = Mutex::new(Vec::new());
+        let foreign_src = dir_path.join("foreign_swap.tmp");
+        let err_b = pinned
+            .write_atomic_ledger_with_post_stat(
+                "owner.json",
+                b"{\"ok\":2}",
+                |_dir_fd, _cname| {
+                    std::fs::write(&foreign_src, b"foreign").unwrap();
+                    std::fs::rename(&foreign_src, dir_path.join("owner.json")).unwrap();
+                    Err(libc::EIO)
+                },
+                Some(&res_b),
+            )
+            .unwrap_err();
+        assert_eq!(err_b, BridgeError::LedgerInconsistent);
+        assert_eq!(
+            std::fs::read(dir_path.join("owner.json")).unwrap(),
+            b"foreign",
+            "foreign inode must NOT be unlinked"
+        );
+        assert_eq!(
+            *res_b.lock().unwrap(),
+            vec![ResidualProcess {
+                pid: unsafe { libc::getpid() as u32 },
+                reason: ResidualReason::RuntimeCleanupFailed,
+            }]
+        );
+        std::fs::remove_file(dir_path.join("owner.json")).unwrap();
+
+        // 1c. Post-rename `fstatat` sees matching `(dev, ino)` with `st_nlink == 2`:
+        //     cleans up our own inode and returns `LedgerInconsistent`.
+        let res_c = Mutex::new(Vec::new());
+        let err_c = pinned
+            .write_atomic_ledger_with_post_stat(
+                "owner.json",
+                b"{\"ok\":3}",
+                |dir_fd, cname| {
+                    let mut st = fstatat_nofollow_raw(dir_fd, cname)?;
+                    st.st_nlink = 2;
+                    Ok(st)
+                },
+                Some(&res_c),
+            )
+            .unwrap_err();
+        assert_eq!(err_c, BridgeError::LedgerInconsistent);
+        assert!(
+            !dir_path.join("owner.json").exists(),
+            "nlink mismatch on own inode must clean up final file"
+        );
+        assert!(res_c.lock().unwrap().is_empty());
+
+        // 2. Handshake `.ok().flatten()` fail-closed matrix (no semantic change).
+        let good_exe = (77u64, 888u64);
+        let good_stat = LiveProcStat {
+            state: b'S',
+            ppid: 1234,
+            starttime_ticks: 9999,
+        };
+        assert!(verify_handshake_peer_proc_identity(
+            Ok(Some(good_exe)),
+            Ok(Some(good_stat.clone())),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Err(BridgeError::IoFailed),
+            Ok(Some(good_stat.clone())),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(None),
+            Ok(Some(good_stat.clone())),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(Some((77, 999))),
+            Ok(Some(good_stat.clone())),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(Some(good_exe)),
+            Err(BridgeError::IoFailed),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(Some(good_exe)),
+            Ok(None),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(Some(good_exe)),
+            Ok(Some(LiveProcStat {
+                state: b'Z',
+                ..good_stat.clone()
+            })),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(Some(good_exe)),
+            Ok(Some(LiveProcStat {
+                ppid: 1,
+                ..good_stat.clone()
+            })),
+            good_exe,
+            1234,
+            9999
+        ));
+        assert!(!verify_handshake_peer_proc_identity(
+            Ok(Some(good_exe)),
+            Ok(Some(LiveProcStat {
+                starttime_ticks: 10000,
+                ..good_stat
+            })),
+            good_exe,
+            1234,
+            9999
+        ));
     }
 }
