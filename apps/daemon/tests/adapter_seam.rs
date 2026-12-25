@@ -1673,6 +1673,144 @@ async fn stdio_process_shutdown_is_bounded() {
 }
 
 #[tokio::test]
+async fn bounded_stdio_process_write_stdin_timeout_on_non_reading_child_and_poisons_pipe() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("non-reading-stdio.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let process = BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap();
+    let child_pid = process.pid().expect("spawned pid");
+
+    // 512 KiB exceeds the Linux pipe buffer; a child that never reads stdin
+    // must not block the caller past the explicit write timeout.
+    let payload = vec![b'a'; 512 * 1024];
+    let started = Instant::now();
+    let error = process
+        .write_stdin_timeout(&payload, Duration::from_millis(150))
+        .expect_err("writing to a non-reading child must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "write_stdin_timeout must obey its timeout; elapsed={elapsed:?}"
+    );
+
+    // A timed-out partial frame poisons the pipe: later writes fail closed
+    // instead of appending to a half-written JSON-RPC frame.
+    let poisoned = process
+        .write_stdin(b"partial")
+        .expect_err("timed-out stdin pipe must fail closed");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+
+    let started = Instant::now();
+    let report = process.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown after timed-out write must stay bounded"
+    );
+    assert!(!report.exited_cleanly_after_eof);
+    assert!(report.escalated_to_sigterm);
+    assert_eq!(
+        process.pid(),
+        None,
+        "pid becomes unavailable after shutdown"
+    );
+    assert!(process.has_exited());
+    assert!(
+        !pid_alive(child_pid),
+        "shutdown must SIGTERM/SIGKILL and reap the non-reading child"
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_stdin() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("blocked-writer-stdio.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let payload = vec![b'a'; 512 * 1024];
+
+    // Scenario A: async bounded shutdown preempts a writer blocked on a full pipe.
+    let process = Arc::new(BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+    let writer_process = Arc::clone(&process);
+    let writer_payload = payload.clone();
+    let writer = std::thread::spawn(move || {
+        writer_process.write_stdin_timeout(&writer_payload, Duration::from_secs(10))
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let probe_started = Instant::now();
+    assert_eq!(process.pid(), Some(child_pid));
+    assert!(!process.has_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/has_exited() must not block behind a blocked stdin write"
+    );
+    let shutdown_started = Instant::now();
+    process.shutdown().await;
+    let writer_result = writer.join().expect("writer thread must finish");
+    assert_eq!(
+        writer_result
+            .expect_err("shutdown must preempt blocked write")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(300),
+        "shutdown must preempt the blocked write promptly; elapsed={:?}",
+        shutdown_started.elapsed()
+    );
+    assert!(!pid_alive(child_pid), "shutdown must reap the child");
+
+    // Scenario B: synchronous force_kill_blocking preempts a blocked writer and reaps.
+    let process = Arc::new(BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+    let writer_process = Arc::clone(&process);
+    let writer_payload = payload.clone();
+    let writer = std::thread::spawn(move || {
+        writer_process.write_stdin_timeout(&writer_payload, Duration::from_secs(10))
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let probe_started = Instant::now();
+    assert_eq!(process.pid(), Some(child_pid));
+    assert!(!process.has_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/has_exited() must not block behind a blocked stdin write"
+    );
+    let force_started = Instant::now();
+    process.force_kill_blocking();
+    let writer_result = writer.join().expect("writer thread must finish");
+    assert_eq!(
+        writer_result
+            .expect_err("force_kill_blocking must preempt blocked write")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        force_started.elapsed() < Duration::from_millis(300),
+        "force_kill_blocking must preempt the blocked write promptly; elapsed={:?}",
+        force_started.elapsed()
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "force_kill_blocking must reap the child"
+    );
+    assert_eq!(process.pid(), None);
+    assert!(process.has_exited());
+}
+
+#[tokio::test]
 async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolation() {
     let work = TempDir::new().unwrap();
     let project = make_project_dir(&work, "project");

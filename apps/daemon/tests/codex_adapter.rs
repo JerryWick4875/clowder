@@ -7,6 +7,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -14,14 +15,15 @@ use std::time::{Duration, Instant};
 use clowder_daemon::adapter::{
     AdapterCapabilities, AdapterFactory, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest,
     AdapterRegistry, AgentAdapter, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy,
-    SessionAdoptRequest, SessionCreateRequest, TurnRequest,
+    SessionAdoptRequest, SessionCreateRequest, StdioShutdownPolicy, TurnRequest,
 };
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::codex::fake_transport::{FakeHandle, FakeTransport};
 use clowder_daemon::codex::{
     ApprovalFailClosedPolicy, CODEX_APPROVAL_POLICY_DEFAULT, CODEX_DEFAULT_VARIANT,
     CODEX_SANDBOX_READ_ONLY, CodexAdapter, CodexClient, CodexClientError, CodexInstanceConfig,
-    EXPECTED_CODEX_VERSION, ThreadTurnsListParams, ThreadTurnsSort, codex_capabilities,
+    CodexTransport, EXPECTED_CODEX_VERSION, StdioTransport, ThreadTurnsListParams, ThreadTurnsSort,
+    codex_capabilities,
 };
 use clowder_daemon::opencode::{
     AdapterError, AdapterEvent, ModelSelection, PermissionDecision, SafeErrorCategory, TurnStatus,
@@ -1898,6 +1900,98 @@ async fn codex_process_shutdown_timeout_and_abnormal_exit_cleanup() {
         "abnormal exit must not leave a process"
     );
     assert!(!crash_env.session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_send() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("non-reading-codex-stdio.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let session_dir = work.path().join("session-tmp");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let large_frame = || {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "turn/start",
+            "params": {"input": [{"type": "text", "text": "a".repeat(512 * 1024)}]}
+        })
+    };
+
+    // Scenario A: stop_blocking preempts a large send blocked on the full pipe.
+    let transport = Arc::new(StdioTransport::spawn(Command::new(&script), policy).unwrap());
+    let child_pid = transport.pid().expect("spawned pid");
+    let sender = Arc::clone(&transport);
+    let frame = large_frame();
+    let send_thread = std::thread::spawn(move || sender.send(frame));
+    std::thread::sleep(Duration::from_millis(80));
+    let probe_started = Instant::now();
+    assert_eq!(transport.pid(), Some(child_pid));
+    assert!(!transport.is_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/is_exited() must not block behind a blocked send"
+    );
+    let stop_started = Instant::now();
+    transport.stop_blocking();
+    let send_result = send_thread.join().expect("sender thread must finish");
+    assert!(
+        matches!(send_result, Err(CodexClientError::WriteFailed)),
+        "preempted send must map to WriteFailed: {send_result:?}"
+    );
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(1),
+        "stop_blocking must preempt the blocked send within 1s; elapsed={:?}",
+        stop_started.elapsed()
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "stop_blocking must SIGKILL and reap child"
+    );
+    assert!(transport.is_exited());
+    assert_eq!(transport.pid(), None);
+
+    // Scenario B: async shutdown preempts a large send blocked on the full pipe.
+    let transport = Arc::new(StdioTransport::spawn(Command::new(&script), policy).unwrap());
+    let child_pid = transport.pid().expect("spawned pid");
+    let sender = Arc::clone(&transport);
+    let frame = large_frame();
+    let send_thread = std::thread::spawn(move || sender.send(frame));
+    std::thread::sleep(Duration::from_millis(80));
+    let probe_started = Instant::now();
+    assert_eq!(transport.pid(), Some(child_pid));
+    assert!(!transport.is_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/is_exited() must not block behind a blocked send"
+    );
+    let shutdown_started = Instant::now();
+    transport.shutdown().await;
+    let send_result = send_thread.join().expect("sender thread must finish");
+    assert!(
+        matches!(send_result, Err(CodexClientError::WriteFailed)),
+        "preempted send must map to WriteFailed: {send_result:?}"
+    );
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(1),
+        "shutdown must preempt the blocked send within 1s; elapsed={:?}",
+        shutdown_started.elapsed()
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "shutdown must SIGKILL and reap child"
+    );
+    assert!(transport.is_exited());
+    assert_eq!(transport.pid(), None);
+
+    std::fs::remove_dir_all(&session_dir).unwrap();
+    assert!(!session_dir.exists());
 }
 
 #[tokio::test]

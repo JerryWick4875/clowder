@@ -14,8 +14,12 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use clowder_protocol::{
     CapabilityEntry, CapabilitySource, ConfigOptionChoiceProjection, ConfigOptionProjection,
@@ -1632,20 +1636,33 @@ pub struct ProcessShutdownReport {
     pub elapsed: Duration,
 }
 
+/// Default bound for a single `write_stdin` call when no explicit timeout is
+/// supplied. A child that stops reading stdin can never stall callers forever.
+pub const DEFAULT_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Managed stdio child process with process-group isolation, bounded stderr
 /// draining, ordered `stdin -> SIGTERM -> SIGKILL` shutdown, and drop-time
 /// leak protection.
 ///
 /// Designed for non-OpenCode stdio adapters (Codex App Server, ACP tools such
-/// as Hermes) without requiring `tokio/process`.
+/// as Hermes) without requiring `tokio/process`. Stdin writes are nonblocking
+/// with a bounded timeout and self-wake pipe so a child that stops reading
+/// stdin cannot stall `pid()`, `has_exited()`, shutdown, or drop paths.
 pub struct BoundedStdioProcess {
-    inner: Mutex<Option<ManagedStdioInner>>,
+    pid: u32,
+    lifecycle_taken: AtomicBool,
+    stdin_closed: AtomicBool,
+    #[cfg(unix)]
+    wake_read: OwnedFd,
+    #[cfg(unix)]
+    wake_write: OwnedFd,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    lifecycle: Mutex<Option<ManagedLifecycleInner>>,
     policy: StdioShutdownPolicy,
 }
 
-struct ManagedStdioInner {
+struct ManagedLifecycleInner {
     child: Child,
-    stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     process_group: bool,
 }
@@ -1660,6 +1677,86 @@ impl std::fmt::Debug for BoundedStdioProcess {
     }
 }
 
+#[cfg(unix)]
+fn create_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds: [libc::c_int; 2] = [-1, -1];
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let close_both = || {
+            for raw in fds {
+                if raw >= 0 {
+                    unsafe {
+                        libc::close(raw);
+                    }
+                }
+            }
+        };
+        for fd in fds {
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if fd_flags < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+            {
+                let err = std::io::Error::last_os_error();
+                close_both();
+                return Err(err);
+            }
+            let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if status_flags < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) } < 0
+            {
+                let err = std::io::Error::last_os_error();
+                close_both();
+                return Err(err);
+            }
+        }
+    }
+    // Both ends are created atomically/configured with O_CLOEXEC above so the
+    // wake pipe is never leaked into any child process.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(unix)]
+fn set_stdin_nonblocking(stdin: &ChildStdin) -> std::io::Result<()> {
+    let fd = stdin.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn stdin_closed_error(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, message)
+}
+
+fn stdin_timeout_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "stdin write timed out")
+}
+
+fn empty_shutdown_report() -> ProcessShutdownReport {
+    ProcessShutdownReport {
+        pid: None,
+        exited_cleanly_after_eof: false,
+        escalated_to_sigterm: false,
+        escalated_to_sigkill: false,
+        elapsed: Duration::ZERO,
+    }
+}
+
 impl BoundedStdioProcess {
     /// Configure `cmd` with piped `stdin`/`stdout`/`stderr` and Unix process
     /// group isolation (`setpgid(0, 0)`), spawn it, and start a fixed-buffer
@@ -1669,6 +1766,10 @@ impl BoundedStdioProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let process_group = configure_isolated_process_group(&mut cmd);
+        #[cfg(unix)]
+        let (wake_read, wake_write) = create_wake_pipe().map_err(|err| {
+            AdapterError::StartFailed(format!("wake pipe failed: {}", err.kind()))
+        })?;
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1683,13 +1784,34 @@ impl BoundedStdioProcess {
         };
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        #[cfg(unix)]
+        if let Some(stdin_handle) = stdin.as_ref()
+            && let Err(err) = set_stdin_nonblocking(stdin_handle)
+        {
+            drop(stdin);
+            drop(stdout);
+            kill_child_process_group(&mut child, process_group, true);
+            let _ = child.wait();
+            return Err(AdapterError::StartFailed(format!(
+                "failed to configure stdin: {}",
+                err.kind()
+            )));
+        }
         if let Some(stderr) = child.stderr.take() {
             spawn_bounded_stderr_drain(stderr);
         }
+        let pid = child.id();
         Ok(Self {
-            inner: Mutex::new(Some(ManagedStdioInner {
+            pid,
+            lifecycle_taken: AtomicBool::new(false),
+            stdin_closed: AtomicBool::new(false),
+            #[cfg(unix)]
+            wake_read,
+            #[cfg(unix)]
+            wake_write,
+            stdin: Arc::new(Mutex::new(stdin)),
+            lifecycle: Mutex::new(Some(ManagedLifecycleInner {
                 child,
-                stdin,
                 stdout,
                 process_group,
             })),
@@ -1698,45 +1820,186 @@ impl BoundedStdioProcess {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|inner| inner.child.id())
+        if self.lifecycle_taken.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(self.pid)
+        }
+    }
+
+    /// Wake any blocked nonblocking stdin writer so it fails closed and drops
+    /// the pipe before shutdown/kill proceeds. Never holds a lock.
+    fn wake_stdin_waiters(&self) {
+        self.stdin_closed.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let byte = 1u8;
+            let _ =
+                unsafe { libc::write(self.wake_write.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+        }
+    }
+
+    fn poison_stdin_locked(&self, guard: &mut Option<ChildStdin>) {
+        self.stdin_closed.store(true, Ordering::SeqCst);
+        drop(guard.take());
     }
 
     /// Write bytes to the process-owned stdin without exposing the pipe
     /// handle to callers. Shutdown can therefore always close the same handle
     /// first and preserve the EOF → SIGTERM → SIGKILL ordering.
     pub fn write_stdin(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_stdin_timeout(bytes, DEFAULT_STDIN_WRITE_TIMEOUT)
+    }
+
+    /// Write bytes to stdin with an explicit bounded timeout. On timeout,
+    /// cancellation or pipe error the stdin handle is dropped (poisoned) so a
+    /// partial frame can never be appended to by later writes.
+    pub fn write_stdin_timeout(&self, bytes: &[u8], timeout: Duration) -> std::io::Result<()> {
+        if self.stdin_closed.load(Ordering::Acquire) {
+            return Err(stdin_closed_error("stdin is closed"));
+        }
+        let deadline = Instant::now() + timeout;
         let mut guard = self
-            .inner
+            .stdin
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let inner = guard
-            .as_mut()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "process exited"))?;
-        let stdin = inner.stdin.as_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin is closed")
-        })?;
-        std::io::Write::write_all(stdin, bytes)
+        if self.stdin_closed.load(Ordering::Acquire) || guard.is_none() {
+            return Err(stdin_closed_error("stdin is closed"));
+        }
+        #[cfg(not(unix))]
+        {
+            let stdin = guard
+                .as_mut()
+                .ok_or_else(|| stdin_closed_error("stdin is closed"))?;
+            return std::io::Write::write_all(stdin, bytes);
+        }
+        #[cfg(unix)]
+        {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if self.stdin_closed.load(Ordering::Acquire) {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin is closed"));
+                }
+                let fd = match guard.as_ref() {
+                    Some(stdin) => stdin.as_raw_fd(),
+                    None => return Err(stdin_closed_error("stdin is closed")),
+                };
+                let written = unsafe {
+                    libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset)
+                };
+                if written > 0 {
+                    offset += written as usize;
+                    continue;
+                }
+                if written == 0 {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin write returned zero bytes"));
+                }
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            self.poison_stdin_locked(&mut guard);
+                            return Err(stdin_timeout_error());
+                        }
+                        let timeout_ms =
+                            remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd,
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: self.wake_read.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+                        if rc < 0 {
+                            let poll_err = std::io::Error::last_os_error();
+                            if poll_err.raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            self.poison_stdin_locked(&mut guard);
+                            return Err(poll_err);
+                        }
+                        if rc == 0 {
+                            self.poison_stdin_locked(&mut guard);
+                            return Err(stdin_timeout_error());
+                        }
+                        if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                            || self.stdin_closed.load(Ordering::Acquire)
+                        {
+                            self.poison_stdin_locked(&mut guard);
+                            return Err(stdin_closed_error("stdin is closed"));
+                        }
+                        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                            self.poison_stdin_locked(&mut guard);
+                            return Err(stdin_closed_error("stdin pipe closed"));
+                        }
+                        if pfds[0].revents & libc::POLLOUT != 0 {
+                            continue;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        self.poison_stdin_locked(&mut guard);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Force-kill and reap the child synchronously without grace periods. Used
+    /// by cancellation, Drop and `stop_blocking` paths; preempts any blocked
+    /// stdin writer via the wake pipe and never depends on Arc refcount drops.
+    pub fn force_kill_blocking(&self) {
+        self.wake_stdin_waiters();
+        {
+            let mut guard = self
+                .stdin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(guard.take());
+        }
+        let inner = {
+            let mut guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let inner = guard.take();
+            self.lifecycle_taken.store(true, Ordering::SeqCst);
+            inner
+        };
+        if let Some(mut inner) = inner {
+            drop(inner.stdout.take());
+            if !matches!(inner.child.try_wait(), Ok(Some(_))) {
+                kill_child_process_group(&mut inner.child, inner.process_group, true);
+                let _ = inner.child.wait();
+            }
+        }
     }
 
     /// Close the process-owned stdin, producing EOF for the child.
     pub fn close_stdin(&self) {
-        if let Some(inner) = self
-            .inner
+        self.wake_stdin_waiters();
+        let mut guard = self
+            .stdin
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-        {
-            drop(inner.stdin.take());
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(guard.take());
     }
 
     /// Take ownership of the child's `stdout` handle for reading framed output.
     pub fn take_stdout(&self) -> Option<ChildStdout> {
-        self.inner
+        self.lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_mut()
@@ -1746,7 +2009,7 @@ impl BoundedStdioProcess {
     /// True once the child has exited or been shut down.
     pub fn has_exited(&self) -> bool {
         let mut guard = self
-            .inner
+            .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.as_mut() {
@@ -1759,51 +2022,35 @@ impl BoundedStdioProcess {
     /// child's process group and wait up to `term_grace`, then escalate to
     /// `SIGKILL` and reap the child off the Tokio worker thread.
     pub async fn shutdown(&self) -> ProcessShutdownReport {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        let policy = self.policy;
-        let Some(inner) = inner else {
-            return ProcessShutdownReport {
-                pid: None,
-                exited_cleanly_after_eof: false,
-                escalated_to_sigterm: false,
-                escalated_to_sigkill: false,
-                elapsed: Duration::ZERO,
-            };
+        self.wake_stdin_waiters();
+        let inner = {
+            let mut guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let inner = guard.take();
+            self.lifecycle_taken.store(true, Ordering::SeqCst);
+            inner
         };
-        match tokio::task::spawn_blocking(move || shutdown_stdio_inner(inner, policy)).await {
+        let Some(inner) = inner else {
+            return empty_shutdown_report();
+        };
+        let policy = self.policy;
+        let stdin = Arc::clone(&self.stdin);
+        match tokio::task::spawn_blocking(move || shutdown_stdio_inner(inner, stdin, policy)).await
+        {
             Ok(report) => report,
-            Err(_) => ProcessShutdownReport {
-                pid: None,
-                exited_cleanly_after_eof: false,
-                escalated_to_sigterm: false,
-                escalated_to_sigkill: false,
-                elapsed: Duration::ZERO,
-            },
+            Err(_) => empty_shutdown_report(),
         }
     }
 }
 
 impl Drop for BoundedStdioProcess {
     fn drop(&mut self) {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(mut inner) = inner {
-            // Cancellation/drop path must never block for long grace periods:
-            // close stdio pipes, force-kill the process group, and reap.
-            drop(inner.stdin.take());
-            drop(inner.stdout.take());
-            if !matches!(inner.child.try_wait(), Ok(Some(_))) {
-                kill_child_process_group(&mut inner.child, inner.process_group, true);
-                let _ = inner.child.wait();
-            }
-        }
+        // Cancellation/drop path must never block for long grace periods:
+        // wake any blocked writer, close stdio pipes, force-kill the process
+        // group, and reap.
+        self.force_kill_blocking();
     }
 }
 
@@ -1891,14 +2138,20 @@ fn kill_child_process_group(child: &mut Child, process_group: bool, force_kill: 
 }
 
 fn shutdown_stdio_inner(
-    mut inner: ManagedStdioInner,
+    mut inner: ManagedLifecycleInner,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     policy: StdioShutdownPolicy,
 ) -> ProcessShutdownReport {
     let start = Instant::now();
     let pid = Some(inner.child.id());
 
     // Step 1: Close stdin first to give stdio servers a clean EOF shutdown.
-    drop(inner.stdin.take());
+    {
+        let mut guard = stdin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(guard.take());
+    }
     if matches!(inner.child.try_wait(), Ok(Some(_))) {
         drop(inner.stdout.take());
         return ProcessShutdownReport {
