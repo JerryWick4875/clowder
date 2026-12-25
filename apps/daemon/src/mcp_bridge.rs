@@ -97,6 +97,16 @@ const RESERVED_SENSITIVE_KEYS: &[&str] = &[
     "host_env",
 ];
 
+/// Exact, ASCII case-insensitive match of a decoded object key against the
+/// reserved sensitive-key set. No substring / prefix matching, so legitimate
+/// keys such as `tokens` or `credential_count` are never rejected.
+#[inline]
+fn is_reserved_sensitive_key(decoded: &[u8]) -> bool {
+    RESERVED_SENSITIVE_KEYS
+        .iter()
+        .any(|reserved| decoded.eq_ignore_ascii_case(reserved.as_bytes()))
+}
+
 // ---------------------------------------------------------------------------
 // Stable `#107` seam types & private IPC v1 wire types (§3.3, §4.3)
 // ---------------------------------------------------------------------------
@@ -480,6 +490,36 @@ pub struct ResidualProcess {
     pub reason: ResidualReason,
 }
 
+/// Result of `BridgeRuntimeCleanupWorker::stop_and_join` (B1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeReaperStopOutcome {
+    /// The dedicated reaper observed the stop signal, exited, and was joined
+    /// (or had already been joined by an earlier call). Idempotent.
+    Joined,
+    /// The reaper did not exit within `RUNTIME_REAPER_JOIN_BUDGET` (e.g. it is
+    /// wedged inside `safe_unlinkat` / `safe_rmdir_child` / another blocking
+    /// path). The caller was NOT blocked: `ResidualReason::ReaperHandoffFailed`
+    /// was recorded lock-free, on-disk ledgers are left untouched for the next
+    /// startup sweep, and the still-live thread stays owned by this worker
+    /// (a later call joins it; `Drop` detaches it) instead of being reported
+    /// as completed.
+    TimedOut,
+}
+
+/// Bounded wait budget for `BridgeRuntimeCleanupWorker::stop_and_join` (B1).
+/// Mirrors the worst-case bounded join budget of `McpBridgeHost::shutdown`
+/// (`reap_drain` 500ms + 250ms join slack with the default
+/// `BridgeShutdownPolicy`); a healthy idle reaper normally exits within one
+/// `REAPER_IDLE_STOP_POLL` (25ms).
+pub const RUNTIME_REAPER_JOIN_BUDGET: Duration = Duration::from_millis(750);
+/// Drain deadline `stop_and_join` hands to the dedicated reaper (B1): a
+/// queued `ShutdownRuntime` handoff or pending `Reap` ticket is completed
+/// before the thread exits, mirroring `McpBridgeHost::shutdown`'s
+/// `DrainAndStop` deadline. An idle reaper with an empty channel still exits
+/// immediately.
+const RUNTIME_REAPER_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const RUNTIME_REAPER_JOIN_POLL: Duration = Duration::from_millis(5);
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BridgeShutdownReport {
     pub residual_pids: Vec<ResidualProcess>,
@@ -745,6 +785,11 @@ pub enum JsonLimitError {
     NumberTooLong,
     NumberOutOfRange,
     InvalidLiteral,
+    /// An object key at some nesting depth (inside objects AND arrays), after
+    /// escape / `\uXXXX` decoding and ASCII case folding, equals one of the
+    /// reserved sensitive keys (§3.5, B2). Only produced by
+    /// `validate_json_limits_rejecting_sensitive_keys`.
+    ReservedSensitiveKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1421,12 +1466,44 @@ fn scan_literal(input: &[u8], pos: &mut usize, expected: &[u8]) -> Result<(), Js
     Ok(())
 }
 
+/// Key policy applied by the fixed-stack scanner to every object key it
+/// decodes, at every nesting depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensitiveKeyPolicy {
+    /// Structural / duplicate-key / subtree limits only (wire paths).
+    Allow,
+    /// Additionally fail closed on any key equal (ASCII case-insensitive,
+    /// after escape decoding) to a reserved sensitive key (§3.5, B2).
+    RejectReserved,
+}
+
 /// Zero-recursion, zero-heap-allocation, fixed-stack single-pass JSON lexical,
 /// structural, duplicate-key (decoded UTF-8 normalized across all 30 protocol
 /// fields and all JSON objects), and subtree limit scanner (§3.3(2)).
 pub fn validate_json_limits_before_parse(
     input: &[u8],
     limits: &JsonLimits,
+) -> Result<JsonScanStats, JsonLimitError> {
+    scan_json_with_policy(input, limits, SensitiveKeyPolicy::Allow)
+}
+
+/// Strict variant used for tool payload sanitization (§3.5, B2): enforces all
+/// `limits` AND rejects any object key at ANY nesting depth (inside nested
+/// objects and inside arrays, to arbitrary depth within the fixed limits)
+/// that equals a reserved sensitive key after escape / `\uXXXX` decoding and
+/// ASCII case folding. Depth / node / byte overflows remain fail-closed via
+/// the same fixed stack (`MAX_SCANNER_STACK_DEPTH`), never unbounded recursion.
+pub fn validate_json_limits_rejecting_sensitive_keys(
+    input: &[u8],
+    limits: &JsonLimits,
+) -> Result<JsonScanStats, JsonLimitError> {
+    scan_json_with_policy(input, limits, SensitiveKeyPolicy::RejectReserved)
+}
+
+fn scan_json_with_policy(
+    input: &[u8],
+    limits: &JsonLimits,
+    sensitive_keys: SensitiveKeyPolicy,
 ) -> Result<JsonScanStats, JsonLimitError> {
     if input.len() > limits.max_bytes {
         return Err(JsonLimitError::MaxBytesExceeded);
@@ -1576,6 +1653,18 @@ pub fn validate_json_limits_before_parse(
                     Some(&mut cap),
                 )?;
                 check_subtree_bytes(pos, &subtree)?;
+
+                // Reserved sensitive-key rejection at EVERY depth (B2). The
+                // key is already escape / `\uXXXX` decoded into `cap.buf`;
+                // keys longer than the capture buffer (every reserved key is
+                // far shorter) can never equal one, so `cap.overflow` is safe
+                // to skip.
+                if sensitive_keys == SensitiveKeyPolicy::RejectReserved
+                    && !cap.overflow
+                    && is_reserved_sensitive_key(&cap.buf[..cap.len])
+                {
+                    return Err(JsonLimitError::ReservedSensitiveKey);
+                }
 
                 let cur_raw = &input[key_start..key_end];
                 let cur_hash16 = fold_hash16(cap.fnv);
@@ -2026,22 +2115,23 @@ pub fn validate_ipc_request_invariants(
     }
 }
 
+/// Validates a handler-produced tool payload before it is ever serialized to
+/// IPC / stdio (§3.5): must be a JSON object, `<= MAX_TOOL_PAYLOAD_BYTES`,
+/// within the fixed depth / node / string limits, and must not contain any
+/// reserved sensitive key at ANY nesting depth (B2). The value is re-serialized
+/// and scanned by the zero-recursion fixed-stack scanner with the strict key
+/// policy, so nested objects, arrays, objects inside arrays and mixed
+/// nesting are all covered with the same escape / case normalization, and any
+/// limit overflow fails closed. The returned value is the unchanged input.
 pub fn sanitize_tool_payload(value: Value) -> Result<Value, BridgeToolErrorCode> {
-    let Value::Object(ref map) = value else {
+    let Value::Object(_) = value else {
         return Err(BridgeToolErrorCode::ExecutionFailed);
     };
-    if map.keys().any(|key| {
-        RESERVED_SENSITIVE_KEYS
-            .iter()
-            .any(|reserved| key.eq_ignore_ascii_case(reserved))
-    }) {
-        return Err(BridgeToolErrorCode::ExecutionFailed);
-    }
     let bytes = serde_json::to_vec(&value).map_err(|_| BridgeToolErrorCode::ExecutionFailed)?;
     if bytes.len() > MAX_TOOL_PAYLOAD_BYTES {
         return Err(BridgeToolErrorCode::ExecutionFailed);
     }
-    validate_json_limits_before_parse(&bytes, &TOOL_PAYLOAD_ONLY_LIMITS)
+    validate_json_limits_rejecting_sensitive_keys(&bytes, &TOOL_PAYLOAD_ONLY_LIMITS)
         .map_err(|_| BridgeToolErrorCode::ExecutionFailed)?;
     Ok(value)
 }
@@ -4828,15 +4918,17 @@ mod linux_impl {
     ///
     /// - Normal exit: drop the paired `BridgeRuntimeCleanupHandoff` first, then
     ///   call `stop_and_join()` (outside `Drop`) so the idle thread exits cleanly.
+    ///   The join is BOUNDED (B1): a reaper wedged in a blocking path never
+    ///   blocks daemon exit; see `RuntimeReaperStopOutcome::TimedOut`.
     /// - Cancellation / `Drop` path: drop `BridgeRuntimeCleanupWorker` without
     ///   joining (strictly non-blocking); the detached thread finishes the
     ///   handed-off `ShutdownRuntime` command, observes channel disconnect, and
     ///   exits on its own.
     pub struct BridgeRuntimeCleanupWorker {
-        thread: Option<std::thread::JoinHandle<()>>,
-        residuals: Arc<Mutex<Vec<ResidualProcess>>>,
-        handoff_fallback: Arc<LockFreeHandoffResiduals>,
-        stop_signal: Arc<ReaperStopSignal>,
+        pub(super) thread: Option<std::thread::JoinHandle<()>>,
+        pub(super) residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        pub(super) handoff_fallback: Arc<LockFreeHandoffResiduals>,
+        pub(super) stop_signal: Arc<ReaperStopSignal>,
     }
 
     impl BridgeRuntimeCleanupWorker {
@@ -4852,10 +4944,44 @@ mod linux_impl {
 
         /// Explicitly stops and joins the dedicated runtime-cleanup reaper on
         /// normal (non-Drop) exit paths after the paired handoff has been dropped.
-        pub fn stop_and_join(&mut self) {
-            self.stop_signal.request_stop(Instant::now());
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+        ///
+        /// BOUNDED (B1): arms the wait-free stop signal (with a short drain
+        /// grace so a queued handoff completes first), then waits at most
+        /// `RUNTIME_REAPER_JOIN_BUDGET` for the thread to finish. `join()` is
+        /// only called after `is_finished()` so it returns immediately. On
+        /// timeout the reaper may be wedged anywhere (e.g. `safe_unlinkat`,
+        /// `safe_rmdir_child`); the caller is never blocked, a
+        /// `ReaperHandoffFailed` residual is recorded lock-free (the reaper may
+        /// itself be blocked on the residuals mutex), ledgers are retained for
+        /// the next startup sweep, and the live `JoinHandle` stays owned here so
+        /// a later call can join it (never a double join) while `Drop` detaches
+        /// it without leaking shared state (all state is `Arc`-held by the thread).
+        pub fn stop_and_join(&mut self) -> RuntimeReaperStopOutcome {
+            self.stop_signal
+                .request_stop(Instant::now() + RUNTIME_REAPER_DRAIN_GRACE);
+            let deadline = Instant::now() + RUNTIME_REAPER_JOIN_BUDGET;
+            loop {
+                let Some(handle) = self.thread.as_ref() else {
+                    return RuntimeReaperStopOutcome::Joined;
+                };
+                if handle.is_finished() {
+                    // `is_finished()` guarantees this `join()` does not block;
+                    // `take()` guarantees the handle is joined at most once.
+                    if let Some(finished) = self.thread.take() {
+                        let _ = finished.join();
+                    }
+                    return RuntimeReaperStopOutcome::Joined;
+                }
+                if Instant::now() >= deadline {
+                    record_residual_nonblocking(
+                        &self.residuals,
+                        &self.handoff_fallback,
+                        std::process::id(),
+                        ResidualReason::ReaperHandoffFailed,
+                    );
+                    return RuntimeReaperStopOutcome::TimedOut;
+                }
+                std::thread::sleep(RUNTIME_REAPER_JOIN_POLL);
             }
         }
     }
@@ -4865,7 +4991,7 @@ mod linux_impl {
     /// reaper thread via a single bounded `try_send` (B3-1 / B3-2).
     #[derive(Clone)]
     pub struct BridgeRuntimeCleanupHandoff {
-        reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+        pub(super) reaper_tx: mpsc::SyncSender<SpawnerCommand>,
         residuals: Arc<Mutex<Vec<ResidualProcess>>>,
         handoff_fallback: Arc<LockFreeHandoffResiduals>,
     }
@@ -4886,7 +5012,17 @@ mod linux_impl {
         /// Spawns a dedicated `"bridge-runtime-reaper"` thread and returns the
         /// paired `(BridgeRuntimeCleanupHandoff, BridgeRuntimeCleanupWorker)`
         /// for production `BridgeRuntimeCleanupGuard` wiring in `connection.rs`.
+        /// Production always uses the zero-escape-hatch `LinuxReaperBackend`.
         pub fn spawn_dedicated() -> Result<(Self, BridgeRuntimeCleanupWorker), BridgeError> {
+            Self::spawn_with_backend(LinuxReaperBackend)
+        }
+
+        /// Shared constructor: identical thread / channel / residual wiring for
+        /// any `ReaperBackend` (production `LinuxReaperBackend`; deterministic
+        /// gated fakes in `#[cfg(test)]` regression tests of `stop_and_join`).
+        pub(super) fn spawn_with_backend<B: ReaperBackend>(
+            backend: B,
+        ) -> Result<(Self, BridgeRuntimeCleanupWorker), BridgeError> {
             let (reaper_tx, reaper_rx) = mpsc::sync_channel(REAPER_CHANNEL_CAPACITY);
             let residuals = Arc::new(Mutex::new(Vec::new()));
             let handoff_fallback = Arc::new(LockFreeHandoffResiduals::new());
@@ -4900,7 +5036,7 @@ mod linux_impl {
                 .spawn(move || {
                     run_reaper_loop(
                         reaper_rx,
-                        LinuxReaperBackend,
+                        backend,
                         residuals_for_thread,
                         fallback_for_thread,
                         stop_for_thread,
@@ -9135,7 +9271,9 @@ mod non_linux_impl {
             Vec::new()
         }
 
-        pub fn stop_and_join(&mut self) {}
+        pub fn stop_and_join(&mut self) -> RuntimeReaperStopOutcome {
+            RuntimeReaperStopOutcome::Joined
+        }
     }
 
     #[derive(Clone)]
@@ -10089,6 +10227,276 @@ mod tests {
                 std::str::from_utf8(bad_syntax)
             );
         }
+    }
+
+    /// B2 regression (scanner level): the strict key policy must reject every
+    /// reserved sensitive key at ANY nesting depth — nested objects, arrays,
+    /// objects inside arrays, mixed nesting — after escape / `\uXXXX` decoding
+    /// and ASCII case folding, while the default wire policy still accepts the
+    /// same bytes (proving the policy flag is exactly what gates rejection).
+    /// Legit keys (substrings / prefixes / long keys / lookalikes) pass, and
+    /// depth / node / byte overflows fail closed under the strict policy.
+    #[test]
+    fn b2_scanner_rejects_reserved_sensitive_keys_at_any_depth_and_fails_closed() {
+        let strict = validate_json_limits_rejecting_sensitive_keys;
+        let lenient = validate_json_limits_before_parse;
+        let limits = TOOL_PAYLOAD_ONLY_LIMITS;
+
+        // Every reserved key, upper / lower / mixed case, at depth 1, 2, 3 and
+        // inside arrays (incl. objects inside arrays inside objects).
+        for reserved in RESERVED_SENSITIVE_KEYS {
+            for variant in [
+                reserved.to_string(),
+                reserved.to_ascii_uppercase(),
+                format!("{}{}", reserved[..1].to_ascii_uppercase(), &reserved[1..]),
+            ] {
+                for depth in 1..=4 {
+                    let mut raw = format!(r#"{{"{variant}":"CANARY"}}"#);
+                    for _ in 1..depth {
+                        raw = format!(r#"{{"n":{raw}}}"#);
+                    }
+                    assert_eq!(
+                        strict(raw.as_bytes(), &limits),
+                        Err(JsonLimitError::ReservedSensitiveKey),
+                        "depth {depth} key {variant:?} must be rejected"
+                    );
+                    assert!(
+                        lenient(raw.as_bytes(), &limits).is_ok(),
+                        "wire policy must not change for {raw}"
+                    );
+                }
+                let in_array = format!(r#"{{"items":[{{"{variant}":"CANARY"}}]}}"#);
+                assert_eq!(
+                    strict(in_array.as_bytes(), &limits),
+                    Err(JsonLimitError::ReservedSensitiveKey)
+                );
+                assert!(lenient(in_array.as_bytes(), &limits).is_ok());
+            }
+        }
+
+        // Mixed nesting: object -> array -> object -> array -> object.
+        let mixed = br#"{"a":[1,{"b":[{"host_env":{"x":1}}]}],"ok":true}"#;
+        assert_eq!(
+            strict(mixed, &limits),
+            Err(JsonLimitError::ReservedSensitiveKey)
+        );
+        assert!(lenient(mixed, &limits).is_ok());
+        let nested_obj = br#"{"meta":{"inner":{"native_turn_handle":null}}}"#;
+        assert_eq!(
+            strict(nested_obj, &limits),
+            Err(JsonLimitError::ReservedSensitiveKey)
+        );
+        assert!(lenient(nested_obj, &limits).is_ok());
+
+        // Escape / `\uXXXX` normalization is applied BEFORE matching: raw
+        // `"\u0074oken"` decodes to `token`, `"raw\r_stderr"`... is NOT a
+        // reserved key (different decoded key) and stays allowed.
+        let escaped = br#"{"meta":{"\u0074oken":"CANARY"}}"#;
+        assert_eq!(
+            strict(escaped, &limits),
+            Err(JsonLimitError::ReservedSensitiveKey)
+        );
+        assert!(lenient(escaped, &limits).is_ok());
+        let escaped_all =
+            br#"{"x":[{"\u0063\u0072\u0065\u0064\u0065\u006e\u0074\u0069\u0061\u006c":"CANARY"}]}"#;
+        assert_eq!(
+            strict(escaped_all, &limits),
+            Err(JsonLimitError::ReservedSensitiveKey)
+        );
+        let ws_escape_key = br#"{"a":"ok","raw\r_stderr":"not-reserved"}"#;
+        assert!(strict(ws_escape_key, &limits).is_ok());
+        // A `\uXXXX` escape in the middle that decodes to a non-reserved key.
+        let escaped_benign = br#"{"metadata":{"tok\u0065n_count":3}}"#;
+        assert!(strict(escaped_benign, &limits).is_ok());
+
+        // No false positives: substrings / prefixes / suffixes / long keys /
+        // non-ASCII keys (folding is ASCII-only, exactly as the previous
+        // top-level check) / sensitive words inside VALUES are all allowed.
+        for benign in [
+            r#"{"tokens":1}"#.as_bytes(),
+            r#"{"credential_count":0}"#.as_bytes(),
+            r#"{"my_token_box":{"cookie_jar":[]}}"#.as_bytes(),
+            r#"{"host_environment":"x"}"#.as_bytes(),
+            r#"{"t\u043eken":"x"}"#.as_bytes(),
+            r#"{"note":"token cookie authorization raw_stderr only inside a VALUE"}"#.as_bytes(),
+            br#"{"abcdefghijklmnopqrstuvwxyz012345":"x"}"#.as_slice(),
+            br#"{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":"x"}"#.as_slice(),
+        ] {
+            assert!(
+                strict(benign, &limits).is_ok(),
+                "benign key must pass: {:?}",
+                std::str::from_utf8(benign)
+            );
+            assert!(lenient(benign, &limits).is_ok());
+        }
+
+        // Fail closed on depth / node / byte overflow under the strict policy
+        // (fixed stack, no unbounded recursion), and still require object root.
+        let mut depth16 = String::from(r#"{"leaf":1}"#);
+        for _ in 0..15 {
+            depth16 = format!(r#"{{"n":{depth16}}}"#);
+        }
+        assert!(strict(depth16.as_bytes(), &limits).is_ok());
+        let depth17 = format!(r#"{{"n":{depth16}}}"#);
+        assert_eq!(
+            strict(depth17.as_bytes(), &limits),
+            Err(JsonLimitError::MaxDepthExceeded)
+        );
+        // Reserved key buried at the maximum allowed depth is still rejected.
+        let mut deep_reserved = String::from(r#"{"token":1}"#);
+        for _ in 0..15 {
+            deep_reserved = format!(r#"{{"n":{deep_reserved}}}"#);
+        }
+        assert_eq!(
+            strict(deep_reserved.as_bytes(), &limits),
+            Err(JsonLimitError::ReservedSensitiveKey)
+        );
+        // > 1024 value nodes (9 keys x (1 array + 128 items) = 1161).
+        let mut nodes = String::from("{");
+        for k in 0..9 {
+            if k > 0 {
+                nodes.push(',');
+            }
+            nodes.push_str(&format!(r#""k{k}":[{}]"#, vec!["1"; 128].join(",")));
+        }
+        nodes.push('}');
+        assert_eq!(
+            strict(nodes.as_bytes(), &limits),
+            Err(JsonLimitError::MaxTotalNodesExceeded)
+        );
+        assert_eq!(
+            lenient(nodes.as_bytes(), &limits),
+            Err(JsonLimitError::MaxTotalNodesExceeded)
+        );
+        let oversized = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_TOOL_PAYLOAD_BYTES));
+        assert_eq!(
+            strict(oversized.as_bytes(), &limits),
+            Err(JsonLimitError::MaxBytesExceeded)
+        );
+        assert_eq!(
+            strict(br#"["token"]"#, &limits),
+            Err(JsonLimitError::RootMustBeObject)
+        );
+        assert_eq!(
+            strict(br#"{"a":"\u0000"}"#, &limits),
+            Err(JsonLimitError::DisallowedControlChar)
+        );
+        // The structural scanner never recurses: a pathological deep array is
+        // rejected by the fixed stack regardless of policy.
+        let deep_array = format!("{{\"a\":{}{}}}", "[".repeat(64), "]".repeat(64));
+        assert_eq!(
+            strict(deep_array.as_bytes(), &limits),
+            Err(JsonLimitError::MaxDepthExceeded)
+        );
+    }
+
+    /// B2 regression (sanitize entry): `sanitize_tool_payload` rejects the
+    /// exact leak shapes from the security review (`{"meta":{"token":...}}`,
+    /// `{"items":[{"credential":...}]}`) and every reserved key at any depth,
+    /// while legitimate nested output is returned unchanged.
+    #[test]
+    fn b2_sanitize_tool_payload_rejects_nested_sensitive_keys_and_keeps_legit_output() {
+        let reject = |v: Value| {
+            assert_eq!(
+                sanitize_tool_payload(v.clone()),
+                Err(BridgeToolErrorCode::ExecutionFailed),
+                "must reject nested sensitive key in {v}"
+            );
+        };
+        // Exact shapes reported by the security review.
+        reject(json!({"meta": {"token": "CANARY_NESTED"}}));
+        reject(json!({"items": [{"credential": "CANARY_ARRAY"}]}));
+        reject(json!({"items": [{"name": "ok"}, {"authorization": "CANARY_2"}]}));
+        // Every reserved key at depth 3 (object), inside an array, and mixed.
+        for reserved in RESERVED_SENSITIVE_KEYS {
+            for variant in [
+                reserved.to_string(),
+                reserved.to_ascii_uppercase(),
+                format!("{}{}", reserved[..1].to_ascii_uppercase(), &reserved[1..]),
+            ] {
+                let key = variant.as_str();
+                reject(json!({"a": {"b": {key: "CANARY"}}}));
+                reject(json!({"a": {"b": [{key: "CANARY"}]}}));
+                reject(json!({"a": [{"b": [{"c": {key: Value::Null}}]}]}));
+            }
+        }
+        // Escaped keys are already decoded into the `Value` key by serde_json;
+        // sanitization must still match after re-serialization.
+        let escaped: Value =
+            serde_json::from_str(r#"{"meta":{"tok\u0065n":"CANARY_ESC"}}"#).unwrap();
+        reject(escaped);
+        let escaped_arr: Value =
+            serde_json::from_str(r#"{"items":[{"\u0063redential":"CANARY_ESC"}]}"#).unwrap();
+        reject(escaped_arr);
+        // `sanitize_tool_outcome` maps the rejection to a fail-closed result
+        // whose payload is null and whose message is static (no CANARY echo).
+        let outcome = sanitize_tool_outcome(
+            7,
+            BridgeToolOutcome::Ok(json!({"meta": {"token": "CANARY_OUTCOME"}})),
+        );
+        match outcome {
+            BridgeIpcResponse::ToolResult {
+                ok,
+                payload,
+                error_code,
+                error_message,
+                ..
+            } => {
+                assert!(!ok);
+                assert!(payload.is_null());
+                assert_eq!(error_code, Some(BridgeToolErrorCode::ExecutionFailed));
+                let msg = error_message.unwrap();
+                assert!(!msg.contains("CANARY_OUTCOME"));
+                assert_eq!(msg, BridgeToolErrorCode::ExecutionFailed.static_message());
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        // Fail closed on depth-17 and node overflow even with benign keys.
+        let mut depth16 = json!(1);
+        for _ in 0..16 {
+            depth16 = json!({"k": depth16});
+        }
+        assert!(sanitize_tool_payload(depth16.clone()).is_ok());
+        let depth17 = json!({"k": depth16});
+        assert_eq!(
+            sanitize_tool_payload(depth17),
+            Err(BridgeToolErrorCode::ExecutionFailed)
+        );
+        let mut nodes = serde_json::Map::new();
+        for k in 0..9 {
+            nodes.insert(
+                format!("k{k}"),
+                Value::from((0u8..128).collect::<Vec<u8>>()),
+            );
+        }
+        assert_eq!(
+            sanitize_tool_payload(Value::Object(nodes)),
+            Err(BridgeToolErrorCode::ExecutionFailed)
+        );
+
+        // Legitimate nested output passes through UNCHANGED (no rewriting of
+        // non-sensitive keys, values, ordering semantics or types).
+        let legit = json!({
+            "meta": {"items": [{"name": "a", "value": [1, 2.5, {"ok": true, "n": null}]}], "count": 2},
+            "tokens": 1,
+            "credential_count": 0,
+            "host_environment": {"cookie_jar": []},
+            "text": "token cookie authorization appear only as values",
+            "unicode": "tоken"
+        });
+        let sanitized =
+            sanitize_tool_payload(legit.clone()).expect("legit nested output must pass");
+        assert_eq!(sanitized, legit);
+        assert_eq!(
+            sanitize_tool_outcome(8, BridgeToolOutcome::Ok(legit.clone())),
+            BridgeIpcResponse::ToolResult {
+                request_seq: 8,
+                ok: true,
+                payload: legit,
+                error_code: None,
+                error_message: None,
+            }
+        );
     }
 
     #[test]
@@ -14035,6 +14443,253 @@ mod tests {
                 "bounded join timeout must retain ledgers on disk"
             );
         }
+    }
+
+    /// B1 regression: the PRODUCTION `BridgeRuntimeCleanupWorker::stop_and_join()`
+    /// must be a BOUNDED join. A dedicated `"bridge-runtime-reaper"` that is
+    /// wedged inside a blocking path must never block the caller (daemon exit).
+    /// On timeout the worker records `ReaperHandoffFailed` lock-free, keeps
+    /// owning the still-live thread (never reported completed, never a double
+    /// join, no detached shared state), and leaves on-disk ledgers untouched for
+    /// the next startup sweep. Once unwedged, a second call joins it promptly.
+    ///
+    /// Part 1 uses the 100% production `spawn_dedicated()` (`LinuxReaperBackend`)
+    /// and wedges the real reaper on the production `residuals` mutex it takes at
+    /// the top of every `run_reaper_loop` iteration. Part 2 uses the identical
+    /// worker wiring with a deterministic gated backend to wedge the reaper
+    /// INSIDE a blocking syscall path (`waitpid_nohang`) with a real
+    /// `ShutdownRuntime` handoff queued behind it.
+    #[test]
+    fn b1_runtime_cleanup_worker_stop_and_join_is_bounded_when_reaper_wedged() {
+        let owner_pid = std::process::id();
+
+        // --- Part 1: production `spawn_dedicated()`, wedged on `residuals` ---
+        {
+            let (handoff, mut worker) =
+                BridgeRuntimeCleanupHandoff::spawn_dedicated().expect("spawn dedicated reaper");
+            assert!(worker.residual_snapshot().is_empty());
+            assert!(
+                worker.thread.as_ref().is_some_and(|h| !h.is_finished()),
+                "dedicated reaper must be alive before stop"
+            );
+
+            // Wedge: hold the production residuals mutex the reaper locks at
+            // the top of every loop iteration (it can neither progress nor exit).
+            let residuals_arc = Arc::clone(&worker.residuals);
+            let wedged_residuals = residuals_arc.lock().unwrap();
+            let started = Instant::now();
+            let outcome = worker.stop_and_join();
+            let elapsed = started.elapsed();
+            assert_eq!(
+                outcome,
+                RuntimeReaperStopOutcome::TimedOut,
+                "wedged reaper must time out, never block the caller"
+            );
+            assert!(
+                elapsed >= RUNTIME_REAPER_JOIN_BUDGET,
+                "bounded join must wait the full budget before giving up: {elapsed:?}"
+            );
+            assert!(
+                elapsed < RUNTIME_REAPER_JOIN_BUDGET + Duration::from_secs(1),
+                "bounded join must return shortly after the budget: {elapsed:?}"
+            );
+            // The still-live thread stays owned by the worker: not prematurely
+            // reported as completed / joined, and no handle was dropped.
+            assert!(
+                worker.thread.as_ref().is_some_and(|h| !h.is_finished()),
+                "wedged reaper thread must remain owned (not detached) by the worker"
+            );
+            // Residual recorded LOCK-FREE while the residuals mutex is still
+            // held by this test (exactly the contended Drop-path fallback).
+            assert!(
+                worker.handoff_fallback.has_any_nonblocking(),
+                "bounded join timeout must record a residual lock-free"
+            );
+            drop(wedged_residuals);
+            let snapshot = worker.residual_snapshot();
+            assert!(
+                snapshot.contains(&ResidualProcess {
+                    pid: owner_pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }),
+                "bounded join timeout must surface ReaperHandoffFailed: {snapshot:?}"
+            );
+            drop(handoff);
+
+            // Unwedged: the already-armed stop signal lets the reaper exit; the
+            // retained handle is joined exactly once, promptly.
+            let started = Instant::now();
+            assert_eq!(
+                worker.stop_and_join(),
+                RuntimeReaperStopOutcome::Joined,
+                "unwedged reaper must be joined by the retained handle"
+            );
+            assert!(
+                started.elapsed() < RUNTIME_REAPER_JOIN_BUDGET,
+                "joining an unwedged reaper must be prompt: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                worker.thread.is_none(),
+                "handle must be joined at most once"
+            );
+            // Idempotent: a further call is a no-op.
+            assert_eq!(worker.stop_and_join(), RuntimeReaperStopOutcome::Joined);
+            assert!(worker.thread.is_none());
+        }
+
+        // --- Part 2: gated backend wedged inside `waitpid_nohang`, with a real
+        // `ShutdownRuntime` handoff queued behind the wedge. ---
+        struct GatedReaperBackend {
+            entered: Arc<std::sync::Barrier>,
+            release_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            gated_pid: u32,
+            entered_once: AtomicBool,
+        }
+
+        impl ReaperBackend for GatedReaperBackend {
+            fn kill_process_group(&self, _pgid: u32, _signal: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn kill_pid(&self, _pid: u32, _signal: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn waitpid_nohang(&self, pid: u32) -> Result<WaitOutcome, i32> {
+                if pid == self.gated_pid && !self.entered_once.swap(true, Ordering::AcqRel) {
+                    self.entered.wait();
+                    let (lock, cvar) = &*self.release_gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                }
+                Ok(WaitOutcome::Exited(0))
+            }
+            fn probe_alive(&self, _pid: u32, _expected_starttime: u64) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+        }
+
+        let tmp = make_secure_tempdir();
+        let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+        let rt_dir = tmp.path().join("b1_wedged_rt");
+        let inst = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt_dir), None, "env_b1_wedged", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst_dir = inst.inst_dir();
+        let inst_name = inst.inst_dir_name().to_owned();
+        let inst_path = rt_dir
+            .join(&sha256_hex(b"env_b1_wedged")[..12])
+            .join(&inst_name);
+        assert!(inst_path.join("owner.json").exists());
+        assert!(inst_path.join("instance.lock").exists());
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (handoff, mut worker) =
+            BridgeRuntimeCleanupHandoff::spawn_with_backend(GatedReaperBackend {
+                entered: Arc::clone(&entered),
+                release_gate: Arc::clone(&release_gate),
+                gated_pid: 94001,
+                entered_once: AtomicBool::new(false),
+            })
+            .expect("spawn gated dedicated reaper");
+
+        // Pause the dedicated reaper inside `waitpid_nohang` (blocking path)...
+        handoff
+            .reaper_tx
+            .send(SpawnerCommand::Reap(ReapTicket {
+                pid: 94001,
+                expected_starttime_ticks: 1,
+                inst_dir: Arc::clone(&inst_dir),
+                ledger_name: String::new(),
+                ledger_dev_ino: (0, 0),
+                reaped_by_host: Arc::new(AtomicBool::new(false)),
+                ledger_claimed: Arc::new(AtomicBool::new(true)),
+                retain_ledger: Arc::new(AtomicBool::new(true)),
+                enqueued_at: Instant::now(),
+                consecutive_wait_errors: 0,
+                slow_notified: false,
+            }))
+            .unwrap();
+        entered.wait();
+        // ...and queue the real runtime cleanup handoff BEHIND the wedge.
+        handoff
+            .try_handoff_shutdown(Arc::clone(&inst), false)
+            .expect("handoff must be accepted while the reaper is wedged");
+
+        let started = Instant::now();
+        assert_eq!(
+            worker.stop_and_join(),
+            RuntimeReaperStopOutcome::TimedOut,
+            "reaper wedged in a syscall path must time out, never block daemon exit"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= RUNTIME_REAPER_JOIN_BUDGET
+                && elapsed < RUNTIME_REAPER_JOIN_BUDGET + Duration::from_secs(1)
+        );
+        // Ledgers are retained on disk (cleanup responsibility NOT dropped).
+        assert!(
+            inst_path.join("owner.json").exists() && inst_path.join("instance.lock").exists(),
+            "bounded join timeout must retain ledgers for the next startup sweep"
+        );
+        let snapshot = worker.residual_snapshot();
+        assert!(snapshot.contains(&ResidualProcess {
+            pid: owner_pid,
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+        assert!(worker.thread.as_ref().is_some_and(|h| !h.is_finished()));
+
+        // Unwedge: the reaper finishes its blocking call, observes the armed
+        // stop signal, exits on its own; the retained handle joins exactly once.
+        {
+            let (lock, cvar) = &*release_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        drop(handoff);
+        let started = Instant::now();
+        assert_eq!(worker.stop_and_join(), RuntimeReaperStopOutcome::Joined);
+        assert!(started.elapsed() < RUNTIME_REAPER_JOIN_BUDGET);
+        assert!(worker.thread.is_none());
+        assert_eq!(worker.stop_and_join(), RuntimeReaperStopOutcome::Joined);
+        // Nothing was cleaned up prematurely: the retained ledgers are still
+        // on disk for the next startup sweep.
+        assert!(inst_path.join("owner.json").exists());
+        drop(inst);
+        drop(inst_dir);
+
+        // Prove the abandoned handoff released BOTH flocks (no leaked lock):
+        // after the last handle is gone, a fresh open + non-blocking exclusive
+        // `flock` on `instance.lock` and on the instance dir must succeed.
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(inst_path.join("instance.lock"))
+            .expect("open instance.lock");
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "instance.lock flock must have been released by the abandoned handoff"
+        );
+        let dir_c = std::ffi::CString::new(inst_path.to_str().unwrap()).unwrap();
+        // SAFETY: opening the retained 0700 instance directory owned by this test.
+        let dir_fd = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_fd >= 0, "open inst dir");
+        assert_eq!(
+            unsafe { libc::flock(dir_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "inst_dirfd flock must have been released by the abandoned handoff"
+        );
+        // SAFETY: `dir_fd` was just opened and verified `>= 0`.
+        unsafe { libc::close(dir_fd) };
     }
 
     /// B3-2 regression: `LockFreeHandoffResiduals` MUST NEVER overwrite

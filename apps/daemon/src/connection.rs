@@ -34,7 +34,7 @@ use clowder_daemon::git::GitService;
 use clowder_daemon::mcp_bridge::{
     BridgeError, BridgeHostConfig, BridgeRuntimeCleanupHandoff, BridgeRuntimeCleanupWorker,
     BridgeRuntimeInstance, FailClosedBridgeHandler, LockedBinary, McpBridgeHost,
-    sweep_stale_bridge_runtimes,
+    RuntimeReaperStopOutcome, sweep_stale_bridge_runtimes,
 };
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
@@ -165,6 +165,9 @@ impl BridgeRuntimeCleanupGuard {
     }
 
     /// Explicit non-Drop cleanup invoked on normal `run_connect` exit paths.
+    /// Every step is bounded (B1): a background reaper wedged inside
+    /// `safe_unlinkat` / `safe_rmdir_child` / any blocking path never blocks
+    /// daemon exit; its ledgers stay on disk for the next startup sweep.
     fn shutdown_now(&mut self) {
         if let Some(rt) = self.runtime.take()
             && let Err(error) = rt.shutdown(self.has_residuals.load(Ordering::Acquire))
@@ -178,8 +181,16 @@ impl BridgeRuntimeCleanupGuard {
         // Drop the handoff sender first so the dedicated reaper observes channel
         // disconnect / stop signal and exits cleanly on normal exit.
         drop(self.handoff.take());
-        if let Some(mut worker) = self.worker.take() {
-            worker.stop_and_join();
+        if let Some(mut worker) = self.worker.take()
+            && worker.stop_and_join() == RuntimeReaperStopOutcome::TimedOut
+        {
+            // Bounded join timed out: do NOT block, do NOT touch ledgers,
+            // flag residuals so nothing is reported as cleanly completed.
+            // The residual itself is recorded lock-free inside the worker.
+            self.has_residuals.store(true, Ordering::Release);
+            eprintln!(
+                "警告：本地 MCP bridge 运行目录后台清理线程未在限定时间内退出，已保留账本供下次启动清扫。"
+            );
         }
     }
 }
@@ -1095,6 +1106,9 @@ mod bridge_runtime_cleanup_guard_tests {
         );
 
         // 4. Explicit `shutdown_now()` (non-Drop normal exit) cleans up files & dir cleanly.
+        //    B1: the bounded `stop_and_join()` of the real dedicated reaper completes well
+        //    inside its budget on the healthy path, consumes the worker exactly once,
+        //    and a repeated `shutdown_now()` is an idempotent no-op.
         let rt4 = tmp.path().join("conn_guard_explicit");
         let inst4 = Arc::new(
             BridgeRuntimeInstance::acquire(Some(&rt4), None, "env_conn_4", &locked_exe)
@@ -1103,7 +1117,20 @@ mod bridge_runtime_cleanup_guard_tests {
         let inst4_dir_name = inst4.inst_dir_name().to_owned();
         let has_res4 = Arc::new(AtomicBool::new(false));
         let mut guard4 = BridgeRuntimeCleanupGuard::new(Some(inst4), Arc::clone(&has_res4));
+        let started4 = std::time::Instant::now();
         guard4.shutdown_now();
+        assert!(
+            started4.elapsed() < clowder_daemon::mcp_bridge::RUNTIME_REAPER_JOIN_BUDGET,
+            "healthy dedicated reaper must be joined promptly, took {:?}",
+            started4.elapsed()
+        );
+        assert!(
+            guard4.worker.is_none(),
+            "worker must be consumed exactly once"
+        );
+        assert!(guard4.handoff.is_none());
+        guard4.shutdown_now();
+        assert!(!has_res4.load(Ordering::Acquire));
         drop(guard4);
         assert!(!has_res4.load(Ordering::Acquire));
         let env4_entries: Vec<_> = std::fs::read_dir(&rt4)

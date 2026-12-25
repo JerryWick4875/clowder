@@ -2069,3 +2069,219 @@ async fn mcp_bridge_output_sanitization_and_no_secret_leak() {
     let rep = host.shutdown().await;
     assert!(rep.residual_pids.is_empty());
 }
+
+// ===========================================================================
+// B2: reserved sensitive keys are rejected at ANY nesting depth, and neither a
+// handler's nested output nor a request's nested arguments can leak through the
+// real stdio MCP response path.
+// ===========================================================================
+
+/// One real stdio MCP `tools/call` through the real bridge binary, the real
+/// host IPC loop and the real `sanitize_tool_outcome` entry (never a direct
+/// `sanitize_tool_payload` call). Returns the raw response line.
+async fn stdio_tool_call_roundtrip(
+    base: &Path,
+    tag: &str,
+    handler: Arc<EchoHandler>,
+    params: Value,
+) -> String {
+    let rt = make_0700_dir(base, &format!("rt_{tag}"));
+    let mut cfg = BridgeHostConfig::new(format!("env_{tag}"), "master", 1, daemon_bin());
+    cfg.runtime_dir = Some(rt);
+    let host = McpBridgeHost::new(cfg, handler).unwrap();
+    let grant = host
+        .spawn_owned_bridge(BridgeGrantRequest {
+            parent_session_id: format!("ses_{tag}"),
+        })
+        .unwrap();
+    let (mut stdin, stdout) = grant.take_stdio().unwrap();
+    let mut reader = BufReader::new(stdout);
+    send_mcp_line(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}),
+    );
+    let resp = read_mcp_line(&mut reader);
+    drop(stdin);
+    let rep = host.shutdown().await;
+    assert!(
+        rep.residual_pids.is_empty(),
+        "{tag}: clean shutdown expected, got {:?}",
+        rep.residual_pids
+    );
+    resp.to_string()
+}
+
+fn echo_handler(return_payload: Option<Value>) -> Arc<EchoHandler> {
+    Arc::new(EchoHandler {
+        seen_contexts: Arc::new(Mutex::new(Vec::new())),
+        delay: Duration::ZERO,
+        cancel_seen: Arc::new(AtomicBool::new(false)),
+        gate: None,
+        in_flight_count: Arc::new(AtomicUsize::new(0)),
+        return_payload,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_bridge_nested_sensitive_keys_never_leak_via_stdio_response_or_request() {
+    // 1. Public sanitize entry: the exact leak shapes from the security review
+    //    and every reserved key at any depth / inside arrays / mixed nesting.
+    for leak in [
+        json!({"meta": {"token": "CANARY_NESTED_OBJECT"}}),
+        json!({"items": [{"credential": "CANARY_ARRAY_OF_OBJECTS"}]}),
+        json!({"items": [{"name": "ok"}, {"authorization": "CANARY_2"}]}),
+        json!({"a": [1, {"b": [{"host_env": {"x": 1}}]}], "ok": true}),
+        json!({"x": {"y": {"z": {"native_session_id": null}}}}),
+        json!({"meta": {"TOKEN": "CANARY_UPPER"}}),
+        json!({"x": [{"Host_Env": 1}]}),
+        json!({"deep": {"deeper": {"deepest": [{"raw_stderr": "CANARY_DEEP"}]}}}),
+    ] {
+        assert_eq!(
+            sanitize_tool_payload(leak.clone()),
+            Err(BridgeToolErrorCode::ExecutionFailed),
+            "nested sensitive key must be rejected: {leak}"
+        );
+    }
+    for reserved in [
+        "raw_stderr",
+        "credential",
+        "token",
+        "cookie",
+        "authorization",
+        "native_session_id",
+        "native_turn_handle",
+        "host_env",
+    ] {
+        let mixed = format!("{}{}", reserved[..1].to_ascii_uppercase(), &reserved[1..]);
+        for key in [reserved.to_owned(), reserved.to_ascii_uppercase(), mixed] {
+            let key_ref = key.as_str();
+            assert_eq!(
+                sanitize_tool_payload(json!({"l1": {"l2": {"l3": {key_ref: "CANARY"}}}})),
+                Err(BridgeToolErrorCode::ExecutionFailed),
+                "reserved key {key} at depth 3 must be rejected"
+            );
+            assert_eq!(
+                sanitize_tool_payload(json!({"l1": [{"l2": [{key_ref: "CANARY"}]}]})),
+                Err(BridgeToolErrorCode::ExecutionFailed),
+                "reserved key {key} inside arrays must be rejected"
+            );
+        }
+    }
+    // Escaped keys (`\uXXXX`) are decoded before matching.
+    let escaped: Value = serde_json::from_str(r#"{"meta":{"tok\u0065n":"CANARY_ESC"}}"#).unwrap();
+    assert_eq!(
+        sanitize_tool_payload(escaped),
+        Err(BridgeToolErrorCode::ExecutionFailed)
+    );
+    // Fail closed on depth-17 / node overflow (never unbounded recursion).
+    let mut depth16 = json!(1);
+    for _ in 0..16 {
+        depth16 = json!({"k": depth16});
+    }
+    assert!(sanitize_tool_payload(depth16.clone()).is_ok());
+    assert_eq!(
+        sanitize_tool_payload(json!({"k": depth16})),
+        Err(BridgeToolErrorCode::ExecutionFailed)
+    );
+    let mut nodes = serde_json::Map::new();
+    for k in 0..9 {
+        nodes.insert(
+            format!("k{k}"),
+            Value::from((0u8..128).collect::<Vec<u8>>()),
+        );
+    }
+    assert_eq!(
+        sanitize_tool_payload(Value::Object(nodes)),
+        Err(BridgeToolErrorCode::ExecutionFailed)
+    );
+    // Legitimate nested output passes through unchanged.
+    let legit = json!({
+        "meta": {"items": [{"name": "a", "values": [1, 2.5, {"ok": true}]}], "count": 2},
+        "tokens": 1,
+        "credential_count": 0,
+        "host_environment": {"cookie_jar": []},
+        "text": "token cookie authorization only as values"
+    });
+    assert_eq!(sanitize_tool_payload(legit.clone()), Ok(legit.clone()));
+
+    // 2. End-to-end response path: a handler returning the nested leak shapes
+    //    is fail-closed and the CANARY never reaches the MCP client's stdout.
+    let tmp = make_secure_tempdir();
+    for (tag, payload) in [
+        ("nested_obj", json!({"meta": {"token": "CANARY_RESP_OBJ"}})),
+        (
+            "nested_arr",
+            json!({"items": [{"name": "ok"}, {"credential": "CANARY_RESP_ARR"}]}),
+        ),
+        (
+            "nested_mixed",
+            json!({"a": [1, {"b": [{"host_env": {"x": "CANARY_RESP_MIXED"}}]}], "ok": true}),
+        ),
+    ] {
+        let resp = stdio_tool_call_roundtrip(
+            tmp.path(),
+            tag,
+            echo_handler(Some(payload)),
+            json!({"name": "echo_ctx", "arguments": {}}),
+        )
+        .await;
+        assert!(resp.contains("\"isError\":true"), "{tag}: {resp}");
+        assert!(resp.contains("execution_failed"), "{tag}: {resp}");
+        assert!(
+            !resp.contains("CANARY_RESP"),
+            "{tag}: CANARY leaked to stdio: {resp}"
+        );
+    }
+
+    // 3. End-to-end request path: nested sensitive keys arriving in the MCP
+    //    request's `arguments` are echoed back by the handler and MUST be
+    //    blocked by the response sanitizer (nothing echoed, nothing leaked).
+    let resp = stdio_tool_call_roundtrip(
+        tmp.path(),
+        "nested_req",
+        echo_handler(None),
+        json!({"name": "echo_ctx", "arguments": {"msg": {"items": [{"credential": "CANARY_REQ"}]}}}),
+    )
+    .await;
+    assert!(resp.contains("\"isError\":true"), "{resp}");
+    assert!(resp.contains("execution_failed"), "{resp}");
+    assert!(
+        !resp.contains("CANARY_REQ"),
+        "request CANARY leaked to stdio: {resp}"
+    );
+    // Non-object `arguments` with a canary are rejected by the bridge's
+    // pre-parse scanner (`SubtreeMustBeObject`) with a static error, never an echo.
+    let resp = stdio_tool_call_roundtrip(
+        tmp.path(),
+        "bad_req",
+        echo_handler(None),
+        json!({"name": "echo_ctx", "arguments": "CANARY_REQ_STRING"}),
+    )
+    .await;
+    assert!(
+        resp.contains("invalid request") || resp.contains("invalid params"),
+        "{resp}"
+    );
+    assert!(!resp.contains("CANARY_REQ_STRING"), "{resp}");
+
+    // 4. Legitimate nested output still flows through unchanged end-to-end.
+    let legit_e2e = json!({
+        "meta": {"items": [{"name": "ok", "values": [1, 2, {"k": "v"}]}], "count": 2},
+        "tokens": 1,
+        "credential_count": 0
+    });
+    let resp = stdio_tool_call_roundtrip(
+        tmp.path(),
+        "legit_nested",
+        echo_handler(Some(legit_e2e.clone())),
+        json!({"name": "echo_ctx", "arguments": {"msg": {"nested": {"tokens": [1, 2]}}}}),
+    )
+    .await;
+    let parsed: Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(parsed["result"]["isError"], json!(false), "{resp}");
+    assert_eq!(
+        parsed["result"]["content"][0]["text"],
+        json!(legit_e2e.to_string()),
+        "{resp}"
+    );
+}
