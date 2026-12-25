@@ -105,6 +105,7 @@ struct DirectoryCatalogPointer {
 pub(crate) enum CatalogPublishError {
     GenerationMismatch,
     LimitExceeded,
+    CapabilityUnsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1345,59 +1346,54 @@ impl TargetBroker {
             return Err(TargetError::Mismatch);
         }
         let mut capabilities_rejected = false;
-        let capabilities_wire = if response.ok {
-            match wire.capabilities_wire {
+        let capabilities_wire = match wire.capabilities_wire {
+            TargetCapabilitiesWire::PresentValid(projection)
+                if validate_target_capability_projection(&projection, instance_id, generation) =>
+            {
+                response.capabilities = if response.ok {
+                    Some(projection.clone())
+                } else {
+                    None
+                };
                 TargetCapabilitiesWire::PresentValid(projection)
-                    if validate_target_capability_projection(
-                        &projection,
-                        instance_id,
-                        generation,
-                    ) =>
-                {
-                    response.capabilities = Some(projection.clone());
-                    TargetCapabilitiesWire::PresentValid(projection)
-                }
-                TargetCapabilitiesWire::PresentValid(_) => {
-                    tracing::warn!(
-                        environment_id,
-                        request_id = %response.request_id,
-                        instance_id,
-                        "target capability projection rejected: validation failed"
-                    );
-                    response.interactions.clear();
-                    response.supports_interrupt = false;
-                    response.supports_delegation = false;
-                    response.capabilities = None;
-                    capabilities_rejected = true;
-                    TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
-                        raw_present: true,
-                        parse_error_kind: CapabilityParseErrorKind::ValidationFailed,
-                        request_id: Some(response.request_id.clone()),
-                    })
-                }
-                TargetCapabilitiesWire::PresentInvalid(invalid) => {
-                    tracing::warn!(
-                        environment_id,
-                        request_id = %response.request_id,
-                        instance_id,
-                        parse_error_kind = ?invalid.parse_error_kind,
-                        "target capability projection rejected: malformed wire payload"
-                    );
-                    response.interactions.clear();
-                    response.supports_interrupt = false;
-                    response.supports_delegation = false;
-                    response.capabilities = None;
-                    capabilities_rejected = true;
-                    TargetCapabilitiesWire::PresentInvalid(invalid)
-                }
-                TargetCapabilitiesWire::Absent => {
-                    response.capabilities = None;
-                    TargetCapabilitiesWire::Absent
-                }
             }
-        } else {
-            response.capabilities = None;
-            wire.capabilities_wire
+            TargetCapabilitiesWire::PresentValid(_) => {
+                tracing::warn!(
+                    environment_id,
+                    request_id = %response.request_id,
+                    instance_id,
+                    "target capability projection rejected: validation failed"
+                );
+                response.interactions.clear();
+                response.supports_interrupt = false;
+                response.supports_delegation = false;
+                response.capabilities = None;
+                capabilities_rejected = true;
+                TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+                    raw_present: true,
+                    parse_error_kind: CapabilityParseErrorKind::ValidationFailed,
+                    request_id: Some(response.request_id.clone()),
+                })
+            }
+            TargetCapabilitiesWire::PresentInvalid(invalid) => {
+                tracing::warn!(
+                    environment_id,
+                    request_id = %response.request_id,
+                    instance_id,
+                    parse_error_kind = ?invalid.parse_error_kind,
+                    "target capability projection rejected: malformed wire payload"
+                );
+                response.interactions.clear();
+                response.supports_interrupt = false;
+                response.supports_delegation = false;
+                response.capabilities = None;
+                capabilities_rejected = true;
+                TargetCapabilitiesWire::PresentInvalid(invalid)
+            }
+            TargetCapabilitiesWire::Absent => {
+                response.capabilities = None;
+                TargetCapabilitiesWire::Absent
+            }
         };
         Ok((
             generation,
@@ -1409,8 +1405,9 @@ impl TargetBroker {
 
     /// Send `check_directory` and normalize the response capabilities:
     /// - `ok` + valid projection for this exact instance/generation: kept;
-    /// - `ok` + capabilities present but invalid/malformed/cross-bound: the
-    ///   whole frame fails closed and the returned flag is `true`;
+    /// - capabilities present but invalid/malformed/cross-bound (regardless of
+    ///   `response.ok`): the whole frame fails closed and the returned flag is
+    ///   `true`;
     /// - capabilities omitted (legacy Daemon): compat fields are kept as-is.
     pub async fn check_directory(
         &self,
@@ -1636,6 +1633,42 @@ impl TargetBroker {
         })
     }
 
+    /// Check whether a projection's tool conflicts with the registered/catalog
+    /// tool recorded for `(env, generation, instance)` (even if the instance
+    /// record is currently `blocked`).
+    pub(crate) fn instance_tool_mismatches_projection(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        projection_tool: &str,
+    ) -> bool {
+        self.with_generation_gate(|| {
+            if self.presence.current_generation(environment_id) != Some(generation) {
+                return false;
+            }
+            let connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(record) = connections
+                .get(environment_id)
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| entry.capabilities.get(instance_id))
+            else {
+                return false;
+            };
+            record
+                .catalog_tool
+                .as_deref()
+                .is_some_and(|tool| tool != projection_tool)
+                || record
+                    .tool
+                    .as_deref()
+                    .is_some_and(|tool| tool != projection_tool)
+        })
+    }
+
     /// Try to acquire one of the 64 global delegation probe concurrency permits.
     pub(crate) fn try_acquire_delegation_probe_permit(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.delegation_probe_semaphore)
@@ -1647,6 +1680,7 @@ impl TargetBroker {
     /// advancing the monotonic revision. Fails closed (and writes an invalid
     /// pointer) if the connection generation changed or the snapshot/total budget
     /// is exceeded.
+    #[cfg(test)]
     pub(crate) fn publish_directory_catalog_valid(
         &self,
         key: DirectoryCatalogKey,
@@ -1666,10 +1700,280 @@ impl TargetBroker {
             .publish_valid(key, snapshot)
     }
 
+    /// Atomically publish a validated directory catalog snapshot AND update the
+    /// same-generation instance capability record (`supports_delegation = true`)
+    /// inside a single `generation_gate` critical section. Fails closed (writing
+    /// an invalid pointer and never widening instance capabilities) if the
+    /// generation changed, the projection/catalog tool mismatches, a
+    /// `catalog_cache` tool was evicted/blocked concurrently, or the snapshot /
+    /// total budget is exceeded.
+    pub(crate) fn publish_directory_catalog_valid_with_capabilities(
+        &self,
+        key: DirectoryCatalogKey,
+        snapshot: DirectoryCatalogSnapshot,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+        projection: Option<TargetCapabilityProjection>,
+    ) -> Result<u64, CatalogPublishError> {
+        let projection_present = projection.is_some();
+        let validated =
+            validated_projection(projection, &key.instance_id, key.connection_generation);
+        let _gate = self.lock_gate();
+        if !self.is_generation_current_locked(&key.environment_id, key.connection_generation) {
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .publish_invalid(key);
+            return Err(CatalogPublishError::GenerationMismatch);
+        }
+        let capability_err = {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = connections
+                .get_mut(&key.environment_id)
+                .filter(|entry| entry.generation == key.connection_generation)
+            else {
+                drop(connections);
+                self.directory_catalog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .publish_invalid(key);
+                return Err(CatalogPublishError::GenerationMismatch);
+            };
+            if projection_present && validated.is_none() {
+                let record = entry
+                    .capabilities
+                    .entry(key.instance_id.clone())
+                    .or_default();
+                record.interactions.clear();
+                record.supports_interrupt = Some(false);
+                record.supports_delegation = Some(false);
+                record.projection = None;
+                record.blocked = true;
+                true
+            } else if let Some(proj) = validated.as_ref() {
+                let tool_mismatch = entry.capabilities.get(&key.instance_id).is_some_and(|rec| {
+                    rec.tool.as_deref().is_some_and(|tool| tool != proj.tool)
+                        || rec
+                            .catalog_tool
+                            .as_deref()
+                            .is_some_and(|tool| tool != proj.tool)
+                });
+                if tool_mismatch {
+                    tracing::warn!(
+                        environment_id = %key.environment_id,
+                        instance_id = %key.instance_id,
+                        "capability projection tool mismatches catalog instance tool"
+                    );
+                    let record = entry
+                        .capabilities
+                        .entry(key.instance_id.clone())
+                        .or_default();
+                    record.interactions.clear();
+                    record.supports_interrupt = Some(false);
+                    record.supports_delegation = Some(false);
+                    record.projection = None;
+                    record.blocked = true;
+                    true
+                } else {
+                    false
+                }
+            } else if snapshot.tool_source == ResolvedTargetToolSource::CatalogCache {
+                !entry.capabilities.get(&key.instance_id).is_some_and(|rec| {
+                    !rec.blocked && rec.catalog_tool.as_deref() == Some(snapshot.tool.as_str())
+                })
+            } else {
+                false
+            }
+        };
+        if capability_err {
+            self.directory_catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .publish_invalid(key);
+            return Err(CatalogPublishError::CapabilityUnsupported);
+        }
+
+        let revision = self
+            .directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_valid(key.clone(), snapshot)?;
+
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections
+                .get_mut(&key.environment_id)
+                .filter(|entry| entry.generation == key.connection_generation)
+            {
+                let record = entry
+                    .capabilities
+                    .entry(key.instance_id.clone())
+                    .or_default();
+                record.interactions = interactions;
+                record.supports_interrupt = Some(supports_interrupt);
+                record.supports_delegation = Some(true);
+                record.blocked = false;
+                if let Some(tool) = validated.as_ref().map(|proj| proj.tool.clone())
+                    && record.tool.is_none()
+                {
+                    record.tool = Some(tool);
+                }
+                record.projection = validated;
+            }
+        }
+        Ok(revision)
+    }
+
     /// Publish an invalid directory catalog pointer under `generation_gate`,
     /// advancing revision and clearing any cached value.
     pub(crate) fn publish_directory_catalog_invalid(&self, key: &DirectoryCatalogKey) -> u64 {
         let _gate = self.lock_gate();
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically block the instance's capabilities AND publish an invalid
+    /// directory catalog pointer inside a single `generation_gate` critical
+    /// section (used for `PresentInvalid` and cross-tool projection rejection).
+    pub(crate) fn publish_directory_catalog_invalid_and_block_instance(
+        &self,
+        key: &DirectoryCatalogKey,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> u64 {
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                let record = entry
+                    .capabilities
+                    .entry(instance_id.to_owned())
+                    .or_default();
+                record.interactions.clear();
+                record.supports_interrupt = Some(false);
+                record.supports_delegation = Some(false);
+                record.projection = None;
+                record.blocked = true;
+            }
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically clear the instance's capabilities (preserving its registered
+    /// `list_instances` tool cache) AND publish an invalid directory catalog
+    /// pointer inside a single `generation_gate` critical section (used for
+    /// failed probes such as `ModelUnavailable`, bad catalog, or transport
+    /// mismatch).
+    pub(crate) fn publish_directory_catalog_invalid_and_clear_instance(
+        &self,
+        key: &DirectoryCatalogKey,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> u64 {
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                if let Some(record) = entry.capabilities.get_mut(instance_id) {
+                    record.interactions.clear();
+                    record.supports_interrupt = None;
+                    record.supports_delegation = None;
+                    record.projection = None;
+                    record.blocked = false;
+                }
+                entry
+                    .session_capabilities
+                    .retain(|(session_instance, _), _| session_instance != instance_id);
+            }
+        }
+        self.directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish_invalid(key.clone())
+    }
+
+    /// Atomically update instance capabilities with `supports_delegation = false`
+    /// AND publish an invalid directory catalog pointer inside a single
+    /// `generation_gate` critical section.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_directory_catalog_invalid_and_set_delegation_false(
+        &self,
+        key: &DirectoryCatalogKey,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        interactions: Vec<String>,
+        supports_interrupt: bool,
+        projection: Option<TargetCapabilityProjection>,
+    ) -> u64 {
+        let projection_present = projection.is_some();
+        let validated = validated_projection(projection, instance_id, generation);
+        let _gate = self.lock_gate();
+        {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = connections.get_mut(environment_id)
+                && entry.generation == generation
+            {
+                let record = entry
+                    .capabilities
+                    .entry(instance_id.to_owned())
+                    .or_default();
+                let tool_mismatch = validated.as_ref().is_some_and(|proj| {
+                    record.tool.as_deref().is_some_and(|tool| tool != proj.tool)
+                        || record
+                            .catalog_tool
+                            .as_deref()
+                            .is_some_and(|tool| tool != proj.tool)
+                });
+                if (projection_present && validated.is_none())
+                    || tool_mismatch
+                    || (!projection_present && record.blocked)
+                {
+                    record.interactions.clear();
+                    record.supports_interrupt = Some(false);
+                    record.supports_delegation = Some(false);
+                    record.projection = None;
+                    record.blocked = true;
+                } else {
+                    record.interactions = interactions;
+                    record.supports_interrupt = Some(supports_interrupt);
+                    record.supports_delegation = Some(false);
+                    record.blocked = false;
+                    if let Some(tool) = validated.as_ref().map(|proj| proj.tool.clone())
+                        && record.tool.is_none()
+                    {
+                        record.tool = Some(tool);
+                    }
+                    record.projection = validated;
+                }
+            }
+        }
         self.directory_catalog
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5476,5 +5780,170 @@ mod chat_reference_capability_tests {
                 .count()
         };
         assert!(invalid_count <= MAX_INVALID_DIRECTORY_POINTERS);
+    }
+
+    #[tokio::test]
+    async fn check_directory_wire_rejects_present_invalid_even_when_ok_false_and_preserves_absent_or_valid()
+     {
+        use clowder_protocol::{
+            CapabilityEntry, CapabilitySource, InteractionCapabilityEntries, parse_target_response,
+        };
+
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(presence));
+        let mut conn = broker.connect("env_h01_wire").unwrap();
+        let generation = conn.generation;
+        let pending = Arc::clone(&conn.pending);
+
+        let valid_proj = TargetCapabilityProjection {
+            tool: "opencode".into(),
+            instance_id: "oc-1".into(),
+            connection_generation: generation,
+            interactions: InteractionCapabilityEntries {
+                permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+            },
+            supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_history_replay: CapabilityEntry::BLOCKED,
+            supports_permission_reject_message: CapabilityEntry::BLOCKED,
+            supports_steer: CapabilityEntry::BLOCKED,
+            supports_tool_injection: CapabilityEntry::BLOCKED,
+            supports_config_options: CapabilityEntry::BLOCKED,
+            config_options: Vec::new(),
+        };
+        let mut wrong_gen_proj = valid_proj.clone();
+        wrong_gen_proj.connection_generation = generation + 99;
+        let mut wrong_inst_proj = valid_proj.clone();
+        wrong_inst_proj.instance_id = "other-inst".into();
+
+        let invalid_cases: Vec<(&str, serde_json::Value, CapabilityParseErrorKind)> = vec![
+            (
+                "null",
+                serde_json::Value::Null,
+                CapabilityParseErrorKind::NullValue,
+            ),
+            (
+                "wrong_type_str",
+                serde_json::json!("not-an-object"),
+                CapabilityParseErrorKind::WrongType,
+            ),
+            (
+                "wrong_type_num",
+                serde_json::json!(42),
+                CapabilityParseErrorKind::WrongType,
+            ),
+            (
+                "malformed_shape",
+                serde_json::json!({"tool": "opencode", "bad": true}),
+                CapabilityParseErrorKind::MalformedShape,
+            ),
+            (
+                "wrong_generation_projection",
+                serde_json::to_value(&wrong_gen_proj).unwrap(),
+                CapabilityParseErrorKind::ValidationFailed,
+            ),
+            (
+                "wrong_instance_projection",
+                serde_json::to_value(&wrong_inst_proj).unwrap(),
+                CapabilityParseErrorKind::ValidationFailed,
+            ),
+        ];
+
+        for (label, bad_caps, expected_kind) in invalid_cases {
+            let broker_c = Arc::clone(&broker);
+            let check_fut = tokio::spawn(async move {
+                broker_c
+                    .check_directory_wire("env_h01_wire", "oc-1", "/work", generation, "alice")
+                    .await
+            });
+            let req = conn.outbound.recv().await.expect("check request");
+            let parsed: serde_json::Value = serde_json::from_str(&req.payload).unwrap();
+            let raw = serde_json::json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": parsed["request_id"],
+                "environment_id": "env_h01_wire",
+                "action": TARGET_ACTION_CHECK_DIRECTORY,
+                "ok": false,
+                "instance_id": "oc-1",
+                "directory": "/work",
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "supports_delegation": true,
+                "capabilities": bad_caps,
+                "error": "invalid_directory",
+            })
+            .to_string();
+            let wire = parse_target_response(&raw).expect("parse wire");
+            assert!(broker.complete_wire(&pending, wire));
+
+            let (res_gen, response, cap_wire, rejected) = check_fut
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{label}: unexpected err {e:?}"));
+            assert_eq!(res_gen, generation, "{label}");
+            assert!(!response.ok, "{label}");
+            assert!(rejected, "{label}: capabilities_rejected must be true");
+            assert!(response.interactions.is_empty(), "{label}");
+            assert!(!response.supports_interrupt, "{label}");
+            assert!(!response.supports_delegation, "{label}");
+            assert!(response.capabilities.is_none(), "{label}");
+            match cap_wire {
+                TargetCapabilitiesWire::PresentInvalid(inv) => {
+                    assert!(inv.raw_present, "{label}");
+                    assert_eq!(inv.parse_error_kind, expected_kind, "{label}");
+                }
+                other => panic!("{label}: expected PresentInvalid, got {other:?}"),
+            }
+        }
+
+        // Negative checks: ok=false with Absent or valid PresentValid must NOT set capabilities_rejected
+        // and must keep response.capabilities = None.
+        for (label, maybe_caps) in [
+            ("ok_false_absent", None),
+            (
+                "ok_false_valid_projection",
+                Some(serde_json::to_value(&valid_proj).unwrap()),
+            ),
+        ] {
+            let broker_c = Arc::clone(&broker);
+            let check_fut = tokio::spawn(async move {
+                broker_c
+                    .check_directory_wire("env_h01_wire", "oc-1", "/work", generation, "alice")
+                    .await
+            });
+            let req = conn.outbound.recv().await.expect("check request");
+            let parsed: serde_json::Value = serde_json::from_str(&req.payload).unwrap();
+            let mut obj = serde_json::json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": parsed["request_id"],
+                "environment_id": "env_h01_wire",
+                "action": TARGET_ACTION_CHECK_DIRECTORY,
+                "ok": false,
+                "instance_id": "oc-1",
+                "directory": "/work",
+                "error": "invalid_directory",
+            });
+            if let Some(caps) = maybe_caps.clone() {
+                obj["capabilities"] = caps;
+            }
+            let wire = parse_target_response(&obj.to_string()).expect("parse wire");
+            assert!(broker.complete_wire(&pending, wire));
+
+            let (_, response, cap_wire, rejected) = check_fut.await.unwrap().unwrap();
+            assert!(!response.ok, "{label}");
+            assert!(!rejected, "{label}: must NOT reject absent/valid");
+            assert!(response.capabilities.is_none(), "{label}");
+            if maybe_caps.is_some() {
+                assert!(
+                    matches!(cap_wire, TargetCapabilitiesWire::PresentValid(_)),
+                    "{label}"
+                );
+            } else {
+                assert!(
+                    matches!(cap_wire, TargetCapabilitiesWire::Absent),
+                    "{label}"
+                );
+            }
+        }
     }
 }

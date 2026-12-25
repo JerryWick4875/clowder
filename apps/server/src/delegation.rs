@@ -3089,13 +3089,15 @@ async fn resolve_authoritative_target(
             return Err(DelegationProbeError::EnvironmentOffline);
         }
         Err(_) => {
-            state.targets.publish_directory_catalog_invalid(&key);
+            state
+                .targets
+                .publish_directory_catalog_invalid_and_clear_instance(
+                    &key,
+                    &record.id,
+                    live_generation,
+                    &target.instance_id,
+                );
             invalidation_guard.disarm();
-            state.targets.clear_instance_capabilities(
-                &record.id,
-                live_generation,
-                &target.instance_id,
-            );
             return Err(DelegationProbeError::TargetUnavailable);
         }
     };
@@ -3103,23 +3105,71 @@ async fn resolve_authoritative_target(
     if generation != live_generation
         || state.presence.current_generation(&record.id) != Some(generation)
     {
-        state.targets.publish_directory_catalog_invalid(&key);
-        invalidation_guard.disarm();
         state
             .targets
-            .clear_instance_capabilities(&record.id, generation, &target.instance_id);
+            .publish_directory_catalog_invalid_and_clear_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
+        invalidation_guard.disarm();
         return Err(DelegationProbeError::GenerationMismatch);
     }
 
-    if !response.ok {
-        state.targets.publish_directory_catalog_invalid(&key);
+    // Tri-state capabilities contract (v0.5 §5.1): PresentInvalid is
+    // unconditionally rejected with `capability_unsupported` regardless of
+    // `response.ok`, directory errors, over-limit catalogs, or any
+    // same-generation catalog tool cache.
+    if capabilities_rejected || capabilities_wire.is_present_invalid() {
+        state
+            .targets
+            .publish_directory_catalog_invalid_and_block_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
         invalidation_guard.disarm();
+        return Err(DelegationProbeError::CapabilityUnsupported);
+    }
+    if let TargetCapabilitiesWire::PresentValid(projection) = &capabilities_wire
+        && (!is_known_tool(&projection.tool)
+            || state.targets.instance_tool_mismatches_projection(
+                &record.id,
+                generation,
+                &target.instance_id,
+                &projection.tool,
+            )
+            || ResolvedTargetCapabilities::from_projection(projection).is_err())
+    {
+        state
+            .targets
+            .publish_directory_catalog_invalid_and_block_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
+        invalidation_guard.disarm();
+        return Err(DelegationProbeError::CapabilityUnsupported);
+    }
+
+    if !response.ok {
         let code = classify_target_error(response.error.as_deref());
         if code != "invalid_directory" {
             state
                 .targets
-                .clear_instance_capabilities(&record.id, generation, &target.instance_id);
+                .publish_directory_catalog_invalid_and_clear_instance(
+                    &key,
+                    &record.id,
+                    generation,
+                    &target.instance_id,
+                );
+        } else {
+            state.targets.publish_directory_catalog_invalid(&key);
         }
+        invalidation_guard.disarm();
         return match code {
             "execution_account_mismatch" => Err(DelegationProbeError::ExecutionAccountMismatch),
             "environment_mismatch" => Err(DelegationProbeError::EnvironmentMismatch),
@@ -3132,64 +3182,31 @@ async fn resolve_authoritative_target(
         .clone()
         .filter(|value| valid_canonical_directory(value) && is_valid_canonical_directory(value))
     else {
-        state.targets.publish_directory_catalog_invalid(&key);
-        invalidation_guard.disarm();
         state
             .targets
-            .clear_instance_capabilities(&record.id, generation, &target.instance_id);
+            .publish_directory_catalog_invalid_and_clear_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
+        invalidation_guard.disarm();
         return Err(DelegationProbeError::TargetUnavailable);
     };
-
-    // Tri-state capabilities contract (v0.5 §5.1): PresentInvalid is
-    // unconditionally rejected with `capability_unsupported` even when a valid
-    // same-generation catalog tool cache exists.
-    if capabilities_rejected || capabilities_wire.is_present_invalid() {
-        state.targets.publish_directory_catalog_invalid(&key);
-        invalidation_guard.disarm();
-        state.targets.set_instance_capabilities_blocked(
-            &record.id,
-            generation,
-            &target.instance_id,
-        );
-        return Err(DelegationProbeError::CapabilityUnsupported);
-    }
 
     let (verified_tool, tool_source, capabilities_presence, resolved_caps) =
         match &capabilities_wire {
             TargetCapabilitiesWire::PresentValid(projection) => {
-                if !is_known_tool(&projection.tool) {
-                    state.targets.publish_directory_catalog_invalid(&key);
-                    invalidation_guard.disarm();
-                    state.targets.set_instance_capabilities_blocked(
-                        &record.id,
-                        generation,
-                        &target.instance_id,
-                    );
-                    return Err(DelegationProbeError::CapabilityUnsupported);
-                }
-                if let Some(cached_tool) = state.targets.catalog_tool_for_instance(
-                    &record.id,
-                    generation,
-                    &target.instance_id,
-                ) && cached_tool != projection.tool
-                {
-                    state.targets.publish_directory_catalog_invalid(&key);
-                    invalidation_guard.disarm();
-                    state.targets.set_instance_capabilities_blocked(
-                        &record.id,
-                        generation,
-                        &target.instance_id,
-                    );
-                    return Err(DelegationProbeError::CapabilityUnsupported);
-                }
                 let Ok(caps) = ResolvedTargetCapabilities::from_projection(projection) else {
-                    state.targets.publish_directory_catalog_invalid(&key);
+                    state
+                        .targets
+                        .publish_directory_catalog_invalid_and_block_instance(
+                            &key,
+                            &record.id,
+                            generation,
+                            &target.instance_id,
+                        );
                     invalidation_guard.disarm();
-                    state.targets.set_instance_capabilities_blocked(
-                        &record.id,
-                        generation,
-                        &target.instance_id,
-                    );
                     return Err(DelegationProbeError::CapabilityUnsupported);
                 };
                 (
@@ -3220,11 +3237,15 @@ async fn resolve_authoritative_target(
         };
 
     if validate_model_catalog(&response).is_err() {
-        state.targets.publish_directory_catalog_invalid(&key);
-        invalidation_guard.disarm();
         state
             .targets
-            .clear_instance_capabilities(&record.id, generation, &target.instance_id);
+            .publish_directory_catalog_invalid_and_clear_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
+        invalidation_guard.disarm();
         return Err(DelegationProbeError::TargetUnavailable);
     }
 
@@ -3279,28 +3300,38 @@ async fn resolve_authoritative_target(
         });
     }
 
-    state.targets.set_instance_capabilities(
-        &record.id,
-        generation,
-        &target.instance_id,
-        response.interactions.clone(),
-        response.supports_interrupt,
-        response.capabilities.clone(),
-    );
-    state.targets.set_delegation_capability(
-        &record.id,
-        generation,
-        &target.instance_id,
-        response.supports_delegation,
-    );
-    if !response.supports_delegation
-        || !state
+    if !response.supports_delegation {
+        state
             .targets
-            .supports_delegation(&record.id, generation, &target.instance_id)
-    {
-        state.targets.publish_directory_catalog_invalid(&key);
+            .publish_directory_catalog_invalid_and_set_delegation_false(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+                response.interactions.clone(),
+                response.supports_interrupt,
+                response.capabilities.clone(),
+            );
         invalidation_guard.disarm();
         return Err(DelegationProbeError::CapabilityUnsupported);
+    }
+
+    let selected_member = CatalogModelMember {
+        provider_id: target.provider_id.clone(),
+        model_id: target.model_id.clone(),
+        variant: target.variant.clone(),
+    };
+    if members.binary_search(&selected_member).is_err() {
+        state
+            .targets
+            .publish_directory_catalog_invalid_and_clear_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
+        invalidation_guard.disarm();
+        return Err(DelegationProbeError::ModelUnavailable);
     }
 
     let Ok(digest) = compute_catalog_digest_bytes(CatalogDigestInput {
@@ -3315,30 +3346,71 @@ async fn resolve_authoritative_target(
         capabilities: &resolved_caps,
         members: &members,
     }) else {
-        state.targets.publish_directory_catalog_invalid(&key);
+        state
+            .targets
+            .publish_directory_catalog_invalid_and_clear_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
         invalidation_guard.disarm();
         return Err(DelegationProbeError::CapabilityUnsupported);
     };
     let digest_hex = encode_hex_lower(&digest);
 
+    let resolved_target = ResolvedTarget {
+        environment_id: record.id.clone(),
+        instance_id: target.instance_id.clone(),
+        system_account: record.system_account.clone(),
+        directory: target.directory.clone(),
+        canonical_directory: canonical_directory.clone(),
+        provider_id: target.provider_id.clone(),
+        model_id: target.model_id.clone(),
+        variant: target.variant.clone(),
+        tool: verified_tool.clone(),
+        status: ResolvedTargetStatus::Online,
+        connection_generation: generation,
+        catalog_digest: digest_hex.clone(),
+        supports_delegation: true,
+        capabilities: resolved_caps,
+    };
+    if validate_resolved_target(&resolved_target).is_err() {
+        state
+            .targets
+            .publish_directory_catalog_invalid_and_clear_instance(
+                &key,
+                &record.id,
+                generation,
+                &target.instance_id,
+            );
+        invalidation_guard.disarm();
+        return Err(DelegationProbeError::CapabilityUnsupported);
+    }
+
     let snapshot = DirectoryCatalogSnapshot {
         canonical_directory: canonical_directory.clone(),
         revision: 0,
         digest,
-        digest_hex: digest_hex.clone(),
+        digest_hex,
         tool: verified_tool.clone(),
         tool_source,
         supports_delegation: true,
         capabilities_presence,
         capabilities: resolved_caps,
-        members: members.clone(),
+        members,
         estimated_bytes,
     };
 
     let revision = match state
         .targets
-        .publish_directory_catalog_valid(key.clone(), snapshot)
-    {
+        .publish_directory_catalog_valid_with_capabilities(
+            key.clone(),
+            snapshot,
+            response.interactions.clone(),
+            response.supports_interrupt,
+            response.capabilities.clone(),
+        ) {
         Ok(rev) => {
             invalidation_guard.disarm();
             rev
@@ -3353,36 +3425,11 @@ async fn resolve_authoritative_target(
                 retry_after_secs: 60,
             });
         }
+        Err(CatalogPublishError::CapabilityUnsupported) => {
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::CapabilityUnsupported);
+        }
     };
-
-    let selected_member = CatalogModelMember {
-        provider_id: target.provider_id.clone(),
-        model_id: target.model_id.clone(),
-        variant: target.variant.clone(),
-    };
-    if members.binary_search(&selected_member).is_err() {
-        return Err(DelegationProbeError::ModelUnavailable);
-    }
-
-    let resolved_target = ResolvedTarget {
-        environment_id: record.id.clone(),
-        instance_id: target.instance_id.clone(),
-        system_account: record.system_account.clone(),
-        directory: target.directory.clone(),
-        canonical_directory: canonical_directory.clone(),
-        provider_id: target.provider_id.clone(),
-        model_id: target.model_id.clone(),
-        variant: target.variant.clone(),
-        tool: verified_tool.clone(),
-        status: ResolvedTargetStatus::Online,
-        connection_generation: generation,
-        catalog_digest: digest_hex,
-        supports_delegation: true,
-        capabilities: resolved_caps,
-    };
-    if validate_resolved_target(&resolved_target).is_err() {
-        return Err(DelegationProbeError::CapabilityUnsupported);
-    }
 
     Ok(AuthoritativeTargetResolution {
         key,
@@ -8840,5 +8887,941 @@ mod target_handle_unit_tests {
                 .with_store(|s, _| s.tombstone_len()),
             0
         );
+    }
+
+    /// H-01: Regardless of `response.ok` (`ok:false` with `invalid_directory` or
+    /// `query_failed`), any PresentInvalid `capabilities` (`null`, wrong-type,
+    /// malformed/unknown enum, invalid projection, or catalog-tool mismatch,
+    /// including when combined with over-limit models or unregistered instance)
+    /// MUST unconditionally publish an invalid directory pointer, block instance
+    /// capabilities (preventing fallback to old cache), reject old gates, map to
+    /// HTTP 422 `capability_unsupported` / WSS `capability_unsupported`, never
+    /// leak raw payload values, and produce 0 DB rows / 0 submits — while
+    /// preserving `ok:false` + absent/valid semantics and stale-generation fencing.
+    #[tokio::test]
+    async fn production_handler_h01_ok_false_present_invalid_unconditionally_422_blocks_cache_and_rejects_old_gate()
+     {
+        use crate::targets::DirectoryCatalogKey;
+        use clowder_protocol::{
+            CapabilityEntry, CapabilitySource, InteractionCapabilityEntries,
+            TARGET_ACTION_CHECK_DIRECTORY, TARGET_RESPONSE_TYPE, TargetCapabilityProjection,
+            TargetModelView,
+        };
+
+        let h = ProductionHarness::new(1_870_000_000);
+        let key = DirectoryCatalogKey {
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            instance_id: "opencode-work".into(),
+            requested_directory: "/work/link".into(),
+        };
+        let raw_secret = "RAW_CAP_SECRET_DO_NOT_LEAK_H01";
+
+        let valid_proj = TargetCapabilityProjection {
+            tool: "opencode".into(),
+            instance_id: "opencode-work".into(),
+            connection_generation: h.generation,
+            interactions: InteractionCapabilityEntries {
+                permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+            },
+            supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_history_replay: CapabilityEntry::BLOCKED,
+            supports_permission_reject_message: CapabilityEntry::BLOCKED,
+            supports_steer: CapabilityEntry::BLOCKED,
+            supports_tool_injection: CapabilityEntry::BLOCKED,
+            supports_config_options: CapabilityEntry::BLOCKED,
+            config_options: Vec::new(),
+        };
+        let mut bad_gen_proj = valid_proj.clone();
+        bad_gen_proj.connection_generation = h.generation + 77;
+        let mut bad_inst_proj = valid_proj.clone();
+        bad_inst_proj.instance_id = "other-instance".into();
+        let mut wrong_tool_proj = valid_proj.clone();
+        wrong_tool_proj.tool = "claude_code".into();
+
+        let h01_cases: Vec<(&str, &str, Value, bool)> = vec![
+            (
+                "ok_false_null_invalid_dir",
+                "invalid_directory",
+                Value::Null,
+                false,
+            ),
+            (
+                "ok_false_wrong_type_str",
+                "invalid_directory",
+                json!(raw_secret),
+                false,
+            ),
+            (
+                "ok_false_wrong_type_int",
+                "query_failed",
+                json!(12345),
+                false,
+            ),
+            (
+                "ok_false_malformed_obj",
+                "invalid_directory",
+                json!({"tool": "opencode", "leak": raw_secret, "supports_interrupt": {"state": "unknown_enum", "source": "probe"}}),
+                false,
+            ),
+            (
+                "ok_false_bad_gen_projection",
+                "invalid_directory",
+                serde_json::to_value(&bad_gen_proj).unwrap(),
+                false,
+            ),
+            (
+                "ok_false_bad_inst_projection",
+                "query_failed",
+                serde_json::to_value(&bad_inst_proj).unwrap(),
+                false,
+            ),
+            (
+                "ok_false_tool_mismatch_projection",
+                "invalid_directory",
+                serde_json::to_value(&wrong_tool_proj).unwrap(),
+                false,
+            ),
+            (
+                "ok_false_present_invalid_plus_overlimit_models",
+                "invalid_directory",
+                json!({"bad": raw_secret}),
+                true,
+            ),
+        ];
+
+        for (idx, (label, err_code, bad_caps, with_overlimit)) in h01_cases.into_iter().enumerate()
+        {
+            h.clock.fetch_add(65, Ordering::SeqCst);
+            // Seed same-generation list_instances tool cache and a valid directory snapshot.
+            h.state
+                .targets
+                .set_instance_tool(&h.env_id, h.generation, "opencode-work", "opencode");
+            {
+                let mut g = h.target_cfg.lock().unwrap();
+                g.reply_mode = ProdCheckReplyMode::Valid;
+                g.models = vec![TargetModelView {
+                    provider_id: "openai".into(),
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    variants: vec!["default".into()],
+                    tools: true,
+                }];
+            }
+
+            // Mint a valid handle (establishing a live valid snapshot + instance capabilities).
+            let (st_seed, _, body_seed) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+            assert_eq!(st_seed, StatusCode::OK, "{label}: seed resolve");
+            let seeded_handle = body_seed["target_handle"].as_str().unwrap().to_owned();
+
+            // Pause an in-flight create holding the valid snapshot right before generation_gate.
+            let hook = TestRedeemHookHandle::install(
+                &h.state.delegation_handles,
+                TestRedeemHookPoint::BeforeGenerationGate,
+                TestRedeemHookAction::Pause,
+            );
+            let st_c = h.state.clone();
+            let ctx_c = h.browser_ctx();
+            let hdrs_c = h.headers(Some(&format!("idem-h01-old-{idx}")), None);
+            let ps_c = h.parent_ses.clone();
+            let tgt_c = h.target_json("/work/link");
+            let old_create = tokio::spawn(async move {
+                create_delegation_http(
+                    State(st_c),
+                    Extension(ctx_c),
+                    hdrs_c,
+                    "https://test.local/api/delegations".parse().unwrap(),
+                    Body::from(
+                        json!({
+                            "parent_session_id": ps_c,
+                            "target": tgt_c,
+                            "task_text": "old outcome invalidated by h01",
+                            "wait_timeout_secs": 0,
+                            "references": []
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+            });
+            hook.wait_entered().await;
+            let (rev_before, canon_before, valid_before) = h
+                .state
+                .targets
+                .directory_catalog_pointer_state(&key)
+                .unwrap();
+            assert_eq!(canon_before.as_deref(), Some("/real/c1"), "{label}");
+            assert!(valid_before, "{label}");
+
+            // Build ok:false + PresentInvalid wire frame (optionally with 257 over-limit models).
+            let models_json: Vec<TargetModelView> = if with_overlimit {
+                (0..257)
+                    .map(|i| TargetModelView {
+                        provider_id: "openai".into(),
+                        id: format!("m-{i}"),
+                        name: format!("M {i}"),
+                        variants: vec!["default".into()],
+                        tools: true,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let raw_ok_false_invalid = json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": "__REQ_ID__",
+                "environment_id": h.env_id,
+                "action": TARGET_ACTION_CHECK_DIRECTORY,
+                "ok": false,
+                "instances": [],
+                "instance_id": "opencode-work",
+                "directory": "/work/link",
+                "models": models_json,
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "supports_delegation": true,
+                "capabilities": bad_caps,
+                "error": err_code,
+            })
+            .to_string();
+            h.target_cfg.lock().unwrap().reply_mode =
+                ProdCheckReplyMode::RawWireJson(raw_ok_false_invalid);
+
+            // 1) HTTP resolve -> 422 capability_unsupported (never 409 target_unavailable / 429).
+            let (st_res, _, body_res) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+            assert_eq!(
+                st_res,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label} HTTP resolve"
+            );
+            assert_eq!(
+                body_res["error"], "capability_unsupported",
+                "{label} HTTP resolve"
+            );
+            assert!(
+                !body_res.to_string().contains(raw_secret),
+                "{label}: raw leak in HTTP"
+            );
+
+            // Pointer invalidated with EXACT single revision advance & instance blocked!
+            let (rev_after, canon_after, valid_after) = h
+                .state
+                .targets
+                .directory_catalog_pointer_state(&key)
+                .unwrap();
+            assert_eq!(
+                rev_after,
+                rev_before + 1,
+                "{label}: single revision advance"
+            );
+            assert_eq!(canon_after, None, "{label}: canonical cleared");
+            assert!(!valid_after, "{label}: value cleared");
+            assert_eq!(
+                h.state.targets.directory_catalog_total_bytes(),
+                0,
+                "{label}"
+            );
+            assert!(
+                !h.state
+                    .targets
+                    .supports_delegation(&h.env_id, h.generation, "opencode-work"),
+                "{label}: instance supports_delegation must be blocked"
+            );
+            assert_eq!(
+                h.state
+                    .targets
+                    .catalog_tool_for_instance(&h.env_id, h.generation, "opencode-work"),
+                None,
+                "{label}: blocked instance must NOT expose old catalog_tool cache"
+            );
+
+            // Release old create -> rejected inside generation_gate!
+            hook.release();
+            let old_resp = old_create.await.unwrap();
+            assert!(
+                old_resp.status() == StatusCode::CONFLICT
+                    || old_resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
+                "{label}: old gate must reject, got {}",
+                old_resp.status()
+            );
+
+            // 2) HTTP legacy `target` create -> 422 capability_unsupported.
+            let (st_leg, _, body_leg) = h
+                .http_create_body(
+                    &format!("idem-h01-leg-{idx}"),
+                    None,
+                    json!({
+                        "parent_session_id": h.parent_ses,
+                        "target": h.target_json("/work/link"),
+                        "task_text": "must reject",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    }),
+                )
+                .await;
+            assert_eq!(
+                st_leg,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label} HTTP legacy"
+            );
+            assert_eq!(
+                body_leg["error"], "capability_unsupported",
+                "{label} HTTP legacy"
+            );
+
+            // 3) HTTP `target_handle` create -> 422 capability_unsupported.
+            let (st_hdl, _, body_hdl) = h
+                .http_create_body(
+                    &format!("idem-h01-hdl-{idx}"),
+                    None,
+                    json!({
+                        "parent_session_id": h.parent_ses,
+                        "target_handle": seeded_handle,
+                        "task_text": "must reject",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    }),
+                )
+                .await;
+            assert_eq!(
+                st_hdl,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label} HTTP handle"
+            );
+            assert_eq!(
+                body_hdl["error"], "capability_unsupported",
+                "{label} HTTP handle"
+            );
+
+            // 4) WSS `delegation_target_resolve` -> ok:false, error: capability_unsupported.
+            let wss_res = h
+                .wss_resolve(
+                    &h.parent_ses,
+                    "/work/link",
+                    &format!("call_h01_wss_res_{idx:08}"),
+                )
+                .await;
+            assert_eq!(wss_res["ok"], false, "{label} WSS resolve");
+            assert_eq!(
+                wss_res["error"], "capability_unsupported",
+                "{label} WSS resolve"
+            );
+            assert!(
+                !wss_res.to_string().contains(raw_secret),
+                "{label}: raw leak in WSS"
+            );
+
+            // 5) WSS `delegation_call(delegate_task)` with legacy `target` -> capability_unsupported.
+            let (tx_wl, mut rx_wl) = mpsc::unbounded_channel();
+            handle_delegation_call(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                DelegationCall {
+                    message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+                    call_id: format!("call_h01_wss_leg_{idx:08}"),
+                    environment_id: h.env_id.clone(),
+                    connection_generation: h.generation,
+                    parent_session_id: h.parent_ses.clone(),
+                    expected_system_account: "alice".into(),
+                    action: DelegationCallAction::DelegateTask,
+                    request_key: Some(format!("rk-h01-wss-leg-{idx}")),
+                    delegation_id: None,
+                    target: Some(h.target_spec("/work/link")),
+                    target_handle: None,
+                    task_text: Some("must reject".into()),
+                    wait_timeout_secs: Some(0),
+                    references: None,
+                },
+                tx_wl,
+            )
+            .await;
+            let wl_reply: Value = match rx_wl.recv().await.unwrap() {
+                DaemonSocketControl::Send(Message::Text(txt)) => {
+                    serde_json::from_str(txt.as_str()).unwrap()
+                }
+                _ => panic!("expected ws text"),
+            };
+            assert_eq!(wl_reply["ok"], false, "{label} WSS legacy create");
+            assert_eq!(
+                wl_reply["error"], "capability_unsupported",
+                "{label} WSS legacy create"
+            );
+
+            // 6) Subsequent ok:true + ABSENT capabilities probe MUST NOT fall back to old
+            //    `list_instances` tool cache because the instance is blocked fail-closed!
+            let raw_absent_ok = json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": "__REQ_ID__",
+                "environment_id": h.env_id,
+                "action": TARGET_ACTION_CHECK_DIRECTORY,
+                "ok": true,
+                "instances": [],
+                "instance_id": "opencode-work",
+                "directory": "/work/link",
+                "canonical_directory": "/real/c1",
+                "models": [{"provider_id":"openai","id":"gpt-5","name":"GPT-5","variants":["default"],"tools":true}],
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "supports_delegation": true,
+            })
+            .to_string();
+            h.target_cfg.lock().unwrap().reply_mode =
+                ProdCheckReplyMode::RawWireJson(raw_absent_ok);
+            let (st_no_fb, _, body_no_fb) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+            assert_eq!(
+                st_no_fb,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label}: subsequent Absent probe must NOT fall back to old cache"
+            );
+            assert_eq!(body_no_fb["error"], "capability_unsupported", "{label}");
+
+            assert_eq!(h.delegation_row_count(), 0, "{label}: 0 DB rows");
+            assert_eq!(
+                h.submit_count.load(Ordering::SeqCst),
+                0,
+                "{label}: 0 submits"
+            );
+        }
+
+        // Unregistered instance (no list_instances tool cache at all) + ok:false + PresentInvalid -> 422!
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        h.state
+            .targets
+            .evict_instance_tool_cache(&h.env_id, h.generation, "opencode-work");
+        let raw_unreg = json!({
+            "type": TARGET_RESPONSE_TYPE,
+            "request_id": "__REQ_ID__",
+            "environment_id": h.env_id,
+            "action": TARGET_ACTION_CHECK_DIRECTORY,
+            "ok": false,
+            "instances": [],
+            "instance_id": "opencode-work",
+            "directory": "/work/link",
+            "capabilities": Value::Null,
+            "error": "invalid_directory",
+        })
+        .to_string();
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::RawWireJson(raw_unreg);
+        let (st_unreg, _, body_unreg) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_unreg, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_unreg["error"], "capability_unsupported");
+
+        // Preservation checks: ok:false + Absent OR ok:false + valid PresentValid MUST preserve
+        // existing target_unavailable / invalid_directory / execution_account_mismatch semantics!
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        h.state
+            .targets
+            .set_instance_tool(&h.env_id, h.generation, "opencode-work", "opencode");
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::Valid;
+        let (st_ok, _, _) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert!(
+            h.state
+                .targets
+                .supports_delegation(&h.env_id, h.generation, "opencode-work")
+        );
+
+        // ok:false + invalid_directory + ABSENT capabilities -> 409 target_unavailable, pointer invalidated,
+        // existing instance capability preserved!
+        let (rev_pre_abs, _, _) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::Failed("invalid_directory");
+        let (st_abs, _, body_abs) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_abs, StatusCode::CONFLICT);
+        assert_eq!(body_abs["error"], "target_unavailable");
+        let (rev_post_abs, canon_post_abs, valid_post_abs) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+        assert_eq!(rev_post_abs, rev_pre_abs + 1);
+        assert_eq!(canon_post_abs, None);
+        assert!(!valid_post_abs);
+        assert!(
+            h.state
+                .targets
+                .supports_delegation(&h.env_id, h.generation, "opencode-work"),
+            "ok:false invalid_directory with absent capabilities preserves instance capability"
+        );
+        let wss_abs = h
+            .wss_resolve(&h.parent_ses, "/work/link", "call_h01_okf_abs_0123456")
+            .await;
+        assert_eq!(wss_abs["ok"], false);
+        assert_eq!(wss_abs["error"], "target_unavailable");
+
+        // ok:false + invalid_directory + VALID projection -> 409 target_unavailable, WSS target_unavailable!
+        let raw_ok_false_valid = json!({
+            "type": TARGET_RESPONSE_TYPE,
+            "request_id": "__REQ_ID__",
+            "environment_id": h.env_id,
+            "action": TARGET_ACTION_CHECK_DIRECTORY,
+            "ok": false,
+            "instances": [],
+            "instance_id": "opencode-work",
+            "directory": "/work/link",
+            "capabilities": valid_proj,
+            "error": "invalid_directory",
+        })
+        .to_string();
+        h.target_cfg.lock().unwrap().reply_mode =
+            ProdCheckReplyMode::RawWireJson(raw_ok_false_valid);
+        let (st_val, _, body_val) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_val, StatusCode::CONFLICT);
+        assert_eq!(body_val["error"], "target_unavailable");
+        let wss_val = h
+            .wss_resolve(&h.parent_ses, "/work/link", "call_h01_okf_val_0123456")
+            .await;
+        assert_eq!(wss_val["ok"], false);
+        assert_eq!(wss_val["error"], "target_unavailable");
+
+        // ok:false + execution_account_mismatch + ABSENT -> 409 execution_account_mismatch!
+        h.target_cfg.lock().unwrap().reply_mode =
+            ProdCheckReplyMode::Failed("execution_account_mismatch");
+        let (st_eam, _, body_eam) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_eam, StatusCode::CONFLICT);
+        assert_eq!(body_eam["error"], "execution_account_mismatch");
+
+        // Also test WSS `delegation_call(delegate_task)` with `target_handle` under ok:false + PresentInvalid!
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::Valid;
+        let wss_seed = h
+            .wss_resolve(&h.parent_ses, "/work/link", "call_h01_wss_seed_012345")
+            .await;
+        assert_eq!(wss_seed["ok"], true);
+        let wss_handle = wss_seed["target_handle"].as_str().unwrap().to_owned();
+        let raw_wss_hdl_bad = json!({
+            "type": TARGET_RESPONSE_TYPE,
+            "request_id": "__REQ_ID__",
+            "environment_id": h.env_id,
+            "action": TARGET_ACTION_CHECK_DIRECTORY,
+            "ok": false,
+            "instances": [],
+            "instance_id": "opencode-work",
+            "directory": "/work/link",
+            "capabilities": Value::Null,
+            "error": "invalid_directory",
+        })
+        .to_string();
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::RawWireJson(raw_wss_hdl_bad);
+        let (tx_wh, mut rx_wh) = mpsc::unbounded_channel();
+        handle_delegation_call(
+            h.state.clone(),
+            h.env_id.clone(),
+            "alice".into(),
+            h.generation,
+            DelegationCall {
+                message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+                call_id: "call_h01_wss_hdl_0123456".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: h.parent_ses.clone(),
+                expected_system_account: "alice".into(),
+                action: DelegationCallAction::DelegateTask,
+                request_key: Some("rk-h01-wss-hdl".into()),
+                delegation_id: None,
+                target: None,
+                target_handle: Some(wss_handle),
+                task_text: Some("must reject wss handle".into()),
+                wait_timeout_secs: Some(0),
+                references: None,
+            },
+            tx_wh,
+        )
+        .await;
+        let wh_reply: Value = match rx_wh.recv().await.unwrap() {
+            DaemonSocketControl::Send(Message::Text(txt)) => {
+                serde_json::from_str(txt.as_str()).unwrap()
+            }
+            _ => panic!("expected ws text"),
+        };
+        assert_eq!(wh_reply["ok"], false);
+        assert_eq!(wh_reply["error"], "capability_unsupported");
+
+        // Generation change during an in-flight probe MUST return GenerationMismatch and MUST NOT
+        // poison the new generation's capabilities!
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        let (entered_g, release_g) = {
+            let mut g = h.target_cfg.lock().unwrap();
+            g.hold_next_check = true;
+            g.reply_mode = ProdCheckReplyMode::RawWireJson(
+                json!({
+                    "type": TARGET_RESPONSE_TYPE,
+                    "request_id": "__REQ_ID__",
+                    "environment_id": h.env_id,
+                    "action": TARGET_ACTION_CHECK_DIRECTORY,
+                    "ok": false,
+                    "instances": [],
+                    "instance_id": "opencode-work",
+                    "directory": "/work/link",
+                    "capabilities": Value::Null,
+                    "error": "invalid_directory",
+                })
+                .to_string(),
+            );
+            (Arc::clone(&g.check_entered), Arc::clone(&g.check_release))
+        };
+        let st_g = h.state.clone();
+        let ctx_g = h.browser_ctx();
+        let hdrs_g = h.headers(None, None);
+        let ps_g = h.parent_ses.clone();
+        let tgt_g = h.target_json("/work/link");
+        let stale_probe = tokio::spawn(async move {
+            resolve_delegation_target_http(
+                State(st_g),
+                Extension(ctx_g),
+                hdrs_g,
+                "https://test.local/api/delegations/target/resolve"
+                    .parse()
+                    .unwrap(),
+                Body::from(json!({"parent_session_id": ps_g, "target": tgt_g}).to_string()),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_g.notified())
+            .await
+            .expect("stale probe entered check_directory");
+        let new_conn = h.state.targets.connect(&h.env_id).expect("new generation");
+        let new_gen = new_conn.generation;
+        assert!(new_gen > h.generation);
+        h.state
+            .targets
+            .set_instance_tool(&h.env_id, new_gen, "opencode-work", "opencode");
+        h.state
+            .targets
+            .set_delegation_capability(&h.env_id, new_gen, "opencode-work", true);
+        release_g.notify_one();
+        let stale_resp = stale_probe.await.unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+        let stale_bytes = axum::body::to_bytes(stale_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let stale_err = serde_json::from_slice::<Value>(&stale_bytes).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            stale_err == "generation_mismatch" || stale_err == "environment_offline",
+            "stale generation probe must fail with generation_mismatch/environment_offline, not capability_unsupported: {stale_err}"
+        );
+        // New generation capabilities MUST remain intact (unblocked)!
+        assert!(
+            h.state
+                .targets
+                .supports_delegation(&h.env_id, new_gen, "opencode-work")
+        );
+        assert_eq!(
+            h.state
+                .targets
+                .catalog_tool_for_instance(&h.env_id, new_gen, "opencode-work")
+                .as_deref(),
+            Some("opencode")
+        );
+        drop(new_conn);
+
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+    }
+
+    /// M-03: After establishing a valid directory snapshot via real resolve,
+    /// requesting a non-existent model MUST return HTTP 422 `model_unavailable`
+    /// (WSS `target_unavailable`), advance the pointer revision by EXACTLY 1 (no
+    /// intermediate valid publish and no double invalid), clear canonical/value
+    /// and instance capabilities (while preserving `list_instances` tool cache
+    /// and unrelated instance snapshots/capabilities), reject any in-flight old
+    /// gate outcome, persist 0 DB rows / 0 submits, and recover cleanly on a
+    /// subsequent valid probe.
+    #[tokio::test]
+    async fn production_handler_m03_model_unavailable_invalidates_pointer_clears_caps_rejects_old_gate_without_double_invalid_or_unrelated_damage()
+     {
+        use crate::targets::DirectoryCatalogKey;
+
+        let h = ProductionHarness::new(1_880_000_000);
+        h.state
+            .targets
+            .set_instance_tool(&h.env_id, h.generation, "opencode-work", "opencode");
+        h.state
+            .targets
+            .set_instance_tool(&h.env_id, h.generation, "opencode-other", "opencode");
+
+        let key_primary = DirectoryCatalogKey {
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            instance_id: "opencode-work".into(),
+            requested_directory: "/work/link".into(),
+        };
+        let key_other = DirectoryCatalogKey {
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            instance_id: "opencode-other".into(),
+            requested_directory: "/work/other".into(),
+        };
+
+        // 1. Seed a valid snapshot on UNRELATED instance `opencode-other` via real HTTP resolve.
+        let other_resolve_resp = resolve_delegation_target_http(
+            State(h.state.clone()),
+            Extension(h.browser_ctx()),
+            h.headers(None, None),
+            "https://test.local/api/delegations/target/resolve"
+                .parse()
+                .unwrap(),
+            Body::from(
+                json!({
+                    "parent_session_id": h.parent_ses,
+                    "target": {
+                        "environment_id": h.env_id,
+                        "instance_id": "opencode-other",
+                        "system_account": "alice",
+                        "directory": "/work/other",
+                        "provider_id": "openai",
+                        "model_id": "gpt-5",
+                        "variant": "default"
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(other_resolve_resp.status(), StatusCode::OK);
+        let (other_rev_before, other_canon_before, other_valid_before) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key_other)
+            .unwrap();
+        assert!(other_valid_before);
+        assert_eq!(other_canon_before.as_deref(), Some("/real/c1"));
+
+        // 2. Establish a valid snapshot on `opencode-work` via real HTTP resolve, and pause an
+        //    in-flight create holding that valid outcome right before `generation_gate`.
+        let hook = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st_c = h.state.clone();
+        let ctx_c = h.browser_ctx();
+        let hdrs_c = h.headers(Some("idem-m03-old-http"), None);
+        let ps_c = h.parent_ses.clone();
+        let tgt_c = h.target_json("/work/link");
+        let old_create_http = tokio::spawn(async move {
+            create_delegation_http(
+                State(st_c),
+                Extension(ctx_c),
+                hdrs_c,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ps_c,
+                        "target": tgt_c,
+                        "task_text": "old outcome invalidated by m03",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        hook.wait_entered().await;
+
+        let (rev_r1, canon_r1, valid_r1) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key_primary)
+            .unwrap();
+        assert!(valid_r1);
+        assert_eq!(canon_r1.as_deref(), Some("/real/c1"));
+        assert!(
+            h.state
+                .targets
+                .supports_delegation(&h.env_id, h.generation, "opencode-work")
+        );
+
+        // 3. Request a NON-EXISTENT model on `opencode-work` via REAL HTTP resolve.
+        let mut missing_model_target = h.target_json("/work/link");
+        missing_model_target["model_id"] = json!("does-not-exist");
+        let missing_resp = resolve_delegation_target_http(
+            State(h.state.clone()),
+            Extension(h.browser_ctx()),
+            h.headers(None, None),
+            "https://test.local/api/delegations/target/resolve"
+                .parse()
+                .unwrap(),
+            Body::from(
+                json!({
+                    "parent_session_id": h.parent_ses,
+                    "target": missing_model_target
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let missing_bytes = axum::body::to_bytes(missing_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&missing_bytes).unwrap()["error"],
+            "model_unavailable"
+        );
+
+        // Assert exact single revision advance (no intermediate valid publish, no double invalid!),
+        // canonical/value cleared, instance capabilities cleared, catalog_tool preserved,
+        // and unrelated `opencode-other` state completely untouched!
+        let (rev_r2, canon_r2, valid_r2) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key_primary)
+            .unwrap();
+        assert_eq!(
+            rev_r2,
+            rev_r1 + 1,
+            "ModelUnavailable must advance revision exactly once (no double invalid)"
+        );
+        assert_eq!(canon_r2, None);
+        assert!(!valid_r2);
+        assert!(
+            !h.state
+                .targets
+                .supports_delegation(&h.env_id, h.generation, "opencode-work")
+        );
+        assert!(
+            !h.state
+                .targets
+                .instance_supports_delegation_from_directory_snapshots(
+                    &h.env_id,
+                    h.generation,
+                    "opencode-work"
+                )
+        );
+        assert_eq!(
+            h.state
+                .targets
+                .catalog_tool_for_instance(&h.env_id, h.generation, "opencode-work")
+                .as_deref(),
+            Some("opencode"),
+            "list_instances tool cache must remain intact after ModelUnavailable"
+        );
+
+        // Unrelated instance MUST remain completely intact!
+        assert_eq!(
+            h.state.targets.directory_catalog_pointer_state(&key_other),
+            Some((other_rev_before, other_canon_before, true))
+        );
+        assert!(
+            h.state
+                .targets
+                .supports_delegation(&h.env_id, h.generation, "opencode-other")
+        );
+
+        // 4. Release old create -> rejected inside `generation_gate`, 0 DB rows, 0 submit!
+        hook.release();
+        let old_resp = old_create_http.await.unwrap();
+        assert!(
+            old_resp.status() == StatusCode::CONFLICT
+                || old_resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
+            "old outcome must be rejected in gate after ModelUnavailable, got {}",
+            old_resp.status()
+        );
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+
+        // 5. Recover cleanly via real HTTP resolve, then repeat M-03 via REAL WSS resolve + gate!
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        let (st_rec, _, _) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_rec, StatusCode::OK);
+
+        let hook_w = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let (tx_old_w, mut rx_old_w) = mpsc::unbounded_channel();
+        let st_ow = h.state.clone();
+        let env_ow = h.env_id.clone();
+        let gen_ow = h.generation;
+        let call_ow = DelegationCall {
+            message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+            call_id: "call_m03_old_wss_0123456".into(),
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            parent_session_id: h.parent_ses.clone(),
+            expected_system_account: "alice".into(),
+            action: DelegationCallAction::DelegateTask,
+            request_key: Some("rk-m03-old-wss".into()),
+            delegation_id: None,
+            target: Some(h.target_spec("/work/link")),
+            target_handle: None,
+            task_text: Some("old wss outcome invalidated by m03".into()),
+            wait_timeout_secs: Some(0),
+            references: None,
+        };
+        let old_wss_task = tokio::spawn(async move {
+            handle_delegation_call(st_ow, env_ow, "alice".into(), gen_ow, call_ow, tx_old_w).await;
+        });
+        hook_w.wait_entered().await;
+        let (rev_w1, _, valid_w1) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key_primary)
+            .unwrap();
+        assert!(valid_w1);
+
+        let mut missing_spec = h.target_spec("/work/link");
+        missing_spec.model_id = "missing-wss-model".into();
+        let (tx_wr, mut rx_wr) = mpsc::unbounded_channel();
+        handle_delegation_target_resolve(
+            h.state.clone(),
+            h.env_id.clone(),
+            "alice".into(),
+            h.generation,
+            DelegationTargetResolve {
+                message_type: clowder_protocol::DELEGATION_TARGET_RESOLVE_TYPE.into(),
+                call_id: "call_m03_miss_wss_012345".into(),
+                parent_session_id: h.parent_ses.clone(),
+                target: missing_spec,
+            },
+            tx_wr,
+        )
+        .await;
+        let wss_miss_reply: Value = match rx_wr.recv().await.unwrap() {
+            DaemonSocketControl::Send(Message::Text(txt)) => {
+                serde_json::from_str(txt.as_str()).unwrap()
+            }
+            _ => panic!("expected ws text"),
+        };
+        assert_eq!(wss_miss_reply["ok"], false);
+        assert_eq!(wss_miss_reply["error"], "target_unavailable");
+
+        let (rev_w2, canon_w2, valid_w2) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key_primary)
+            .unwrap();
+        assert_eq!(rev_w2, rev_w1 + 1);
+        assert_eq!(canon_w2, None);
+        assert!(!valid_w2);
+
+        hook_w.release();
+        old_wss_task.await.unwrap();
+        let old_wss_reply: Value = match rx_old_w.recv().await.unwrap() {
+            DaemonSocketControl::Send(Message::Text(txt)) => {
+                serde_json::from_str(txt.as_str()).unwrap()
+            }
+            _ => panic!("expected ws text"),
+        };
+        assert_eq!(old_wss_reply["ok"], false);
+        assert!(
+            old_wss_reply["error"] == "capability_unsupported"
+                || old_wss_reply["error"] == "generation_mismatch",
+            "unexpected old wss gate reply: {old_wss_reply}"
+        );
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
     }
 }

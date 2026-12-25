@@ -300,6 +300,8 @@ struct TargetBehavior {
     canonical_directory: String,
     models: Vec<TargetModelView>,
     supports_delegation: bool,
+    check_ok: bool,
+    check_error: Option<String>,
     capabilities_mode: CapabilitiesWireMode,
     hold_next_check: bool,
     check_entered: Arc<Notify>,
@@ -325,6 +327,8 @@ impl TargetBehavior {
                 tools: true,
             }],
             supports_delegation: true,
+            check_ok: true,
+            check_error: None,
             capabilities_mode: CapabilitiesWireMode::PresentValid {
                 tool: "opencode".into(),
             },
@@ -440,21 +444,38 @@ fn spawn_target_daemon(mut ws: DaemonWs, behavior: TargetBehavior) -> TargetDaem
                         }
                         let frame = {
                             let b = st.lock().unwrap();
-                            let mut obj = json!({
-                                "type": TARGET_RESPONSE_TYPE,
-                                "request_id": req.request_id,
-                                "environment_id": b.env_id,
-                                "action": TARGET_ACTION_CHECK_DIRECTORY,
-                                "ok": true,
-                                "instances": [],
-                                "instance_id": req.instance_id,
-                                "directory": req.directory,
-                                "canonical_directory": b.canonical_directory,
-                                "models": b.models,
-                                "interactions": ["permission"],
-                                "supports_interrupt": true,
-                                "supports_delegation": b.supports_delegation
-                            });
+                            let mut obj = if b.check_ok {
+                                json!({
+                                    "type": TARGET_RESPONSE_TYPE,
+                                    "request_id": req.request_id,
+                                    "environment_id": b.env_id,
+                                    "action": TARGET_ACTION_CHECK_DIRECTORY,
+                                    "ok": true,
+                                    "instances": [],
+                                    "instance_id": req.instance_id,
+                                    "directory": req.directory,
+                                    "canonical_directory": b.canonical_directory,
+                                    "models": b.models,
+                                    "interactions": ["permission"],
+                                    "supports_interrupt": true,
+                                    "supports_delegation": b.supports_delegation
+                                })
+                            } else {
+                                json!({
+                                    "type": TARGET_RESPONSE_TYPE,
+                                    "request_id": req.request_id,
+                                    "environment_id": b.env_id,
+                                    "action": TARGET_ACTION_CHECK_DIRECTORY,
+                                    "ok": false,
+                                    "instances": [],
+                                    "instance_id": req.instance_id,
+                                    "directory": req.directory,
+                                    "interactions": ["permission"],
+                                    "supports_interrupt": true,
+                                    "supports_delegation": b.supports_delegation,
+                                    "error": b.check_error.as_deref().unwrap_or("invalid_directory")
+                                })
+                            };
                             match &b.capabilities_mode {
                                 CapabilitiesWireMode::Absent => {}
                                 CapabilitiesWireMode::PresentValid { tool } => {
@@ -2945,5 +2966,476 @@ async fn group10_and_group12_shared_rate_ledger_three_way_429_frames_and_secret_
         );
     }
 
+    target.task.abort();
+}
+
+#[tokio::test]
+async fn group13_h01_ok_false_present_invalid_and_m03_model_unavailable_http_and_wss_e2e() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "h01-parent", "dev_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "h01-target", "dev_os").await;
+
+    let (mut parent_ws, parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let parent_gen = parent_ready.connection_generation.unwrap();
+    let (target_ws, target_ready) = connect_daemon(&server, &fixture, &target_cred).await;
+    let target_gen = target_ready.connection_generation.unwrap();
+    let target = spawn_target_daemon(
+        target_ws,
+        TargetBehavior::new(&target_env, "dev_os", target_gen),
+    );
+
+    // Seed list_instances tool cache (`opencode`) for target environment.
+    let list_r = client
+        .get(server.url(&format!("/api/environments/{target_env}/instances")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_r.status(), 200);
+
+    // Fresh parent sessions per phase so we stay well within 8/60s per-parent rate limit.
+    let mut ses_idx = 0usize;
+    let mut next_parent_ses = || -> String {
+        ses_idx += 1;
+        let id = format!("ses_g13_p{ses_idx:02}_0123456789abcd");
+        seed_parent_session(
+            &fixture.db,
+            &id,
+            1,
+            &parent_env,
+            "opencode-work",
+            "/workspace/repo",
+        );
+        id
+    };
+
+    let raw_sentinel = "CAP_RAW_LEAK_SENTINEL_H01_98765";
+    let bad_gen_proj = serde_json::to_value(valid_projection(
+        "opencode",
+        "opencode-work",
+        target_gen + 55,
+    ))
+    .unwrap();
+
+    async fn wait_delegation_result_answering_parent_list(
+        parent_ws: &mut DaemonWs,
+        parent_env: &str,
+    ) -> Value {
+        loop {
+            let msg = next_ws_json(parent_ws).await;
+            if msg["type"] == "target_request" && msg["action"] == TARGET_ACTION_LIST_INSTANCES {
+                let resp = json!({
+                    "type": TARGET_RESPONSE_TYPE,
+                    "request_id": msg["request_id"],
+                    "environment_id": parent_env,
+                    "action": TARGET_ACTION_LIST_INSTANCES,
+                    "ok": true,
+                    "instances": [],
+                    "supports_delegation": false
+                });
+                parent_ws
+                    .send(WsMessage::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+                continue;
+            }
+            return msg;
+        }
+    }
+
+    // --- Part A (H-01): ok:false + PresentInvalid across HTTP & WSS ---
+    for (idx, (label, err_code, bad_caps)) in [
+        ("null", "invalid_directory", Value::Null),
+        ("wrong_type", "invalid_directory", json!(raw_sentinel)),
+        (
+            "malformed",
+            "query_failed",
+            json!({"tool": "opencode", "raw": raw_sentinel}),
+        ),
+        ("invalid_projection", "invalid_directory", bad_gen_proj),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p_ses = next_parent_ses();
+        // Establish valid directory snapshot + mint handle before injecting ok:false + PresentInvalid.
+        {
+            let mut b = target.behavior.lock().unwrap();
+            b.check_ok = true;
+            b.check_error = None;
+            b.capabilities_mode = CapabilitiesWireMode::PresentValid {
+                tool: "opencode".into(),
+            };
+        }
+        let seed_r = client
+            .post(server.url("/api/delegations/target/resolve"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"parent_session_id": p_ses, "target": target_spec_json(&target_env)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seed_r.status(), 200, "{label}: seed resolve");
+        let seeded_handle = seed_r.json::<Value>().await.unwrap()["target_handle"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Switch target daemon to ok:false + PresentInvalid capabilities.
+        {
+            let mut b = target.behavior.lock().unwrap();
+            b.check_ok = false;
+            b.check_error = Some(err_code.to_owned());
+            b.capabilities_mode = CapabilitiesWireMode::PresentInvalidRaw(bad_caps);
+        }
+
+        // 1. HTTP resolve -> 422 capability_unsupported.
+        let r_http_res = client
+            .post(server.url("/api/delegations/target/resolve"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"parent_session_id": p_ses, "target": target_spec_json(&target_env)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_http_res.status(), 422, "{label}: HTTP resolve");
+        let r_http_res_text = r_http_res.text().await.unwrap();
+        assert!(!r_http_res_text.contains(raw_sentinel), "{label}: no leak");
+        assert_eq!(
+            serde_json::from_str::<Value>(&r_http_res_text).unwrap()["error"],
+            "capability_unsupported",
+            "{label}: HTTP resolve"
+        );
+
+        // 2. On case 0 test HTTP target_handle create + WSS legacy create;
+        //    on case 1 test HTTP legacy create + WSS target_handle create (keeps total <= 28/60s account rate cap).
+        if idx == 0 {
+            let r_http_hdl = client
+                .post(server.url("/api/delegations"))
+                .header("Cookie", &cookie)
+                .header("Origin", server.origin())
+                .header("X-CSRF-Token", &csrf)
+                .header("Idempotency-Key", "g13-hdl-0")
+                .json(&json!({
+                    "parent_session_id": p_ses,
+                    "target_handle": seeded_handle,
+                    "task_text": "must reject h01",
+                    "references": []
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_http_hdl.status(), 422, "{label}: HTTP handle create");
+            assert_eq!(
+                r_http_hdl.json::<Value>().await.unwrap()["error"],
+                "capability_unsupported",
+                "{label}: HTTP handle create"
+            );
+
+            parent_ws
+                .send(WsMessage::Text(
+                    json!({
+                        "type": DELEGATION_CALL_TYPE,
+                        "call_id": "call_g13_leg_00000000",
+                        "environment_id": parent_env,
+                        "connection_generation": parent_gen,
+                        "parent_session_id": p_ses,
+                        "expected_system_account": "dev_os",
+                        "action": "delegate_task",
+                        "request_key": "rk-g13-leg-0",
+                        "target": target_spec_json(&target_env),
+                        "task_text": "must reject h01 wss",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let wss_leg = next_ws_json(&mut parent_ws).await;
+            assert_eq!(wss_leg["type"], DELEGATION_RESULT_TYPE);
+            assert_eq!(wss_leg["ok"], false, "{label}: WSS legacy create");
+            assert_eq!(
+                wss_leg["error"], "capability_unsupported",
+                "{label}: WSS legacy create"
+            );
+        } else if idx == 1 {
+            let r_http_leg = client
+                .post(server.url("/api/delegations"))
+                .header("Cookie", &cookie)
+                .header("Origin", server.origin())
+                .header("X-CSRF-Token", &csrf)
+                .header("Idempotency-Key", "g13-leg-1")
+                .json(&json!({
+                    "parent_session_id": p_ses,
+                    "target": target_spec_json(&target_env),
+                    "task_text": "must reject h01 legacy",
+                    "references": []
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_http_leg.status(), 422, "{label}: HTTP legacy create");
+            assert_eq!(
+                r_http_leg.json::<Value>().await.unwrap()["error"],
+                "capability_unsupported",
+                "{label}: HTTP legacy create"
+            );
+
+            // Mint a WSS handle first? Use a fresh WSS handle on a valid probe would cost 1 req;
+            // instead verify WSS resolve & HTTP legacy here while WSS target_handle is covered in ProductionHarness.
+        }
+
+        // 3. WSS delegation_target_resolve -> ok:false, error: capability_unsupported.
+        parent_ws
+            .send(WsMessage::Text(
+                json!({
+                    "type": DELEGATION_TARGET_RESOLVE_TYPE,
+                    "call_id": format!("call_g13_res_{idx:08}"),
+                    "parent_session_id": p_ses,
+                    "target": target_spec_json(&target_env)
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let wss_res = next_ws_json(&mut parent_ws).await;
+        assert_eq!(wss_res["type"], DELEGATION_TARGET_RESOLVED_TYPE);
+        assert_eq!(wss_res["ok"], false, "{label}: WSS resolve");
+        assert_eq!(
+            wss_res["error"], "capability_unsupported",
+            "{label}: WSS resolve"
+        );
+        assert!(
+            !wss_res.to_string().contains(raw_sentinel),
+            "{label}: WSS no leak"
+        );
+
+        // 5. Verify old cache CANNOT fall back on subsequent ok:true + Absent probe!
+        {
+            let mut b = target.behavior.lock().unwrap();
+            b.check_ok = true;
+            b.check_error = None;
+            b.capabilities_mode = CapabilitiesWireMode::Absent;
+        }
+        let r_no_fb = client
+            .post(server.url("/api/delegations/target/resolve"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"parent_session_id": p_ses, "target": target_spec_json(&target_env)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_no_fb.status(),
+            422,
+            "{label}: subsequent Absent probe must NOT fall back to old cache"
+        );
+        assert_eq!(
+            r_no_fb.json::<Value>().await.unwrap()["error"],
+            "capability_unsupported"
+        );
+
+        // 6. WSS list_targets reflects fail-closed supports_delegation: false!
+        parent_ws
+            .send(WsMessage::Text(
+                json!({
+                    "type": DELEGATION_CALL_TYPE,
+                    "call_id": format!("call_g13_lt_{idx:08}"),
+                    "environment_id": parent_env,
+                    "connection_generation": parent_gen,
+                    "parent_session_id": p_ses,
+                    "expected_system_account": "dev_os",
+                    "action": "list_targets"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let lt_reply =
+            wait_delegation_result_answering_parent_list(&mut parent_ws, &parent_env).await;
+        assert_eq!(lt_reply["type"], DELEGATION_RESULT_TYPE);
+        assert_eq!(lt_reply["ok"], true);
+        let target_summary = lt_reply["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["environment_id"] == target_env)
+            .expect("target env in list_targets");
+        assert_eq!(
+            target_summary["supports_delegation"], false,
+            "{label}: list_targets must report supports_delegation=false"
+        );
+    }
+
+    // --- Part B (H-01 preservation): ok:false + Absent / PresentValid -> 409 target_unavailable ---
+    let p_pres = next_parent_ses();
+    for (idx, mode) in [
+        CapabilitiesWireMode::Absent,
+        CapabilitiesWireMode::PresentValid {
+            tool: "opencode".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        {
+            let mut b = target.behavior.lock().unwrap();
+            b.check_ok = false;
+            b.check_error = Some("invalid_directory".into());
+            b.capabilities_mode = mode;
+        }
+        let r_pres = client
+            .post(server.url("/api/delegations/target/resolve"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"parent_session_id": p_pres, "target": target_spec_json(&target_env)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pres.status(), 409);
+        assert_eq!(
+            r_pres.json::<Value>().await.unwrap()["error"],
+            "target_unavailable"
+        );
+        parent_ws
+            .send(WsMessage::Text(
+                json!({
+                    "type": DELEGATION_TARGET_RESOLVE_TYPE,
+                    "call_id": format!("call_g13_pres_{idx:08}"),
+                    "parent_session_id": p_pres,
+                    "target": target_spec_json(&target_env)
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let w_pres = next_ws_json(&mut parent_ws).await;
+        assert_eq!(w_pres["ok"], false);
+        assert_eq!(w_pres["error"], "target_unavailable");
+    }
+
+    // --- Part C (M-03): Valid resolve -> nonexistent model invalidates snapshot & clears capability ---
+    let p_m03 = next_parent_ses();
+    {
+        let mut b = target.behavior.lock().unwrap();
+        b.check_ok = true;
+        b.check_error = None;
+        b.capabilities_mode = CapabilitiesWireMode::PresentValid {
+            tool: "opencode".into(),
+        };
+    }
+    let seed_m03 = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": p_m03, "target": target_spec_json(&target_env)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed_m03.status(), 200);
+
+    // Request non-existent model via HTTP -> 422 model_unavailable.
+    let mut bad_model = target_spec_json(&target_env);
+    bad_model["model_id"] = json!("nonexistent-model-m03");
+    let r_m03 = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": p_m03, "target": bad_model}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_m03.status(), 422);
+    assert_eq!(
+        r_m03.json::<Value>().await.unwrap()["error"],
+        "model_unavailable"
+    );
+
+    // WSS list_targets must now fail closed (snapshot cleared, instance capability cleared).
+    parent_ws
+        .send(WsMessage::Text(
+            json!({
+                "type": DELEGATION_CALL_TYPE,
+                "call_id": "call_g13_m03_lt_01234567",
+                "environment_id": parent_env,
+                "connection_generation": parent_gen,
+                "parent_session_id": p_m03,
+                "expected_system_account": "dev_os",
+                "action": "list_targets"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let lt_m03 = wait_delegation_result_answering_parent_list(&mut parent_ws, &parent_env).await;
+    assert_eq!(lt_m03["type"], DELEGATION_RESULT_TYPE);
+    assert_eq!(lt_m03["ok"], true);
+    let m03_summary = lt_m03["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["environment_id"] == target_env)
+        .unwrap();
+    assert_eq!(m03_summary["supports_delegation"], false);
+
+    // WSS resolve with non-existent model -> target_unavailable.
+    parent_ws
+        .send(WsMessage::Text(
+            json!({
+                "type": DELEGATION_TARGET_RESOLVE_TYPE,
+                "call_id": "call_g13_m03_wres_012345",
+                "parent_session_id": p_m03,
+                "target": bad_model
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let w_m03 = next_ws_json(&mut parent_ws).await;
+    assert_eq!(w_m03["ok"], false);
+    assert_eq!(w_m03["error"], "target_unavailable");
+
+    // Clean recovery on valid model.
+    let rec_m03 = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": p_m03, "target": target_spec_json(&target_env)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec_m03.status(), 200);
+
+    // Server logs must NEVER leak raw capabilities sentinel, 0 DB rows, 0 submits!
+    let logs = server.logs.lock().unwrap().clone();
+    assert!(
+        !logs.contains(raw_sentinel),
+        "server logs leaked raw capabilities payload sentinel"
+    );
+    let db_rows: i64 = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(db_rows, 0);
+    assert_eq!(target.submit_count.load(Ordering::SeqCst), 0);
     target.task.abort();
 }

@@ -2151,10 +2151,22 @@ async fn probe_target_common(
             .clear_instance_capabilities(&record.id, generation, input.instance_id);
         return Err(target_error_failure(error));
     }
+    if capabilities_rejected {
+        // Capabilities were present but failed validation (regardless of
+        // `response.ok`): fail the whole instance record closed instead of
+        // preserving stale capabilities on `invalid_directory` or clearing
+        // the `blocked` flag on other `!ok` responses.
+        state
+            .targets
+            .set_instance_capabilities_blocked(&record.id, generation, input.instance_id);
+    }
     if !response.ok {
-        // An invalid directory says nothing about capabilities; every other
-        // probe failure clears the cached capabilities fail-closed.
-        if classify_target_error(response.error.as_deref()) != "invalid_directory" {
+        // An invalid directory with absent/valid capabilities says nothing
+        // about instance capabilities; every other probe failure clears the
+        // cached capabilities fail-closed (unless already blocked above).
+        if !capabilities_rejected
+            && classify_target_error(response.error.as_deref()) != "invalid_directory"
+        {
             state
                 .targets
                 .clear_instance_capabilities(&record.id, generation, input.instance_id);
