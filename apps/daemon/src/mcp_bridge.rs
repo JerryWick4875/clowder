@@ -1,0 +1,9278 @@
+//! Clowder-owned Mode A MCP bridge executable, authenticated local IPC, and
+//! process lifecycle ownership (ADR-0029, `#194`).
+//!
+//! Wire protocol v1 is private to `apps/daemon` and does not modify
+//! `packages/protocol`. Only Linux `>= 5.3` is supported at runtime; all other
+//! platforms compile cleanly and fail closed with `BridgeError::UnsupportedPlatform`.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::sync::{Semaphore, oneshot, watch};
+
+// ---------------------------------------------------------------------------
+// Frozen protocol, FD, scanner, quota, and timeout constants (§3.1–§3.7)
+// ---------------------------------------------------------------------------
+
+pub const FIXED_BRIDGE_IPC_FD: u32 = 3;
+pub const FIXED_BRIDGE_BOOTSTRAP_FD: u32 = 4;
+
+pub const BRIDGE_IPC_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_BRIDGE_TOOLS: usize = 8;
+
+pub const MAX_IPC_FRAME_BYTES: usize = 65_536;
+pub const MAX_STDIO_LINE_BYTES: usize = 65_536;
+pub const MAX_STDIO_MALFORMED_LINES: usize = 8;
+pub const MAX_BOOTSTRAP_BYTES: usize = 1_024;
+
+pub const MAX_SCANNER_STACK_DEPTH: usize = 24;
+pub const MAX_OPEN_KEY_SPANS: usize = 1_024;
+pub const MAX_PROTOCOL_KEY_BYTES: usize = 32;
+pub const MAX_JSON_NUMBER_BYTES: usize = 64;
+pub const MAX_JSON_EXPONENT_ABS: u32 = 308;
+
+pub const MAX_TOOL_PAYLOAD_BYTES: usize = 32_768;
+pub const MAX_TOOL_PAYLOAD_DEPTH: usize = 16;
+
+pub const MAX_ACTIVE_BRIDGES_PER_HOST: usize = 32;
+pub const MAX_BRIDGES_PER_PARENT_SESSION: usize = 2;
+pub const MAX_PENDING_HANDSHAKES_PER_HOST: usize = 4;
+pub const MAX_PENDING_HANDSHAKES_PER_PARENT_SESSION: usize = 1;
+pub const MAX_SPAWN_ATTEMPTS_PER_PARENT_WINDOW: usize = 8;
+pub const SPAWN_RATE_WINDOW: Duration = Duration::from_secs(10);
+
+pub const MAX_IN_FLIGHT_REQUESTS_PER_BRIDGE: usize = 4;
+pub const MAX_IN_FLIGHT_REQUESTS_PER_HOST: usize = 32;
+
+pub const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const IPC_RUNTIME_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const BRIDGE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+pub const BRIDGE_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub const MAX_CONTROL_FRAMES_PER_SEC: usize = 10;
+pub const MAX_HOST_WRITE_QUEUE: usize = 16;
+pub const IPC_WRITE_QUEUE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 65_000;
+
+pub const SWEEP_SIGTERM_TIMEOUT: Duration = Duration::from_millis(500);
+pub const SWEEP_SIGKILL_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
+
+const MAX_CLOSE_PASSES: usize = 1_024;
+const REAPER_CHANNEL_CAPACITY: usize = 64;
+const REAPER_FAST_POLL: Duration = Duration::from_millis(20);
+const REAPER_SLOW_POLL: Duration = Duration::from_millis(500);
+const REAPER_FAST_WINDOW: Duration = Duration::from_secs(5);
+const BEST_EFFORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
+const SHUTDOWN_CONCURRENCY: usize = 8;
+
+const PHASE_AWAITING_HANDSHAKE: u8 = 0;
+const PHASE_ACTIVE: u8 = 1;
+const PHASE_REVOKING: u8 = 2;
+const PHASE_CLOSED: u8 = 3;
+
+const RESERVED_SENSITIVE_KEYS: &[&str] = &[
+    "raw_stderr",
+    "credential",
+    "token",
+    "cookie",
+    "authorization",
+    "native_session_id",
+    "native_turn_handle",
+    "host_env",
+];
+
+// ---------------------------------------------------------------------------
+// Stable `#107` seam types & private IPC v1 wire types (§3.3, §4.3)
+// ---------------------------------------------------------------------------
+
+pub type BridgeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeSessionContext {
+    pub bridge_id: String,
+    pub parent_session_id: String,
+    pub environment_id: String,
+    pub system_account: String,
+    pub connection_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeToolErrorCode {
+    ToolUnavailable,
+    InvalidArguments,
+    LimitExceeded,
+    Timeout,
+    Cancelled,
+    ExecutionFailed,
+}
+
+impl BridgeToolErrorCode {
+    pub const MAX_WIRE_LEN: usize = 32;
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolUnavailable => "tool_unavailable",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::ExecutionFailed => "execution_failed",
+        }
+    }
+
+    pub const fn static_message(self) -> &'static str {
+        match self {
+            Self::ToolUnavailable => "tool unavailable",
+            Self::InvalidArguments => "invalid arguments",
+            Self::LimitExceeded => "limit exceeded",
+            Self::Timeout => "request timed out",
+            Self::Cancelled => "request cancelled",
+            Self::ExecutionFailed => "tool execution failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeHandshakeErrorCode {
+    BindingMismatch,
+    ProtocolMismatch,
+    Expired,
+    SecurityViolation,
+    HostClosed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeRevokeReason {
+    BridgeClosed,
+    GenerationChanged,
+    DaemonShutdown,
+    SecurityViolation,
+    IdleTimeout,
+    SlowConsumer,
+    ProtocolViolation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeCloseReason {
+    StdinEof,
+    Signal,
+    ProtocolError,
+    HeartbeatTimeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpRequestId {
+    String(String),
+    Int(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeToolOutcome {
+    Ok(Value),
+    Err(BridgeToolErrorCode),
+}
+
+pub trait BridgeRequestHandler: Send + Sync {
+    fn tools(&self, ctx: &BridgeSessionContext) -> Vec<BridgeToolSpec>;
+
+    fn invoke<'a>(
+        &'a self,
+        ctx: &'a BridgeSessionContext,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> BridgeFuture<'a, BridgeToolOutcome>;
+}
+
+#[derive(Debug, Default)]
+pub struct FailClosedBridgeHandler;
+
+impl BridgeRequestHandler for FailClosedBridgeHandler {
+    fn tools(&self, _ctx: &BridgeSessionContext) -> Vec<BridgeToolSpec> {
+        Vec::new()
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a BridgeSessionContext,
+        _tool_name: &'a str,
+        _arguments: Value,
+        _cancel: watch::Receiver<bool>,
+    ) -> BridgeFuture<'a, BridgeToolOutcome> {
+        Box::pin(async { BridgeToolOutcome::Err(BridgeToolErrorCode::ToolUnavailable) })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BridgeIpcRequest {
+    Hello {
+        ipc_protocol_version: u32,
+        bridge_id: String,
+        parent_session_id: String,
+        environment_id: String,
+        connection_generation: u64,
+        capability: String,
+    },
+    Ping {
+        seq: u64,
+    },
+    InvokeTool {
+        request_seq: u64,
+        mcp_request_id: McpRequestId,
+        tool_name: String,
+        arguments: Value,
+    },
+    CancelRequest {
+        target_request_seq: u64,
+    },
+    Close {
+        reason: BridgeCloseReason,
+    },
+}
+
+/// Redacted `Debug` ensures capability secrets never leak into logs or panics.
+impl fmt::Debug for BridgeIpcRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello {
+                ipc_protocol_version,
+                bridge_id,
+                parent_session_id,
+                environment_id,
+                connection_generation,
+                capability: _,
+            } => f
+                .debug_struct("Hello")
+                .field("ipc_protocol_version", ipc_protocol_version)
+                .field("bridge_id", bridge_id)
+                .field("parent_session_id", parent_session_id)
+                .field("environment_id", environment_id)
+                .field("connection_generation", connection_generation)
+                .field("capability", &"[REDACTED]")
+                .finish(),
+            Self::Ping { seq } => f.debug_struct("Ping").field("seq", seq).finish(),
+            Self::InvokeTool {
+                request_seq,
+                mcp_request_id,
+                tool_name,
+                arguments: _,
+            } => f
+                .debug_struct("InvokeTool")
+                .field("request_seq", request_seq)
+                .field("mcp_request_id", mcp_request_id)
+                .field("tool_name", tool_name)
+                .field("arguments", &"[REDACTED]")
+                .finish(),
+            Self::CancelRequest { target_request_seq } => f
+                .debug_struct("CancelRequest")
+                .field("target_request_seq", target_request_seq)
+                .finish(),
+            Self::Close { reason } => f.debug_struct("Close").field("reason", reason).finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BridgeIpcResponse {
+    HelloAck {
+        ok: bool,
+        #[serde(default)]
+        tools: Vec<BridgeToolSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<BridgeHandshakeErrorCode>,
+    },
+    Pong {
+        seq: u64,
+    },
+    ToolResult {
+        request_seq: u64,
+        ok: bool,
+        payload: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<BridgeToolErrorCode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+    },
+    Revoked {
+        reason: BridgeRevokeReason,
+    },
+}
+
+impl fmt::Debug for BridgeIpcResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HelloAck {
+                ok,
+                tools,
+                error_code,
+            } => f
+                .debug_struct("HelloAck")
+                .field("ok", ok)
+                .field("tools_count", &tools.len())
+                .field("error_code", error_code)
+                .finish(),
+            Self::Pong { seq } => f.debug_struct("Pong").field("seq", seq).finish(),
+            Self::ToolResult {
+                request_seq,
+                ok,
+                payload: _,
+                error_code,
+                error_message,
+            } => f
+                .debug_struct("ToolResult")
+                .field("request_seq", request_seq)
+                .field("ok", ok)
+                .field("payload", &"[REDACTED]")
+                .field("error_code", error_code)
+                .field("error_message", error_message)
+                .finish(),
+            Self::Revoked { reason } => f.debug_struct("Revoked").field("reason", reason).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolViolation {
+    ExpectedHelloAck,
+    InvalidHelloAckContract,
+    InvalidToolSpec,
+    ControlFrameLimitsExceeded,
+    InvalidToolResultContract,
+    MissingErrorCode,
+    InvalidErrorCode,
+    MissingErrorMessage,
+    InvalidErrorMessage,
+    UnexpectedHandshakeFrame,
+    InvalidRequestContract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeError {
+    UnsupportedPlatform,
+    InvalidConfig,
+    InsecurePath,
+    PathValidationFailed,
+    BinaryValidationFailed,
+    SystemCallFailed,
+    CapacityExceeded,
+    RateLimited,
+    HostClosed,
+    HandshakeFailed,
+    ProtocolViolation,
+    LedgerInconsistent,
+    IoFailed,
+}
+
+impl fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = match self {
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::InvalidConfig => "invalid_config",
+            Self::InsecurePath => "insecure_path",
+            Self::PathValidationFailed => "path_validation_failed",
+            Self::BinaryValidationFailed => "binary_validation_failed",
+            Self::SystemCallFailed => "system_call_failed",
+            Self::CapacityExceeded => "capacity_exceeded",
+            Self::RateLimited => "rate_limited",
+            Self::HostClosed => "host_closed",
+            Self::HandshakeFailed => "handshake_failed",
+            Self::ProtocolViolation => "protocol_violation",
+            Self::LedgerInconsistent => "ledger_inconsistent",
+            Self::IoFailed => "io_failed",
+        };
+        f.write_str(code)
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeShutdownPolicy {
+    pub eof_grace: Duration,
+    pub term_grace: Duration,
+    pub reap_drain: Duration,
+}
+
+impl Default for BridgeShutdownPolicy {
+    fn default() -> Self {
+        Self {
+            eof_grace: Duration::from_millis(300),
+            term_grace: Duration::from_millis(500),
+            reap_drain: Duration::from_millis(500),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResidualReason {
+    UnreapedAfterSigkill,
+    EchildStillAlive,
+    WaitpidError,
+    ReaperHandoffFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidualProcess {
+    pub pid: u32,
+    pub reason: ResidualReason,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BridgeShutdownReport {
+    pub residual_pids: Vec<ResidualProcess>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StaleSweepReport {
+    pub residual_pids: Vec<ResidualProcess>,
+    pub skipped_active_instances: usize,
+    pub skipped_inconsistent_ledger: usize,
+    pub skipped_pid_reused: usize,
+    pub skipped_live_parent_bridge: usize,
+    pub skipped_residual_orphans: usize,
+    pub terminated_orphans: usize,
+    pub removed_stale_dirs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub starttime_ticks: u64,
+    pub boot_id: String,
+    pub exe_dev: u64,
+    pub exe_ino: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLedger {
+    pub dir_dev: u64,
+    pub dir_ino: u64,
+    pub lock_dev: u64,
+    pub lock_ino: u64,
+    pub instance_nonce: String,
+    pub owner: ProcessIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeLedger {
+    pub dir_dev: u64,
+    pub dir_ino: u64,
+    pub owner_pid: u32,
+    pub owner_starttime_ticks: u64,
+    pub owner_boot_id: String,
+    pub bridge: ProcessIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Exited(i32),
+    StillRunning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Absent,
+    Alive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeUnlinkOutcome {
+    Removed,
+    AlreadyAbsent,
+    InodeMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeGrantRequest {
+    pub parent_session_id: String,
+}
+
+#[derive(Clone)]
+pub struct BridgeHostConfig {
+    pub environment_id: String,
+    pub system_account: String,
+    pub connection_generation: u64,
+    pub bridge_binary: PathBuf,
+    pub runtime_dir: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    pub runtime_instance: Option<Arc<BridgeRuntimeInstance>>,
+    pub max_active_bridges: usize,
+    pub max_bridges_per_parent_session: usize,
+    pub max_pending_handshakes: usize,
+    pub max_pending_handshakes_per_parent_session: usize,
+    pub max_spawn_attempts_per_parent_window: usize,
+    pub spawn_rate_window: Duration,
+    pub max_in_flight_requests_per_bridge: usize,
+    pub max_in_flight_requests_per_host: usize,
+    pub handshake_timeout: Duration,
+    pub runtime_read_idle_timeout: Duration,
+    pub write_timeout: Duration,
+    pub write_queue_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_control_frames_per_sec: usize,
+    pub shutdown_policy: BridgeShutdownPolicy,
+}
+
+impl fmt::Debug for BridgeHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BridgeHostConfig")
+            .field("environment_id", &self.environment_id)
+            .field("system_account", &self.system_account)
+            .field("connection_generation", &self.connection_generation)
+            .field("max_active_bridges", &self.max_active_bridges)
+            .field(
+                "max_in_flight_requests_per_bridge",
+                &self.max_in_flight_requests_per_bridge,
+            )
+            .field("handshake_timeout", &self.handshake_timeout)
+            .finish()
+    }
+}
+
+impl BridgeHostConfig {
+    pub fn new(
+        environment_id: impl Into<String>,
+        system_account: impl Into<String>,
+        connection_generation: u64,
+        bridge_binary: PathBuf,
+    ) -> Self {
+        Self {
+            environment_id: environment_id.into(),
+            system_account: system_account.into(),
+            connection_generation,
+            bridge_binary,
+            runtime_dir: None,
+            state_dir: None,
+            runtime_instance: None,
+            max_active_bridges: MAX_ACTIVE_BRIDGES_PER_HOST,
+            max_bridges_per_parent_session: MAX_BRIDGES_PER_PARENT_SESSION,
+            max_pending_handshakes: MAX_PENDING_HANDSHAKES_PER_HOST,
+            max_pending_handshakes_per_parent_session: MAX_PENDING_HANDSHAKES_PER_PARENT_SESSION,
+            max_spawn_attempts_per_parent_window: MAX_SPAWN_ATTEMPTS_PER_PARENT_WINDOW,
+            spawn_rate_window: SPAWN_RATE_WINDOW,
+            max_in_flight_requests_per_bridge: MAX_IN_FLIGHT_REQUESTS_PER_BRIDGE,
+            max_in_flight_requests_per_host: MAX_IN_FLIGHT_REQUESTS_PER_HOST,
+            handshake_timeout: IPC_HANDSHAKE_TIMEOUT,
+            runtime_read_idle_timeout: IPC_RUNTIME_READ_IDLE_TIMEOUT,
+            write_timeout: IPC_WRITE_TIMEOUT,
+            write_queue_timeout: IPC_WRITE_QUEUE_TIMEOUT,
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
+            max_control_frames_per_sec: MAX_CONTROL_FRAMES_PER_SEC,
+            shutdown_policy: BridgeShutdownPolicy::default(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), BridgeError> {
+        if self.environment_id.is_empty()
+            || self.environment_id.len() > 128
+            || self.system_account.is_empty()
+            || self.system_account.len() > 128
+            || self.connection_generation == 0
+            || self.max_active_bridges == 0
+            || self.max_active_bridges > MAX_ACTIVE_BRIDGES_PER_HOST
+            || self.max_bridges_per_parent_session == 0
+            || self.max_bridges_per_parent_session > 8
+            || self.max_pending_handshakes == 0
+            || self.max_pending_handshakes > 8
+            || self.max_pending_handshakes_per_parent_session == 0
+            || self.max_pending_handshakes_per_parent_session > 2
+            || self.max_in_flight_requests_per_bridge == 0
+            || self.max_in_flight_requests_per_bridge > MAX_IN_FLIGHT_REQUESTS_PER_BRIDGE
+            || self.max_in_flight_requests_per_host == 0
+            || self.max_in_flight_requests_per_host > MAX_IN_FLIGHT_REQUESTS_PER_HOST
+            || self.handshake_timeout < Duration::from_millis(50)
+            || self.handshake_timeout > Duration::from_secs(10)
+            || self.runtime_read_idle_timeout < Duration::from_millis(100)
+            || self.runtime_read_idle_timeout > Duration::from_secs(120)
+            || self.write_timeout < Duration::from_millis(50)
+            || self.write_timeout > Duration::from_secs(10)
+            || self.request_timeout < Duration::from_millis(50)
+            || self.request_timeout > Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)
+            || self.max_control_frames_per_sec == 0
+        {
+            return Err(BridgeError::InvalidConfig);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Best-effort secret residency minimization & constant-time SHA-256 helpers
+// ---------------------------------------------------------------------------
+
+pub fn capability_digest(capability: &[u8]) -> [u8; 32] {
+    Sha256::digest(capability).into()
+}
+
+pub fn constant_time_capability_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn wipe_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `&mut u8`.
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    bytes_to_hex(&digest)
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation, zero-recursion, fixed-stack pre-parse JSON scanner (§3.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonLimitError {
+    MaxBytesExceeded,
+    InvalidConfig,
+    InvalidUtf8,
+    RootMustBeObject,
+    UnexpectedEof,
+    ExpectedObjectKeyOrEnd,
+    ExpectedObjectKey,
+    ExpectedColon,
+    ExpectedCommaOrEnd,
+    TrailingComma,
+    MismatchedDelimiter,
+    UnexpectedToken,
+    TrailingCharacters,
+    DuplicateKey,
+    MaxDepthExceeded,
+    MaxObjectKeysExceeded,
+    MaxArrayItemsExceeded,
+    MaxStringBytesExceeded,
+    MaxTotalNodesExceeded,
+    SubtreeMustBeObject,
+    SubtreeMaxBytesExceeded,
+    UnescapedControlChar,
+    TruncatedEscape,
+    InvalidEscape,
+    InvalidUnicodeEscape,
+    InvalidSurrogatePair,
+    DisallowedControlChar,
+    TruncatedString,
+    InvalidNumber,
+    NumberTooLong,
+    NumberOutOfRange,
+    InvalidLiteral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtreeRule {
+    pub path: &'static [&'static str],
+    pub allow_null: bool,
+    pub max_bytes: usize,
+    pub max_depth: usize,
+    pub max_object_keys: usize,
+    pub max_array_items: usize,
+    pub max_string_bytes: usize,
+    pub max_total_nodes: usize,
+    pub allow_ws_escapes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonLimits {
+    pub max_bytes: usize,
+    pub max_depth: usize,
+    pub max_object_keys: usize,
+    pub max_array_items: usize,
+    pub max_string_bytes: usize,
+    pub max_total_nodes: usize,
+    pub require_object_root: bool,
+    pub allow_ws_escapes: bool,
+    pub subtree: Option<SubtreeRule>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsonScanStats {
+    pub max_depth: usize,
+    pub total_nodes: usize,
+    pub has_array: bool,
+    pub saw_subtree_object: bool,
+    pub saw_subtree_null: bool,
+}
+
+pub const IPC_HELLO_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: 4_096,
+    max_depth: 2,
+    max_object_keys: 8,
+    max_array_items: 0,
+    max_string_bytes: 256,
+    max_total_nodes: 16,
+    require_object_root: true,
+    allow_ws_escapes: false,
+    subtree: None,
+};
+
+pub const IPC_CONTROL_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: 1_024,
+    max_depth: 2,
+    max_object_keys: 8,
+    max_array_items: 0,
+    max_string_bytes: 256,
+    max_total_nodes: 16,
+    require_object_root: true,
+    allow_ws_escapes: false,
+    subtree: None,
+};
+
+pub const IPC_HELLO_ACK_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: MAX_IPC_FRAME_BYTES,
+    max_depth: 12,
+    max_object_keys: 64,
+    max_array_items: 64,
+    max_string_bytes: 8_192,
+    max_total_nodes: 512,
+    require_object_root: true,
+    allow_ws_escapes: true,
+    subtree: None,
+};
+
+pub const IPC_INVOKE_TOOL_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: MAX_IPC_FRAME_BYTES,
+    max_depth: 18,
+    max_object_keys: 64,
+    max_array_items: 128,
+    max_string_bytes: 128,
+    max_total_nodes: 1_024,
+    require_object_root: true,
+    allow_ws_escapes: false,
+    subtree: Some(SubtreeRule {
+        path: &["arguments"],
+        allow_null: false,
+        max_bytes: MAX_TOOL_PAYLOAD_BYTES,
+        max_depth: MAX_TOOL_PAYLOAD_DEPTH,
+        max_object_keys: 64,
+        max_array_items: 128,
+        max_string_bytes: 16_384,
+        max_total_nodes: 1_024,
+        allow_ws_escapes: true,
+    }),
+};
+
+pub const IPC_TOOL_RESULT_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: MAX_IPC_FRAME_BYTES,
+    max_depth: 18,
+    max_object_keys: 64,
+    max_array_items: 128,
+    max_string_bytes: 256,
+    max_total_nodes: 1_024,
+    require_object_root: true,
+    allow_ws_escapes: false,
+    subtree: Some(SubtreeRule {
+        path: &["payload"],
+        allow_null: true,
+        max_bytes: MAX_TOOL_PAYLOAD_BYTES,
+        max_depth: MAX_TOOL_PAYLOAD_DEPTH,
+        max_object_keys: 64,
+        max_array_items: 128,
+        max_string_bytes: 16_384,
+        max_total_nodes: 1_024,
+        allow_ws_escapes: true,
+    }),
+};
+
+pub const STDIO_MCP_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: MAX_STDIO_LINE_BYTES,
+    max_depth: 20,
+    max_object_keys: 64,
+    max_array_items: 128,
+    max_string_bytes: 16_384,
+    max_total_nodes: 1_024,
+    require_object_root: true,
+    allow_ws_escapes: true,
+    subtree: Some(SubtreeRule {
+        path: &["params", "arguments"],
+        allow_null: false,
+        max_bytes: MAX_TOOL_PAYLOAD_BYTES,
+        max_depth: MAX_TOOL_PAYLOAD_DEPTH,
+        max_object_keys: 64,
+        max_array_items: 128,
+        max_string_bytes: 16_384,
+        max_total_nodes: 1_024,
+        allow_ws_escapes: true,
+    }),
+};
+
+pub const TOOL_PAYLOAD_ONLY_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: MAX_TOOL_PAYLOAD_BYTES,
+    max_depth: MAX_TOOL_PAYLOAD_DEPTH,
+    max_object_keys: 64,
+    max_array_items: 128,
+    max_string_bytes: 16_384,
+    max_total_nodes: 1_024,
+    require_object_root: true,
+    allow_ws_escapes: true,
+    subtree: None,
+};
+
+pub const LEDGER_JSON_LIMITS: JsonLimits = JsonLimits {
+    max_bytes: 4_096,
+    max_depth: 3,
+    max_object_keys: 16,
+    max_array_items: 0,
+    max_string_bytes: 256,
+    max_total_nodes: 32,
+    require_object_root: true,
+    allow_ws_escapes: false,
+    subtree: None,
+};
+
+/// Maps all 30 frozen protocol fields to unique bit positions (`0..30`) with
+/// zero heap allocation and zero collisions (§3.3(2)(e)).
+const fn protocol_key_bit(decoded: &[u8]) -> Option<u64> {
+    match decoded {
+        b"type" => Some(1u64 << 0),
+        b"ipc_protocol_version" => Some(1u64 << 1),
+        b"bridge_id" => Some(1u64 << 2),
+        b"parent_session_id" => Some(1u64 << 3),
+        b"environment_id" => Some(1u64 << 4),
+        b"connection_generation" => Some(1u64 << 5),
+        b"capability" => Some(1u64 << 6),
+        b"seq" => Some(1u64 << 7),
+        b"request_seq" => Some(1u64 << 8),
+        b"mcp_request_id" => Some(1u64 << 9),
+        b"tool_name" => Some(1u64 << 10),
+        b"arguments" => Some(1u64 << 11),
+        b"target_request_seq" => Some(1u64 << 12),
+        b"reason" => Some(1u64 << 13),
+        b"ok" => Some(1u64 << 14),
+        b"tools" => Some(1u64 << 15),
+        b"name" => Some(1u64 << 16),
+        b"description" => Some(1u64 << 17),
+        b"input_schema" => Some(1u64 << 18),
+        b"payload" => Some(1u64 << 19),
+        b"error_code" => Some(1u64 << 20),
+        b"error_message" => Some(1u64 << 21),
+        b"jsonrpc" => Some(1u64 << 22),
+        b"id" => Some(1u64 << 23),
+        b"method" => Some(1u64 << 24),
+        b"params" => Some(1u64 << 25),
+        b"protocolVersion" => Some(1u64 << 26),
+        b"capabilities" => Some(1u64 << 27),
+        b"clientInfo" => Some(1u64 << 28),
+        b"requestId" => Some(1u64 << 29),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeySpan {
+    start: u32,
+    len: u16,
+    decoded_hash16: u16,
+}
+
+impl KeySpan {
+    const EMPTY: Self = Self {
+        start: 0,
+        len: 0,
+        decoded_hash16: 0,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerKind {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy)]
+struct ContainerFrame {
+    kind: ContainerKind,
+    count: usize,
+    keys_base: usize,
+    seen_protocol_keys: u64,
+    matched_prefix_step: bool,
+    is_subtree_root: bool,
+}
+
+impl ContainerFrame {
+    const EMPTY: Self = Self {
+        kind: ContainerKind::Object,
+        count: 0,
+        keys_base: 0,
+        seen_protocol_keys: 0,
+        matched_prefix_step: false,
+        is_subtree_root: false,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    RootValue,
+    ObjectKeyOrEnd,
+    ObjectKey,
+    ObjectColon,
+    ArrayValueOrEnd,
+    Value,
+    ObjectCommaOrEnd,
+    ArrayCommaOrEnd,
+    Eof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSubtreeMatch {
+    None,
+    Prefix,
+    Leaf,
+}
+
+#[derive(Clone, Copy)]
+struct SubtreeActive {
+    base_depth: usize,
+    start_offset: usize,
+    nodes: usize,
+    rule: SubtreeRule,
+}
+
+/// Zero-allocation streaming UTF-8 decoder over already-validated JSON string
+/// content bytes (without surrounding quotes).
+struct DecodedJsonBytes<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    utf8_buf: [u8; 4],
+    utf8_idx: u8,
+    utf8_len: u8,
+}
+
+impl<'a> DecodedJsonBytes<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self {
+            raw,
+            pos: 0,
+            utf8_buf: [0; 4],
+            utf8_idx: 0,
+            utf8_len: 0,
+        }
+    }
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+impl Iterator for DecodedJsonBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if self.utf8_idx < self.utf8_len {
+            let b = self.utf8_buf[self.utf8_idx as usize];
+            self.utf8_idx += 1;
+            return Some(b);
+        }
+        if self.pos >= self.raw.len() {
+            return None;
+        }
+        let b = self.raw[self.pos];
+        if b != b'\\' {
+            self.pos += 1;
+            return Some(b);
+        }
+        if self.pos + 1 >= self.raw.len() {
+            return None;
+        }
+        let esc = self.raw[self.pos + 1];
+        match esc {
+            b'"' | b'\\' | b'/' => {
+                self.pos += 2;
+                Some(esc)
+            }
+            b't' => {
+                self.pos += 2;
+                Some(b'\t')
+            }
+            b'n' => {
+                self.pos += 2;
+                Some(b'\n')
+            }
+            b'r' => {
+                self.pos += 2;
+                Some(b'\r')
+            }
+            b'u' => {
+                let cu = parse_hex4(&self.raw[self.pos + 2..])?;
+                let ch = if (0xD800..=0xDBFF).contains(&cu) {
+                    let low = parse_hex4(&self.raw[self.pos + 8..])?;
+                    self.pos += 12;
+                    let scalar = 0x1_0000 + (((cu as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                    char::from_u32(scalar)?
+                } else {
+                    self.pos += 6;
+                    char::from_u32(cu as u32)?
+                };
+                let encoded = ch.encode_utf8(&mut self.utf8_buf);
+                self.utf8_len = encoded.len() as u8;
+                self.utf8_idx = 1;
+                Some(self.utf8_buf[0])
+            }
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+#[inline]
+fn is_json_delimiter(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
+}
+
+#[inline]
+fn fnv1a_step(hash: u32, byte: u8) -> u32 {
+    (hash ^ (byte as u32)).wrapping_mul(16_777_619)
+}
+
+#[inline]
+fn fold_hash16(hash: u32) -> u16 {
+    ((hash ^ (hash >> 16)) & 0xffff) as u16
+}
+
+struct KeyDecodeCapture {
+    buf: [u8; MAX_PROTOCOL_KEY_BYTES],
+    len: usize,
+    overflow: bool,
+    fnv: u32,
+}
+
+impl KeyDecodeCapture {
+    fn new() -> Self {
+        Self {
+            buf: [0; MAX_PROTOCOL_KEY_BYTES],
+            len: 0,
+            overflow: false,
+            fnv: 2_166_136_261,
+        }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.fnv = fnv1a_step(self.fnv, b);
+        if self.len < MAX_PROTOCOL_KEY_BYTES {
+            self.buf[self.len] = b;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        let mut tmp = [0u8; 4];
+        for &b in ch.encode_utf8(&mut tmp).as_bytes() {
+            self.push_byte(b);
+        }
+    }
+}
+
+/// Scans a JSON string starting at opening `"` (`input[*pos] == b'"'`).
+/// Returns `(raw_content_start, raw_content_end)` excluding quotes, and
+/// optionally populates `KeyDecodeCapture` without any heap allocation.
+fn scan_json_string(
+    input: &[u8],
+    pos: &mut usize,
+    max_raw_bytes: usize,
+    allow_ws_escapes: bool,
+    mut key_capture: Option<&mut KeyDecodeCapture>,
+) -> Result<(usize, usize), JsonLimitError> {
+    debug_assert_eq!(input[*pos], b'"');
+    *pos += 1;
+    let content_start = *pos;
+    let mut raw_len: usize = 0;
+
+    while *pos < input.len() {
+        let b = input[*pos];
+        if b == b'"' {
+            let content_end = *pos;
+            *pos += 1;
+            return Ok((content_start, content_end));
+        }
+        if b < 0x20 {
+            return Err(JsonLimitError::UnescapedControlChar);
+        }
+        if b == b'\\' {
+            if *pos + 1 >= input.len() {
+                return Err(JsonLimitError::TruncatedEscape);
+            }
+            let esc = input[*pos + 1];
+            match esc {
+                b'"' | b'\\' | b'/' => {
+                    raw_len = raw_len.saturating_add(2);
+                    if raw_len > max_raw_bytes {
+                        return Err(JsonLimitError::MaxStringBytesExceeded);
+                    }
+                    if let Some(cap) = key_capture.as_deref_mut() {
+                        cap.push_byte(esc);
+                    }
+                    *pos += 2;
+                }
+                b't' | b'n' | b'r' => {
+                    if !allow_ws_escapes {
+                        return Err(JsonLimitError::DisallowedControlChar);
+                    }
+                    raw_len = raw_len.saturating_add(2);
+                    if raw_len > max_raw_bytes {
+                        return Err(JsonLimitError::MaxStringBytesExceeded);
+                    }
+                    if let Some(cap) = key_capture.as_deref_mut() {
+                        let decoded = match esc {
+                            b't' => b'\t',
+                            b'n' => b'\n',
+                            _ => b'\r',
+                        };
+                        cap.push_byte(decoded);
+                    }
+                    *pos += 2;
+                }
+                b'b' | b'f' => {
+                    return Err(JsonLimitError::DisallowedControlChar);
+                }
+                b'u' => {
+                    if *pos + 6 > input.len() {
+                        return Err(JsonLimitError::InvalidUnicodeEscape);
+                    }
+                    let cu = parse_hex4(&input[*pos + 2..*pos + 6])
+                        .ok_or(JsonLimitError::InvalidUnicodeEscape)?;
+                    if cu == 0x0000 || cu == 0x007F {
+                        return Err(JsonLimitError::DisallowedControlChar);
+                    }
+                    if (0x0001..=0x001F).contains(&cu) {
+                        if matches!(cu, 0x0009 | 0x000A | 0x000D) && allow_ws_escapes {
+                            raw_len = raw_len.saturating_add(6);
+                            if raw_len > max_raw_bytes {
+                                return Err(JsonLimitError::MaxStringBytesExceeded);
+                            }
+                            if let Some(cap) = key_capture.as_deref_mut() {
+                                cap.push_byte(cu as u8);
+                            }
+                            *pos += 6;
+                        } else {
+                            return Err(JsonLimitError::DisallowedControlChar);
+                        }
+                    } else if (0xDC00..=0xDFFF).contains(&cu) {
+                        return Err(JsonLimitError::InvalidSurrogatePair);
+                    } else if (0xD800..=0xDBFF).contains(&cu) {
+                        if *pos + 12 > input.len()
+                            || input[*pos + 6] != b'\\'
+                            || input[*pos + 7] != b'u'
+                        {
+                            return Err(JsonLimitError::InvalidSurrogatePair);
+                        }
+                        let low = parse_hex4(&input[*pos + 8..*pos + 12])
+                            .ok_or(JsonLimitError::InvalidSurrogatePair)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(JsonLimitError::InvalidSurrogatePair);
+                        }
+                        raw_len = raw_len.saturating_add(12);
+                        if raw_len > max_raw_bytes {
+                            return Err(JsonLimitError::MaxStringBytesExceeded);
+                        }
+                        if let Some(cap) = key_capture.as_deref_mut() {
+                            let scalar =
+                                0x1_0000 + (((cu as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(scalar)
+                                .ok_or(JsonLimitError::InvalidSurrogatePair)?;
+                            cap.push_char(ch);
+                        }
+                        *pos += 12;
+                    } else {
+                        raw_len = raw_len.saturating_add(6);
+                        if raw_len > max_raw_bytes {
+                            return Err(JsonLimitError::MaxStringBytesExceeded);
+                        }
+                        if let Some(cap) = key_capture.as_deref_mut() {
+                            let ch = char::from_u32(cu as u32)
+                                .ok_or(JsonLimitError::InvalidUnicodeEscape)?;
+                            cap.push_char(ch);
+                        }
+                        *pos += 6;
+                    }
+                }
+                _ => return Err(JsonLimitError::InvalidEscape),
+            }
+        } else {
+            if b == 0x7F {
+                return Err(JsonLimitError::DisallowedControlChar);
+            }
+            raw_len = raw_len.saturating_add(1);
+            if raw_len > max_raw_bytes {
+                return Err(JsonLimitError::MaxStringBytesExceeded);
+            }
+            if let Some(cap) = key_capture.as_deref_mut() {
+                cap.push_byte(b);
+            }
+            *pos += 1;
+        }
+    }
+
+    Err(JsonLimitError::TruncatedString)
+}
+
+fn scan_json_number(input: &[u8], pos: &mut usize) -> Result<(), JsonLimitError> {
+    let start = *pos;
+    let mut num_len = 0usize;
+
+    let advance = |p: &mut usize, nlen: &mut usize| -> Result<u8, JsonLimitError> {
+        if *nlen >= MAX_JSON_NUMBER_BYTES {
+            return Err(JsonLimitError::NumberTooLong);
+        }
+        let b = input[*p];
+        *p += 1;
+        *nlen += 1;
+        Ok(b)
+    };
+
+    let mut is_neg = false;
+    let mut is_float = false;
+
+    if *pos < input.len() && input[*pos] == b'-' {
+        advance(pos, &mut num_len)?;
+        is_neg = true;
+        if *pos >= input.len() || !input[*pos].is_ascii_digit() {
+            return Err(JsonLimitError::InvalidNumber);
+        }
+    }
+
+    if *pos >= input.len() || !input[*pos].is_ascii_digit() {
+        return Err(JsonLimitError::InvalidNumber);
+    }
+
+    if input[*pos] == b'0' {
+        advance(pos, &mut num_len)?;
+        if *pos < input.len() && input[*pos].is_ascii_digit() {
+            return Err(JsonLimitError::InvalidNumber);
+        }
+    } else {
+        advance(pos, &mut num_len)?;
+        while *pos < input.len() && input[*pos].is_ascii_digit() {
+            advance(pos, &mut num_len)?;
+        }
+    }
+
+    if *pos < input.len() && input[*pos] == b'.' {
+        is_float = true;
+        advance(pos, &mut num_len)?;
+        if *pos >= input.len() || !input[*pos].is_ascii_digit() {
+            return Err(JsonLimitError::InvalidNumber);
+        }
+        while *pos < input.len() && input[*pos].is_ascii_digit() {
+            advance(pos, &mut num_len)?;
+        }
+    }
+
+    if *pos < input.len() && matches!(input[*pos], b'e' | b'E') {
+        is_float = true;
+        advance(pos, &mut num_len)?;
+        if *pos < input.len() && matches!(input[*pos], b'+' | b'-') {
+            advance(pos, &mut num_len)?;
+        }
+        if *pos >= input.len() || !input[*pos].is_ascii_digit() {
+            return Err(JsonLimitError::InvalidNumber);
+        }
+        let mut exp_abs = 0u32;
+        while *pos < input.len() && input[*pos].is_ascii_digit() {
+            let d = advance(pos, &mut num_len)?;
+            exp_abs = exp_abs.saturating_mul(10).saturating_add((d - b'0') as u32);
+            if exp_abs > MAX_JSON_EXPONENT_ABS {
+                return Err(JsonLimitError::NumberOutOfRange);
+            }
+        }
+    }
+
+    if *pos < input.len() && !is_json_delimiter(input[*pos]) {
+        return Err(JsonLimitError::InvalidNumber);
+    }
+
+    let slice =
+        std::str::from_utf8(&input[start..*pos]).map_err(|_| JsonLimitError::InvalidNumber)?;
+    if is_float {
+        let v = slice
+            .parse::<f64>()
+            .map_err(|_| JsonLimitError::NumberOutOfRange)?;
+        if !v.is_finite() {
+            return Err(JsonLimitError::NumberOutOfRange);
+        }
+    } else if is_neg {
+        slice
+            .parse::<i64>()
+            .map_err(|_| JsonLimitError::NumberOutOfRange)?;
+    } else {
+        slice
+            .parse::<u64>()
+            .map_err(|_| JsonLimitError::NumberOutOfRange)?;
+    }
+    Ok(())
+}
+
+fn scan_literal(input: &[u8], pos: &mut usize, expected: &[u8]) -> Result<(), JsonLimitError> {
+    if input.get(*pos..*pos + expected.len()) != Some(expected) {
+        return Err(JsonLimitError::InvalidLiteral);
+    }
+    *pos += expected.len();
+    if *pos < input.len() && !is_json_delimiter(input[*pos]) {
+        return Err(JsonLimitError::InvalidLiteral);
+    }
+    Ok(())
+}
+
+/// Zero-recursion, zero-heap-allocation, fixed-stack single-pass JSON lexical,
+/// structural, duplicate-key (decoded UTF-8 normalized across all 30 protocol
+/// fields and all JSON objects), and subtree limit scanner (§3.3(2)).
+pub fn validate_json_limits_before_parse(
+    input: &[u8],
+    limits: &JsonLimits,
+) -> Result<JsonScanStats, JsonLimitError> {
+    if input.len() > limits.max_bytes {
+        return Err(JsonLimitError::MaxBytesExceeded);
+    }
+    if limits.max_depth == 0
+        || limits.max_depth > MAX_SCANNER_STACK_DEPTH
+        || limits.max_total_nodes == 0
+        || limits.max_total_nodes > MAX_OPEN_KEY_SPANS
+    {
+        return Err(JsonLimitError::InvalidConfig);
+    }
+    if let Some(rule) = limits.subtree
+        && (rule.path.is_empty()
+            || rule.path.len() > 2
+            || rule.max_depth == 0
+            || rule.max_depth > MAX_SCANNER_STACK_DEPTH
+            || rule.max_total_nodes == 0
+            || rule.max_total_nodes > MAX_OPEN_KEY_SPANS)
+    {
+        return Err(JsonLimitError::InvalidConfig);
+    }
+    if std::str::from_utf8(input).is_err() {
+        return Err(JsonLimitError::InvalidUtf8);
+    }
+
+    let mut stack = [ContainerFrame::EMPTY; MAX_SCANNER_STACK_DEPTH];
+    let mut depth: usize = 0;
+
+    let mut open_key_spans = [KeySpan::EMPTY; MAX_OPEN_KEY_SPANS];
+    let mut keys_len: usize = 0;
+
+    let mut stats = JsonScanStats::default();
+    let mut expect = Expect::RootValue;
+    let mut pos: usize = 0;
+
+    let mut path_matched_len: usize = 0;
+    let mut pending_match = PendingSubtreeMatch::None;
+    let mut subtree: Option<SubtreeActive> = None;
+
+    let check_subtree_bytes =
+        |cur_pos: usize, st: &Option<SubtreeActive>| -> Result<(), JsonLimitError> {
+            if let Some(active) = st
+                && cur_pos.saturating_sub(active.start_offset) > active.rule.max_bytes
+            {
+                return Err(JsonLimitError::SubtreeMaxBytesExceeded);
+            }
+            Ok(())
+        };
+
+    loop {
+        while pos < input.len() && is_json_ws(input[pos]) {
+            pos += 1;
+        }
+        check_subtree_bytes(pos, &subtree)?;
+
+        if expect == Expect::Eof {
+            if pos < input.len() {
+                return Err(JsonLimitError::TrailingCharacters);
+            }
+            return Ok(stats);
+        }
+
+        if pos >= input.len() {
+            return Err(JsonLimitError::UnexpectedEof);
+        }
+
+        let b = input[pos];
+        let active_max_object_keys = subtree
+            .as_ref()
+            .map_or(limits.max_object_keys, |s| s.rule.max_object_keys);
+        let active_max_array_items = subtree
+            .as_ref()
+            .map_or(limits.max_array_items, |s| s.rule.max_array_items);
+        let active_max_string_bytes = subtree
+            .as_ref()
+            .map_or(limits.max_string_bytes, |s| s.rule.max_string_bytes);
+        let active_allow_ws = subtree
+            .as_ref()
+            .map_or(limits.allow_ws_escapes, |s| s.rule.allow_ws_escapes);
+
+        match expect {
+            Expect::RootValue => {
+                if limits.require_object_root && b != b'{' {
+                    return Err(JsonLimitError::RootMustBeObject);
+                }
+                expect = Expect::Value;
+                continue;
+            }
+            Expect::ObjectKeyOrEnd => {
+                if b == b'}' {
+                    pos += 1;
+                    debug_assert!(depth > 0);
+                    depth -= 1;
+                    let popped = stack[depth];
+                    if popped.kind != ContainerKind::Object {
+                        return Err(JsonLimitError::MismatchedDelimiter);
+                    }
+                    keys_len = popped.keys_base;
+                    if popped.matched_prefix_step {
+                        path_matched_len -= 1;
+                    }
+                    if popped.is_subtree_root {
+                        check_subtree_bytes(pos, &subtree)?;
+                        subtree = None;
+                    }
+                    expect = if depth == 0 {
+                        Expect::Eof
+                    } else if stack[depth - 1].kind == ContainerKind::Object {
+                        Expect::ObjectCommaOrEnd
+                    } else {
+                        Expect::ArrayCommaOrEnd
+                    };
+                } else if b == b'"' {
+                    expect = Expect::ObjectKey;
+                    continue;
+                } else {
+                    return Err(JsonLimitError::ExpectedObjectKeyOrEnd);
+                }
+            }
+            Expect::ObjectKey => {
+                if b == b'}' {
+                    return Err(JsonLimitError::TrailingComma);
+                }
+                if b != b'"' {
+                    return Err(JsonLimitError::ExpectedObjectKey);
+                }
+                debug_assert!(depth > 0);
+                let frame = &mut stack[depth - 1];
+                if frame.count >= active_max_object_keys {
+                    return Err(JsonLimitError::MaxObjectKeysExceeded);
+                }
+                if stats.total_nodes >= limits.max_total_nodes || keys_len >= MAX_OPEN_KEY_SPANS {
+                    return Err(JsonLimitError::MaxTotalNodesExceeded);
+                }
+                if let Some(ref st) = subtree
+                    && st.nodes >= st.rule.max_total_nodes
+                {
+                    return Err(JsonLimitError::MaxTotalNodesExceeded);
+                }
+
+                let mut cap = KeyDecodeCapture::new();
+                let (key_start, key_end) = scan_json_string(
+                    input,
+                    &mut pos,
+                    active_max_string_bytes,
+                    active_allow_ws,
+                    Some(&mut cap),
+                )?;
+                check_subtree_bytes(pos, &subtree)?;
+
+                let cur_raw = &input[key_start..key_end];
+                let cur_hash16 = fold_hash16(cap.fnv);
+
+                // 1. O(1) protocol field bitmask check (30 frozen protocol fields).
+                if !cap.overflow
+                    && let Some(bit) = protocol_key_bit(&cap.buf[..cap.len])
+                {
+                    if frame.seen_protocol_keys & bit != 0 {
+                        return Err(JsonLimitError::DuplicateKey);
+                    }
+                    frame.seen_protocol_keys |= bit;
+                }
+
+                // 2. Full-object exact decoded duplicate-key check across all spans in this object.
+                for prev in &open_key_spans[frame.keys_base..keys_len] {
+                    if prev.decoded_hash16 == cur_hash16 {
+                        let prev_start = prev.start as usize;
+                        let prev_end = prev_start + prev.len as usize;
+                        if DecodedJsonBytes::new(&input[prev_start..prev_end])
+                            .eq(DecodedJsonBytes::new(cur_raw))
+                        {
+                            return Err(JsonLimitError::DuplicateKey);
+                        }
+                    }
+                }
+
+                if keys_len >= MAX_OPEN_KEY_SPANS {
+                    return Err(JsonLimitError::MaxTotalNodesExceeded);
+                }
+                open_key_spans[keys_len] = KeySpan {
+                    start: key_start as u32,
+                    len: (key_end - key_start) as u16,
+                    decoded_hash16: cur_hash16,
+                };
+                keys_len += 1;
+                frame.count += 1;
+
+                // Check subtree rule matching using decoded key bytes.
+                pending_match = PendingSubtreeMatch::None;
+                if subtree.is_none()
+                    && let Some(rule) = limits.subtree
+                    && depth == path_matched_len + 1
+                    && !cap.overflow
+                    && &cap.buf[..cap.len] == rule.path[path_matched_len].as_bytes()
+                {
+                    if path_matched_len + 1 == rule.path.len() {
+                        pending_match = PendingSubtreeMatch::Leaf;
+                    } else {
+                        pending_match = PendingSubtreeMatch::Prefix;
+                    }
+                }
+
+                expect = Expect::ObjectColon;
+            }
+            Expect::ObjectColon => {
+                if b != b':' {
+                    return Err(JsonLimitError::ExpectedColon);
+                }
+                pos += 1;
+                expect = Expect::Value;
+            }
+            Expect::ArrayValueOrEnd => {
+                if b == b']' {
+                    pos += 1;
+                    debug_assert!(depth > 0);
+                    depth -= 1;
+                    let popped = stack[depth];
+                    if popped.kind != ContainerKind::Array {
+                        return Err(JsonLimitError::MismatchedDelimiter);
+                    }
+                    expect = if depth == 0 {
+                        Expect::Eof
+                    } else if stack[depth - 1].kind == ContainerKind::Object {
+                        Expect::ObjectCommaOrEnd
+                    } else {
+                        Expect::ArrayCommaOrEnd
+                    };
+                } else if b == b',' {
+                    return Err(JsonLimitError::UnexpectedToken);
+                } else {
+                    debug_assert!(depth > 0);
+                    if stack[depth - 1].count >= active_max_array_items {
+                        return Err(JsonLimitError::MaxArrayItemsExceeded);
+                    }
+                    stack[depth - 1].count += 1;
+                    expect = Expect::Value;
+                    continue;
+                }
+            }
+            Expect::Value => {
+                if b == b']' || b == b'}' {
+                    return Err(JsonLimitError::TrailingComma);
+                }
+                let matched = pending_match;
+                pending_match = PendingSubtreeMatch::None;
+
+                // Handle subtree leaf constraints before consuming the value.
+                let mut activate_subtree_root = false;
+                if matched == PendingSubtreeMatch::Leaf {
+                    let rule = limits.subtree.expect("leaf match requires subtree rule");
+                    if b == b'n' {
+                        if !rule.allow_null {
+                            return Err(JsonLimitError::SubtreeMustBeObject);
+                        }
+                        if stats.total_nodes >= limits.max_total_nodes {
+                            return Err(JsonLimitError::MaxTotalNodesExceeded);
+                        }
+                        stats.total_nodes += 1;
+                        scan_literal(input, &mut pos, b"null")?;
+                        stats.saw_subtree_null = true;
+                        expect = if depth == 0 {
+                            Expect::Eof
+                        } else if stack[depth - 1].kind == ContainerKind::Object {
+                            Expect::ObjectCommaOrEnd
+                        } else {
+                            Expect::ArrayCommaOrEnd
+                        };
+                        continue;
+                    } else if b == b'{' {
+                        stats.saw_subtree_object = true;
+                        subtree = Some(SubtreeActive {
+                            base_depth: depth,
+                            start_offset: pos,
+                            nodes: 0,
+                            rule,
+                        });
+                        activate_subtree_root = true;
+                    } else {
+                        return Err(JsonLimitError::SubtreeMustBeObject);
+                    }
+                }
+
+                // Count value node against global and active subtree limits.
+                if stats.total_nodes >= limits.max_total_nodes {
+                    return Err(JsonLimitError::MaxTotalNodesExceeded);
+                }
+                if let Some(ref mut st) = subtree {
+                    if st.nodes >= st.rule.max_total_nodes {
+                        return Err(JsonLimitError::MaxTotalNodesExceeded);
+                    }
+                    st.nodes += 1;
+                }
+                stats.total_nodes += 1;
+
+                match b {
+                    b'{' => {
+                        let next_depth = depth + 1;
+                        let within_outer =
+                            next_depth <= limits.max_depth && next_depth <= MAX_SCANNER_STACK_DEPTH;
+                        let within_subtree = match subtree {
+                            Some(ref st) => (next_depth - st.base_depth) <= st.rule.max_depth,
+                            None => true,
+                        };
+                        if !within_outer || !within_subtree {
+                            return Err(JsonLimitError::MaxDepthExceeded);
+                        }
+                        let matched_prefix_step = matched == PendingSubtreeMatch::Prefix;
+                        if matched_prefix_step {
+                            path_matched_len += 1;
+                        }
+                        stack[depth] = ContainerFrame {
+                            kind: ContainerKind::Object,
+                            count: 0,
+                            keys_base: keys_len,
+                            seen_protocol_keys: 0,
+                            matched_prefix_step,
+                            is_subtree_root: activate_subtree_root,
+                        };
+                        depth = next_depth;
+                        if depth > stats.max_depth {
+                            stats.max_depth = depth;
+                        }
+                        pos += 1;
+                        expect = Expect::ObjectKeyOrEnd;
+                    }
+                    b'[' => {
+                        let active_arr_limit = subtree
+                            .as_ref()
+                            .map_or(limits.max_array_items, |s| s.rule.max_array_items);
+                        if active_arr_limit == 0 {
+                            return Err(JsonLimitError::MaxArrayItemsExceeded);
+                        }
+                        let next_depth = depth + 1;
+                        let within_outer =
+                            next_depth <= limits.max_depth && next_depth <= MAX_SCANNER_STACK_DEPTH;
+                        let within_subtree = match subtree {
+                            Some(ref st) => (next_depth - st.base_depth) <= st.rule.max_depth,
+                            None => true,
+                        };
+                        if !within_outer || !within_subtree {
+                            return Err(JsonLimitError::MaxDepthExceeded);
+                        }
+                        stats.has_array = true;
+                        stack[depth] = ContainerFrame {
+                            kind: ContainerKind::Array,
+                            count: 0,
+                            keys_base: keys_len,
+                            seen_protocol_keys: 0,
+                            matched_prefix_step: false,
+                            is_subtree_root: false,
+                        };
+                        depth = next_depth;
+                        if depth > stats.max_depth {
+                            stats.max_depth = depth;
+                        }
+                        pos += 1;
+                        expect = Expect::ArrayValueOrEnd;
+                    }
+                    b'"' => {
+                        let active_str_limit = subtree
+                            .as_ref()
+                            .map_or(limits.max_string_bytes, |s| s.rule.max_string_bytes);
+                        let active_ws = subtree
+                            .as_ref()
+                            .map_or(limits.allow_ws_escapes, |s| s.rule.allow_ws_escapes);
+                        scan_json_string(input, &mut pos, active_str_limit, active_ws, None)?;
+                        check_subtree_bytes(pos, &subtree)?;
+                        expect = if depth == 0 {
+                            Expect::Eof
+                        } else if stack[depth - 1].kind == ContainerKind::Object {
+                            Expect::ObjectCommaOrEnd
+                        } else {
+                            Expect::ArrayCommaOrEnd
+                        };
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        scan_json_number(input, &mut pos)?;
+                        check_subtree_bytes(pos, &subtree)?;
+                        expect = if depth == 0 {
+                            Expect::Eof
+                        } else if stack[depth - 1].kind == ContainerKind::Object {
+                            Expect::ObjectCommaOrEnd
+                        } else {
+                            Expect::ArrayCommaOrEnd
+                        };
+                    }
+                    b't' => {
+                        scan_literal(input, &mut pos, b"true")?;
+                        check_subtree_bytes(pos, &subtree)?;
+                        expect = if depth == 0 {
+                            Expect::Eof
+                        } else if stack[depth - 1].kind == ContainerKind::Object {
+                            Expect::ObjectCommaOrEnd
+                        } else {
+                            Expect::ArrayCommaOrEnd
+                        };
+                    }
+                    b'f' => {
+                        scan_literal(input, &mut pos, b"false")?;
+                        check_subtree_bytes(pos, &subtree)?;
+                        expect = if depth == 0 {
+                            Expect::Eof
+                        } else if stack[depth - 1].kind == ContainerKind::Object {
+                            Expect::ObjectCommaOrEnd
+                        } else {
+                            Expect::ArrayCommaOrEnd
+                        };
+                    }
+                    b'n' => {
+                        scan_literal(input, &mut pos, b"null")?;
+                        check_subtree_bytes(pos, &subtree)?;
+                        expect = if depth == 0 {
+                            Expect::Eof
+                        } else if stack[depth - 1].kind == ContainerKind::Object {
+                            Expect::ObjectCommaOrEnd
+                        } else {
+                            Expect::ArrayCommaOrEnd
+                        };
+                    }
+                    _ => return Err(JsonLimitError::UnexpectedToken),
+                }
+            }
+            Expect::ObjectCommaOrEnd => {
+                if b == b',' {
+                    pos += 1;
+                    expect = Expect::ObjectKey;
+                } else if b == b'}' {
+                    pos += 1;
+                    debug_assert!(depth > 0);
+                    depth -= 1;
+                    let popped = stack[depth];
+                    if popped.kind != ContainerKind::Object {
+                        return Err(JsonLimitError::MismatchedDelimiter);
+                    }
+                    keys_len = popped.keys_base;
+                    if popped.matched_prefix_step {
+                        path_matched_len -= 1;
+                    }
+                    if popped.is_subtree_root {
+                        check_subtree_bytes(pos, &subtree)?;
+                        subtree = None;
+                    }
+                    expect = if depth == 0 {
+                        Expect::Eof
+                    } else if stack[depth - 1].kind == ContainerKind::Object {
+                        Expect::ObjectCommaOrEnd
+                    } else {
+                        Expect::ArrayCommaOrEnd
+                    };
+                } else if b == b']' {
+                    return Err(JsonLimitError::MismatchedDelimiter);
+                } else {
+                    return Err(JsonLimitError::ExpectedCommaOrEnd);
+                }
+            }
+            Expect::ArrayCommaOrEnd => {
+                if b == b',' {
+                    debug_assert!(depth > 0);
+                    if stack[depth - 1].count >= active_max_array_items {
+                        return Err(JsonLimitError::MaxArrayItemsExceeded);
+                    }
+                    stack[depth - 1].count += 1;
+                    pos += 1;
+                    expect = Expect::Value;
+                } else if b == b']' {
+                    pos += 1;
+                    debug_assert!(depth > 0);
+                    depth -= 1;
+                    let popped = stack[depth];
+                    if popped.kind != ContainerKind::Array {
+                        return Err(JsonLimitError::MismatchedDelimiter);
+                    }
+                    expect = if depth == 0 {
+                        Expect::Eof
+                    } else if stack[depth - 1].kind == ContainerKind::Object {
+                        Expect::ObjectCommaOrEnd
+                    } else {
+                        Expect::ArrayCommaOrEnd
+                    };
+                } else if b == b'}' {
+                    return Err(JsonLimitError::MismatchedDelimiter);
+                } else {
+                    return Err(JsonLimitError::ExpectedCommaOrEnd);
+                }
+            }
+            Expect::Eof => unreachable!(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post-deserialize mandatory protocol validators & payload sanitization (§3.3/§3.5)
+// ---------------------------------------------------------------------------
+
+pub fn validate_hello_ack_invariants(ack: &BridgeIpcResponse) -> Result<(), ProtocolViolation> {
+    let BridgeIpcResponse::HelloAck {
+        ok,
+        tools,
+        error_code,
+    } = ack
+    else {
+        return Err(ProtocolViolation::ExpectedHelloAck);
+    };
+    if *ok {
+        if error_code.is_some() || tools.len() > MAX_BRIDGE_TOOLS {
+            return Err(ProtocolViolation::InvalidHelloAckContract);
+        }
+        for tool in tools {
+            if tool.name.is_empty() || tool.name.len() > 64 || !tool.input_schema.is_object() {
+                return Err(ProtocolViolation::InvalidToolSpec);
+            }
+        }
+    } else if !tools.is_empty() || error_code.is_none() {
+        return Err(ProtocolViolation::InvalidHelloAckContract);
+    }
+    Ok(())
+}
+
+pub fn validate_ipc_response_invariants(
+    resp: &BridgeIpcResponse,
+    raw_len: usize,
+    stats: &JsonScanStats,
+) -> Result<(), ProtocolViolation> {
+    match resp {
+        BridgeIpcResponse::Pong { .. } | BridgeIpcResponse::Revoked { .. } => {
+            if raw_len > 1_024 || stats.max_depth > 2 || stats.has_array || stats.total_nodes > 16 {
+                return Err(ProtocolViolation::ControlFrameLimitsExceeded);
+            }
+            Ok(())
+        }
+        BridgeIpcResponse::ToolResult {
+            ok,
+            payload,
+            error_code,
+            error_message,
+            ..
+        } => {
+            if *ok {
+                if !payload.is_object() || error_code.is_some() || error_message.is_some() {
+                    return Err(ProtocolViolation::InvalidToolResultContract);
+                }
+            } else {
+                if !payload.is_null() {
+                    return Err(ProtocolViolation::InvalidToolResultContract);
+                }
+                let Some(code) = error_code else {
+                    return Err(ProtocolViolation::MissingErrorCode);
+                };
+                let code_str = code.as_str();
+                if code_str.is_empty() || code_str.len() > BridgeToolErrorCode::MAX_WIRE_LEN {
+                    return Err(ProtocolViolation::InvalidErrorCode);
+                }
+                let Some(msg) = error_message.as_deref() else {
+                    return Err(ProtocolViolation::MissingErrorMessage);
+                };
+                if msg.is_empty() || msg.trim().is_empty() || msg.len() > 256 {
+                    return Err(ProtocolViolation::InvalidErrorMessage);
+                }
+            }
+            Ok(())
+        }
+        BridgeIpcResponse::HelloAck { .. } => Err(ProtocolViolation::UnexpectedHandshakeFrame),
+    }
+}
+
+pub fn validate_ipc_request_invariants(
+    req: &BridgeIpcRequest,
+    raw_len: usize,
+    stats: &JsonScanStats,
+    last_request_seq: u64,
+) -> Result<(), ProtocolViolation> {
+    match req {
+        BridgeIpcRequest::Ping { .. }
+        | BridgeIpcRequest::CancelRequest { .. }
+        | BridgeIpcRequest::Close { .. } => {
+            if raw_len > 1_024 || stats.max_depth > 2 || stats.has_array || stats.total_nodes > 16 {
+                return Err(ProtocolViolation::ControlFrameLimitsExceeded);
+            }
+            Ok(())
+        }
+        BridgeIpcRequest::InvokeTool {
+            request_seq,
+            tool_name,
+            arguments,
+            ..
+        } => {
+            if !arguments.is_object()
+                || tool_name.is_empty()
+                || tool_name.len() > 64
+                || *request_seq <= last_request_seq
+            {
+                return Err(ProtocolViolation::InvalidRequestContract);
+            }
+            Ok(())
+        }
+        BridgeIpcRequest::Hello { .. } => Err(ProtocolViolation::UnexpectedHandshakeFrame),
+    }
+}
+
+pub fn sanitize_tool_payload(value: Value) -> Result<Value, BridgeToolErrorCode> {
+    let Value::Object(ref map) = value else {
+        return Err(BridgeToolErrorCode::ExecutionFailed);
+    };
+    if map.keys().any(|key| {
+        RESERVED_SENSITIVE_KEYS
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+    }) {
+        return Err(BridgeToolErrorCode::ExecutionFailed);
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|_| BridgeToolErrorCode::ExecutionFailed)?;
+    if bytes.len() > MAX_TOOL_PAYLOAD_BYTES {
+        return Err(BridgeToolErrorCode::ExecutionFailed);
+    }
+    validate_json_limits_before_parse(&bytes, &TOOL_PAYLOAD_ONLY_LIMITS)
+        .map_err(|_| BridgeToolErrorCode::ExecutionFailed)?;
+    Ok(value)
+}
+
+pub fn sanitize_tool_outcome(request_seq: u64, outcome: BridgeToolOutcome) -> BridgeIpcResponse {
+    match outcome {
+        BridgeToolOutcome::Ok(value) => match sanitize_tool_payload(value) {
+            Ok(sanitized) => BridgeIpcResponse::ToolResult {
+                request_seq,
+                ok: true,
+                payload: sanitized,
+                error_code: None,
+                error_message: None,
+            },
+            Err(code) => BridgeIpcResponse::ToolResult {
+                request_seq,
+                ok: false,
+                payload: Value::Null,
+                error_code: Some(code),
+                error_message: Some(code.static_message().to_owned()),
+            },
+        },
+        BridgeToolOutcome::Err(code) => BridgeIpcResponse::ToolResult {
+            request_seq,
+            ok: false,
+            payload: Value::Null,
+            error_code: Some(code),
+            error_message: Some(code.static_message().to_owned()),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded incremental stdio line reader (never calls read_line / lines, §3.5)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedStdioLine {
+    Line(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+/// Reads at most `MAX_STDIO_LINE_BYTES + 1` bytes looking for `\n`.
+/// Never uses `read_line`/`lines`, bounding memory and CPU on unterminated
+/// streams. Strips optional trailing `\r`.
+pub async fn read_bounded_stdio_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<BoundedStdioLine> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(BoundedStdioLine::Eof);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedStdioLine::Line(std::mem::take(buf)));
+        }
+
+        if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl_idx > MAX_STDIO_LINE_BYTES {
+                reader.consume(nl_idx + 1);
+                buf.clear();
+                return Ok(BoundedStdioLine::TooLong);
+            }
+            buf.extend_from_slice(&available[..nl_idx]);
+            reader.consume(nl_idx + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedStdioLine::Line(std::mem::take(buf)));
+        }
+
+        let remaining_cap = (MAX_STDIO_LINE_BYTES + 1).saturating_sub(buf.len());
+        if available.len() >= remaining_cap {
+            reader.consume(remaining_cap);
+            buf.clear();
+            return Ok(BoundedStdioLine::TooLong);
+        }
+        buf.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict string-level path validation (§2.1 T3, §3.7)
+// ---------------------------------------------------------------------------
+
+pub fn validate_strict_absolute_path(path: &Path) -> Result<Vec<String>, BridgeError> {
+    let raw = path.to_str().ok_or(BridgeError::PathValidationFailed)?;
+    if raw.is_empty()
+        || raw.len() > 4_096
+        || !raw.starts_with('/')
+        || raw.contains("//")
+        || (raw.len() > 1 && raw.ends_with('/'))
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(BridgeError::PathValidationFailed);
+    }
+    let mut segments = Vec::new();
+    for seg in raw[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(BridgeError::PathValidationFailed);
+        }
+        segments.push(seg.to_owned());
+    }
+    if segments.is_empty() {
+        return Err(BridgeError::PathValidationFailed);
+    }
+    Ok(segments)
+}
+
+// ---------------------------------------------------------------------------
+// Syscall traits (zero-escape ZST in prod; fake/procfs backends in #[cfg(test)])
+// ---------------------------------------------------------------------------
+
+trait FdCloseSyscalls {
+    fn close_range(&self, first: u32, last: u32, flags: u32) -> Result<(), i32>;
+    fn open_proc_self_fd(&self) -> Result<i32, i32>;
+    fn lseek_zero(&self, dir_fd: i32) -> Result<(), i32>;
+    fn getdents64(&self, dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32>;
+    fn close_fd(&self, fd: i32) -> Result<(), i32>;
+}
+
+trait FdAuditSyscalls {
+    fn open_proc_self_fd(&self) -> Result<i32, i32>;
+    fn getdents64(&self, dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32>;
+    fn close_fd(&self, fd: i32) -> Result<(), i32>;
+    fn fcntl_getfd(&self, fd: i32) -> Result<i32, i32>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupAuditError {
+    InvalidFixedFds,
+    OpenProcSelfFdFailed(i32),
+    GetdentsFailed(i32),
+    InvalidFdEntry,
+    UnexpectedInheritedFd(i32),
+    MissingRequiredFd(i32),
+    ScanDirCloseFailed(i32),
+    ScanDirStillOpen,
+    ScanDirVerifyFailed(i32),
+}
+
+trait ReaperBackend: Send + 'static {
+    fn kill_process_group(&self, pgid: u32, sig: i32) -> Result<(), i32>;
+    fn kill_pid(&self, pid: u32, sig: i32) -> Result<(), i32>;
+    fn waitpid_nohang(&self, pid: u32) -> Result<WaitOutcome, i32>;
+    fn probe_alive(&self, pid: u32, expected_starttime: u64) -> ProbeOutcome;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollExitOutcome {
+    Exited,
+    TimedOut,
+    Error(i32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveProcStat {
+    state: u8,
+    ppid: u32,
+    starttime_ticks: u64,
+}
+
+trait SweepProcessBackend {
+    fn check_pidfd_supported(&self) -> Result<(), BridgeError>;
+    fn current_boot_id(&self) -> Result<String, BridgeError>;
+    fn current_euid(&self) -> u32;
+    fn read_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError>;
+    fn read_proc_exe_dev_ino(&self, pid: u32) -> Result<Option<(u64, u64)>, BridgeError>;
+    fn read_proc_uid(&self, pid: u32) -> Result<Option<u32>, BridgeError>;
+    fn read_proc_cmdline(&self, pid: u32) -> Result<Option<Vec<Vec<u8>>>, BridgeError>;
+    fn pidfd_open(&self, pid: u32) -> Result<Option<i32>, BridgeError>;
+    fn pidfd_send_signal(&self, pidfd: i32, sig: i32) -> Result<bool, BridgeError>;
+    fn poll_pidfd_exit(&self, pidfd: i32, timeout: Duration) -> PollExitOutcome;
+    fn close_pidfd(&self, pidfd: i32);
+}
+
+/// Strictly parses a NUL-terminated ASCII decimal FD name from `linux_dirent64`.
+fn parse_ascii_fd_name(name: &[u8]) -> Option<i32> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut acc: i32 = 0;
+    for &b in name {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+    }
+    Some(acc)
+}
+
+/// Parses `linux_dirent64` entries in `buf[..nread]`, calling `on_fd` for each
+/// non-`.`/`..` entry. Zero heap allocation, async-signal-safe.
+fn parse_dirents64<F>(buf: &[u8], nread: usize, mut on_fd: F) -> Result<(), i32>
+where
+    F: FnMut(i32) -> Result<bool, i32>,
+{
+    let mut offset = 0usize;
+    while offset < nread {
+        if offset + 20 > nread {
+            return Err(libc::EINVAL);
+        }
+        let reclen = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
+        if reclen < 20 || offset + reclen > nread {
+            return Err(libc::EINVAL);
+        }
+        let name_area = &buf[offset + 19..offset + reclen];
+        let Some(nul_pos) = name_area.iter().position(|&b| b == 0) else {
+            return Err(libc::EINVAL);
+        };
+        let name = &name_area[..nul_pos];
+        if name != b"." && name != b".." {
+            let Some(fd) = parse_ascii_fd_name(name) else {
+                return Err(libc::EINVAL);
+            };
+            if !on_fd(fd)? {
+                return Ok(());
+            }
+        }
+        offset += reclen;
+    }
+    Ok(())
+}
+
+/// Provably closes all file descriptors `>= 5` (100% async-signal-safe, zero
+/// heap allocation). Uses `SYS_close_range(5, u32::MAX, 0)` first, falling back
+/// ONLY on `ENOSYS` to `/proc/self/fd` `getdents64` + `lseek(0)` rewind.
+/// Any failure (including non-`ENOSYS` `close_range` or closing `dir_fd`) fails closed.
+fn close_fds_ge_5_with<S: FdCloseSyscalls>(sys: &S) -> Result<(), i32> {
+    match sys.close_range(5, u32::MAX, 0) {
+        Ok(()) => return Ok(()),
+        Err(errno) if errno != libc::ENOSYS => return Err(errno),
+        Err(_) => {}
+    }
+
+    let dir_fd = sys.open_proc_self_fd()?;
+    let mut buf = [0u8; 4_096];
+    let mut batch = [0i32; 64];
+
+    let mut loop_res: Result<(), i32> = Err(libc::ELOOP);
+    for _pass in 0..MAX_CLOSE_PASSES {
+        if let Err(e) = sys.lseek_zero(dir_fd) {
+            loop_res = Err(e);
+            break;
+        }
+        let mut batch_len = 0usize;
+        let mut scan_err: Option<i32> = None;
+
+        loop {
+            match sys.getdents64(dir_fd, &mut buf) {
+                Ok(0) => break,
+                Ok(nread) => {
+                    if let Err(e) = parse_dirents64(&buf, nread, |fd| {
+                        if fd >= 5 && fd != dir_fd {
+                            batch[batch_len] = fd;
+                            batch_len += 1;
+                            if batch_len >= batch.len() {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }) {
+                        scan_err = Some(e);
+                        break;
+                    }
+                    if batch_len >= batch.len() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    scan_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = scan_err {
+            loop_res = Err(e);
+            break;
+        }
+        if batch_len == 0 {
+            loop_res = Ok(());
+            break;
+        }
+
+        let mut close_err: Option<i32> = None;
+        for &fd in &batch[..batch_len] {
+            if let Err(e) = sys.close_fd(fd)
+                && e != libc::EBADF
+            {
+                close_err = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = close_err {
+            loop_res = Err(e);
+            break;
+        }
+    }
+
+    let close_dir_res = sys.close_fd(dir_fd);
+    loop_res.and(close_dir_res)
+}
+
+fn scan_proc_self_fd_entries<S: FdAuditSyscalls>(
+    sys: &S,
+    scan_dir_fd: i32,
+    expected_ipc_fd: i32,
+    expected_bootstrap_fd: i32,
+) -> Result<(), StartupAuditError> {
+    let mut buf = [0u8; 4_096];
+    let mut saw_ipc = false;
+    let mut saw_bootstrap = false;
+
+    loop {
+        let nread = sys
+            .getdents64(scan_dir_fd, &mut buf)
+            .map_err(StartupAuditError::GetdentsFailed)?;
+        if nread == 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < nread {
+            if offset + 20 > nread {
+                return Err(StartupAuditError::InvalidFdEntry);
+            }
+            let reclen = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
+            if reclen < 20 || offset + reclen > nread {
+                return Err(StartupAuditError::InvalidFdEntry);
+            }
+            let name_area = &buf[offset + 19..offset + reclen];
+            let Some(nul_pos) = name_area.iter().position(|&b| b == 0) else {
+                return Err(StartupAuditError::InvalidFdEntry);
+            };
+            let name = &name_area[..nul_pos];
+            if name != b"." && name != b".." {
+                let fd = parse_ascii_fd_name(name).ok_or(StartupAuditError::InvalidFdEntry)?;
+                if fd == expected_ipc_fd {
+                    saw_ipc = true;
+                } else if fd == expected_bootstrap_fd {
+                    saw_bootstrap = true;
+                } else if !(fd == 0 || fd == 1 || fd == 2 || fd == scan_dir_fd) {
+                    return Err(StartupAuditError::UnexpectedInheritedFd(fd));
+                }
+            }
+            offset += reclen;
+        }
+    }
+
+    if !saw_ipc {
+        return Err(StartupAuditError::MissingRequiredFd(expected_ipc_fd));
+    }
+    if !saw_bootstrap {
+        return Err(StartupAuditError::MissingRequiredFd(expected_bootstrap_fd));
+    }
+    Ok(())
+}
+
+/// Stage-1 synchronous FD audit (§3.2(3), B7): unconditionally closes
+/// `scan_dir_fd` and verifies `fcntl(scan_dir_fd, F_GETFD) == Err(EBADF)` on
+/// ALL paths (both `Ok` and every `audit_err` path) before returning.
+fn audit_startup_fds_with<S: FdAuditSyscalls>(
+    sys: &S,
+    ipc_fd: u32,
+    bootstrap_fd: u32,
+) -> Result<(), StartupAuditError> {
+    if ipc_fd != FIXED_BRIDGE_IPC_FD || bootstrap_fd != FIXED_BRIDGE_BOOTSTRAP_FD {
+        return Err(StartupAuditError::InvalidFixedFds);
+    }
+    let scan_dir_fd = sys
+        .open_proc_self_fd()
+        .map_err(StartupAuditError::OpenProcSelfFdFailed)?;
+
+    let audit_res = scan_proc_self_fd_entries(
+        sys,
+        scan_dir_fd,
+        FIXED_BRIDGE_IPC_FD as i32,
+        FIXED_BRIDGE_BOOTSTRAP_FD as i32,
+    );
+
+    let close_res = sys.close_fd(scan_dir_fd);
+    let ebadf_res = match sys.fcntl_getfd(scan_dir_fd) {
+        Err(e) if e == libc::EBADF => Ok(()),
+        Ok(_) => Err(StartupAuditError::ScanDirStillOpen),
+        Err(e) => Err(StartupAuditError::ScanDirVerifyFailed(e)),
+    };
+
+    if let Err(e) = close_res {
+        return Err(StartupAuditError::ScanDirCloseFailed(e));
+    }
+    ebadf_res?;
+    audit_res?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap payload codec (6 exact NUL-terminated segments, §3.1/§3.2)
+// ---------------------------------------------------------------------------
+
+struct ParsedBootstrap {
+    bridge_id: String,
+    parent_session_id: String,
+    environment_id: String,
+    connection_generation: u64,
+    capability: String,
+}
+
+impl Drop for ParsedBootstrap {
+    fn drop(&mut self) {
+        // SAFETY: zeroing UTF-8 ASCII bytes in place before dropping `String`.
+        unsafe {
+            wipe_bytes(self.capability.as_bytes_mut());
+        }
+    }
+}
+
+fn encode_bootstrap_payload(
+    bridge_id: &str,
+    parent_session_id: &str,
+    environment_id: &str,
+    connection_generation: u64,
+    capability_b64url: &str,
+) -> Result<Vec<u8>, BridgeError> {
+    let gen_str = connection_generation.to_string();
+    for field in [
+        bridge_id,
+        parent_session_id,
+        environment_id,
+        gen_str.as_str(),
+        capability_b64url,
+    ] {
+        if field.is_empty() || field.as_bytes().contains(&0) {
+            return Err(BridgeError::InvalidConfig);
+        }
+    }
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"v1\0");
+    out.extend_from_slice(bridge_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(parent_session_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(environment_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(gen_str.as_bytes());
+    out.push(0);
+    out.extend_from_slice(capability_b64url.as_bytes());
+    out.push(0);
+    if out.len() > MAX_BOOTSTRAP_BYTES {
+        wipe_bytes(&mut out);
+        return Err(BridgeError::InvalidConfig);
+    }
+    Ok(out)
+}
+
+fn parse_bootstrap_payload(bytes: &[u8]) -> Result<ParsedBootstrap, BridgeError> {
+    if bytes.is_empty() || bytes.len() > MAX_BOOTSTRAP_BYTES || bytes.last() != Some(&0) {
+        return Err(BridgeError::HandshakeFailed);
+    }
+    let body = &bytes[..bytes.len() - 1];
+    let parts: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+    if parts.len() != 6 {
+        return Err(BridgeError::HandshakeFailed);
+    }
+    if parts[0] != b"v1" {
+        return Err(BridgeError::HandshakeFailed);
+    }
+    let bridge_id = std::str::from_utf8(parts[1])
+        .map_err(|_| BridgeError::HandshakeFailed)?
+        .to_owned();
+    let parent_session_id = std::str::from_utf8(parts[2])
+        .map_err(|_| BridgeError::HandshakeFailed)?
+        .to_owned();
+    let environment_id = std::str::from_utf8(parts[3])
+        .map_err(|_| BridgeError::HandshakeFailed)?
+        .to_owned();
+    let gen_str = std::str::from_utf8(parts[4]).map_err(|_| BridgeError::HandshakeFailed)?;
+    let connection_generation = gen_str
+        .parse::<u64>()
+        .map_err(|_| BridgeError::HandshakeFailed)?;
+    let capability = std::str::from_utf8(parts[5])
+        .map_err(|_| BridgeError::HandshakeFailed)?
+        .to_owned();
+
+    if bridge_id.is_empty()
+        || bridge_id.len() > 128
+        || parent_session_id.is_empty()
+        || parent_session_id.len() > 128
+        || environment_id.is_empty()
+        || environment_id.len() > 128
+        || connection_generation == 0
+        || capability.is_empty()
+        || capability.len() > 128
+    {
+        return Err(BridgeError::HandshakeFailed);
+    }
+
+    Ok(ParsedBootstrap {
+        bridge_id,
+        parent_session_id,
+        environment_id,
+        connection_generation,
+        capability,
+    })
+}
+
+/// Parses `/proc/<pid>/stat` safely even when `comm` contains spaces or `)`.
+fn parse_proc_stat_bytes(data: &[u8]) -> Option<LiveProcStat> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (_, after_comm) = text.rsplit_once(')')?;
+    let mut iter = after_comm.split_ascii_whitespace();
+    let state_str = iter.next()?;
+    let state = *state_str.as_bytes().first()?;
+    let ppid = iter.next()?.parse::<u32>().ok()?;
+    // After ')': index 0 = field 3 (state), index 1 = field 4 (ppid), ..., index 19 = field 22 (starttime).
+    let starttime_str = iter.nth(17)?;
+    let starttime_ticks = starttime_str.parse::<u64>().ok()?;
+    Some(LiveProcStat {
+        state,
+        ppid,
+        starttime_ticks,
+    })
+}
+
+/// Verifies `/proc/<pid>/cmdline` exact 6-segment Mode A invocation (§3.7, B6).
+fn is_exact_bridge_cmdline(segments: &[Vec<u8>]) -> bool {
+    segments.len() == 6
+        && !segments[0].is_empty()
+        && segments[1].as_slice() == b"mcp-bridge"
+        && segments[2].as_slice() == b"--ipc-fd"
+        && segments[3].as_slice() == b"3"
+        && segments[4].as_slice() == b"--bootstrap-fd"
+        && segments[5].as_slice() == b"4"
+}
+
+fn parse_proc_cmdline_bytes(raw: &[u8]) -> Vec<Vec<u8>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = raw.strip_suffix(b"\0").unwrap_or(raw);
+    trimmed.split(|&b| b == 0).map(|s| s.to_vec()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Linux-specific implementation (FD ops, PinnedRuntimeDir, IPC, Reaper, Sweep)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+    use tokio::io::unix::AsyncFd;
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    // --- ZST Production Syscall Implementations (zero test escape hatches) ---
+
+    pub(super) struct LinuxFdCloseSyscalls;
+
+    impl FdCloseSyscalls for LinuxFdCloseSyscalls {
+        fn close_range(&self, first: u32, last: u32, flags: u32) -> Result<(), i32> {
+            // SAFETY: Direct Linux `close_range` syscall; async-signal-safe.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    first as libc::c_uint,
+                    last as libc::c_uint,
+                    flags as libc::c_uint,
+                )
+            };
+            if rc == 0 { Ok(()) } else { Err(last_errno()) }
+        }
+
+        fn open_proc_self_fd(&self) -> Result<i32, i32> {
+            open_proc_self_fd_raw()
+        }
+
+        fn lseek_zero(&self, dir_fd: i32) -> Result<(), i32> {
+            // SAFETY: Async-signal-safe lseek on open directory FD.
+            let rc = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_SET) };
+            if rc < 0 { Err(last_errno()) } else { Ok(()) }
+        }
+
+        fn getdents64(&self, dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+            getdents64_raw(dir_fd, buf)
+        }
+
+        fn close_fd(&self, fd: i32) -> Result<(), i32> {
+            // SAFETY: Async-signal-safe close syscall.
+            let rc = unsafe { libc::close(fd) };
+            if rc == 0 { Ok(()) } else { Err(last_errno()) }
+        }
+    }
+
+    pub(super) struct LinuxFdAuditSyscalls;
+
+    impl FdAuditSyscalls for LinuxFdAuditSyscalls {
+        fn open_proc_self_fd(&self) -> Result<i32, i32> {
+            open_proc_self_fd_raw()
+        }
+
+        fn getdents64(&self, dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+            getdents64_raw(dir_fd, buf)
+        }
+
+        fn close_fd(&self, fd: i32) -> Result<(), i32> {
+            // SAFETY: Direct close syscall.
+            let rc = unsafe { libc::close(fd) };
+            if rc == 0 { Ok(()) } else { Err(last_errno()) }
+        }
+
+        fn fcntl_getfd(&self, fd: i32) -> Result<i32, i32> {
+            // SAFETY: Direct fcntl(F_GETFD) syscall.
+            let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if rc < 0 { Err(last_errno()) } else { Ok(rc) }
+        }
+    }
+
+    pub(super) struct LinuxReaperBackend;
+
+    impl ReaperBackend for LinuxReaperBackend {
+        fn kill_process_group(&self, pgid: u32, sig: i32) -> Result<(), i32> {
+            if pgid == 0 || pgid > i32::MAX as u32 {
+                return Err(libc::EINVAL);
+            }
+            // SAFETY: Sending signal to isolated child process group `-pgid`.
+            let rc = unsafe { libc::kill(-(pgid as libc::pid_t), sig) };
+            if rc == 0 { Ok(()) } else { Err(last_errno()) }
+        }
+
+        fn kill_pid(&self, pid: u32, sig: i32) -> Result<(), i32> {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return Err(libc::EINVAL);
+            }
+            // SAFETY: Sending signal to child PID.
+            let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+            if rc == 0 { Ok(()) } else { Err(last_errno()) }
+        }
+
+        fn waitpid_nohang(&self, pid: u32) -> Result<WaitOutcome, i32> {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return Err(libc::EINVAL);
+            }
+            let mut status: libc::c_int = 0;
+            // SAFETY: Single non-blocking waitpid(WNOHANG) call.
+            let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            if rc > 0 {
+                Ok(WaitOutcome::Exited(status))
+            } else if rc == 0 {
+                Ok(WaitOutcome::StillRunning)
+            } else {
+                Err(last_errno())
+            }
+        }
+
+        fn probe_alive(&self, pid: u32, expected_starttime: u64) -> ProbeOutcome {
+            match pidfd_open_raw(pid) {
+                Ok(Some(fd)) => {
+                    // Close test pidfd after inspecting `/proc/<pid>/stat`.
+                    let outcome = match read_proc_stat_raw(pid) {
+                        Ok(Some(st))
+                            if st.state != b'Z' && st.starttime_ticks == expected_starttime =>
+                        {
+                            ProbeOutcome::Alive
+                        }
+                        _ => ProbeOutcome::Absent,
+                    };
+                    // SAFETY: `fd` was returned by `pidfd_open`.
+                    unsafe {
+                        let _ = libc::close(fd);
+                    }
+                    outcome
+                }
+                Ok(None) => ProbeOutcome::Absent,
+                Err(_) => ProbeOutcome::Alive,
+            }
+        }
+    }
+
+    pub(super) struct LinuxSweepProcessBackend;
+
+    impl SweepProcessBackend for LinuxSweepProcessBackend {
+        fn check_pidfd_supported(&self) -> Result<(), BridgeError> {
+            check_pidfd_self_support()
+        }
+
+        fn current_boot_id(&self) -> Result<String, BridgeError> {
+            read_boot_id_raw()
+        }
+
+        fn current_euid(&self) -> u32 {
+            // SAFETY: `geteuid` has no preconditions.
+            unsafe { libc::geteuid() }
+        }
+
+        fn read_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+            read_proc_stat_raw(pid)
+        }
+
+        fn read_proc_exe_dev_ino(&self, pid: u32) -> Result<Option<(u64, u64)>, BridgeError> {
+            read_proc_exe_dev_ino_raw(pid)
+        }
+
+        fn read_proc_uid(&self, pid: u32) -> Result<Option<u32>, BridgeError> {
+            read_proc_uid_raw(pid)
+        }
+
+        fn read_proc_cmdline(&self, pid: u32) -> Result<Option<Vec<Vec<u8>>>, BridgeError> {
+            read_proc_cmdline_raw(pid)
+        }
+
+        fn pidfd_open(&self, pid: u32) -> Result<Option<i32>, BridgeError> {
+            pidfd_open_raw(pid)
+        }
+
+        fn pidfd_send_signal(&self, pidfd: i32, sig: i32) -> Result<bool, BridgeError> {
+            pidfd_send_signal_raw(pidfd, sig)
+        }
+
+        fn poll_pidfd_exit(&self, pidfd: i32, timeout: Duration) -> PollExitOutcome {
+            poll_pidfd_exit_raw(pidfd, timeout)
+        }
+
+        fn close_pidfd(&self, pidfd: i32) {
+            // SAFETY: `pidfd` is exclusively owned by the caller.
+            unsafe {
+                let _ = libc::close(pidfd);
+            }
+        }
+    }
+
+    #[inline]
+    fn last_errno() -> i32 {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)
+    }
+
+    fn open_proc_self_fd_raw() -> Result<i32, i32> {
+        const PATH: &[u8] = b"/proc/self/fd\0";
+        // SAFETY: Static NUL-terminated path; async-signal-safe `open`.
+        let fd = unsafe {
+            libc::open(
+                PATH.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 { Err(last_errno()) } else { Ok(fd) }
+    }
+
+    fn getdents64_raw(dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+        // SAFETY: Valid mutable buffer passed to Linux `getdents64`; async-signal-safe.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir_fd as libc::c_uint,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        if rc < 0 {
+            Err(last_errno())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+
+    pub(super) fn getrandom_bytes<const N: usize>() -> Result<[u8; N], BridgeError> {
+        let mut buf = [0u8; N];
+        let mut filled = 0usize;
+        while filled < N {
+            // SAFETY: Writing into valid unaliased slice of `buf`.
+            let rc = unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), N - filled, 0) };
+            if rc < 0 {
+                let err = last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                return Err(BridgeError::SystemCallFailed);
+            }
+            if rc == 0 {
+                return Err(BridgeError::SystemCallFailed);
+            }
+            filled += rc as usize;
+        }
+        Ok(buf)
+    }
+
+    pub(super) fn check_pidfd_self_support() -> Result<(), BridgeError> {
+        // SAFETY: `getpid` is always safe.
+        let pid = unsafe { libc::getpid() } as u32;
+        match pidfd_open_raw(pid)? {
+            Some(fd) => {
+                // SAFETY: Valid FD returned by `pidfd_open`.
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+                Ok(())
+            }
+            None => Err(BridgeError::SystemCallFailed),
+        }
+    }
+
+    fn pidfd_open_raw(pid: u32) -> Result<Option<i32>, BridgeError> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Ok(None);
+        }
+        // SAFETY: Linux `pidfd_open(pid, 0)`.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        if rc >= 0 {
+            Ok(Some(rc as i32))
+        } else {
+            match last_errno() {
+                libc::ESRCH => Ok(None),
+                libc::ENOSYS => Err(BridgeError::UnsupportedPlatform),
+                _ => Err(BridgeError::SystemCallFailed),
+            }
+        }
+    }
+
+    /// Returns `Ok(true)` if signal was delivered, `Ok(false)` if `ESRCH` (already dead).
+    fn pidfd_send_signal_raw(pidfd: i32, sig: i32) -> Result<bool, BridgeError> {
+        // SAFETY: Linux `pidfd_send_signal(pidfd, sig, NULL, 0)`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd as libc::c_int,
+                sig as libc::c_int,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            Ok(true)
+        } else {
+            match last_errno() {
+                libc::ESRCH => Ok(false),
+                libc::ENOSYS => Err(BridgeError::UnsupportedPlatform),
+                _ => Err(BridgeError::SystemCallFailed),
+            }
+        }
+    }
+
+    fn poll_pidfd_exit_raw(pidfd: i32, timeout: Duration) -> PollExitOutcome {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            let remaining_ms = if now >= deadline {
+                0
+            } else {
+                let rem = deadline.saturating_duration_since(now);
+                rem.as_millis().clamp(1, i32::MAX as u128) as i32
+            };
+            let mut pfd = libc::pollfd {
+                fd: pidfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: Valid single-element `pollfd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+            if rc > 0 {
+                if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                    return PollExitOutcome::Exited;
+                }
+                return PollExitOutcome::Error(libc::EIO);
+            } else if rc == 0 {
+                return PollExitOutcome::TimedOut;
+            } else {
+                let err = last_errno();
+                if err == libc::EINTR {
+                    if Instant::now() >= deadline {
+                        return PollExitOutcome::TimedOut;
+                    }
+                    continue;
+                }
+                return PollExitOutcome::Error(err);
+            }
+        }
+    }
+
+    fn read_boot_id_raw() -> Result<String, BridgeError> {
+        let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| BridgeError::UnsupportedPlatform)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(BridgeError::UnsupportedPlatform);
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    pub(super) fn read_proc_stat_raw(pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+        let path = format!("/proc/{pid}/stat");
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(parse_proc_stat_bytes(&bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+            Err(_) => Err(BridgeError::IoFailed),
+        }
+    }
+
+    pub(super) fn read_proc_exe_dev_ino_raw(pid: u32) -> Result<Option<(u64, u64)>, BridgeError> {
+        let cpath = CString::new(format!("/proc/{pid}/exe"))
+            .map_err(|_| BridgeError::PathValidationFailed)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `stat` follows the magic `/proc/<pid>/exe` link to target inode.
+        let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st) };
+        if rc == 0 {
+            Ok(Some((st.st_dev, st.st_ino)))
+        } else {
+            let err = last_errno();
+            if matches!(err, libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM) {
+                Ok(None)
+            } else {
+                Err(BridgeError::IoFailed)
+            }
+        }
+    }
+
+    fn read_proc_uid_raw(pid: u32) -> Result<Option<u32>, BridgeError> {
+        let cpath =
+            CString::new(format!("/proc/{pid}")).map_err(|_| BridgeError::PathValidationFailed)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `stat` on `/proc/<pid>` directory.
+        let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st) };
+        if rc == 0 {
+            Ok(Some(st.st_uid))
+        } else {
+            let err = last_errno();
+            if err == libc::ENOENT || err == libc::ESRCH {
+                Ok(None)
+            } else {
+                Err(BridgeError::IoFailed)
+            }
+        }
+    }
+
+    fn read_proc_cmdline_raw(pid: u32) -> Result<Option<Vec<Vec<u8>>>, BridgeError> {
+        let path = format!("/proc/{pid}/cmdline");
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(parse_proc_cmdline_bytes(&bytes))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+            Err(_) => Err(BridgeError::IoFailed),
+        }
+    }
+
+    pub(super) fn fstat_raw(fd: RawFd) -> Result<libc::stat, i32> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: Valid pointer to `libc::stat`.
+        let rc = unsafe { libc::fstat(fd, &mut st) };
+        if rc == 0 { Ok(st) } else { Err(last_errno()) }
+    }
+
+    fn fstatat_nofollow_raw(dir_fd: RawFd, name: &CStr) -> Result<libc::stat, i32> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: Valid dirfd, NUL-terminated name, and stat pointer.
+        let rc =
+            unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 { Ok(st) } else { Err(last_errno()) }
+    }
+
+    fn validate_c_segment(name: &str) -> Result<CString, BridgeError> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7F)
+        {
+            return Err(BridgeError::PathValidationFailed);
+        }
+        CString::new(name).map_err(|_| BridgeError::PathValidationFailed)
+    }
+
+    // --- LockedBinary (§2.1 T3) ---
+
+    pub struct LockedBinary {
+        canonical_path: PathBuf,
+        _fd: OwnedFd,
+        dev: u64,
+        ino: u64,
+    }
+
+    impl LockedBinary {
+        pub fn lock(path: &Path) -> Result<Self, BridgeError> {
+            let _ = validate_strict_absolute_path(path)?;
+            let canonical_path =
+                std::fs::canonicalize(path).map_err(|_| BridgeError::BinaryValidationFailed)?;
+            let _ = validate_strict_absolute_path(&canonical_path)?;
+            let cpath = CString::new(
+                canonical_path
+                    .to_str()
+                    .ok_or(BridgeError::BinaryValidationFailed)?,
+            )
+            .map_err(|_| BridgeError::BinaryValidationFailed)?;
+            // SAFETY: Valid NUL-terminated canonical path.
+            let raw_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if raw_fd < 0 {
+                return Err(BridgeError::BinaryValidationFailed);
+            }
+            // SAFETY: `raw_fd` is newly opened and uniquely owned.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::BinaryValidationFailed)?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(BridgeError::BinaryValidationFailed);
+            }
+            Ok(Self {
+                canonical_path,
+                _fd: fd,
+                dev: st.st_dev,
+                ino: st.st_ino,
+            })
+        }
+
+        pub fn current_exe() -> Result<Self, BridgeError> {
+            let exe = std::env::current_exe().map_err(|_| BridgeError::BinaryValidationFailed)?;
+            Self::lock(&exe)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.canonical_path
+        }
+
+        pub fn dev_ino(&self) -> (u64, u64) {
+            (self.dev, self.ino)
+        }
+    }
+
+    // --- PinnedRuntimeDir (§3.7, B6) ---
+
+    pub struct LockedFileHandle {
+        pub(super) _fd: OwnedFd,
+        pub(super) dev_ino: (u64, u64),
+    }
+
+    pub struct PinnedRuntimeDir {
+        fd: OwnedFd,
+        dev: u64,
+        ino: u64,
+    }
+
+    impl fmt::Debug for PinnedRuntimeDir {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PinnedRuntimeDir")
+                .field("dev", &self.dev)
+                .field("ino", &self.ino)
+                .finish()
+        }
+    }
+
+    impl PinnedRuntimeDir {
+        pub fn dev_ino(&self) -> (u64, u64) {
+            (self.dev, self.ino)
+        }
+
+        pub fn as_raw_fd(&self) -> RawFd {
+            self.fd.as_raw_fd()
+        }
+
+        fn from_verified_fd(fd: OwnedFd) -> Result<Self, BridgeError> {
+            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::InsecurePath)?;
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || st.st_uid != euid
+                || (st.st_mode & 0o077) != 0
+            {
+                return Err(BridgeError::InsecurePath);
+            }
+            Ok(Self {
+                fd,
+                dev: st.st_dev,
+                ino: st.st_ino,
+            })
+        }
+
+        fn walk_parents_nofollow(segments: &[String]) -> Result<OwnedFd, BridgeError> {
+            let root_c = CString::new("/").expect("static slash");
+            // SAFETY: Opening `/` with `O_DIRECTORY | O_CLOEXEC`.
+            let raw = unsafe {
+                libc::open(
+                    root_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            // SAFETY: `raw` is newly opened.
+            let mut cur = unsafe { OwnedFd::from_raw_fd(raw) };
+            for seg in segments {
+                let cseg = validate_c_segment(seg)?;
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur.as_raw_fd(),
+                        cseg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    let err = last_errno();
+                    return Err(match err {
+                        libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM => {
+                            BridgeError::InsecurePath
+                        }
+                        _ => BridgeError::IoFailed,
+                    });
+                }
+                // SAFETY: `next_raw` is newly opened.
+                cur = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            }
+            Ok(cur)
+        }
+
+        /// Opens an existing directory strictly without following any symlink
+        /// component and verifies `S_ISDIR && uid == euid && mode & 0o077 == 0`.
+        /// Never auto-chmods.
+        pub fn open_existing(path: &Path) -> Result<Self, BridgeError> {
+            let segments = validate_strict_absolute_path(path)?;
+            let parent = Self::walk_parents_nofollow(&segments[..segments.len() - 1])?;
+            let last = validate_c_segment(&segments[segments.len() - 1])?;
+            let raw = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    last.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let err = last_errno();
+                return Err(match err {
+                    libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM => {
+                        BridgeError::InsecurePath
+                    }
+                    _ => BridgeError::IoFailed,
+                });
+            }
+            // SAFETY: `raw` is newly opened.
+            Self::from_verified_fd(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+
+        /// Opens or creates the final component as `0700` without following
+        /// symlinks and never auto-chmods an existing loose directory.
+        pub fn open_or_create_0700(path: &Path) -> Result<Self, BridgeError> {
+            let segments = validate_strict_absolute_path(path)?;
+            let parent = Self::walk_parents_nofollow(&segments[..segments.len() - 1])?;
+            let last = validate_c_segment(&segments[segments.len() - 1])?;
+            let raw = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    last.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            let fd = if raw >= 0 {
+                // SAFETY: `raw` is newly opened.
+                unsafe { OwnedFd::from_raw_fd(raw) }
+            } else {
+                let err = last_errno();
+                if err != libc::ENOENT {
+                    return Err(match err {
+                        libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM => {
+                            BridgeError::InsecurePath
+                        }
+                        _ => BridgeError::IoFailed,
+                    });
+                }
+                // Create 0700 directory; if racing `EEXIST`, open & verify strictly.
+                let mk_rc = unsafe { libc::mkdirat(parent.as_raw_fd(), last.as_ptr(), 0o700) };
+                if mk_rc != 0 && last_errno() != libc::EEXIST {
+                    return Err(BridgeError::IoFailed);
+                }
+                let raw2 = unsafe {
+                    libc::openat(
+                        parent.as_raw_fd(),
+                        last.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw2 < 0 {
+                    return Err(BridgeError::InsecurePath);
+                }
+                // SAFETY: `raw2` is newly opened.
+                unsafe { OwnedFd::from_raw_fd(raw2) }
+            };
+            Self::from_verified_fd(fd)
+        }
+
+        pub fn open_or_create_subdir_0700(&self, name: &str) -> Result<Self, BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            let fd = if raw >= 0 {
+                // SAFETY: `raw` is newly opened.
+                unsafe { OwnedFd::from_raw_fd(raw) }
+            } else {
+                let err = last_errno();
+                if err != libc::ENOENT {
+                    return Err(match err {
+                        libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM => {
+                            BridgeError::InsecurePath
+                        }
+                        _ => BridgeError::IoFailed,
+                    });
+                }
+                let mk_rc = unsafe { libc::mkdirat(self.fd.as_raw_fd(), cname.as_ptr(), 0o700) };
+                if mk_rc != 0 && last_errno() != libc::EEXIST {
+                    return Err(BridgeError::IoFailed);
+                }
+                let raw2 = unsafe {
+                    libc::openat(
+                        self.fd.as_raw_fd(),
+                        cname.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw2 < 0 {
+                    return Err(BridgeError::InsecurePath);
+                }
+                // SAFETY: `raw2` is newly opened.
+                unsafe { OwnedFd::from_raw_fd(raw2) }
+            };
+            Self::from_verified_fd(fd)
+        }
+
+        pub fn create_exclusive_subdir_0700(&self, name: &str) -> Result<Self, BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let mk_rc = unsafe { libc::mkdirat(self.fd.as_raw_fd(), cname.as_ptr(), 0o700) };
+            if mk_rc != 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::InsecurePath);
+            }
+            // SAFETY: `raw` is newly opened.
+            Self::from_verified_fd(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+
+        pub fn open_existing_subdir_verified(&self, name: &str) -> Result<Self, BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::InsecurePath);
+            }
+            // SAFETY: `raw` is newly opened.
+            let pinned = Self::from_verified_fd(unsafe { OwnedFd::from_raw_fd(raw) })?;
+            let at_st = fstatat_nofollow_raw(self.fd.as_raw_fd(), &cname)
+                .map_err(|_| BridgeError::LedgerInconsistent)?;
+            if (at_st.st_dev, at_st.st_ino) != (pinned.dev, pinned.ino) {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            Ok(pinned)
+        }
+
+        pub fn try_flock_exclusive(&self) -> Result<bool, BridgeError> {
+            // SAFETY: Non-blocking `flock` on pinned directory FD.
+            let rc = unsafe { libc::flock(self.fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                Ok(true)
+            } else {
+                let err = last_errno();
+                if err == libc::EWOULDBLOCK || err == libc::EAGAIN {
+                    Ok(false)
+                } else {
+                    Err(BridgeError::SystemCallFailed)
+                }
+            }
+        }
+
+        pub fn create_exclusive_lock_file(
+            &self,
+            name: &str,
+        ) -> Result<(OwnedFd, (u64, u64)), BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            // SAFETY: `raw` is newly opened.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::InsecurePath)?;
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_uid != euid
+                || (st.st_mode & 0o077) != 0
+                || st.st_nlink != 1
+            {
+                return Err(BridgeError::InsecurePath);
+            }
+            let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(BridgeError::SystemCallFailed);
+            }
+            Ok((fd, (st.st_dev, st.st_ino)))
+        }
+
+        /// Opens existing `instance.lock` WITHOUT `O_CREAT`, verifies attributes,
+        /// acquires `flock(LOCK_EX | LOCK_NB)`, and verifies inode consistency.
+        pub fn open_and_try_lock_existing_file(
+            &self,
+            name: &str,
+        ) -> Result<Option<LockedFileHandle>, BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            // SAFETY: `raw` is newly opened.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::LedgerInconsistent)?;
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_uid != euid
+                || (st.st_mode & 0o077) != 0
+                || st.st_nlink != 1
+            {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = last_errno();
+                if err == libc::EWOULDBLOCK || err == libc::EAGAIN {
+                    return Ok(None);
+                }
+                return Err(BridgeError::SystemCallFailed);
+            }
+            let at_st = fstatat_nofollow_raw(self.fd.as_raw_fd(), &cname)
+                .map_err(|_| BridgeError::LedgerInconsistent)?;
+            if (at_st.st_dev, at_st.st_ino) != (st.st_dev, st.st_ino) {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            Ok(Some(LockedFileHandle {
+                _fd: fd,
+                dev_ino: (st.st_dev, st.st_ino),
+            }))
+        }
+
+        /// Atomically creates and publishes a regular `0600` file via `O_EXCL`
+        /// temporary file + `fstat` + `renameat` + `fstatat` inode verification.
+        pub fn write_atomic_ledger(
+            &self,
+            final_name: &str,
+            contents: &[u8],
+        ) -> Result<(u64, u64), BridgeError> {
+            let cfinal = validate_c_segment(final_name)?;
+            let nonce = bytes_to_hex(&getrandom_bytes::<8>()?);
+            let tmp_name = format!(".tmp-{nonce}");
+            let ctmp = validate_c_segment(&tmp_name)?;
+
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    ctmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            // SAFETY: `raw` is newly opened.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+            let mut written = 0usize;
+            while written < contents.len() {
+                // SAFETY: Valid slice passed to `write`.
+                let rc = unsafe {
+                    libc::write(
+                        fd.as_raw_fd(),
+                        contents[written..].as_ptr().cast(),
+                        contents.len() - written,
+                    )
+                };
+                if rc < 0 {
+                    let err = last_errno();
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    drop(fd);
+                    unsafe {
+                        let _ = libc::unlinkat(self.fd.as_raw_fd(), ctmp.as_ptr(), 0);
+                    }
+                    return Err(BridgeError::IoFailed);
+                }
+                written += rc as usize;
+            }
+
+            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::IoFailed)?;
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_uid != euid
+                || (st.st_mode & 0o077) != 0
+                || st.st_nlink != 1
+            {
+                drop(fd);
+                unsafe {
+                    let _ = libc::unlinkat(self.fd.as_raw_fd(), ctmp.as_ptr(), 0);
+                }
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            let dev_ino = (st.st_dev, st.st_ino);
+            drop(fd);
+
+            // SAFETY: Atomic rename within the same pinned directory FD.
+            let ren = unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    ctmp.as_ptr(),
+                    self.fd.as_raw_fd(),
+                    cfinal.as_ptr(),
+                )
+            };
+            if ren != 0 {
+                unsafe {
+                    let _ = libc::unlinkat(self.fd.as_raw_fd(), ctmp.as_ptr(), 0);
+                }
+                return Err(BridgeError::IoFailed);
+            }
+
+            let post = fstatat_nofollow_raw(self.fd.as_raw_fd(), &cfinal)
+                .map_err(|_| BridgeError::LedgerInconsistent)?;
+            if (post.st_dev, post.st_ino) != dev_ino
+                || (post.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || post.st_nlink != 1
+            {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            Ok(dev_ino)
+        }
+
+        pub fn read_regular_file_verified(
+            &self,
+            name: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, (u64, u64)), BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            // SAFETY: `raw` is newly opened.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_raw(fd.as_raw_fd()).map_err(|_| BridgeError::LedgerInconsistent)?;
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_uid != euid
+                || (st.st_mode & 0o077) != 0
+                || st.st_nlink != 1
+            {
+                return Err(BridgeError::LedgerInconsistent);
+            }
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                // SAFETY: Reading into valid local stack buffer.
+                let rc =
+                    unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+                if rc < 0 {
+                    let err = last_errno();
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    return Err(BridgeError::IoFailed);
+                }
+                if rc == 0 {
+                    break;
+                }
+                let n = rc as usize;
+                if out.len() + n > max_bytes {
+                    return Err(BridgeError::LedgerInconsistent);
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Ok((out, (st.st_dev, st.st_ino)))
+        }
+
+        pub fn safe_unlinkat(
+            &self,
+            name: &str,
+            expected_dev_ino: (u64, u64),
+        ) -> Result<SafeUnlinkOutcome, BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let st = match fstatat_nofollow_raw(self.fd.as_raw_fd(), &cname) {
+                Ok(st) => st,
+                Err(libc::ENOENT) => return Ok(SafeUnlinkOutcome::AlreadyAbsent),
+                Err(_) => return Err(BridgeError::IoFailed),
+            };
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_dev, st.st_ino) != expected_dev_ino
+                || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_uid != euid
+            {
+                return Ok(SafeUnlinkOutcome::InodeMismatch);
+            }
+            // SAFETY: Unlinking verified inode in pinned directory.
+            let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), cname.as_ptr(), 0) };
+            if rc == 0 {
+                Ok(SafeUnlinkOutcome::Removed)
+            } else if last_errno() == libc::ENOENT {
+                Ok(SafeUnlinkOutcome::AlreadyAbsent)
+            } else {
+                Err(BridgeError::IoFailed)
+            }
+        }
+
+        pub fn safe_rmdir_child(
+            &self,
+            name: &str,
+            expected_dev_ino: (u64, u64),
+        ) -> Result<SafeUnlinkOutcome, BridgeError> {
+            let cname = validate_c_segment(name)?;
+            let st = match fstatat_nofollow_raw(self.fd.as_raw_fd(), &cname) {
+                Ok(st) => st,
+                Err(libc::ENOENT) => return Ok(SafeUnlinkOutcome::AlreadyAbsent),
+                Err(_) => return Err(BridgeError::IoFailed),
+            };
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if (st.st_dev, st.st_ino) != expected_dev_ino
+                || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || st.st_uid != euid
+            {
+                return Ok(SafeUnlinkOutcome::InodeMismatch);
+            }
+            // SAFETY: Removing verified empty child directory.
+            let rc =
+                unsafe { libc::unlinkat(self.fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc == 0 {
+                Ok(SafeUnlinkOutcome::Removed)
+            } else if last_errno() == libc::ENOENT {
+                Ok(SafeUnlinkOutcome::AlreadyAbsent)
+            } else {
+                Err(BridgeError::IoFailed)
+            }
+        }
+
+        pub fn list_entry_names(&self) -> Result<Vec<String>, BridgeError> {
+            // Duplicate the directory FD so `fdopendir` + `closedir` does not
+            // disturb `self.fd` or its `flock`.
+            // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` on valid pinned dirfd.
+            let dup = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            // SAFETY: `fdopendir` takes ownership of `dup` on non-null return.
+            let dir = unsafe { libc::fdopendir(dup) };
+            if dir.is_null() {
+                unsafe {
+                    let _ = libc::close(dup);
+                }
+                return Err(BridgeError::IoFailed);
+            }
+            // Rewind to beginning since duplicated FD shares file offset.
+            // SAFETY: `dir` is non-null.
+            unsafe {
+                libc::rewinddir(dir);
+            }
+            let mut names = Vec::new();
+            let mut read_err = false;
+            loop {
+                unsafe {
+                    *libc::__errno_location() = 0;
+                }
+                let ent = unsafe { libc::readdir(dir) };
+                if ent.is_null() {
+                    let err = unsafe { *libc::__errno_location() };
+                    if err != 0 {
+                        read_err = true;
+                    }
+                    break;
+                }
+                // SAFETY: `d_name` is NUL-terminated.
+                let bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                if let Ok(name) = std::str::from_utf8(bytes) {
+                    names.push(name.to_owned());
+                }
+            }
+            // SAFETY: `dir` is uniquely owned here.
+            unsafe {
+                libc::closedir(dir);
+            }
+            if read_err {
+                return Err(BridgeError::IoFailed);
+            }
+            names.sort();
+            Ok(names)
+        }
+    }
+
+    pub(super) fn resolve_bridge_runtime_root(
+        explicit_runtime_dir: Option<&Path>,
+        state_dir: Option<&Path>,
+    ) -> Result<PinnedRuntimeDir, BridgeError> {
+        if let Some(dir) = explicit_runtime_dir {
+            return PinnedRuntimeDir::open_or_create_0700(dir);
+        }
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            let xdg_path = PathBuf::from(xdg);
+            if let Ok(pinned_xdg) = PinnedRuntimeDir::open_existing(&xdg_path)
+                && let Ok(sub) = pinned_xdg.open_or_create_subdir_0700("clowder-mcp")
+            {
+                return Ok(sub);
+            }
+        }
+        if let Some(state) = state_dir {
+            let pinned_state = PinnedRuntimeDir::open_or_create_0700(state)?;
+            return pinned_state.open_or_create_subdir_0700("ipc");
+        }
+        Err(BridgeError::InsecurePath)
+    }
+
+    // --- BridgeRuntimeInstance (dual flock + owner.json inode binding) ---
+
+    pub struct BridgeRuntimeInstance {
+        env_dir: PinnedRuntimeDir,
+        inst_dir_name: String,
+        inst_dir: Arc<PinnedRuntimeDir>,
+        lock_fd: Mutex<Option<OwnedFd>>,
+        lock_dev_ino: (u64, u64),
+        owner_ledger_dev_ino: (u64, u64),
+        owner_identity: ProcessIdentity,
+        shutdown_done: AtomicBool,
+    }
+
+    impl BridgeRuntimeInstance {
+        pub fn acquire(
+            runtime_dir: Option<&Path>,
+            state_dir: Option<&Path>,
+            environment_id: &str,
+            locked_exe: &LockedBinary,
+        ) -> Result<Self, BridgeError> {
+            check_pidfd_self_support()?;
+            if environment_id.is_empty() || environment_id.len() > 128 {
+                return Err(BridgeError::InvalidConfig);
+            }
+            let root = resolve_bridge_runtime_root(runtime_dir, state_dir)?;
+            let env_hash = &sha256_hex(environment_id.as_bytes())[..12];
+            let env_dir = root.open_or_create_subdir_0700(env_hash)?;
+
+            // SAFETY: `getpid` is always safe.
+            let host_pid = unsafe { libc::getpid() } as u32;
+            let nonce = bytes_to_hex(&getrandom_bytes::<4>()?);
+            let inst_dir_name = format!("d{host_pid}-{nonce}");
+            let inst_dir = Arc::new(env_dir.create_exclusive_subdir_0700(&inst_dir_name)?);
+
+            // Dual lock #1: flock on `inst_dirfd`.
+            if !inst_dir.try_flock_exclusive()? {
+                return Err(BridgeError::SystemCallFailed);
+            }
+            // Dual lock #2: exclusive `instance.lock` FD + flock.
+            let (lock_fd, lock_dev_ino) = inst_dir.create_exclusive_lock_file("instance.lock")?;
+
+            let stat = read_proc_stat_raw(host_pid)?.ok_or(BridgeError::SystemCallFailed)?;
+            let boot_id = read_boot_id_raw()?;
+            let (exe_dev, exe_ino) = locked_exe.dev_ino();
+            let owner_identity = ProcessIdentity {
+                pid: host_pid,
+                starttime_ticks: stat.starttime_ticks,
+                boot_id,
+                exe_dev,
+                exe_ino,
+            };
+
+            let (dir_dev, dir_ino) = inst_dir.dev_ino();
+            let owner_ledger = OwnerLedger {
+                dir_dev,
+                dir_ino,
+                lock_dev: lock_dev_ino.0,
+                lock_ino: lock_dev_ino.1,
+                instance_nonce: nonce,
+                owner: owner_identity.clone(),
+            };
+            let json_bytes =
+                serde_json::to_vec(&owner_ledger).map_err(|_| BridgeError::IoFailed)?;
+            let owner_ledger_dev_ino = inst_dir.write_atomic_ledger("owner.json", &json_bytes)?;
+
+            Ok(Self {
+                env_dir,
+                inst_dir_name,
+                inst_dir,
+                lock_fd: Mutex::new(Some(lock_fd)),
+                lock_dev_ino,
+                owner_ledger_dev_ino,
+                owner_identity,
+                shutdown_done: AtomicBool::new(false),
+            })
+        }
+
+        pub fn inst_dir(&self) -> Arc<PinnedRuntimeDir> {
+            Arc::clone(&self.inst_dir)
+        }
+
+        pub fn inst_dir_name(&self) -> &str {
+            &self.inst_dir_name
+        }
+
+        pub fn owner_identity(&self) -> &ProcessIdentity {
+            &self.owner_identity
+        }
+
+        pub fn write_bridge_ledger(
+            &self,
+            bridge_id: &str,
+            child_pid: u32,
+            child_starttime_ticks: u64,
+            exe_dev_ino: (u64, u64),
+        ) -> Result<(String, (u64, u64)), BridgeError> {
+            let short = bridge_id.strip_prefix("brg_").unwrap_or(bridge_id);
+            let b8: String = short.chars().take(8).collect();
+            let ledger_name = format!("b{b8}.pid.json");
+            let (dir_dev, dir_ino) = self.inst_dir.dev_ino();
+            let ledger = BridgeLedger {
+                dir_dev,
+                dir_ino,
+                owner_pid: self.owner_identity.pid,
+                owner_starttime_ticks: self.owner_identity.starttime_ticks,
+                owner_boot_id: self.owner_identity.boot_id.clone(),
+                bridge: ProcessIdentity {
+                    pid: child_pid,
+                    starttime_ticks: child_starttime_ticks,
+                    boot_id: self.owner_identity.boot_id.clone(),
+                    exe_dev: exe_dev_ino.0,
+                    exe_ino: exe_dev_ino.1,
+                },
+            };
+            let bytes = serde_json::to_vec(&ledger).map_err(|_| BridgeError::IoFailed)?;
+            let dev_ino = self.inst_dir.write_atomic_ledger(&ledger_name, &bytes)?;
+            Ok((ledger_name, dev_ino))
+        }
+
+        /// Releases locks and removes `owner.json`, `instance.lock`, and the
+        /// empty instance directory ONLY when `has_residuals == false`.
+        /// When `has_residuals == true`, retains all ledger files & directory
+        /// intact for the next startup sweep (§3.6(2), B9).
+        pub fn shutdown(&self, has_residuals: bool) {
+            if self.shutdown_done.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if !has_residuals {
+                let _ = self
+                    .inst_dir
+                    .safe_unlinkat("owner.json", self.owner_ledger_dev_ino);
+                let _ = self
+                    .inst_dir
+                    .safe_unlinkat("instance.lock", self.lock_dev_ino);
+            }
+            // Drop `lock_fd` to release file lock.
+            let mut guard = self
+                .lock_fd
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let _ = guard.take();
+            drop(guard);
+
+            if !has_residuals {
+                let _ = self
+                    .env_dir
+                    .safe_rmdir_child(&self.inst_dir_name, self.inst_dir.dev_ino());
+            }
+        }
+    }
+
+    impl Drop for BridgeRuntimeInstance {
+        fn drop(&mut self) {
+            // If `shutdown` was never called explicitly, preserve ledgers
+            // conservatively if any `b*.pid.json` still exists; otherwise clean up.
+            if !self.shutdown_done.load(Ordering::Acquire) {
+                let has_bridge_ledgers = self
+                    .inst_dir
+                    .list_entry_names()
+                    .map(|names| {
+                        names
+                            .iter()
+                            .any(|n| n.starts_with('b') && n.ends_with(".pid.json"))
+                    })
+                    .unwrap_or(true);
+                self.shutdown(has_bridge_ledgers);
+            }
+        }
+    }
+
+    // --- Startup Sweep (§3.7, B6 & B9) ---
+
+    pub(super) fn sweep_stale_bridge_runtimes_with<B: SweepProcessBackend>(
+        backend: &B,
+        runtime_root: &PinnedRuntimeDir,
+        environment_id: &str,
+        locked_exe: (u64, u64),
+        current_instance_dir_name: Option<&str>,
+    ) -> Result<StaleSweepReport, BridgeError> {
+        backend.check_pidfd_supported()?;
+        let current_boot_id = backend.current_boot_id()?;
+        let euid = backend.current_euid();
+
+        let env_hash = &sha256_hex(environment_id.as_bytes())[..12];
+        let env_dir = match runtime_root.open_existing_subdir_verified(env_hash) {
+            Ok(dir) => dir,
+            Err(_) => return Ok(StaleSweepReport::default()),
+        };
+
+        let mut report = StaleSweepReport::default();
+        let entries = env_dir.list_entry_names()?;
+
+        for dir_name in entries {
+            if !dir_name.starts_with('d') {
+                continue;
+            }
+            if current_instance_dir_name == Some(dir_name.as_str()) {
+                continue;
+            }
+            let Ok(stale_dir) = env_dir.open_existing_subdir_verified(&dir_name) else {
+                report.skipped_inconsistent_ledger += 1;
+                continue;
+            };
+            let stale_dir_dev_ino = stale_dir.dev_ino();
+
+            // Step 1: flock on `stale_dirfd`.
+            match stale_dir.try_flock_exclusive() {
+                Ok(false) => {
+                    report.skipped_active_instances += 1;
+                    continue;
+                }
+                Ok(true) => {}
+                Err(_) => {
+                    report.skipped_inconsistent_ledger += 1;
+                    continue;
+                }
+            }
+
+            // Step 2: verify `instance.lock` (no O_CREAT!) + flock + `owner.json` inode consistency.
+            let lock_handle = match stale_dir.open_and_try_lock_existing_file("instance.lock") {
+                Ok(Some(handle)) => handle,
+                Ok(None) => {
+                    report.skipped_active_instances += 1;
+                    continue;
+                }
+                Err(_) => {
+                    report.skipped_inconsistent_ledger += 1;
+                    continue;
+                }
+            };
+            let lock_dev_ino = lock_handle.dev_ino;
+
+            let (owner_bytes, owner_dev_ino) = match stale_dir
+                .read_regular_file_verified("owner.json", LEDGER_JSON_LIMITS.max_bytes)
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    report.skipped_inconsistent_ledger += 1;
+                    continue;
+                }
+            };
+            if validate_json_limits_before_parse(&owner_bytes, &LEDGER_JSON_LIMITS).is_err() {
+                report.skipped_inconsistent_ledger += 1;
+                continue;
+            }
+            let Ok(owner_ledger) = serde_json::from_slice::<OwnerLedger>(&owner_bytes) else {
+                report.skipped_inconsistent_ledger += 1;
+                continue;
+            };
+            if (owner_ledger.dir_dev, owner_ledger.dir_ino) != stale_dir_dev_ino
+                || (owner_ledger.lock_dev, owner_ledger.lock_ino) != lock_dev_ino
+            {
+                report.skipped_inconsistent_ledger += 1;
+                continue;
+            }
+
+            // Step 3: verify owner liveness.
+            if owner_ledger.owner.boot_id == current_boot_id
+                && let Ok(Some(st)) = backend.read_proc_stat(owner_ledger.owner.pid)
+                && st.state != b'Z'
+                && st.starttime_ticks == owner_ledger.owner.starttime_ticks
+                && let Ok(Some(exe)) = backend.read_proc_exe_dev_ino(owner_ledger.owner.pid)
+                && exe == (owner_ledger.owner.exe_dev, owner_ledger.owner.exe_ino)
+            {
+                report.skipped_active_instances += 1;
+                continue;
+            }
+
+            // Step 4: iterate `b*.pid.json` records.
+            let mut dir_inconsistent = 0usize;
+            let mut dir_live_parent = 0usize;
+            let mut dir_residual = 0usize;
+
+            let files = match stale_dir.list_entry_names() {
+                Ok(f) => f,
+                Err(_) => {
+                    report.skipped_inconsistent_ledger += 1;
+                    continue;
+                }
+            };
+
+            for fname in files {
+                if !(fname.starts_with('b') && fname.ends_with(".pid.json")) {
+                    continue;
+                }
+                let (rec_bytes, rec_dev_ino) = match stale_dir
+                    .read_regular_file_verified(&fname, LEDGER_JSON_LIMITS.max_bytes)
+                {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        dir_inconsistent += 1;
+                        continue;
+                    }
+                };
+                if validate_json_limits_before_parse(&rec_bytes, &LEDGER_JSON_LIMITS).is_err() {
+                    dir_inconsistent += 1;
+                    continue;
+                }
+                let Ok(rec) = serde_json::from_slice::<BridgeLedger>(&rec_bytes) else {
+                    dir_inconsistent += 1;
+                    continue;
+                };
+                if (rec.dir_dev, rec.dir_ino) != stale_dir_dev_ino
+                    || rec.owner_pid != owner_ledger.owner.pid
+                    || rec.owner_starttime_ticks != owner_ledger.owner.starttime_ticks
+                    || rec.owner_boot_id != owner_ledger.owner.boot_id
+                {
+                    dir_inconsistent += 1;
+                    continue;
+                }
+
+                if rec.bridge.boot_id != current_boot_id {
+                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    continue;
+                }
+
+                let pidfd = match backend.pidfd_open(rec.bridge.pid)? {
+                    Some(fd) => fd,
+                    None => {
+                        let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                        continue;
+                    }
+                };
+
+                // 6-point verification while holding `pidfd`.
+                let stat_opt = backend.read_proc_stat(rec.bridge.pid).ok().flatten();
+                let exe_opt = backend.read_proc_exe_dev_ino(rec.bridge.pid).ok().flatten();
+                let uid_opt = backend.read_proc_uid(rec.bridge.pid).ok().flatten();
+                let cmd_opt = backend.read_proc_cmdline(rec.bridge.pid).ok().flatten();
+
+                let Some(live_stat) = stat_opt else {
+                    backend.close_pidfd(pidfd);
+                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    continue;
+                };
+                if live_stat.state == b'Z' {
+                    backend.close_pidfd(pidfd);
+                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    continue;
+                }
+
+                let identity_matches = live_stat.starttime_ticks == rec.bridge.starttime_ticks
+                    && exe_opt == Some((rec.bridge.exe_dev, rec.bridge.exe_ino))
+                    && exe_opt == Some(locked_exe)
+                    && uid_opt == Some(euid);
+
+                if !identity_matches {
+                    backend.close_pidfd(pidfd);
+                    report.skipped_pid_reused += 1;
+                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    continue;
+                }
+
+                // Exact 6-segment cmdline check (blocks forged ledgers targeting `clowder-daemon connect`).
+                let cmd_matches = cmd_opt.as_deref().is_some_and(is_exact_bridge_cmdline);
+                if !cmd_matches {
+                    backend.close_pidfd(pidfd);
+                    dir_live_parent += 1;
+                    continue;
+                }
+
+                // Live parent daemon check (blocks forged ledgers targeting another live daemon's bridge).
+                if live_stat.ppid > 1
+                    && backend.read_proc_exe_dev_ino(live_stat.ppid).ok().flatten()
+                        == Some(locked_exe)
+                {
+                    backend.close_pidfd(pidfd);
+                    dir_live_parent += 1;
+                    continue;
+                }
+
+                // Signal and verify exit via `poll(pidfd, POLLIN)` BEFORE unlinking ledger!
+                let confirmed_exit = !backend.pidfd_send_signal(pidfd, libc::SIGTERM)?
+                    || backend.poll_pidfd_exit(pidfd, SWEEP_SIGTERM_TIMEOUT)
+                        == PollExitOutcome::Exited
+                    || !backend.pidfd_send_signal(pidfd, libc::SIGKILL)?
+                    || backend.poll_pidfd_exit(pidfd, SWEEP_SIGKILL_CONFIRM_TIMEOUT)
+                        == PollExitOutcome::Exited;
+
+                backend.close_pidfd(pidfd);
+
+                if confirmed_exit {
+                    let _ = stale_dir.safe_unlinkat(&fname, rec_dev_ino);
+                    report.terminated_orphans += 1;
+                } else {
+                    // MUST retain `b*.pid.json`, `owner.json`, `instance.lock`, and directory.
+                    dir_residual += 1;
+                    report.residual_pids.push(ResidualProcess {
+                        pid: rec.bridge.pid,
+                        reason: ResidualReason::UnreapedAfterSigkill,
+                    });
+                }
+            }
+
+            report.skipped_inconsistent_ledger += dir_inconsistent;
+            report.skipped_live_parent_bridge += dir_live_parent;
+            report.skipped_residual_orphans += dir_residual;
+
+            if dir_inconsistent == 0 && dir_live_parent == 0 && dir_residual == 0 {
+                let remaining_bridge_ledgers = stale_dir
+                    .list_entry_names()
+                    .map(|names| {
+                        names
+                            .iter()
+                            .any(|n| n.starts_with('b') && n.ends_with(".pid.json"))
+                    })
+                    .unwrap_or(true);
+                if !remaining_bridge_ledgers {
+                    let _ = stale_dir.safe_unlinkat("owner.json", owner_dev_ino);
+                    let _ = stale_dir.safe_unlinkat("instance.lock", lock_dev_ino);
+                    drop(lock_handle);
+                    drop(stale_dir);
+                    if matches!(
+                        env_dir.safe_rmdir_child(&dir_name, stale_dir_dev_ino),
+                        Ok(SafeUnlinkOutcome::Removed)
+                    ) {
+                        report.removed_stale_dirs += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    pub fn sweep_stale_bridge_runtimes(
+        runtime_dir: Option<&Path>,
+        state_dir: Option<&Path>,
+        environment_id: &str,
+        locked_exe: &LockedBinary,
+    ) -> Result<StaleSweepReport, BridgeError> {
+        let root = resolve_bridge_runtime_root(runtime_dir, state_dir)?;
+        sweep_stale_bridge_runtimes_with(
+            &LinuxSweepProcessBackend,
+            &root,
+            environment_id,
+            locked_exe.dev_ino(),
+            None,
+        )
+    }
+
+    // --- SOCK_SEQPACKET + SCM_CREDENTIALS async IPC helpers ---
+
+    pub(super) struct SeqpacketSocket {
+        fd: AsyncFd<OwnedFd>,
+    }
+
+    #[derive(Debug)]
+    pub(super) enum RecvOutcome {
+        Packet { data: Vec<u8>, cred: libc::ucred },
+        Eof,
+        Truncated,
+        ProtocolError,
+    }
+
+    #[repr(C)]
+    union CmsgAlignedBuf {
+        _align: libc::cmsghdr,
+        buf: [u8; 256],
+    }
+
+    impl SeqpacketSocket {
+        pub(super) fn from_owned_fd(fd: OwnedFd) -> Result<Self, BridgeError> {
+            enable_passcred(fd.as_raw_fd())?;
+            set_nonblocking(fd.as_raw_fd())?;
+            // SAFETY: `fd` is an exclusively owned valid `OwnedFd` whose lifetime
+            // is moved into and owned by `AsyncFd`.
+            let async_fd = unsafe { AsyncFd::register(fd) }.map_err(|_| BridgeError::IoFailed)?;
+            Ok(Self { fd: async_fd })
+        }
+
+        pub(super) async fn send_packet(&self, payload: &[u8]) -> Result<(), BridgeError> {
+            if payload.len() > MAX_IPC_FRAME_BYTES {
+                return Err(BridgeError::ProtocolViolation);
+            }
+            loop {
+                let mut guard = self
+                    .fd
+                    .writable()
+                    .await
+                    .map_err(|_| BridgeError::IoFailed)?;
+                let res = guard.try_io(|inner| {
+                    let rc = unsafe {
+                        libc::send(
+                            inner.as_raw_fd(),
+                            payload.as_ptr().cast(),
+                            payload.len(),
+                            libc::MSG_NOSIGNAL,
+                        )
+                    };
+                    if rc < 0 {
+                        Err(io::Error::last_os_error())
+                    } else if rc as usize != payload.len() {
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "partial seqpacket",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+                match res {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(_)) => return Err(BridgeError::IoFailed),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+
+        pub(super) async fn recv_packet(&self) -> Result<RecvOutcome, BridgeError> {
+            let mut buf = vec![0u8; MAX_IPC_FRAME_BYTES];
+            loop {
+                let mut guard = self
+                    .fd
+                    .readable()
+                    .await
+                    .map_err(|_| BridgeError::IoFailed)?;
+                let res =
+                    guard.try_io(|inner| recv_seqpacket_nonblocking(inner.as_raw_fd(), &mut buf));
+                match res {
+                    Ok(Ok(outcome)) => return Ok(outcome),
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(_)) => return Err(BridgeError::IoFailed),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    }
+
+    fn recv_seqpacket_nonblocking(fd: RawFd, buf: &mut [u8]) -> io::Result<RecvOutcome> {
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut cmsg_storage = CmsgAlignedBuf { buf: [0u8; 256] };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = unsafe { cmsg_storage.buf.as_mut_ptr().cast() };
+        msg.msg_controllen = std::mem::size_of::<[u8; 256]>();
+
+        // SAFETY: Valid `msghdr` with aligned `cmsg_storage`.
+        let rc = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut cred: Option<libc::ucred> = None;
+        let mut received_unexpected_fds = false;
+
+        // Walk all ancillary messages: extract SCM_CREDENTIALS and close any unexpected SCM_RIGHTS FDs.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                    && (*cmsg).cmsg_type == libc::SCM_CREDENTIALS
+                    && (*cmsg).cmsg_len as usize
+                        >= libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) as usize
+                {
+                    let data_ptr = libc::CMSG_DATA(cmsg) as *const libc::ucred;
+                    cred = Some(std::ptr::read_unaligned(data_ptr));
+                } else if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                    && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                {
+                    received_unexpected_fds = true;
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    if ((*cmsg).cmsg_len as usize) > hdr_len {
+                        let data_len = (*cmsg).cmsg_len as usize - hdr_len;
+                        let fd_count = data_len / std::mem::size_of::<RawFd>();
+                        let ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
+                        for idx in 0..fd_count {
+                            let leaked_fd = std::ptr::read_unaligned(ptr.add(idx));
+                            let _ = libc::close(leaked_fd);
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        if received_unexpected_fds || (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            return Ok(RecvOutcome::ProtocolError);
+        }
+        if (msg.msg_flags & libc::MSG_TRUNC) != 0 || (rc as usize) > MAX_IPC_FRAME_BYTES {
+            return Ok(RecvOutcome::Truncated);
+        }
+        if rc == 0 {
+            return Ok(RecvOutcome::Eof);
+        }
+        let Some(cred) = cred else {
+            return Ok(RecvOutcome::ProtocolError);
+        };
+        Ok(RecvOutcome::Packet {
+            data: buf[..rc as usize].to_vec(),
+            cred,
+        })
+    }
+
+    pub(super) fn create_seqpacket_pair() -> Result<(OwnedFd, OwnedFd), BridgeError> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: Valid 2-element array for `socketpair`.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(BridgeError::SystemCallFailed);
+        }
+        // SAFETY: Both FDs are newly created and uniquely owned.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+
+    pub(super) fn create_pipe_cloexec() -> Result<(OwnedFd, OwnedFd), BridgeError> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: Valid 2-element array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(BridgeError::SystemCallFailed);
+        }
+        // SAFETY: Both FDs are newly created and uniquely owned.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+
+    pub(super) fn enable_passcred(fd: RawFd) -> Result<(), BridgeError> {
+        let enable: libc::c_int = 1;
+        // SAFETY: Setting `SO_PASSCRED` on a Unix domain socket FD.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                (&enable as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(BridgeError::SystemCallFailed)
+        }
+    }
+
+    pub(super) fn set_nonblocking(fd: RawFd) -> Result<(), BridgeError> {
+        // SAFETY: Standard `fcntl(F_GETFL/F_SETFL)` to enable `O_NONBLOCK`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(BridgeError::SystemCallFailed);
+        }
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(BridgeError::SystemCallFailed);
+        }
+        Ok(())
+    }
+
+    fn write_all_fd(fd: RawFd, data: &[u8]) -> Result<(), BridgeError> {
+        let mut off = 0usize;
+        while off < data.len() {
+            // SAFETY: Valid slice passed to `write`.
+            let rc = unsafe { libc::write(fd, data[off..].as_ptr().cast(), data.len() - off) };
+            if rc < 0 {
+                let err = last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                return Err(BridgeError::IoFailed);
+            }
+            if rc == 0 {
+                return Err(BridgeError::IoFailed);
+            }
+            off += rc as usize;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_all_bounded_fd(fd: RawFd, max_bytes: usize) -> Result<Vec<u8>, BridgeError> {
+        let mut out = Vec::with_capacity(256);
+        let mut chunk = [0u8; 256];
+        loop {
+            // SAFETY: Valid stack buffer passed to `read`.
+            let rc = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if rc < 0 {
+                let err = last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                wipe_bytes(&mut out);
+                wipe_bytes(&mut chunk);
+                return Err(BridgeError::HandshakeFailed);
+            }
+            if rc == 0 {
+                wipe_bytes(&mut chunk);
+                return Ok(out);
+            }
+            let n = rc as usize;
+            if out.len() + n > max_bytes {
+                wipe_bytes(&mut out);
+                wipe_bytes(&mut chunk);
+                return Err(BridgeError::HandshakeFailed);
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    // --- Mode A Spawner-Reaper OS Thread & OwnedBridgeProcess (§3.6, B9) ---
+
+    pub(super) struct ReapTicket {
+        pub(super) pid: u32,
+        pub(super) expected_starttime_ticks: u64,
+        pub(super) inst_dir: Arc<PinnedRuntimeDir>,
+        pub(super) ledger_name: String,
+        pub(super) ledger_dev_ino: (u64, u64),
+        pub(super) reaped_by_host: Arc<AtomicBool>,
+        pub(super) ledger_claimed: Arc<AtomicBool>,
+        pub(super) enqueued_at: Instant,
+        pub(super) consecutive_wait_errors: u8,
+        pub(super) slow_notified: bool,
+    }
+
+    pub(super) enum SpawnerCommand {
+        Spawn {
+            binary_path: PathBuf,
+            child_ipc_fd: RawFd,
+            boot_read_fd: RawFd,
+            reply_tx: mpsc::SyncSender<Result<Child, io::Error>>,
+        },
+        Reap(ReapTicket),
+        DrainAndStop {
+            deadline: Instant,
+            reply_tx: oneshot::Sender<BridgeShutdownReport>,
+        },
+        StopNonBlocking {
+            deadline: Instant,
+        },
+    }
+
+    fn spawn_bridge_child_on_spawner_thread(
+        binary_path: &Path,
+        child_ipc_fd: RawFd,
+        boot_read_fd: RawFd,
+    ) -> Result<Child, io::Error> {
+        // SAFETY: `getpid` is always safe.
+        let expected_parent_pid = unsafe { libc::getpid() };
+
+        let mut cmd = Command::new(binary_path);
+        cmd.env_clear()
+            .args(["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "4"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // SAFETY: Every operation inside `pre_exec` is strictly async-signal-safe
+        // with zero heap allocation.
+        unsafe {
+            cmd.pre_exec(move || {
+                // 1. Bind parent-death signal to this long-lived spawner thread.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // 2. Close fork-to-prctl parent-death race window.
+                if libc::getppid() != expected_parent_pid {
+                    libc::_exit(1);
+                }
+                // 3. Isolate child process group.
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // 4. Safely remap child_ipc_fd -> 3 and boot_read_fd -> 4 without overlap clobber.
+                let mut ipc_src = child_ipc_fd;
+                let mut boot_src = boot_read_fd;
+                if ipc_src == 4 {
+                    let tmp = libc::fcntl(ipc_src, libc::F_DUPFD_CLOEXEC, 5);
+                    if tmp < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    ipc_src = tmp;
+                }
+                if boot_src == 3 {
+                    let tmp = libc::fcntl(boot_src, libc::F_DUPFD_CLOEXEC, 5);
+                    if tmp < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    boot_src = tmp;
+                }
+                if ipc_src == 3 {
+                    if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else if libc::dup2(ipc_src, 3) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if boot_src == 4 {
+                    if libc::fcntl(4, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else if libc::dup2(boot_src, 4) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // 5. Provably close all FDs >= 5 (fail-closed on any non-ENOSYS or fallback error).
+                if let Err(errno) = close_fds_ge_5_with(&LinuxFdCloseSyscalls) {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(())
+            });
+        }
+
+        cmd.spawn()
+    }
+
+    pub(super) fn run_reaper_loop<B: ReaperBackend>(
+        rx: mpsc::Receiver<SpawnerCommand>,
+        backend: B,
+        residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+    ) {
+        let mut pending: Vec<ReapTicket> = Vec::new();
+        let mut drain_deadline: Option<Instant> = None;
+        let mut drain_reply: Option<oneshot::Sender<BridgeShutdownReport>> = None;
+
+        let record_residual = |pid: u32, reason: ResidualReason| {
+            let mut guard = residuals
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !guard.iter().any(|r| r.pid == pid && r.reason == reason) {
+                guard.push(ResidualProcess { pid, reason });
+            }
+        };
+        let remove_residual = |pid: u32| {
+            let mut guard = residuals
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.retain(|r| r.pid != pid);
+        };
+
+        let mut last_poll = Instant::now();
+
+        loop {
+            // If draining and either empty or deadline reached, finish!
+            if let Some(deadline) = drain_deadline
+                && (pending.is_empty() || Instant::now() >= deadline)
+            {
+                for ticket in &pending {
+                    record_residual(ticket.pid, ResidualReason::UnreapedAfterSigkill);
+                }
+                let report = BridgeShutdownReport {
+                    residual_pids: residuals
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone(),
+                };
+                if let Some(tx) = drain_reply.take() {
+                    let _ = tx.send(report);
+                }
+                return;
+            }
+
+            let wait_timeout = if pending.is_empty() && drain_deadline.is_none() {
+                None
+            } else {
+                let all_slow = !pending.is_empty()
+                    && pending
+                        .iter()
+                        .all(|t| t.enqueued_at.elapsed() >= REAPER_FAST_WINDOW);
+                let interval = if drain_deadline.is_some() || !all_slow {
+                    REAPER_FAST_POLL
+                } else {
+                    REAPER_SLOW_POLL
+                };
+                let mut wait = interval.saturating_sub(last_poll.elapsed());
+                if let Some(deadline) = drain_deadline {
+                    wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+                }
+                Some(wait)
+            };
+
+            let cmd_opt = match wait_timeout {
+                None => match rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => {
+                        if pending.is_empty() {
+                            return;
+                        }
+                        drain_deadline = Some(Instant::now() + Duration::from_millis(500));
+                        None
+                    }
+                },
+                Some(dur) => match rx.recv_timeout(dur) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if drain_deadline.is_none() {
+                            drain_deadline = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                        None
+                    }
+                },
+            };
+
+            if let Some(cmd) = cmd_opt {
+                match cmd {
+                    SpawnerCommand::Spawn {
+                        binary_path,
+                        child_ipc_fd,
+                        boot_read_fd,
+                        reply_tx,
+                    } => {
+                        let res = spawn_bridge_child_on_spawner_thread(
+                            &binary_path,
+                            child_ipc_fd,
+                            boot_read_fd,
+                        );
+                        let _ = reply_tx.send(res);
+                    }
+                    SpawnerCommand::Reap(ticket) => {
+                        pending.push(ticket);
+                    }
+                    SpawnerCommand::DrainAndStop { deadline, reply_tx } => {
+                        drain_deadline = Some(deadline);
+                        drain_reply = Some(reply_tx);
+                    }
+                    SpawnerCommand::StopNonBlocking { deadline } => {
+                        drain_deadline = Some(deadline);
+                    }
+                }
+                // Drain any immediately queued commands before polling.
+                while let Ok(more) = rx.try_recv() {
+                    match more {
+                        SpawnerCommand::Spawn {
+                            binary_path,
+                            child_ipc_fd,
+                            boot_read_fd,
+                            reply_tx,
+                        } => {
+                            let res = spawn_bridge_child_on_spawner_thread(
+                                &binary_path,
+                                child_ipc_fd,
+                                boot_read_fd,
+                            );
+                            let _ = reply_tx.send(res);
+                        }
+                        SpawnerCommand::Reap(ticket) => pending.push(ticket),
+                        SpawnerCommand::DrainAndStop { deadline, reply_tx } => {
+                            drain_deadline = Some(deadline);
+                            drain_reply = Some(reply_tx);
+                        }
+                        SpawnerCommand::StopNonBlocking { deadline } => {
+                            if drain_deadline.is_none() {
+                                drain_deadline = Some(deadline);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Poll every pending reap ticket once.
+            last_poll = Instant::now();
+            let mut idx = 0usize;
+            while idx < pending.len() {
+                let ticket = &mut pending[idx];
+                let mut wait_res = backend.waitpid_nohang(ticket.pid);
+                if wait_res == Err(libc::EINTR) {
+                    // Retry at most once immediately per cycle (never hot-loop).
+                    wait_res = backend.waitpid_nohang(ticket.pid);
+                }
+
+                match wait_res {
+                    Ok(WaitOutcome::Exited(_)) => {
+                        ticket.reaped_by_host.store(true, Ordering::Release);
+                        if !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
+                            let _ = ticket
+                                .inst_dir
+                                .safe_unlinkat(&ticket.ledger_name, ticket.ledger_dev_ino);
+                        }
+                        remove_residual(ticket.pid);
+                        pending.swap_remove(idx);
+                    }
+                    Ok(WaitOutcome::StillRunning) => {
+                        if !ticket.slow_notified
+                            && ticket.enqueued_at.elapsed() >= REAPER_FAST_WINDOW
+                        {
+                            ticket.slow_notified = true;
+                            record_residual(ticket.pid, ResidualReason::UnreapedAfterSigkill);
+                        }
+                        idx += 1;
+                    }
+                    Err(libc::EINTR) => {
+                        // Leave for next 20ms cycle.
+                        idx += 1;
+                    }
+                    Err(libc::ECHILD) => {
+                        if ticket.reaped_by_host.load(Ordering::Acquire) {
+                            if !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
+                                let _ = ticket
+                                    .inst_dir
+                                    .safe_unlinkat(&ticket.ledger_name, ticket.ledger_dev_ino);
+                            }
+                            remove_residual(ticket.pid);
+                            pending.swap_remove(idx);
+                        } else {
+                            match backend.probe_alive(ticket.pid, ticket.expected_starttime_ticks) {
+                                ProbeOutcome::Absent => {
+                                    ticket.reaped_by_host.store(true, Ordering::Release);
+                                    if !ticket.ledger_claimed.swap(true, Ordering::AcqRel) {
+                                        let _ = ticket.inst_dir.safe_unlinkat(
+                                            &ticket.ledger_name,
+                                            ticket.ledger_dev_ino,
+                                        );
+                                    }
+                                    remove_residual(ticket.pid);
+                                    pending.swap_remove(idx);
+                                }
+                                ProbeOutcome::Alive => {
+                                    // MUST retain ledger and record residual.
+                                    record_residual(ticket.pid, ResidualReason::EchildStillAlive);
+                                    pending.swap_remove(idx);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        ticket.consecutive_wait_errors =
+                            ticket.consecutive_wait_errors.saturating_add(1);
+                        if ticket.consecutive_wait_errors >= 3 {
+                            // Retain ledger, archive residual, never block other tickets.
+                            record_residual(ticket.pid, ResidualReason::WaitpidError);
+                            pending.swap_remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub struct OwnedBridgeProcess {
+        pid: u32,
+        pgid: u32,
+        expected_starttime_ticks: u64,
+        inst_dir: Arc<PinnedRuntimeDir>,
+        ledger_name: String,
+        ledger_dev_ino: (u64, u64),
+        reaped_by_host: Arc<AtomicBool>,
+        ledger_claimed: Arc<AtomicBool>,
+        reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+        residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        // Held here until taken by caller (or dropped on shutdown/drop to send EOF).
+        stdin: Mutex<Option<ChildStdin>>,
+        stdout: Mutex<Option<ChildStdout>>,
+        // Keep `Child` handle dropped only after reaping (or we reap via raw pid
+        // using `waitpid`, so we avoid `std::process::Child` double-wait issues
+        // by never calling `Child::wait` once raw pid is managed!).
+        _child_reaped_manually: (),
+    }
+
+    impl OwnedBridgeProcess {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn new(
+            pid: u32,
+            expected_starttime_ticks: u64,
+            inst_dir: Arc<PinnedRuntimeDir>,
+            ledger_name: String,
+            ledger_dev_ino: (u64, u64),
+            reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+            residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+            stdin: Option<ChildStdin>,
+            stdout: Option<ChildStdout>,
+        ) -> Self {
+            Self {
+                pid,
+                pgid: pid,
+                expected_starttime_ticks,
+                inst_dir,
+                ledger_name,
+                ledger_dev_ino,
+                reaped_by_host: Arc::new(AtomicBool::new(false)),
+                ledger_claimed: Arc::new(AtomicBool::new(false)),
+                reaper_tx,
+                residuals,
+                stdin: Mutex::new(stdin),
+                stdout: Mutex::new(stdout),
+                _child_reaped_manually: (),
+            }
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub fn ledger_name(&self) -> &str {
+            &self.ledger_name
+        }
+
+        pub fn take_stdio(&self) -> Option<(ChildStdin, ChildStdout)> {
+            let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let stdout = self.stdout.lock().unwrap_or_else(|p| p.into_inner()).take();
+            match (stdin, stdout) {
+                (Some(i), Some(o)) => Some((i, o)),
+                _ => None,
+            }
+        }
+
+        pub fn close_stdin(&self) {
+            let _ = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+
+        pub fn close_stdio(&self) {
+            self.close_stdin();
+            let _ = self.stdout.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+
+        fn make_reap_ticket(&self) -> ReapTicket {
+            ReapTicket {
+                pid: self.pid,
+                expected_starttime_ticks: self.expected_starttime_ticks,
+                inst_dir: Arc::clone(&self.inst_dir),
+                ledger_name: self.ledger_name.clone(),
+                ledger_dev_ino: self.ledger_dev_ino,
+                reaped_by_host: Arc::clone(&self.reaped_by_host),
+                ledger_claimed: Arc::clone(&self.ledger_claimed),
+                enqueued_at: Instant::now(),
+                consecutive_wait_errors: 0,
+                slow_notified: false,
+            }
+        }
+
+        fn record_handoff_failed(&self) {
+            let mut guard = self
+                .residuals
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !guard
+                .iter()
+                .any(|r| r.pid == self.pid && r.reason == ResidualReason::ReaperHandoffFailed)
+            {
+                guard.push(ResidualProcess {
+                    pid: self.pid,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                });
+            }
+        }
+
+        /// Path A / Path B bounded asynchronous shutdown (§3.6(3)).
+        pub async fn shutdown_async(&self, policy: BridgeShutdownPolicy) {
+            if self.reaped_by_host.load(Ordering::Acquire) {
+                return;
+            }
+            // Step 1: Close stdin (EOF) and wait up to `eof_grace` (300ms).
+            self.close_stdin();
+            if self
+                .wait_async_until(&LinuxReaperBackend, policy.eof_grace)
+                .await
+            {
+                return;
+            }
+
+            // Step 2: Send SIGTERM to `-pgid` and wait up to `term_grace` (500ms).
+            let _ = LinuxReaperBackend.kill_process_group(self.pgid, libc::SIGTERM);
+            if self
+                .wait_async_until(&LinuxReaperBackend, policy.term_grace)
+                .await
+            {
+                return;
+            }
+
+            // Step 3: Escalate to SIGKILL on `-pgid` and `pid`, hand off to reaper if needed.
+            self.close_stdio();
+            self.emergency_teardown_with(&LinuxReaperBackend);
+            // Give reaper a brief non-blocking window to collect fast SIGKILL exits.
+            let deadline = Instant::now() + policy.reap_drain;
+            while !self.reaped_by_host.load(Ordering::Acquire) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        async fn wait_async_until<B: ReaperBackend>(&self, backend: &B, grace: Duration) -> bool {
+            let deadline = Instant::now() + grace;
+            loop {
+                if self.reaped_by_host.load(Ordering::Acquire) {
+                    return true;
+                }
+                match backend.waitpid_nohang(self.pid) {
+                    Ok(WaitOutcome::Exited(_)) => {
+                        self.reaped_by_host.store(true, Ordering::Release);
+                        if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
+                            let _ = self
+                                .inst_dir
+                                .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
+                        }
+                        return true;
+                    }
+                    Err(libc::ECHILD) if self.reaped_by_host.load(Ordering::Acquire) => {
+                        if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
+                            let _ = self
+                                .inst_dir
+                                .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// Path C strict O(1) non-blocking teardown (§3.6(2), B9):
+        /// closes stdio, sends SIGKILL(-pgid/pid), runs AT MOST ONE
+        /// `waitpid(WNOHANG)` (NEVER retries EINTR synchronously), and hands
+        /// off to `bridge-spawner-reaper` if exit is not yet confirmed.
+        pub(super) fn emergency_teardown_with<B: ReaperBackend>(&self, backend: &B) {
+            if self.reaped_by_host.load(Ordering::Acquire) {
+                return;
+            }
+            self.close_stdio();
+
+            let _ = backend.kill_process_group(self.pgid, libc::SIGKILL);
+            let _ = backend.kill_pid(self.pid, libc::SIGKILL);
+
+            match backend.waitpid_nohang(self.pid) {
+                Ok(WaitOutcome::Exited(_)) => {
+                    self.reaped_by_host.store(true, Ordering::Release);
+                    if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
+                        let _ = self
+                            .inst_dir
+                            .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
+                    }
+                }
+                Err(libc::ECHILD) if self.reaped_by_host.load(Ordering::Acquire) => {
+                    if !self.ledger_claimed.swap(true, Ordering::AcqRel) {
+                        let _ = self
+                            .inst_dir
+                            .safe_unlinkat(&self.ledger_name, self.ledger_dev_ino);
+                    }
+                }
+                // StillRunning, EINTR (do NOT retry in Drop!), unknown ECHILD, or other errno:
+                // NEVER unlink ledger; hand off to permanent reaper.
+                Ok(WaitOutcome::StillRunning) | Err(_) => {
+                    let ticket = self.make_reap_ticket();
+                    if self
+                        .reaper_tx
+                        .try_send(SpawnerCommand::Reap(ticket))
+                        .is_err()
+                    {
+                        self.record_handoff_failed();
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for OwnedBridgeProcess {
+        fn drop(&mut self) {
+            self.emergency_teardown_with(&LinuxReaperBackend);
+        }
+    }
+
+    // --- McpBridgeHost & BridgeGrantHandle (§3.3–§3.6) ---
+
+    pub(super) struct HostQuotaState {
+        active_total: usize,
+        active_per_parent: HashMap<String, usize>,
+        pending_total: usize,
+        pending_per_parent: HashMap<String, usize>,
+        spawn_history: HashMap<String, VecDeque<Instant>>,
+    }
+
+    impl HostQuotaState {
+        pub(super) fn new() -> Self {
+            Self {
+                active_total: 0,
+                active_per_parent: HashMap::new(),
+                pending_total: 0,
+                pending_per_parent: HashMap::new(),
+                spawn_history: HashMap::new(),
+            }
+        }
+    }
+
+    pub(super) struct BridgeGrantState {
+        pub(super) context: BridgeSessionContext,
+        pub(super) expected_pid: u32,
+        pub(super) expected_starttime_ticks: u64,
+        pub(super) capability_hash: [u8; 32],
+        pub(super) handshake_deadline: Instant,
+        pub(super) phase: AtomicU8,
+        pub(super) pending_quota_released: AtomicBool,
+        pub(super) active_quota_released: AtomicBool,
+        pub(super) revoke_tx: watch::Sender<Option<BridgeRevokeReason>>,
+        pub(super) process: Arc<OwnedBridgeProcess>,
+        pub(super) session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    }
+
+    impl BridgeGrantState {
+        pub(super) fn release_pending_quota(&self, quotas: &Mutex<HostQuotaState>) {
+            if !self.pending_quota_released.swap(true, Ordering::AcqRel) {
+                let mut q = quotas.lock().unwrap_or_else(|p| p.into_inner());
+                q.pending_total = q.pending_total.saturating_sub(1);
+                if let Some(cnt) = q
+                    .pending_per_parent
+                    .get_mut(&self.context.parent_session_id)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        q.pending_per_parent.remove(&self.context.parent_session_id);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn release_active_quota(&self, quotas: &Mutex<HostQuotaState>) {
+            self.release_pending_quota(quotas);
+            if !self.active_quota_released.swap(true, Ordering::AcqRel) {
+                let mut q = quotas.lock().unwrap_or_else(|p| p.into_inner());
+                q.active_total = q.active_total.saturating_sub(1);
+                if let Some(cnt) = q.active_per_parent.get_mut(&self.context.parent_session_id) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        q.active_per_parent.remove(&self.context.parent_session_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub struct BridgeGrantHandle {
+        grant: Arc<BridgeGrantState>,
+        grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+        quotas: Arc<Mutex<HostQuotaState>>,
+    }
+
+    impl fmt::Debug for BridgeGrantHandle {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("BridgeGrantHandle")
+                .field("bridge_id", &self.grant.context.bridge_id)
+                .field("parent_session_id", &self.grant.context.parent_session_id)
+                .field("child_pid", &self.grant.expected_pid)
+                .finish()
+        }
+    }
+
+    impl BridgeGrantHandle {
+        pub fn bridge_id(&self) -> &str {
+            &self.grant.context.bridge_id
+        }
+
+        pub fn context(&self) -> &BridgeSessionContext {
+            &self.grant.context
+        }
+
+        pub fn child_pid(&self) -> u32 {
+            self.grant.expected_pid
+        }
+
+        pub fn ledger_name(&self) -> &str {
+            self.grant.process.ledger_name()
+        }
+
+        pub fn take_stdio(&self) -> Option<(ChildStdin, ChildStdout)> {
+            self.grant.process.take_stdio()
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.grant.phase.load(Ordering::Acquire) == PHASE_ACTIVE
+        }
+    }
+
+    impl Drop for BridgeGrantHandle {
+        fn drop(&mut self) {
+            // Strict O(1) non-blocking emergency teardown if not already closed/revoked!
+            let prev = self.grant.phase.swap(PHASE_CLOSED, Ordering::AcqRel);
+            if prev != PHASE_CLOSED {
+                let _ = self
+                    .grant
+                    .revoke_tx
+                    .send(Some(BridgeRevokeReason::BridgeClosed));
+                if let Some(task) = self
+                    .grant
+                    .session_task
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    task.abort();
+                }
+                self.grant
+                    .process
+                    .emergency_teardown_with(&LinuxReaperBackend);
+                self.grant.release_active_quota(&self.quotas);
+                let mut map = self.grants_map.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(&self.grant.context.bridge_id);
+            }
+        }
+    }
+
+    pub struct McpBridgeHost {
+        config: BridgeHostConfig,
+        locked_binary: LockedBinary,
+        runtime_instance: Arc<BridgeRuntimeInstance>,
+        owns_runtime_instance: bool,
+        handler: Arc<dyn BridgeRequestHandler>,
+        grants: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+        quotas: Arc<Mutex<HostQuotaState>>,
+        host_in_flight_sem: Arc<Semaphore>,
+        reaper_tx: mpsc::SyncSender<SpawnerCommand>,
+        reaper_residuals: Arc<Mutex<Vec<ResidualProcess>>>,
+        reaper_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl McpBridgeHost {
+        pub fn new(
+            config: BridgeHostConfig,
+            handler: Arc<dyn BridgeRequestHandler>,
+        ) -> Result<Self, BridgeError> {
+            config.validate()?;
+            check_pidfd_self_support()?;
+            let locked_binary = LockedBinary::lock(&config.bridge_binary)?;
+
+            let (runtime_instance, owns_runtime_instance) = match &config.runtime_instance {
+                Some(inst) => (Arc::clone(inst), false),
+                None => (
+                    Arc::new(BridgeRuntimeInstance::acquire(
+                        config.runtime_dir.as_deref(),
+                        config.state_dir.as_deref(),
+                        &config.environment_id,
+                        &locked_binary,
+                    )?),
+                    true,
+                ),
+            };
+
+            let (reaper_tx, reaper_rx) = mpsc::sync_channel(REAPER_CHANNEL_CAPACITY);
+            let reaper_residuals = Arc::new(Mutex::new(Vec::new()));
+            let residuals_for_thread = Arc::clone(&reaper_residuals);
+
+            let reaper_handle = std::thread::Builder::new()
+                .name("bridge-spawner-reaper".to_owned())
+                .spawn(move || {
+                    run_reaper_loop(reaper_rx, LinuxReaperBackend, residuals_for_thread);
+                })
+                .map_err(|_| BridgeError::SystemCallFailed)?;
+
+            let host_in_flight_sem =
+                Arc::new(Semaphore::new(config.max_in_flight_requests_per_host));
+
+            Ok(Self {
+                config,
+                locked_binary,
+                runtime_instance,
+                owns_runtime_instance,
+                handler,
+                grants: Arc::new(Mutex::new(HashMap::new())),
+                quotas: Arc::new(Mutex::new(HostQuotaState::new())),
+                host_in_flight_sem,
+                reaper_tx,
+                reaper_residuals,
+                reaper_thread: Mutex::new(Some(reaper_handle)),
+                closed: Arc::new(AtomicBool::new(false)),
+            })
+        }
+
+        pub fn runtime_instance(&self) -> &Arc<BridgeRuntimeInstance> {
+            &self.runtime_instance
+        }
+
+        pub fn locked_binary_dev_ino(&self) -> (u64, u64) {
+            self.locked_binary.dev_ino()
+        }
+
+        /// Mode A: spawns a Clowder-owned `clowder-daemon mcp-bridge --ipc-fd 3 --bootstrap-fd 4`
+        /// child process via the dedicated `bridge-spawner-reaper` OS thread.
+        pub fn spawn_owned_bridge(
+            &self,
+            request: BridgeGrantRequest,
+        ) -> Result<BridgeGrantHandle, BridgeError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(BridgeError::HostClosed);
+            }
+            if request.parent_session_id.is_empty() || request.parent_session_id.len() > 128 {
+                return Err(BridgeError::InvalidConfig);
+            }
+            // Fail closed if `grants` or `quotas` mutex was poisoned.
+            let _check_grants = self.grants.lock().map_err(|_| BridgeError::HostClosed)?;
+            drop(_check_grants);
+
+            // Reserve quotas & rate limits atomically (never held across I/O or `.await`).
+            {
+                let mut q = self.quotas.lock().map_err(|_| BridgeError::HostClosed)?;
+                let now = Instant::now();
+                let recent_attempts = {
+                    let history = q
+                        .spawn_history
+                        .entry(request.parent_session_id.clone())
+                        .or_default();
+                    while let Some(&front) = history.front() {
+                        if now.saturating_duration_since(front) >= self.config.spawn_rate_window {
+                            history.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    history.len()
+                };
+                if recent_attempts >= self.config.max_spawn_attempts_per_parent_window {
+                    return Err(BridgeError::RateLimited);
+                }
+                let parent_active = q
+                    .active_per_parent
+                    .get(&request.parent_session_id)
+                    .copied()
+                    .unwrap_or(0);
+                let parent_pending = q
+                    .pending_per_parent
+                    .get(&request.parent_session_id)
+                    .copied()
+                    .unwrap_or(0);
+                if q.active_total >= self.config.max_active_bridges
+                    || parent_active >= self.config.max_bridges_per_parent_session
+                    || q.pending_total >= self.config.max_pending_handshakes
+                    || parent_pending >= self.config.max_pending_handshakes_per_parent_session
+                {
+                    return Err(BridgeError::CapacityExceeded);
+                }
+                q.spawn_history
+                    .entry(request.parent_session_id.clone())
+                    .or_default()
+                    .push_back(now);
+                q.active_total += 1;
+                *q.active_per_parent
+                    .entry(request.parent_session_id.clone())
+                    .or_insert(0) += 1;
+                q.pending_total += 1;
+                *q.pending_per_parent
+                    .entry(request.parent_session_id.clone())
+                    .or_insert(0) += 1;
+            }
+
+            let rollback_quota = || {
+                let mut q = self.quotas.lock().unwrap_or_else(|p| p.into_inner());
+                q.active_total = q.active_total.saturating_sub(1);
+                if let Some(c) = q.active_per_parent.get_mut(&request.parent_session_id) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        q.active_per_parent.remove(&request.parent_session_id);
+                    }
+                }
+                q.pending_total = q.pending_total.saturating_sub(1);
+                if let Some(c) = q.pending_per_parent.get_mut(&request.parent_session_id) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        q.pending_per_parent.remove(&request.parent_session_id);
+                    }
+                }
+            };
+
+            let result = self.spawn_owned_bridge_inner(&request);
+            match result {
+                Ok(handle) => Ok(handle),
+                Err(err) => {
+                    rollback_quota();
+                    Err(err)
+                }
+            }
+        }
+
+        fn spawn_owned_bridge_inner(
+            &self,
+            request: &BridgeGrantRequest,
+        ) -> Result<BridgeGrantHandle, BridgeError> {
+            let (host_ipc_fd, child_ipc_fd) = create_seqpacket_pair()?;
+            enable_passcred(host_ipc_fd.as_raw_fd())?;
+            let (boot_read_fd, boot_write_fd) = create_pipe_cloexec()?;
+
+            let bridge_id_bytes = getrandom_bytes::<16>()?;
+            let bridge_id = format!("brg_{}", bytes_to_hex(&bridge_id_bytes));
+            let mut cap_raw = getrandom_bytes::<32>()?;
+            let mut capability_b64 = URL_SAFE_NO_PAD.encode(cap_raw);
+            wipe_bytes(&mut cap_raw);
+            let capability_hash = capability_digest(capability_b64.as_bytes());
+
+            let mut boot_payload = match encode_bootstrap_payload(
+                &bridge_id,
+                &request.parent_session_id,
+                &self.config.environment_id,
+                self.config.connection_generation,
+                &capability_b64,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    unsafe { wipe_bytes(capability_b64.as_bytes_mut()) };
+                    return Err(e);
+                }
+            };
+            unsafe { wipe_bytes(capability_b64.as_bytes_mut()) };
+            drop(capability_b64);
+
+            // Dispatch fork/pre_exec/execve onto the dedicated `bridge-spawner-reaper` thread.
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if self
+                .reaper_tx
+                .send(SpawnerCommand::Spawn {
+                    binary_path: self.locked_binary.path().to_path_buf(),
+                    child_ipc_fd: child_ipc_fd.as_raw_fd(),
+                    boot_read_fd: boot_read_fd.as_raw_fd(),
+                    reply_tx,
+                })
+                .is_err()
+            {
+                wipe_bytes(&mut boot_payload);
+                return Err(BridgeError::HostClosed);
+            }
+
+            let spawn_res = reply_rx.recv().map_err(|_| BridgeError::HostClosed)?;
+            // Immediately close parent copies of child_ipc_fd and boot_read_fd.
+            drop(child_ipc_fd);
+            drop(boot_read_fd);
+
+            let mut child = match spawn_res {
+                Ok(c) => c,
+                Err(_) => {
+                    wipe_bytes(&mut boot_payload);
+                    return Err(BridgeError::SystemCallFailed);
+                }
+            };
+
+            let child_pid = child.id();
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            // Drain stderr in a fixed 4 KiB background buffer and discard (§2.1 T7).
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = std::thread::Builder::new()
+                    .name("bridge-stderr-drain".to_owned())
+                    .spawn(move || {
+                        use std::io::Read;
+                        let mut sink = [0u8; 4_096];
+                        while let Ok(n) = stderr.read(&mut sink) {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    });
+            }
+            // Drop `Child` handle without calling `wait()` (we own reaping via `waitpid(child_pid)`).
+            drop(child);
+
+            let cleanup_spawned_on_err = |ledger_opt: Option<(String, (u64, u64))>| {
+                let _ = LinuxReaperBackend.kill_process_group(child_pid, libc::SIGKILL);
+                let _ = LinuxReaperBackend.kill_pid(child_pid, libc::SIGKILL);
+                let (lname, ldi) = ledger_opt.unwrap_or_else(|| (String::new(), (0, 0)));
+                let reaped = Arc::new(AtomicBool::new(false));
+                let claimed = Arc::new(AtomicBool::new(lname.is_empty()));
+                match LinuxReaperBackend.waitpid_nohang(child_pid) {
+                    Ok(WaitOutcome::Exited(_)) => {
+                        reaped.store(true, Ordering::Release);
+                        if !claimed.swap(true, Ordering::AcqRel) {
+                            let _ = self.runtime_instance.inst_dir().safe_unlinkat(&lname, ldi);
+                        }
+                    }
+                    _ => {
+                        let ticket = ReapTicket {
+                            pid: child_pid,
+                            expected_starttime_ticks: 0,
+                            inst_dir: self.runtime_instance.inst_dir(),
+                            ledger_name: lname,
+                            ledger_dev_ino: ldi,
+                            reaped_by_host: reaped,
+                            ledger_claimed: claimed,
+                            enqueued_at: Instant::now(),
+                            consecutive_wait_errors: 0,
+                            slow_notified: false,
+                        };
+                        if self
+                            .reaper_tx
+                            .try_send(SpawnerCommand::Reap(ticket))
+                            .is_err()
+                        {
+                            let mut guard = self
+                                .reaper_residuals
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            guard.push(ResidualProcess {
+                                pid: child_pid,
+                                reason: ResidualReason::ReaperHandoffFailed,
+                            });
+                        }
+                    }
+                }
+            };
+
+            // Read child's starttime from `/proc/<child_pid>/stat`.
+            let child_starttime = match read_proc_stat_raw(child_pid) {
+                Ok(Some(st)) => st.starttime_ticks,
+                _ => {
+                    wipe_bytes(&mut boot_payload);
+                    cleanup_spawned_on_err(None);
+                    return Err(BridgeError::HandshakeFailed);
+                }
+            };
+
+            // Atomically write & inode-bind `b<b8>.pid.json`.
+            let (ledger_name, ledger_dev_ino) = match self.runtime_instance.write_bridge_ledger(
+                &bridge_id,
+                child_pid,
+                child_starttime,
+                self.locked_binary.dev_ino(),
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    wipe_bytes(&mut boot_payload);
+                    cleanup_spawned_on_err(None);
+                    return Err(e);
+                }
+            };
+
+            // Write 6-segment NUL-terminated bootstrap payload and close `boot_write_fd` immediately.
+            let write_res = write_all_fd(boot_write_fd.as_raw_fd(), &boot_payload);
+            drop(boot_write_fd);
+            wipe_bytes(&mut boot_payload);
+            if write_res.is_err() {
+                cleanup_spawned_on_err(Some((ledger_name, ledger_dev_ino)));
+                return Err(BridgeError::IoFailed);
+            }
+
+            let process = Arc::new(OwnedBridgeProcess::new(
+                child_pid,
+                child_starttime,
+                self.runtime_instance.inst_dir(),
+                ledger_name,
+                ledger_dev_ino,
+                self.reaper_tx.clone(),
+                Arc::clone(&self.reaper_residuals),
+                stdin,
+                stdout,
+            ));
+
+            let context = BridgeSessionContext {
+                bridge_id: bridge_id.clone(),
+                parent_session_id: request.parent_session_id.clone(),
+                environment_id: self.config.environment_id.clone(),
+                system_account: self.config.system_account.clone(),
+                connection_generation: self.config.connection_generation,
+            };
+
+            let (revoke_tx, revoke_rx) = watch::channel(None);
+            let grant = Arc::new(BridgeGrantState {
+                context,
+                expected_pid: child_pid,
+                expected_starttime_ticks: child_starttime,
+                capability_hash,
+                handshake_deadline: Instant::now() + self.config.handshake_timeout,
+                phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+                pending_quota_released: AtomicBool::new(false),
+                active_quota_released: AtomicBool::new(false),
+                revoke_tx,
+                process,
+                session_task: Mutex::new(None),
+            });
+
+            {
+                let mut map = self.grants.lock().map_err(|_| BridgeError::HostClosed)?;
+                map.insert(bridge_id.clone(), Arc::clone(&grant));
+            }
+
+            let socket = match SeqpacketSocket::from_owned_fd(host_ipc_fd) {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+                    map.remove(&bridge_id);
+                    grant.process.emergency_teardown_with(&LinuxReaperBackend);
+                    return Err(e);
+                }
+            };
+
+            let session_params = HostSessionParams {
+                grant: Arc::clone(&grant),
+                socket,
+                revoke_rx,
+                locked_exe_dev_ino: self.locked_binary.dev_ino(),
+                handler: Arc::clone(&self.handler),
+                grants_map: Arc::clone(&self.grants),
+                quotas: Arc::clone(&self.quotas),
+                host_in_flight_sem: Arc::clone(&self.host_in_flight_sem),
+                config: self.config.clone(),
+            };
+
+            let task = tokio::spawn(run_host_ipc_session(session_params));
+            *grant.session_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
+
+            Ok(BridgeGrantHandle {
+                grant,
+                grants_map: Arc::clone(&self.grants),
+                quotas: Arc::clone(&self.quotas),
+            })
+        }
+
+        pub async fn revoke_bridge(&self, bridge_id: &str) -> Result<(), BridgeError> {
+            let grant = {
+                let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(bridge_id)
+            };
+            let Some(grant) = grant else {
+                return Ok(());
+            };
+            self.teardown_grant_graceful(grant, BridgeRevokeReason::BridgeClosed)
+                .await;
+            Ok(())
+        }
+
+        async fn teardown_grant_graceful(
+            &self,
+            grant: Arc<BridgeGrantState>,
+            reason: BridgeRevokeReason,
+        ) {
+            let prev = grant.phase.swap(PHASE_REVOKING, Ordering::AcqRel);
+            if prev != PHASE_CLOSED {
+                let _ = grant.revoke_tx.send(Some(reason));
+            }
+            // Wait briefly for session task to deliver best-effort `Revoked` frame and close socket.
+            let task = grant
+                .session_task
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(handle) = task {
+                let _ = tokio::time::timeout(Duration::from_millis(150), handle).await;
+            }
+            grant
+                .process
+                .shutdown_async(self.config.shutdown_policy)
+                .await;
+            grant.phase.store(PHASE_CLOSED, Ordering::Release);
+            grant.release_active_quota(&self.quotas);
+        }
+
+        /// Bounded asynchronous host shutdown (§3.6(2)-(3)):
+        /// tears down all active bridges concurrently (bounded concurrency 8),
+        /// drains `bridge-spawner-reaper` up to `reap_drain`, and shuts down
+        /// owned `BridgeRuntimeInstance` (retaining ledgers if any residuals).
+        pub async fn shutdown(&self) -> BridgeShutdownReport {
+            self.closed.store(true, Ordering::Release);
+            let active_grants: Vec<Arc<BridgeGrantState>> = {
+                let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+                map.drain().map(|(_, v)| v).collect()
+            };
+
+            let conc = Arc::new(Semaphore::new(SHUTDOWN_CONCURRENCY));
+            let mut join_set = tokio::task::JoinSet::new();
+            let policy = self.config.shutdown_policy;
+            let quotas = Arc::clone(&self.quotas);
+
+            for grant in active_grants {
+                let permit_sem = Arc::clone(&conc);
+                let quotas = Arc::clone(&quotas);
+                join_set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await;
+                    let prev = grant.phase.swap(PHASE_REVOKING, Ordering::AcqRel);
+                    if prev != PHASE_CLOSED {
+                        let _ = grant
+                            .revoke_tx
+                            .send(Some(BridgeRevokeReason::DaemonShutdown));
+                    }
+                    let task = grant
+                        .session_task
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take();
+                    if let Some(handle) = task {
+                        let _ = tokio::time::timeout(Duration::from_millis(150), handle).await;
+                    }
+                    grant.process.shutdown_async(policy).await;
+                    grant.phase.store(PHASE_CLOSED, Ordering::Release);
+                    grant.release_active_quota(&quotas);
+                });
+            }
+            while join_set.join_next().await.is_some() {}
+
+            let deadline = Instant::now() + self.config.shutdown_policy.reap_drain;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let report = if self
+                .reaper_tx
+                .try_send(SpawnerCommand::DrainAndStop { deadline, reply_tx })
+                .is_ok()
+            {
+                match tokio::time::timeout(
+                    self.config.shutdown_policy.reap_drain + Duration::from_millis(200),
+                    reply_rx,
+                )
+                .await
+                {
+                    Ok(Ok(rep)) => rep,
+                    _ => BridgeShutdownReport {
+                        residual_pids: self
+                            .reaper_residuals
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone(),
+                    },
+                }
+            } else {
+                BridgeShutdownReport {
+                    residual_pids: self
+                        .reaper_residuals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                }
+            };
+
+            let handle = self
+                .reaper_thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(handle) = handle {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                })
+                .await;
+            }
+
+            if self.owns_runtime_instance {
+                self.runtime_instance
+                    .shutdown(!report.residual_pids.is_empty());
+            }
+            report
+        }
+    }
+
+    impl Drop for McpBridgeHost {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Release);
+            // Recover from any poisoned mutex so every spawned bridge is killed and handed to reaper.
+            let remaining: Vec<Arc<BridgeGrantState>> = {
+                let mut map = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+                map.drain().map(|(_, v)| v).collect()
+            };
+            for grant in remaining {
+                grant.phase.store(PHASE_CLOSED, Ordering::Release);
+                let _ = grant
+                    .revoke_tx
+                    .send(Some(BridgeRevokeReason::DaemonShutdown));
+                if let Some(task) = grant
+                    .session_task
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    task.abort();
+                }
+                grant.process.emergency_teardown_with(&LinuxReaperBackend);
+                grant.release_active_quota(&self.quotas);
+            }
+            // Non-blocking handoff: instruct reaper thread to drain & exit on its own (never join in Drop!).
+            let _ = self.reaper_tx.try_send(SpawnerCommand::StopNonBlocking {
+                deadline: Instant::now() + self.config.shutdown_policy.reap_drain,
+            });
+            let _ = self
+                .reaper_thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
+    }
+
+    // --- Host IPC Session Loop (Handshake + Active Runtime) ---
+
+    pub(super) struct HostSessionParams {
+        pub(super) grant: Arc<BridgeGrantState>,
+        pub(super) socket: SeqpacketSocket,
+        pub(super) revoke_rx: watch::Receiver<Option<BridgeRevokeReason>>,
+        pub(super) locked_exe_dev_ino: (u64, u64),
+        pub(super) handler: Arc<dyn BridgeRequestHandler>,
+        pub(super) grants_map: Arc<Mutex<HashMap<String, Arc<BridgeGrantState>>>>,
+        pub(super) quotas: Arc<Mutex<HostQuotaState>>,
+        pub(super) host_in_flight_sem: Arc<Semaphore>,
+        pub(super) config: BridgeHostConfig,
+    }
+
+    async fn send_response_bounded(
+        socket: &SeqpacketSocket,
+        resp: &BridgeIpcResponse,
+        timeout: Duration,
+    ) -> Result<(), BridgeError> {
+        let bytes = serde_json::to_vec(resp).map_err(|_| BridgeError::ProtocolViolation)?;
+        if bytes.len() > MAX_IPC_FRAME_BYTES {
+            return Err(BridgeError::ProtocolViolation);
+        }
+        tokio::time::timeout(timeout, socket.send_packet(&bytes))
+            .await
+            .map_err(|_| BridgeError::IoFailed)?
+    }
+
+    pub(super) async fn run_host_ipc_session(mut params: HostSessionParams) {
+        // SAFETY: `geteuid`, `getegid`, `getpid` have no preconditions.
+        let host_euid = unsafe { libc::geteuid() };
+        let host_egid = unsafe { libc::getegid() };
+        let host_pid = unsafe { libc::getpid() } as u32;
+
+        // 1. Handshake phase (monotonic clock `handshake_deadline`).
+        let now = Instant::now();
+        let remaining = params
+            .grant
+            .handshake_deadline
+            .saturating_duration_since(now);
+
+        let first_frame = tokio::select! {
+            biased;
+            _ = wait_revoked(&mut params.revoke_rx) => {
+                // Revoked before handshake completed; NEVER send HelloAck { ok: true }.
+                cleanup_session_exit(&params, None).await;
+                return;
+            }
+            res = tokio::time::timeout(remaining, params.socket.recv_packet()) => res,
+        };
+
+        let (raw_bytes, cred) = match first_frame {
+            Ok(Ok(RecvOutcome::Packet { data, cred })) => (data, cred),
+            Err(_elapsed) => {
+                // Handshake timed out (monotonic clock).
+                let _ = send_response_bounded(
+                    &params.socket,
+                    &BridgeIpcResponse::HelloAck {
+                        ok: false,
+                        tools: Vec::new(),
+                        error_code: Some(BridgeHandshakeErrorCode::Expired),
+                    },
+                    BEST_EFFORT_CLOSE_TIMEOUT,
+                )
+                .await;
+                cleanup_session_exit(&params, None).await;
+                return;
+            }
+            _ => {
+                cleanup_session_exit(&params, None).await;
+                return;
+            }
+        };
+
+        // Kernel & /proc depth verification BEFORE JSON scan/parse (§3.3(4)):
+        // any mismatch closes silently (zero bytes written).
+        let peer_pid = cred.pid as u32;
+        if cred.uid != host_euid || cred.gid != host_egid || peer_pid != params.grant.expected_pid {
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+        if read_proc_exe_dev_ino_raw(peer_pid).ok().flatten() != Some(params.locked_exe_dev_ino) {
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+        let Some(peer_stat) = read_proc_stat_raw(peer_pid).ok().flatten() else {
+            cleanup_session_exit(&params, None).await;
+            return;
+        };
+        if peer_stat.state == b'Z'
+            || peer_stat.ppid != host_pid
+            || peer_stat.starttime_ticks != params.grant.expected_starttime_ticks
+        {
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+
+        // Pre-parse scanner on Hello frame (`IPC_HELLO_LIMITS`).
+        if validate_json_limits_before_parse(&raw_bytes, &IPC_HELLO_LIMITS).is_err() {
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+        let Ok(req) = serde_json::from_slice::<BridgeIpcRequest>(&raw_bytes) else {
+            cleanup_session_exit(&params, None).await;
+            return;
+        };
+        let BridgeIpcRequest::Hello {
+            ipc_protocol_version,
+            bridge_id,
+            parent_session_id,
+            environment_id,
+            connection_generation,
+            mut capability,
+        } = req
+        else {
+            cleanup_session_exit(&params, None).await;
+            return;
+        };
+
+        // Monotonic deadline re-check after parse.
+        if Instant::now() > params.grant.handshake_deadline {
+            unsafe { wipe_bytes(capability.as_bytes_mut()) };
+            let _ = send_response_bounded(
+                &params.socket,
+                &BridgeIpcResponse::HelloAck {
+                    ok: false,
+                    tools: Vec::new(),
+                    error_code: Some(BridgeHandshakeErrorCode::Expired),
+                },
+                BEST_EFFORT_CLOSE_TIMEOUT,
+            )
+            .await;
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+
+        if ipc_protocol_version != BRIDGE_IPC_PROTOCOL_VERSION {
+            unsafe { wipe_bytes(capability.as_bytes_mut()) };
+            let _ = send_response_bounded(
+                &params.socket,
+                &BridgeIpcResponse::HelloAck {
+                    ok: false,
+                    tools: Vec::new(),
+                    error_code: Some(BridgeHandshakeErrorCode::ProtocolMismatch),
+                },
+                BEST_EFFORT_CLOSE_TIMEOUT,
+            )
+            .await;
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+
+        let got_digest = capability_digest(capability.as_bytes());
+        unsafe { wipe_bytes(capability.as_bytes_mut()) };
+        drop(capability);
+
+        let cap_ok = constant_time_capability_eq(&got_digest, &params.grant.capability_hash);
+        let ctx = &params.grant.context;
+        let binding_ok = bridge_id == ctx.bridge_id
+            && parent_session_id == ctx.parent_session_id
+            && environment_id == ctx.environment_id
+            && connection_generation == ctx.connection_generation;
+
+        if !cap_ok || !binding_ok {
+            let _ = send_response_bounded(
+                &params.socket,
+                &BridgeIpcResponse::HelloAck {
+                    ok: false,
+                    tools: Vec::new(),
+                    error_code: Some(BridgeHandshakeErrorCode::BindingMismatch),
+                },
+                BEST_EFFORT_CLOSE_TIMEOUT,
+            )
+            .await;
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+
+        // AtomicU8 CAS: AwaitingHandshake -> Active (at most once!).
+        match params.grant.phase.compare_exchange(
+            PHASE_AWAITING_HANDSHAKE,
+            PHASE_ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                params.grant.release_pending_quota(&params.quotas);
+            }
+            Err(_) => {
+                // Already revoked/closed or concurrent handshake race: NEVER send HelloAck { ok: true }.
+                cleanup_session_exit(&params, None).await;
+                return;
+            }
+        }
+
+        let mut tools = params.handler.tools(&params.grant.context);
+        tools.truncate(MAX_BRIDGE_TOOLS);
+        tools.retain(|t| !t.name.is_empty() && t.name.len() <= 64 && t.input_schema.is_object());
+
+        // Re-check phase right before emitting HelloAck { ok: true } to close revoke race (§3.3(4)).
+        if params.grant.phase.load(Ordering::Acquire) != PHASE_ACTIVE
+            || params.revoke_rx.borrow().is_some()
+        {
+            let reason = (*params.revoke_rx.borrow()).unwrap_or(BridgeRevokeReason::BridgeClosed);
+            let _ = send_response_bounded(
+                &params.socket,
+                &BridgeIpcResponse::Revoked { reason },
+                BEST_EFFORT_CLOSE_TIMEOUT,
+            )
+            .await;
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+
+        let ack = BridgeIpcResponse::HelloAck {
+            ok: true,
+            tools,
+            error_code: None,
+        };
+        if send_response_bounded(&params.socket, &ack, params.config.write_timeout)
+            .await
+            .is_err()
+        {
+            cleanup_session_exit(&params, None).await;
+            return;
+        }
+
+        // 2. Active runtime phase with bounded write queue (`MAX_HOST_WRITE_QUEUE = 16`).
+        let socket = Arc::new(params.socket);
+        let (write_tx, mut write_rx) =
+            tokio::sync::mpsc::channel::<BridgeIpcResponse>(MAX_HOST_WRITE_QUEUE);
+        let (slow_tx, mut slow_rx) = watch::channel(false);
+
+        let writer_socket = Arc::clone(&socket);
+        let write_timeout = params.config.write_timeout;
+        let writer_slow_tx = slow_tx.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(resp) = write_rx.recv().await {
+                if send_response_bounded(&writer_socket, &resp, write_timeout)
+                    .await
+                    .is_err()
+                {
+                    let _ = writer_slow_tx.send(true);
+                    break;
+                }
+            }
+        });
+
+        let bridge_in_flight_sem = Arc::new(Semaphore::new(
+            params.config.max_in_flight_requests_per_bridge,
+        ));
+        let in_flight_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut tool_tasks = tokio::task::JoinSet::new();
+
+        let mut last_request_seq: u64 = 0;
+        let mut control_window_start = Instant::now();
+        let mut control_count: usize = 0;
+
+        let mut final_revoke_reason: Option<BridgeRevokeReason> = None;
+
+        loop {
+            let idle_timeout = params.config.runtime_read_idle_timeout;
+            let recv_res = tokio::select! {
+                biased;
+                reason = wait_revoked(&mut params.revoke_rx) => {
+                    final_revoke_reason = Some(reason);
+                    break;
+                }
+                _ = wait_true(&mut slow_rx) => {
+                    final_revoke_reason = Some(BridgeRevokeReason::SlowConsumer);
+                    break;
+                }
+                Some(_) = tool_tasks.join_next(), if !tool_tasks.is_empty() => continue,
+                res = tokio::time::timeout(idle_timeout, socket.recv_packet()) => res,
+            };
+
+            let (data, cred) = match recv_res {
+                Ok(Ok(RecvOutcome::Packet { data, cred })) => (data, cred),
+                Ok(Ok(RecvOutcome::Eof)) => break,
+                Ok(Ok(RecvOutcome::Truncated)) | Ok(Ok(RecvOutcome::ProtocolError)) => {
+                    final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
+                    break;
+                }
+                Ok(Err(_)) => break,
+                Err(_idle_elapsed) => {
+                    final_revoke_reason = Some(BridgeRevokeReason::IdleTimeout);
+                    break;
+                }
+            };
+
+            // Verify peer SCM_CREDENTIALS on every runtime frame too.
+            if cred.uid != host_euid
+                || cred.gid != host_egid
+                || (cred.pid as u32) != params.grant.expected_pid
+            {
+                final_revoke_reason = Some(BridgeRevokeReason::SecurityViolation);
+                break;
+            }
+
+            let stats = match validate_json_limits_before_parse(&data, &IPC_INVOKE_TOOL_LIMITS) {
+                Ok(s) => s,
+                Err(_) => {
+                    final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
+                    break;
+                }
+            };
+
+            let req = match serde_json::from_slice::<BridgeIpcRequest>(&data) {
+                Ok(r) => r,
+                Err(_) => {
+                    final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
+                    break;
+                }
+            };
+
+            // Runtime Hello replay detection (§3.3(4), T06).
+            if let BridgeIpcRequest::Hello { mut capability, .. } = req {
+                let digest = capability_digest(capability.as_bytes());
+                unsafe { wipe_bytes(capability.as_bytes_mut()) };
+                if constant_time_capability_eq(&digest, &params.grant.capability_hash) {
+                    params.grant.phase.store(PHASE_REVOKING, Ordering::Release);
+                    final_revoke_reason = Some(BridgeRevokeReason::SecurityViolation);
+                } else {
+                    final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
+                }
+                break;
+            }
+
+            if validate_ipc_request_invariants(&req, data.len(), &stats, last_request_seq).is_err()
+            {
+                final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
+                break;
+            }
+
+            match req {
+                BridgeIpcRequest::Ping { seq } => {
+                    if control_window_start.elapsed() >= Duration::from_secs(1) {
+                        control_window_start = Instant::now();
+                        control_count = 0;
+                    }
+                    control_count += 1;
+                    if control_count > params.config.max_control_frames_per_sec {
+                        final_revoke_reason = Some(BridgeRevokeReason::ProtocolViolation);
+                        break;
+                    }
+                    if enqueue_response(
+                        &write_tx,
+                        BridgeIpcResponse::Pong { seq },
+                        params.config.write_queue_timeout,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        final_revoke_reason = Some(BridgeRevokeReason::SlowConsumer);
+                        break;
+                    }
+                }
+                BridgeIpcRequest::Close { reason: _ } => {
+                    break;
+                }
+                BridgeIpcRequest::CancelRequest { target_request_seq } => {
+                    let cancels = in_flight_cancels.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(tx) = cancels.get(&target_request_seq) {
+                        let _ = tx.send(true);
+                    }
+                }
+                BridgeIpcRequest::InvokeTool {
+                    request_seq,
+                    mcp_request_id: _,
+                    tool_name,
+                    arguments,
+                } => {
+                    last_request_seq = request_seq;
+
+                    let bridge_permit = match Arc::clone(&bridge_in_flight_sem).try_acquire_owned()
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let resp = sanitize_tool_outcome(
+                                request_seq,
+                                BridgeToolOutcome::Err(BridgeToolErrorCode::LimitExceeded),
+                            );
+                            if enqueue_response(&write_tx, resp, params.config.write_queue_timeout)
+                                .await
+                                .is_err()
+                            {
+                                final_revoke_reason = Some(BridgeRevokeReason::SlowConsumer);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let host_permit = match Arc::clone(&params.host_in_flight_sem)
+                        .try_acquire_owned()
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            drop(bridge_permit);
+                            let resp = sanitize_tool_outcome(
+                                request_seq,
+                                BridgeToolOutcome::Err(BridgeToolErrorCode::LimitExceeded),
+                            );
+                            if enqueue_response(&write_tx, resp, params.config.write_queue_timeout)
+                                .await
+                                .is_err()
+                            {
+                                final_revoke_reason = Some(BridgeRevokeReason::SlowConsumer);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    in_flight_cancels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(request_seq, cancel_tx);
+
+                    let handler = Arc::clone(&params.handler);
+                    // Host-authoritative immutable context: NEVER derived from `arguments`.
+                    let ctx = params.grant.context.clone();
+                    let wtx = write_tx.clone();
+                    let req_timeout = params.config.request_timeout;
+                    let wq_timeout = params.config.write_queue_timeout;
+                    let cancels_map = Arc::clone(&in_flight_cancels);
+                    let task_slow_tx = slow_tx.clone();
+
+                    tool_tasks.spawn(async move {
+                        let _bp = bridge_permit;
+                        let _hp = host_permit;
+                        let outcome = match tokio::time::timeout(
+                            req_timeout,
+                            handler.invoke(&ctx, &tool_name, arguments, cancel_rx),
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(_) => BridgeToolOutcome::Err(BridgeToolErrorCode::Timeout),
+                        };
+                        cancels_map
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&request_seq);
+                        let resp = sanitize_tool_outcome(request_seq, outcome);
+                        if enqueue_response(&wtx, resp, wq_timeout).await.is_err() {
+                            let _ = task_slow_tx.send(true);
+                        }
+                    });
+                }
+                BridgeIpcRequest::Hello { .. } => unreachable!(),
+            }
+        }
+
+        // Cancel all in-flight tool tasks on session exit.
+        {
+            let cancels = in_flight_cancels.lock().unwrap_or_else(|p| p.into_inner());
+            for tx in cancels.values() {
+                let _ = tx.send(true);
+            }
+        }
+        tool_tasks.abort_all();
+        while tool_tasks.join_next().await.is_some() {}
+
+        drop(write_tx);
+        writer_task.abort();
+        let _ = writer_task.await;
+
+        if let Some(reason) = final_revoke_reason {
+            let _ = send_response_bounded(
+                &socket,
+                &BridgeIpcResponse::Revoked { reason },
+                BEST_EFFORT_CLOSE_TIMEOUT,
+            )
+            .await;
+        }
+        drop(socket);
+
+        // Close grant and ensure process teardown if session ended autonomously.
+        let prev = params.grant.phase.swap(PHASE_CLOSED, Ordering::AcqRel);
+        if prev != PHASE_CLOSED {
+            params
+                .grant
+                .process
+                .emergency_teardown_with(&LinuxReaperBackend);
+            params.grant.release_active_quota(&params.quotas);
+            let mut map = params.grants_map.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&params.grant.context.bridge_id);
+        }
+    }
+
+    async fn cleanup_session_exit(params: &HostSessionParams, revoke: Option<BridgeRevokeReason>) {
+        if let Some(reason) = revoke {
+            let _ = send_response_bounded(
+                &params.socket,
+                &BridgeIpcResponse::Revoked { reason },
+                BEST_EFFORT_CLOSE_TIMEOUT,
+            )
+            .await;
+        }
+        let prev = params.grant.phase.swap(PHASE_CLOSED, Ordering::AcqRel);
+        if prev != PHASE_CLOSED {
+            params
+                .grant
+                .process
+                .emergency_teardown_with(&LinuxReaperBackend);
+            params.grant.release_active_quota(&params.quotas);
+            let mut map = params.grants_map.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&params.grant.context.bridge_id);
+        }
+    }
+
+    async fn enqueue_response(
+        tx: &tokio::sync::mpsc::Sender<BridgeIpcResponse>,
+        resp: BridgeIpcResponse,
+        queue_timeout: Duration,
+    ) -> Result<(), ()> {
+        tokio::time::timeout(queue_timeout, tx.send(resp))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+
+    async fn wait_revoked(
+        rx: &mut watch::Receiver<Option<BridgeRevokeReason>>,
+    ) -> BridgeRevokeReason {
+        loop {
+            if let Some(reason) = *rx.borrow() {
+                return reason;
+            }
+            if rx.changed().await.is_err() {
+                return BridgeRevokeReason::DaemonShutdown;
+            }
+        }
+    }
+
+    async fn wait_true(rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    // --- Child Process (`clowder-daemon mcp-bridge --ipc-fd 3 --bootstrap-fd 4`) ---
+
+    /// Async non-blocking reader over Linux FD 0 when stdin is a pipe/socket,
+    /// allowing instant cancellation on SIGTERM / Revoked / IPC EOF without
+    /// waiting on a stuck blocking thread.
+    struct AsyncFdStdin {
+        fd: AsyncFd<OwnedFd>,
+    }
+
+    impl AsyncRead for AsyncFdStdin {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            loop {
+                let mut guard = match self.fd.poll_read_ready(cx) {
+                    std::task::Poll::Ready(Ok(g)) => g,
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                };
+                match guard.try_io(|inner| {
+                    let unfilled = buf.initialize_unfilled();
+                    // SAFETY: Reading into initialized slice of `buf`.
+                    let rc = unsafe {
+                        libc::read(
+                            inner.as_raw_fd(),
+                            unfilled.as_mut_ptr().cast(),
+                            unfilled.len(),
+                        )
+                    };
+                    if rc < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(rc as usize)
+                    }
+                }) {
+                    Ok(Ok(n)) => {
+                        buf.advance(n);
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    }
+
+    fn validate_child_ipc_fd(ipc_fd: RawFd, expected_parent_pid: u32) -> Result<(), BridgeError> {
+        let st = fstat_raw(ipc_fd).map_err(|_| BridgeError::HandshakeFailed)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            return Err(BridgeError::HandshakeFailed);
+        }
+        let mut domain: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                ipc_fd,
+                libc::SOL_SOCKET,
+                libc::SO_DOMAIN,
+                (&mut domain as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || domain != libc::AF_UNIX {
+            return Err(BridgeError::HandshakeFailed);
+        }
+
+        let mut sock_type: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                ipc_fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut sock_type as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || sock_type != libc::SOCK_SEQPACKET {
+            return Err(BridgeError::HandshakeFailed);
+        }
+
+        let mut peer_cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut cred_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                ipc_fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut peer_cred as *mut libc::ucred).cast(),
+                &mut cred_len,
+            )
+        };
+        // SAFETY: `geteuid` and `getegid` have no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        if rc != 0
+            || peer_cred.uid != euid
+            || peer_cred.gid != egid
+            || (peer_cred.pid as u32) != expected_parent_pid
+        {
+            return Err(BridgeError::HandshakeFailed);
+        }
+
+        set_nonblocking(ipc_fd)?;
+        enable_passcred(ipc_fd)?;
+        Ok(())
+    }
+
+    pub fn run_bridge_cli(ipc_fd: u32, bootstrap_fd: u32) -> ExitCode {
+        if ipc_fd != FIXED_BRIDGE_IPC_FD || bootstrap_fd != FIXED_BRIDGE_BOOTSTRAP_FD {
+            return ExitCode::from(1);
+        }
+
+        // Stage 1: synchronous FD audit before anything else (closes scan_dir_fd & checks EBADF on ALL paths).
+        if audit_startup_fds_with(&LinuxFdAuditSyscalls, ipc_fd, bootstrap_fd).is_err() {
+            return ExitCode::from(1);
+        }
+        // Proven: FD table is strictly {0, 1, 2, 3, 4}.
+
+        // Stage 2: synchronous bootstrap read on FD 4 (S_ISFIFO) + immediate close(4).
+        let boot_fd = FIXED_BRIDGE_BOOTSTRAP_FD as RawFd;
+        let boot_st = match fstat_raw(boot_fd) {
+            Ok(st) => st,
+            Err(_) => {
+                unsafe {
+                    let _ = libc::close(boot_fd);
+                }
+                return ExitCode::from(1);
+            }
+        };
+        if (boot_st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            unsafe {
+                let _ = libc::close(boot_fd);
+            }
+            return ExitCode::from(1);
+        }
+        let mut raw_bootstrap = match read_all_bounded_fd(boot_fd, MAX_BOOTSTRAP_BYTES) {
+            Ok(b) => b,
+            Err(_) => {
+                unsafe {
+                    let _ = libc::close(boot_fd);
+                }
+                return ExitCode::from(1);
+            }
+        };
+        // Unconditionally close FD 4 and fail closed if `close(4)` fails.
+        // SAFETY: FD 4 is exclusively owned by this process and not wrapped in OwnedFd.
+        let close_rc = unsafe { libc::close(boot_fd) };
+        if close_rc != 0 {
+            wipe_bytes(&mut raw_bootstrap);
+            return ExitCode::from(1);
+        }
+        let bootstrap = match parse_bootstrap_payload(&raw_bootstrap) {
+            Ok(p) => {
+                wipe_bytes(&mut raw_bootstrap);
+                p
+            }
+            Err(_) => {
+                wipe_bytes(&mut raw_bootstrap);
+                return ExitCode::from(1);
+            }
+        };
+        // Proven: FD table is strictly {0, 1, 2, 3}.
+
+        // Stage 3: synchronous validation of FD 3 (S_ISSOCK, AF_UNIX, SOCK_SEQPACKET, SO_PEERCRED).
+        // SAFETY: `getppid` has no preconditions.
+        let expected_parent_pid = unsafe { libc::getppid() } as u32;
+        if expected_parent_pid <= 1 {
+            return ExitCode::from(1);
+        }
+        let raw_ipc_fd = FIXED_BRIDGE_IPC_FD as RawFd;
+        if validate_child_ipc_fd(raw_ipc_fd, expected_parent_pid).is_err() {
+            return ExitCode::from(1);
+        }
+        // SAFETY: FD 3 is verified valid and exclusively owned from here on.
+        let owned_ipc_fd = unsafe { OwnedFd::from_raw_fd(raw_ipc_fd) };
+
+        // Stage 4: start single-threaded Tokio runtime ONLY after Stages 1–3 pass.
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(_) => return ExitCode::from(1),
+        };
+
+        let code = runtime.block_on(run_bridge_child_async(
+            owned_ipc_fd,
+            bootstrap,
+            expected_parent_pid,
+        ));
+        runtime.shutdown_timeout(Duration::from_millis(50));
+        ExitCode::from(code)
+    }
+
+    async fn run_bridge_child_async(
+        ipc_fd: OwnedFd,
+        mut bootstrap: ParsedBootstrap,
+        expected_parent_pid: u32,
+    ) -> u8 {
+        let Ok(socket) = SeqpacketSocket::from_owned_fd(ipc_fd) else {
+            return 1;
+        };
+
+        // SAFETY: `geteuid` and `getegid` have no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+
+        // Send Hello frame and wipe local plaintext capability immediately.
+        let hello = BridgeIpcRequest::Hello {
+            ipc_protocol_version: BRIDGE_IPC_PROTOCOL_VERSION,
+            bridge_id: bootstrap.bridge_id.clone(),
+            parent_session_id: bootstrap.parent_session_id.clone(),
+            environment_id: bootstrap.environment_id.clone(),
+            connection_generation: bootstrap.connection_generation,
+            capability: std::mem::take(&mut bootstrap.capability),
+        };
+        let Ok(mut hello_bytes) = serde_json::to_vec(&hello) else {
+            return 1;
+        };
+        // Best-effort wipe of the Hello struct capability string.
+        if let BridgeIpcRequest::Hello { mut capability, .. } = hello {
+            unsafe { wipe_bytes(capability.as_bytes_mut()) };
+        }
+        let send_res =
+            tokio::time::timeout(IPC_HANDSHAKE_TIMEOUT, socket.send_packet(&hello_bytes)).await;
+        wipe_bytes(&mut hello_bytes);
+        if !matches!(send_res, Ok(Ok(()))) {
+            return 1;
+        }
+
+        // Wait for HelloAck and verify SCM_CREDENTIALS + pre-parse scanner + invariants.
+        let ack_pkt = match tokio::time::timeout(IPC_HANDSHAKE_TIMEOUT, socket.recv_packet()).await
+        {
+            Ok(Ok(RecvOutcome::Packet { data, cred })) => (data, cred),
+            _ => return 1,
+        };
+        let (ack_bytes, ack_cred) = ack_pkt;
+        if ack_cred.uid != euid
+            || ack_cred.gid != egid
+            || (ack_cred.pid as u32) != expected_parent_pid
+        {
+            return 1;
+        }
+        if validate_json_limits_before_parse(&ack_bytes, &IPC_HELLO_ACK_LIMITS).is_err() {
+            return 1;
+        }
+        let Ok(ack_resp) = serde_json::from_slice::<BridgeIpcResponse>(&ack_bytes) else {
+            return 1;
+        };
+        if validate_hello_ack_invariants(&ack_resp).is_err() {
+            return 1;
+        }
+        let BridgeIpcResponse::HelloAck {
+            ok: true, tools, ..
+        } = ack_resp
+        else {
+            return 1;
+        };
+
+        // Check if FD 0 is a pipe or socket for non-blocking AsyncFd reading (instant cancel on SIGTERM/Revoked).
+        let stdin_is_async_pollable = fstat_raw(0)
+            .map(|st| matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK))
+            .unwrap_or(false);
+
+        if stdin_is_async_pollable && set_nonblocking(0).is_ok() {
+            // SAFETY: Taking ownership of FD 0 for the remainder of this child's lifetime.
+            let owned_stdin = unsafe { OwnedFd::from_raw_fd(0) };
+            // SAFETY: `owned_stdin` is an exclusively owned `OwnedFd` moved into `AsyncFd`.
+            if let Ok(afd) = unsafe { AsyncFd::register(owned_stdin) } {
+                let mut reader = tokio::io::BufReader::new(AsyncFdStdin { fd: afd });
+                return run_mcp_stdio_loop(
+                    &socket,
+                    &tools,
+                    expected_parent_pid,
+                    euid,
+                    egid,
+                    &mut reader,
+                )
+                .await;
+            }
+        }
+
+        // Fallback for non-epollable stdin (e.g. regular file or `/dev/null`).
+        let mut reader = tokio::io::BufReader::new(ChannelStdin::spawn());
+        run_mcp_stdio_loop(
+            &socket,
+            &tools,
+            expected_parent_pid,
+            euid,
+            egid,
+            &mut reader,
+        )
+        .await
+    }
+
+    struct ChannelStdin {
+        rx: tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+        pending: Vec<u8>,
+        offset: usize,
+    }
+
+    impl ChannelStdin {
+        fn spawn() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let _ = std::thread::Builder::new()
+                .name("bridge-stdin-reader".to_owned())
+                .spawn(move || {
+                    use std::io::Read;
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 4_096];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+            Self {
+                rx,
+                pending: Vec::new(),
+                offset: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for ChannelStdin {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.offset < self.pending.len() {
+                let avail = &self.pending[self.offset..];
+                let n = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..n]);
+                self.offset += n;
+                if self.offset >= self.pending.len() {
+                    self.pending.clear();
+                    self.offset = 0;
+                }
+                return std::task::Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Ready(Some(Err(e))) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    let n = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.pending = chunk;
+                        self.offset = n;
+                    }
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
+
+    async fn send_child_close_best_effort(socket: &SeqpacketSocket, reason: BridgeCloseReason) {
+        let req = BridgeIpcRequest::Close { reason };
+        if let Ok(bytes) = serde_json::to_vec(&req) {
+            let _ =
+                tokio::time::timeout(BEST_EFFORT_CLOSE_TIMEOUT, socket.send_packet(&bytes)).await;
+        }
+    }
+
+    fn write_stdout_line(line: &str) -> io::Result<()> {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(line.as_bytes())?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()
+    }
+
+    async fn run_mcp_stdio_loop<R: AsyncBufRead + Unpin>(
+        socket: &SeqpacketSocket,
+        tools: &[BridgeToolSpec],
+        expected_parent_pid: u32,
+        euid: u32,
+        egid: u32,
+        stdin_reader: &mut R,
+    ) -> u8 {
+        let mut line_buf = Vec::with_capacity(4_096);
+        let mut malformed_count: usize = 0;
+        let mut next_request_seq: u64 = 1;
+        let mut next_ping_seq: u64 = 1;
+        let mut in_flight: HashMap<u64, McpRequestId> = HashMap::new();
+        let mut mcp_id_to_seq: HashMap<McpRequestId, u64> = HashMap::new();
+
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + BRIDGE_HEARTBEAT_INTERVAL,
+            BRIDGE_HEARTBEAT_INTERVAL,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_ipc_rx = Instant::now();
+
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+        let wait_term = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let wait_int = async {
+            if let Some(ref mut s) = sigint {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(wait_term);
+        tokio::pin!(wait_int);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut wait_term => {
+                    send_child_close_best_effort(socket, BridgeCloseReason::Signal).await;
+                    return 0;
+                }
+                _ = &mut wait_int => {
+                    send_child_close_best_effort(socket, BridgeCloseReason::Signal).await;
+                    return 0;
+                }
+                _ = heartbeat.tick() => {
+                    if last_ipc_rx.elapsed() >= BRIDGE_LIVENESS_TIMEOUT {
+                        send_child_close_best_effort(socket, BridgeCloseReason::HeartbeatTimeout).await;
+                        return 1;
+                    }
+                    let ping = BridgeIpcRequest::Ping { seq: next_ping_seq };
+                    next_ping_seq = next_ping_seq.saturating_add(1);
+                    if let Ok(bytes) = serde_json::to_vec(&ping)
+                        && tokio::time::timeout(IPC_WRITE_TIMEOUT, socket.send_packet(&bytes))
+                            .await
+                            .is_err()
+                    {
+                        return 1;
+                    }
+                }
+                ipc_res = socket.recv_packet() => {
+                    let (data, cred) = match ipc_res {
+                        Ok(RecvOutcome::Packet { data, cred }) => (data, cred),
+                        _ => return 1,
+                    };
+                    if cred.uid != euid
+                        || cred.gid != egid
+                        || (cred.pid as u32) != expected_parent_pid
+                    {
+                        return 1;
+                    }
+                    let Ok(stats) = validate_json_limits_before_parse(&data, &IPC_TOOL_RESULT_LIMITS)
+                    else {
+                        return 1;
+                    };
+                    let Ok(resp) = serde_json::from_slice::<BridgeIpcResponse>(&data) else {
+                        return 1;
+                    };
+                    if validate_ipc_response_invariants(&resp, data.len(), &stats).is_err() {
+                        return 1;
+                    }
+                    last_ipc_rx = Instant::now();
+                    match resp {
+                        BridgeIpcResponse::Pong { .. } => {}
+                        BridgeIpcResponse::Revoked { .. } => {
+                            return 1;
+                        }
+                        BridgeIpcResponse::ToolResult {
+                            request_seq,
+                            ok,
+                            payload,
+                            error_code,
+                            error_message,
+                        } => {
+                            let Some(mcp_id) = in_flight.remove(&request_seq) else {
+                                return 1;
+                            };
+                            mcp_id_to_seq.remove(&mcp_id);
+                            let text = if ok {
+                                match serde_json::to_string(&payload) {
+                                    Ok(s) => s,
+                                    Err(_) => return 1,
+                                }
+                            } else {
+                                let code_str = error_code
+                                    .map(BridgeToolErrorCode::as_str)
+                                    .unwrap_or("execution_failed");
+                                let msg = error_message.as_deref().unwrap_or("tool execution failed");
+                                json!({ "error": code_str, "message": msg }).to_string()
+                            };
+                            let mcp_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": !ok,
+                                }
+                            });
+                            if write_stdout_line(&mcp_resp.to_string()).is_err() {
+                                return 1;
+                            }
+                        }
+                        BridgeIpcResponse::HelloAck { .. } => return 1,
+                    }
+                }
+                stdio_res = read_bounded_stdio_line(stdin_reader, &mut line_buf) => {
+                    match stdio_res {
+                        Ok(BoundedStdioLine::Eof) => {
+                            send_child_close_best_effort(socket, BridgeCloseReason::StdinEof).await;
+                            return 0;
+                        }
+                        Ok(BoundedStdioLine::TooLong) => {
+                            let _ = write_stdout_line(
+                                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request too large"}}"#,
+                            );
+                            send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                            return 1;
+                        }
+                        Err(_) => {
+                            send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                            return 1;
+                        }
+                        Ok(BoundedStdioLine::Line(line)) => {
+                            if validate_json_limits_before_parse(&line, &STDIO_MCP_LIMITS).is_err() {
+                                let _ = write_stdout_line(
+                                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#,
+                                );
+                                malformed_count += 1;
+                                if malformed_count >= MAX_STDIO_MALFORMED_LINES {
+                                    send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                                    return 1;
+                                }
+                                continue;
+                            }
+                            let Ok(val) = serde_json::from_slice::<Value>(&line) else {
+                                let _ = write_stdout_line(
+                                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#,
+                                );
+                                malformed_count += 1;
+                                if malformed_count >= MAX_STDIO_MALFORMED_LINES {
+                                    send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                                    return 1;
+                                }
+                                continue;
+                            };
+
+                            let Some(obj) = val.as_object() else {
+                                let _ = write_stdout_line(
+                                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#,
+                                );
+                                malformed_count += 1;
+                                if malformed_count >= MAX_STDIO_MALFORMED_LINES {
+                                    send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                                    return 1;
+                                }
+                                continue;
+                            };
+
+                            let jsonrpc_ok = obj
+                                .get("jsonrpc")
+                                .and_then(Value::as_str)
+                                == Some("2.0");
+                            let method = obj.get("method").and_then(Value::as_str);
+                            let parsed_id: Result<Option<McpRequestId>, ()> = match obj.get("id") {
+                                None => Ok(None),
+                                Some(Value::String(s)) => Ok(Some(McpRequestId::String(s.clone()))),
+                                Some(Value::Number(n)) => n
+                                    .as_i64()
+                                    .map(|i| Some(McpRequestId::Int(i)))
+                                    .ok_or(()),
+                                Some(_) => Err(()),
+                            };
+
+                            let (Some(method), Ok(id)) = (method, parsed_id) else {
+                                let _ = write_stdout_line(
+                                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#,
+                                );
+                                malformed_count += 1;
+                                if malformed_count >= MAX_STDIO_MALFORMED_LINES {
+                                    send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                                    return 1;
+                                }
+                                continue;
+                            };
+                            if !jsonrpc_ok {
+                                let _ = write_stdout_line(
+                                    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}"#,
+                                );
+                                malformed_count += 1;
+                                if malformed_count >= MAX_STDIO_MALFORMED_LINES {
+                                    send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                                    return 1;
+                                }
+                                continue;
+                            }
+
+                            let params = obj.get("params");
+                            match method {
+                                "initialize" => {
+                                    let Some(req_id) = id else { continue };
+                                    let proto = params
+                                        .and_then(Value::as_object)
+                                        .and_then(|p| p.get("protocolVersion"))
+                                        .and_then(Value::as_str);
+                                    let chosen = match proto {
+                                        Some("2024-11-05") => "2024-11-05",
+                                        Some("2025-03-26") => "2025-03-26",
+                                        None => "2024-11-05",
+                                        Some(_) => {
+                                            let err = json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req_id,
+                                                "error": { "code": -32602, "message": "unsupported protocol version" }
+                                            });
+                                            if write_stdout_line(&err.to_string()).is_err() {
+                                                return 1;
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": {
+                                            "protocolVersion": chosen,
+                                            "capabilities": { "tools": { "listChanged": false } },
+                                            "serverInfo": {
+                                                "name": "clowder-mcp-bridge",
+                                                "version": env!("CARGO_PKG_VERSION"),
+                                            }
+                                        }
+                                    });
+                                    if write_stdout_line(&resp.to_string()).is_err() {
+                                        return 1;
+                                    }
+                                }
+                                "notifications/initialized" => {}
+                                "ping" => {
+                                    let Some(req_id) = id else { continue };
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": {}
+                                    });
+                                    if write_stdout_line(&resp.to_string()).is_err() {
+                                        return 1;
+                                    }
+                                }
+                                "tools/list" => {
+                                    let Some(req_id) = id else { continue };
+                                    let tools_json: Vec<Value> = tools
+                                        .iter()
+                                        .map(|t| {
+                                            json!({
+                                                "name": t.name,
+                                                "description": t.description,
+                                                "inputSchema": t.input_schema,
+                                            })
+                                        })
+                                        .collect();
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": { "tools": tools_json }
+                                    });
+                                    if write_stdout_line(&resp.to_string()).is_err() {
+                                        return 1;
+                                    }
+                                }
+                                "tools/call" => {
+                                    let Some(req_id) = id else {
+                                        malformed_count += 1;
+                                        if malformed_count >= MAX_STDIO_MALFORMED_LINES {
+                                            send_child_close_best_effort(socket, BridgeCloseReason::ProtocolError).await;
+                                            return 1;
+                                        }
+                                        continue;
+                                    };
+                                    let Some(pobj) = params.and_then(Value::as_object) else {
+                                        let err = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "error": { "code": -32602, "message": "invalid params" }
+                                        });
+                                        if write_stdout_line(&err.to_string()).is_err() {
+                                            return 1;
+                                        }
+                                        continue;
+                                    };
+                                    let Some(tool_name) = pobj.get("name").and_then(Value::as_str) else {
+                                        let err = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "error": { "code": -32602, "message": "invalid params" }
+                                        });
+                                        if write_stdout_line(&err.to_string()).is_err() {
+                                            return 1;
+                                        }
+                                        continue;
+                                    };
+                                    let arguments = match pobj.get("arguments") {
+                                        None => Value::Object(serde_json::Map::new()),
+                                        Some(v) if v.is_object() => v.clone(),
+                                        Some(_) => {
+                                            let err = json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req_id,
+                                                "error": { "code": -32602, "message": "invalid params" }
+                                            });
+                                            if write_stdout_line(&err.to_string()).is_err() {
+                                                return 1;
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    if !tools.iter().any(|t| t.name == tool_name) {
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": r#"{"error":"tool_unavailable"}"# }],
+                                                "isError": true,
+                                            }
+                                        });
+                                        if write_stdout_line(&resp.to_string()).is_err() {
+                                            return 1;
+                                        }
+                                        continue;
+                                    }
+
+                                    let seq = next_request_seq;
+                                    next_request_seq = next_request_seq.saturating_add(1);
+                                    in_flight.insert(seq, req_id.clone());
+                                    mcp_id_to_seq.insert(req_id.clone(), seq);
+
+                                    let ipc_req = BridgeIpcRequest::InvokeTool {
+                                        request_seq: seq,
+                                        mcp_request_id: req_id,
+                                        tool_name: tool_name.to_owned(),
+                                        arguments,
+                                    };
+                                    let Ok(bytes) = serde_json::to_vec(&ipc_req) else {
+                                        return 1;
+                                    };
+                                    if !matches!(
+                                        tokio::time::timeout(IPC_WRITE_TIMEOUT, socket.send_packet(&bytes)).await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        return 1;
+                                    }
+                                }
+                                "notifications/cancelled" => {
+                                    if let Some(pobj) = params.and_then(Value::as_object)
+                                        && let Some(raw_rid) = pobj.get("requestId")
+                                    {
+                                        let rid = match raw_rid {
+                                            Value::String(s) => Some(McpRequestId::String(s.clone())),
+                                            Value::Number(n) => n.as_i64().map(McpRequestId::Int),
+                                            _ => None,
+                                        };
+                                        if let Some(rid) = rid
+                                            && let Some(&target_seq) = mcp_id_to_seq.get(&rid)
+                                        {
+                                            let cancel = BridgeIpcRequest::CancelRequest {
+                                                target_request_seq: target_seq,
+                                            };
+                                            if let Ok(bytes) = serde_json::to_vec(&cancel) {
+                                                let _ = tokio::time::timeout(
+                                                    IPC_WRITE_TIMEOUT,
+                                                    socket.send_packet(&bytes),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if let Some(req_id) = id {
+                                        let err = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "error": { "code": -32601, "message": "method not found" }
+                                        });
+                                        if write_stdout_line(&err.to_string()).is_err() {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Linux fail-closed stubs (compile cleanly with zero unused warnings, §2.3)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "linux"))]
+mod non_linux_impl {
+    use super::*;
+
+    pub struct LockedBinary;
+
+    impl LockedBinary {
+        pub fn lock(_path: &Path) -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn current_exe() -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn dev_ino(&self) -> (u64, u64) {
+            (0, 0)
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct PinnedRuntimeDir;
+
+    impl PinnedRuntimeDir {
+        pub fn open_existing(_path: &Path) -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn open_or_create_0700(_path: &Path) -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn safe_unlinkat(
+            &self,
+            _name: &str,
+            _expected_dev_ino: (u64, u64),
+        ) -> Result<SafeUnlinkOutcome, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+    }
+
+    pub struct BridgeRuntimeInstance;
+
+    impl BridgeRuntimeInstance {
+        pub fn acquire(
+            _runtime_dir: Option<&Path>,
+            _state_dir: Option<&Path>,
+            _environment_id: &str,
+            _locked_exe: &LockedBinary,
+        ) -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn shutdown(&self, _has_residuals: bool) {}
+    }
+
+    pub fn sweep_stale_bridge_runtimes(
+        _runtime_dir: Option<&Path>,
+        _state_dir: Option<&Path>,
+        _environment_id: &str,
+        _locked_exe: &LockedBinary,
+    ) -> Result<StaleSweepReport, BridgeError> {
+        Err(BridgeError::UnsupportedPlatform)
+    }
+
+    #[derive(Debug)]
+    pub struct BridgeGrantHandle;
+
+    pub struct McpBridgeHost;
+
+    impl McpBridgeHost {
+        pub fn new(
+            _config: BridgeHostConfig,
+            _handler: Arc<dyn BridgeRequestHandler>,
+        ) -> Result<Self, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub fn spawn_owned_bridge(
+            &self,
+            _request: BridgeGrantRequest,
+        ) -> Result<BridgeGrantHandle, BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub async fn revoke_bridge(&self, _bridge_id: &str) -> Result<(), BridgeError> {
+            Err(BridgeError::UnsupportedPlatform)
+        }
+
+        pub async fn shutdown(&self) -> BridgeShutdownReport {
+            BridgeShutdownReport::default()
+        }
+    }
+
+    pub fn run_bridge_cli(_ipc_fd: u32, _bootstrap_fd: u32) -> ExitCode {
+        ExitCode::from(1)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::{
+    BridgeGrantHandle, BridgeRuntimeInstance, LockedBinary, McpBridgeHost, OwnedBridgeProcess,
+    PinnedRuntimeDir, run_bridge_cli, sweep_stale_bridge_runtimes,
+};
+
+#[cfg(not(target_os = "linux"))]
+pub use non_linux_impl::{
+    BridgeGrantHandle, BridgeRuntimeInstance, LockedBinary, McpBridgeHost, PinnedRuntimeDir,
+    run_bridge_cli, sweep_stale_bridge_runtimes,
+};
+
+// ---------------------------------------------------------------------------
+// Comprehensive #[cfg(test)] unit tests (zero production escape hatches)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux_impl::*;
+    use super::*;
+    use std::collections::VecDeque;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_dirent64_buf(names: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (idx, name) in names.iter().enumerate() {
+            let base_len = 19 + name.len() + 1;
+            let reclen = (base_len + 7) & !7;
+            let ino = (idx as u64) + 1;
+            let off = (idx as i64) + 1;
+            out.extend_from_slice(&ino.to_ne_bytes());
+            out.extend_from_slice(&off.to_ne_bytes());
+            out.extend_from_slice(&(reclen as u16).to_ne_bytes());
+            out.push(0); // d_type
+            out.extend_from_slice(name);
+            out.push(0);
+            while out.len() % 8 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    // ---- T02 / B7: Procfs-only real FD close + FakeFdCloseSyscalls + FakeFdAuditSyscalls ----
+
+    struct ProcfsOnlySyscalls;
+
+    impl FdCloseSyscalls for ProcfsOnlySyscalls {
+        fn close_range(&self, _first: u32, _last: u32, _flags: u32) -> Result<(), i32> {
+            Err(libc::ENOSYS)
+        }
+
+        fn open_proc_self_fd(&self) -> Result<i32, i32> {
+            LinuxFdCloseSyscalls.open_proc_self_fd()
+        }
+
+        fn lseek_zero(&self, dir_fd: i32) -> Result<(), i32> {
+            LinuxFdCloseSyscalls.lseek_zero(dir_fd)
+        }
+
+        fn getdents64(&self, dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+            LinuxFdCloseSyscalls.getdents64(dir_fd, buf)
+        }
+
+        fn close_fd(&self, fd: i32) -> Result<(), i32> {
+            LinuxFdCloseSyscalls.close_fd(fd)
+        }
+    }
+
+    #[test]
+    fn t02_procfs_only_close_fds_ge_5_closes_real_non_cloexec_fds_and_dir_fd() {
+        // Test in a forked child so we never touch the test runner's own FDs,
+        // and simultaneously prove `close_fds_ge_5_with(&ProcfsOnlySyscalls)` is
+        // 100% async-signal-safe after `fork()`.
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path =
+            std::ffi::CString::new(tmp.path().join("leaked.txt").to_str().unwrap()).unwrap();
+
+        // SAFETY: Forking a short-lived child that only runs async-signal-safe syscalls and `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork must succeed");
+        if pid == 0 {
+            unsafe {
+                // Ensure FDs 3 and 4 exist (pipes) so startup audit can verify {0..=4}.
+                let mut p_req = [0i32; 2];
+                if libc::pipe(p_req.as_mut_ptr()) != 0 {
+                    libc::_exit(10);
+                }
+                if libc::dup2(p_req[0], 3) < 0 || libc::dup2(p_req[1], 4) < 0 {
+                    libc::_exit(11);
+                }
+
+                // Open 3 distinct NON-CLOEXEC FDs >= 5: regular file, socket, pipe.
+                let file_fd = libc::open(
+                    file_path.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT,
+                    0o600 as libc::c_uint,
+                );
+                if file_fd < 5 {
+                    libc::_exit(12);
+                }
+                let sock_fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0);
+                if sock_fd < 5 {
+                    libc::_exit(13);
+                }
+                let mut extra_pipe = [0i32; 2];
+                if libc::pipe(extra_pipe.as_mut_ptr()) != 0
+                    || extra_pipe[0] < 5
+                    || extra_pipe[1] < 5
+                {
+                    libc::_exit(14);
+                }
+
+                // Confirm FD_CLOEXEC == 0 on all leaked FDs.
+                for fd in [file_fd, sock_fd, extra_pipe[0], extra_pipe[1]] {
+                    if libc::fcntl(fd, libc::F_GETFD) != 0 {
+                        libc::_exit(15);
+                    }
+                }
+
+                // Force ENOSYS fallback -> real `/proc/self/fd` getdents64 + lseek(0) rewind.
+                if close_fds_ge_5_with(&ProcfsOnlySyscalls).is_err() {
+                    libc::_exit(16);
+                }
+
+                // Every pre-held FD >= 5 MUST now return EBADF.
+                for fd in [file_fd, sock_fd, extra_pipe[0], extra_pipe[1]] {
+                    let rc = libc::fcntl(fd, libc::F_GETFD);
+                    if rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
+                        libc::_exit(17);
+                    }
+                }
+
+                // Startup audit must prove ONLY {0, 1, 2, 3, 4} remain (dir_fd closed too!).
+                if audit_startup_fds_with(&LinuxFdAuditSyscalls, 3, 4).is_err() {
+                    libc::_exit(18);
+                }
+                libc::_exit(0);
+            }
+        }
+
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(rc, pid);
+        assert!(libc::WIFEXITED(status), "child must exit normally");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "procfs-only fallback child exited with error code {}",
+            libc::WEXITSTATUS(status)
+        );
+    }
+
+    struct FakeFdCloseSyscalls {
+        close_range_res: Result<(), i32>,
+        open_res: Result<i32, i32>,
+        lseek_res: Result<(), i32>,
+        passes: Mutex<VecDeque<Result<Vec<u8>, i32>>>,
+        close_fd_err: Option<(i32, i32)>,
+        close_dir_err: Option<i32>,
+        closed_fds: Mutex<Vec<i32>>,
+        open_called: AtomicBool,
+    }
+
+    impl FakeFdCloseSyscalls {
+        fn new(close_range_res: Result<(), i32>) -> Self {
+            Self {
+                close_range_res,
+                open_res: Ok(99),
+                lseek_res: Ok(()),
+                passes: Mutex::new(VecDeque::new()),
+                close_fd_err: None,
+                close_dir_err: None,
+                closed_fds: Mutex::new(Vec::new()),
+                open_called: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl FdCloseSyscalls for FakeFdCloseSyscalls {
+        fn close_range(&self, _first: u32, _last: u32, _flags: u32) -> Result<(), i32> {
+            self.close_range_res
+        }
+
+        fn open_proc_self_fd(&self) -> Result<i32, i32> {
+            self.open_called.store(true, Ordering::SeqCst);
+            self.open_res
+        }
+
+        fn lseek_zero(&self, _dir_fd: i32) -> Result<(), i32> {
+            self.lseek_res
+        }
+
+        fn getdents64(&self, _dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+            let mut q = self.passes.lock().unwrap();
+            match q.pop_front() {
+                Some(Ok(data)) => {
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok(data.len())
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+
+        fn close_fd(&self, fd: i32) -> Result<(), i32> {
+            self.closed_fds.lock().unwrap().push(fd);
+            if fd == 99
+                && let Some(e) = self.close_dir_err
+            {
+                return Err(e);
+            }
+            if let Some((target, e)) = self.close_fd_err
+                && target == fd
+            {
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn t02_fake_fd_close_syscalls_covers_all_fail_closed_branches() {
+        // 1. close_range succeeds -> never opens /proc/self/fd.
+        let ok_sys = FakeFdCloseSyscalls::new(Ok(()));
+        assert_eq!(close_fds_ge_5_with(&ok_sys), Ok(()));
+        assert!(!ok_sys.open_called.load(Ordering::SeqCst));
+
+        // 2. Non-ENOSYS errors (EPERM, EINVAL, ENOMEM) fail closed without fallback.
+        for errno in [libc::EPERM, libc::EINVAL, libc::ENOMEM] {
+            let sys = FakeFdCloseSyscalls::new(Err(errno));
+            assert_eq!(close_fds_ge_5_with(&sys), Err(errno));
+            assert!(!sys.open_called.load(Ordering::SeqCst));
+        }
+
+        // 3. ENOSYS + open_proc_self_fd fails.
+        let mut sys = FakeFdCloseSyscalls::new(Err(libc::ENOSYS));
+        sys.open_res = Err(libc::ENOENT);
+        assert_eq!(close_fds_ge_5_with(&sys), Err(libc::ENOENT));
+
+        // 4. ENOSYS + lseek fails -> dir_fd still closed!
+        let mut sys = FakeFdCloseSyscalls::new(Err(libc::ENOSYS));
+        sys.lseek_res = Err(libc::ESPIPE);
+        assert_eq!(close_fds_ge_5_with(&sys), Err(libc::ESPIPE));
+        assert!(sys.closed_fds.lock().unwrap().contains(&99));
+
+        // 5. ENOSYS + getdents64 fails -> dir_fd still closed!
+        let sys = FakeFdCloseSyscalls::new(Err(libc::ENOSYS));
+        sys.passes.lock().unwrap().push_back(Err(libc::EIO));
+        assert_eq!(close_fds_ge_5_with(&sys), Err(libc::EIO));
+        assert!(sys.closed_fds.lock().unwrap().contains(&99));
+
+        // 6. ENOSYS + close_fd non-EBADF error -> fails closed & closes dir_fd!
+        let mut sys = FakeFdCloseSyscalls::new(Err(libc::ENOSYS));
+        sys.close_fd_err = Some((7, libc::EIO));
+        sys.passes.lock().unwrap().push_back(Ok(make_dirent64_buf(&[
+            b".", b"..", b"0", b"3", b"4", b"7", b"99",
+        ])));
+        sys.passes.lock().unwrap().push_back(Ok(Vec::new()));
+        assert_eq!(close_fds_ge_5_with(&sys), Err(libc::EIO));
+        assert!(sys.closed_fds.lock().unwrap().contains(&99));
+
+        // 7. ENOSYS + EBADF on fd 7 is tolerated, rescans to empty, succeeds, closes dir_fd!
+        let mut sys = FakeFdCloseSyscalls::new(Err(libc::ENOSYS));
+        sys.close_fd_err = Some((7, libc::EBADF));
+        sys.passes.lock().unwrap().push_back(Ok(make_dirent64_buf(&[
+            b"0", b"1", b"2", b"3", b"4", b"7", b"99",
+        ])));
+        sys.passes.lock().unwrap().push_back(Ok(Vec::new()));
+        sys.passes.lock().unwrap().push_back(Ok(make_dirent64_buf(&[
+            b"0", b"1", b"2", b"3", b"4", b"99",
+        ])));
+        sys.passes.lock().unwrap().push_back(Ok(Vec::new()));
+        assert_eq!(close_fds_ge_5_with(&sys), Ok(()));
+        assert!(sys.closed_fds.lock().unwrap().contains(&99));
+
+        // 8. ENOSYS + close(dir_fd) fails -> fail-closed!
+        let mut sys = FakeFdCloseSyscalls::new(Err(libc::ENOSYS));
+        sys.close_dir_err = Some(libc::EIO);
+        sys.passes.lock().unwrap().push_back(Ok(make_dirent64_buf(&[
+            b"0", b"1", b"2", b"3", b"4", b"99",
+        ])));
+        sys.passes.lock().unwrap().push_back(Ok(Vec::new()));
+        assert_eq!(close_fds_ge_5_with(&sys), Err(libc::EIO));
+
+        // 9. ENOSYS + exceeding MAX_CLOSE_PASSES -> ELOOP and dir_fd still closed!
+        struct InfiniteFdSyscalls {
+            closed_dir: AtomicBool,
+        }
+        impl FdCloseSyscalls for InfiniteFdSyscalls {
+            fn close_range(&self, _: u32, _: u32, _: u32) -> Result<(), i32> {
+                Err(libc::ENOSYS)
+            }
+            fn open_proc_self_fd(&self) -> Result<i32, i32> {
+                Ok(99)
+            }
+            fn lseek_zero(&self, _: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn getdents64(&self, _: i32, buf: &mut [u8]) -> Result<usize, i32> {
+                let d = make_dirent64_buf(&[b"7", b"99"]);
+                buf[..d.len()].copy_from_slice(&d);
+                Ok(d.len())
+            }
+            fn close_fd(&self, fd: i32) -> Result<(), i32> {
+                if fd == 99 {
+                    self.closed_dir.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+        let inf = InfiniteFdSyscalls {
+            closed_dir: AtomicBool::new(false),
+        };
+        assert_eq!(close_fds_ge_5_with(&inf), Err(libc::ELOOP));
+        assert!(inf.closed_dir.load(Ordering::SeqCst));
+    }
+
+    struct FakeFdAuditSyscalls {
+        open_res: Result<i32, i32>,
+        dents: Mutex<VecDeque<Result<Vec<u8>, i32>>>,
+        close_res: Result<(), i32>,
+        fcntl_res: Result<i32, i32>,
+        close_called: AtomicBool,
+        fcntl_called: AtomicBool,
+    }
+
+    impl FakeFdAuditSyscalls {
+        fn with_entries(entries: &[&[u8]]) -> Self {
+            let mut q = VecDeque::new();
+            q.push_back(Ok(make_dirent64_buf(entries)));
+            q.push_back(Ok(Vec::new()));
+            Self {
+                open_res: Ok(42),
+                dents: Mutex::new(q),
+                close_res: Ok(()),
+                fcntl_res: Err(libc::EBADF),
+                close_called: AtomicBool::new(false),
+                fcntl_called: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl FdAuditSyscalls for FakeFdAuditSyscalls {
+        fn open_proc_self_fd(&self) -> Result<i32, i32> {
+            self.open_res
+        }
+        fn getdents64(&self, _dir_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+            match self.dents.lock().unwrap().pop_front() {
+                Some(Ok(d)) => {
+                    buf[..d.len()].copy_from_slice(&d);
+                    Ok(d.len())
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+        fn close_fd(&self, fd: i32) -> Result<(), i32> {
+            assert_eq!(fd, 42);
+            self.close_called.store(true, Ordering::SeqCst);
+            self.close_res
+        }
+        fn fcntl_getfd(&self, fd: i32) -> Result<i32, i32> {
+            assert_eq!(fd, 42);
+            self.fcntl_called.store(true, Ordering::SeqCst);
+            self.fcntl_res
+        }
+    }
+
+    #[test]
+    fn t02_fake_fd_audit_closes_and_verifies_ebadf_on_ok_and_all_error_paths() {
+        // Invalid fixed FD args fail immediately.
+        let s = FakeFdAuditSyscalls::with_entries(&[b"0", b"1", b"2", b"3", b"4", b"42"]);
+        assert_eq!(
+            audit_startup_fds_with(&s, 4, 3),
+            Err(StartupAuditError::InvalidFixedFds)
+        );
+        assert_eq!(
+            audit_startup_fds_with(&s, 3, 5),
+            Err(StartupAuditError::InvalidFixedFds)
+        );
+        assert!(!s.close_called.load(Ordering::SeqCst));
+
+        // Normal path passes and calls both close + fcntl(F_GETFD)==EBADF.
+        let s =
+            FakeFdAuditSyscalls::with_entries(&[b".", b"..", b"0", b"1", b"2", b"3", b"4", b"42"]);
+        assert_eq!(audit_startup_fds_with(&s, 3, 4), Ok(()));
+        assert!(s.close_called.load(Ordering::SeqCst));
+        assert!(s.fcntl_called.load(Ordering::SeqCst));
+
+        // All `audit_err` paths MUST unconditionally close(scan_dir_fd) AND verify EBADF!
+        let err_cases: Vec<(FakeFdAuditSyscalls, StartupAuditError)> = vec![
+            (
+                FakeFdAuditSyscalls::with_entries(&[b"0", b"1", b"2", b"3", b"4", b"7", b"42"]),
+                StartupAuditError::UnexpectedInheritedFd(7),
+            ),
+            (
+                FakeFdAuditSyscalls::with_entries(&[b"0", b"1", b"2", b"4", b"42"]),
+                StartupAuditError::MissingRequiredFd(3),
+            ),
+            (
+                FakeFdAuditSyscalls::with_entries(&[b"0", b"1", b"2", b"3", b"42"]),
+                StartupAuditError::MissingRequiredFd(4),
+            ),
+            (
+                FakeFdAuditSyscalls::with_entries(&[b"0", b"1", b"2", b"3", b"4", b"badfd", b"42"]),
+                StartupAuditError::InvalidFdEntry,
+            ),
+            (
+                {
+                    let f = FakeFdAuditSyscalls::with_entries(&[]);
+                    f.dents.lock().unwrap().clear();
+                    f.dents.lock().unwrap().push_back(Err(libc::EIO));
+                    f
+                },
+                StartupAuditError::GetdentsFailed(libc::EIO),
+            ),
+        ];
+
+        for (case, expected_err) in err_cases {
+            assert_eq!(audit_startup_fds_with(&case, 3, 4), Err(expected_err));
+            assert!(
+                case.close_called.load(Ordering::SeqCst),
+                "must close scan_dir_fd on {expected_err:?}"
+            );
+            assert!(
+                case.fcntl_called.load(Ordering::SeqCst),
+                "must verify EBADF on {expected_err:?}"
+            );
+        }
+
+        // close_fd failure / fcntl still open / fcntl non-EBADF on BOTH ok and audit_err paths.
+        for entries in [
+            &[b"0".as_slice(), b"1", b"2", b"3", b"4", b"42"][..],
+            &[b"0".as_slice(), b"1", b"2", b"3", b"4", b"9", b"42"][..],
+        ] {
+            let mut s1 = FakeFdAuditSyscalls::with_entries(entries);
+            s1.close_res = Err(libc::EIO);
+            assert_eq!(
+                audit_startup_fds_with(&s1, 3, 4),
+                Err(StartupAuditError::ScanDirCloseFailed(libc::EIO))
+            );
+
+            let mut s2 = FakeFdAuditSyscalls::with_entries(entries);
+            s2.fcntl_res = Ok(0);
+            assert_eq!(
+                audit_startup_fds_with(&s2, 3, 4),
+                Err(StartupAuditError::ScanDirStillOpen)
+            );
+
+            let mut s3 = FakeFdAuditSyscalls::with_entries(entries);
+            s3.fcntl_res = Err(libc::EINVAL);
+            assert_eq!(
+                audit_startup_fds_with(&s3, 3, 4),
+                Err(StartupAuditError::ScanDirVerifyFailed(libc::EINVAL))
+            );
+        }
+    }
+
+    // ---- T10 / B8: Scanner lexer, depth, ALL 30 protocol fields duplicate keys, subtree, numbers, strings ----
+
+    #[test]
+    fn t10_scanner_depth_and_fixed_stack_boundaries() {
+        // Root {} has depth 1.
+        let stats = validate_json_limits_before_parse(b"{}", &IPC_HELLO_LIMITS).unwrap();
+        assert_eq!(stats.max_depth, 1);
+
+        // Exact max_depth == 20 passes; 21 fails; 5000 nested fails without stack overflow or panic.
+        let make_nested = |d: usize| -> Vec<u8> {
+            let mut s = String::new();
+            for _ in 0..d {
+                s.push_str(r#"{"a":"#);
+            }
+            s.push('1');
+            for _ in 0..d {
+                s.push('}');
+            }
+            s.into_bytes()
+        };
+
+        let limits20 = JsonLimits {
+            max_bytes: 65_536,
+            max_depth: 20,
+            max_object_keys: 64,
+            max_array_items: 64,
+            max_string_bytes: 1024,
+            max_total_nodes: 1024,
+            require_object_root: true,
+            allow_ws_escapes: true,
+            subtree: None,
+        };
+        assert_eq!(
+            validate_json_limits_before_parse(&make_nested(20), &limits20)
+                .unwrap()
+                .max_depth,
+            20
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(&make_nested(21), &limits20),
+            Err(JsonLimitError::MaxDepthExceeded)
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(&make_nested(25), &limits20),
+            Err(JsonLimitError::MaxDepthExceeded)
+        );
+        let deep_arr = format!("{}{}", "[".repeat(5_000), "]".repeat(5_000));
+        let mut arr_limits = limits20;
+        arr_limits.require_object_root = false;
+        assert_eq!(
+            validate_json_limits_before_parse(deep_arr.as_bytes(), &arr_limits),
+            Err(JsonLimitError::MaxDepthExceeded)
+        );
+
+        // InvalidConfig when max_depth > MAX_SCANNER_STACK_DEPTH (24).
+        let mut bad_cfg = limits20;
+        bad_cfg.max_depth = 25;
+        assert_eq!(
+            validate_json_limits_before_parse(b"{}", &bad_cfg),
+            Err(JsonLimitError::InvalidConfig)
+        );
+    }
+
+    #[test]
+    fn t10_scanner_rejects_duplicate_keys_across_all_30_protocol_fields_and_nested_objects() {
+        const ALL_30_PROTOCOL_FIELDS: [&str; 30] = [
+            "type",
+            "ipc_protocol_version",
+            "bridge_id",
+            "parent_session_id",
+            "environment_id",
+            "connection_generation",
+            "capability",
+            "seq",
+            "request_seq",
+            "mcp_request_id",
+            "tool_name",
+            "arguments",
+            "target_request_seq",
+            "reason",
+            "ok",
+            "tools",
+            "name",
+            "description",
+            "input_schema",
+            "payload",
+            "error_code",
+            "error_message",
+            "jsonrpc",
+            "id",
+            "method",
+            "params",
+            "protocolVersion",
+            "capabilities",
+            "clientInfo",
+            "requestId",
+        ];
+
+        // Verify all 30 map to distinct bits.
+        let mut mask = 0u64;
+        for field in ALL_30_PROTOCOL_FIELDS {
+            let bit = protocol_key_bit(field.as_bytes()).expect("must have protocol bit");
+            assert_eq!(mask & bit, 0, "duplicate bit for {field}");
+            mask |= bit;
+        }
+        assert_eq!(mask.count_ones(), 30);
+
+        let generic = JsonLimits {
+            max_bytes: 65_536,
+            max_depth: 16,
+            max_object_keys: 64,
+            max_array_items: 64,
+            max_string_bytes: 1024,
+            max_total_nodes: 512,
+            require_object_root: true,
+            allow_ws_escapes: true,
+            subtree: None,
+        };
+
+        for field in ALL_30_PROTOCOL_FIELDS {
+            let first_ch = field.as_bytes()[0];
+            let escaped = format!("\\u{:04x}{}", first_ch, &field[1..]);
+            // Plain + plain
+            let p1 = format!(r#"{{"{field}":1,"{field}":2}}"#);
+            assert_eq!(
+                validate_json_limits_before_parse(p1.as_bytes(), &generic),
+                Err(JsonLimitError::DuplicateKey),
+                "plain duplicate failed for {field}"
+            );
+            // Escaped + plain
+            let p2 = format!(r#"{{"{escaped}":1,"{field}":2}}"#);
+            assert_eq!(
+                validate_json_limits_before_parse(p2.as_bytes(), &generic),
+                Err(JsonLimitError::DuplicateKey),
+                "escaped+plain duplicate failed for {field}"
+            );
+            // Plain + escaped
+            let p3 = format!(r#"{{"{field}":1,"{escaped}":2}}"#);
+            assert_eq!(
+                validate_json_limits_before_parse(p3.as_bytes(), &generic),
+                Err(JsonLimitError::DuplicateKey),
+                "plain+escaped duplicate failed for {field}"
+            );
+        }
+
+        // Explicit combinations: ok/error_code/error_message/payload/arguments in both orders.
+        for bad in [
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"ok":true,"payload":{}}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"ok":false,"payload":null}"#,
+            r#"{"type":"tool_result","request_seq":1,"\u006f\u006b":false,"ok":true,"payload":{}}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"\u0065rror_code":"tool_unavailable","error_code":"","payload":null,"error_message":"x"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"error_code":"","\u0065rror_code":"tool_unavailable","payload":null,"error_message":"x"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"error_code":"tool_unavailable","error_message":"a","\u0065rror_message":"b","payload":null}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":null,"\u0070ayload":{"a":1}}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"\u0070ayload":{"a":1},"payload":null}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":{"nested":{"x":1,"\u0078":2}}}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":{"\uD83D\uDE00":1,"😀":2}}"#,
+        ] {
+            assert_eq!(
+                validate_json_limits_before_parse(bad.as_bytes(), &IPC_TOOL_RESULT_LIMITS),
+                Err(JsonLimitError::DuplicateKey),
+                "expected DuplicateKey for {bad}"
+            );
+        }
+
+        // Duplicate `arguments` in InvokeTool & stdio `params.arguments` (both orders).
+        for bad in [
+            r#"{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"t","arguments":{},"arguments":{"a":1}}"#,
+            r#"{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"t","\u0061rguments":{},"arguments":{"a":1}}"#,
+        ] {
+            assert_eq!(
+                validate_json_limits_before_parse(bad.as_bytes(), &IPC_INVOKE_TOOL_LIMITS),
+                Err(JsonLimitError::DuplicateKey)
+            );
+        }
+        assert_eq!(
+            validate_json_limits_before_parse(
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","\u0061rguments":{},"arguments":{}}}"#,
+                &STDIO_MCP_LIMITS
+            ),
+            Err(JsonLimitError::DuplicateKey)
+        );
+
+        // Single non-duplicate escaped protocol keys normalize cleanly and respect post-deserialize invariants.
+        let ok_escaped = br#"{"type":"tool_result","request_seq":1,"\u006f\u006b":true,"\u0070ayload":{"k":"v"}}"#;
+        let stats = validate_json_limits_before_parse(ok_escaped, &IPC_TOOL_RESULT_LIMITS).unwrap();
+        assert!(stats.saw_subtree_object);
+        let parsed: BridgeIpcResponse = serde_json::from_slice(ok_escaped).unwrap();
+        assert_eq!(
+            validate_ipc_response_invariants(&parsed, ok_escaped.len(), &stats),
+            Ok(())
+        );
+
+        let bad_null_escaped =
+            br#"{"type":"tool_result","request_seq":1,"\u006f\u006b":true,"\u0070ayload":null}"#;
+        let stats2 =
+            validate_json_limits_before_parse(bad_null_escaped, &IPC_TOOL_RESULT_LIMITS).unwrap();
+        assert!(stats2.saw_subtree_null);
+        let parsed2: BridgeIpcResponse = serde_json::from_slice(bad_null_escaped).unwrap();
+        assert_eq!(
+            validate_ipc_response_invariants(&parsed2, bad_null_escaped.len(), &stats2),
+            Err(ProtocolViolation::InvalidToolResultContract)
+        );
+    }
+
+    #[test]
+    fn t10_scanner_subtree_strings_surrogates_utf8_numbers_and_delimiters() {
+        // Subtree byte limit (32 KiB + 1 inside < 64 KiB frame) rejected.
+        let big_str = "a".repeat(16_384);
+        let over_32k_args = format!(
+            r#"{{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"t","arguments":{{"a":"{big_str}","b":"{big_str}"}}}}"#
+        );
+        assert!(over_32k_args.len() < 65_536);
+        assert_eq!(
+            validate_json_limits_before_parse(over_32k_args.as_bytes(), &IPC_INVOKE_TOOL_LIMITS),
+            Err(JsonLimitError::SubtreeMaxBytesExceeded)
+        );
+
+        // Escaped `\u0061rguments` also enforces 32 KiB limit & relative depth 16.
+        let over_32k_esc = over_32k_args.replacen("\"arguments\"", "\"\\u0061rguments\"", 1);
+        assert_eq!(
+            validate_json_limits_before_parse(over_32k_esc.as_bytes(), &IPC_INVOKE_TOOL_LIMITS),
+            Err(JsonLimitError::SubtreeMaxBytesExceeded)
+        );
+
+        // Relative depth 16 passes, 17 fails for `arguments` and `payload`.
+        let make_sub = |d: usize| -> String {
+            let mut s = String::new();
+            for _ in 0..d {
+                s.push_str(r#"{"a":"#);
+            }
+            s.push('1');
+            for _ in 0..d {
+                s.push('}');
+            }
+            s
+        };
+        let d16 = format!(
+            r#"{{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"t","arguments":{}}}"#,
+            make_sub(16)
+        );
+        assert!(validate_json_limits_before_parse(d16.as_bytes(), &IPC_INVOKE_TOOL_LIMITS).is_ok());
+        let d17 = format!(
+            r#"{{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"t","arguments":{}}}"#,
+            make_sub(17)
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(d17.as_bytes(), &IPC_INVOKE_TOOL_LIMITS),
+            Err(JsonLimitError::MaxDepthExceeded)
+        );
+
+        // Outer string > 128 B in InvokeTool rejected.
+        let long_name = "x".repeat(129);
+        let bad_outer = format!(
+            r#"{{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"{long_name}","arguments":{{}}}}"#
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(bad_outer.as_bytes(), &IPC_INVOKE_TOOL_LIMITS),
+            Err(JsonLimitError::MaxStringBytesExceeded)
+        );
+
+        // `arguments: null` / `arguments: []` rejected; `payload: []` / `payload: 123` rejected.
+        assert_eq!(
+            validate_json_limits_before_parse(
+                br#"{"type":"invoke_tool","request_seq":1,"mcp_request_id":1,"tool_name":"t","arguments":null}"#,
+                &IPC_INVOKE_TOOL_LIMITS
+            ),
+            Err(JsonLimitError::SubtreeMustBeObject)
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(
+                br#"{"type":"tool_result","request_seq":1,"ok":true,"payload":[]}"#,
+                &IPC_TOOL_RESULT_LIMITS
+            ),
+            Err(JsonLimitError::SubtreeMustBeObject)
+        );
+
+        // Raw-bytes string limit blocks 6x `\u0041` expansion (16 KiB + 1 raw bytes).
+        let huge_esc = "\\u0041".repeat(2_731); // 16_386 raw bytes > 16_384
+        let raw_over = format!(r#"{{"a":"{huge_esc}"}}"#);
+        assert_eq!(
+            validate_json_limits_before_parse(raw_over.as_bytes(), &STDIO_MCP_LIMITS),
+            Err(JsonLimitError::MaxStringBytesExceeded)
+        );
+
+        // Valid surrogate pair passes; lone high/low/truncated rejected.
+        assert!(
+            validate_json_limits_before_parse(br#"{"a":"\uD83D\uDE00"}"#, &STDIO_MCP_LIMITS)
+                .is_ok()
+        );
+        for bad_sur in [
+            br#"{"a":"\uD83D"}"#.as_slice(),
+            br#"{"a":"\uDE00"}"#.as_slice(),
+            br#"{"a":"\uD83D\uD8"}"#.as_slice(),
+            br#"{"a":"\uD83D\u0041"}"#.as_slice(),
+        ] {
+            assert_eq!(
+                validate_json_limits_before_parse(bad_sur, &STDIO_MCP_LIMITS),
+                Err(JsonLimitError::InvalidSurrogatePair)
+            );
+        }
+
+        // Invalid UTF-8 sequences.
+        for bad_utf8 in [
+            b"{\"a\":\"\xff\"}".as_slice(),
+            b"{\"a\":\"\xc0\xaf\"}".as_slice(),
+            b"{\"a\":\"\xe2\x82\"}".as_slice(),
+        ] {
+            assert_eq!(
+                validate_json_limits_before_parse(bad_utf8, &STDIO_MCP_LIMITS),
+                Err(JsonLimitError::InvalidUtf8)
+            );
+        }
+
+        // Control chars & Hello ws disallow.
+        assert_eq!(
+            validate_json_limits_before_parse(b"{\"a\":\"\x00\"}", &STDIO_MCP_LIMITS),
+            Err(JsonLimitError::UnescapedControlChar)
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(b"{\"a\":\"\n\"}", &STDIO_MCP_LIMITS),
+            Err(JsonLimitError::UnescapedControlChar)
+        );
+        for bad_ctrl in [
+            br#"{"a":"\u0000"}"#.as_slice(),
+            br#"{"a":"\u0007"}"#.as_slice(),
+            br#"{"a":"\u007F"}"#.as_slice(),
+            br#"{"a":"\b"}"#.as_slice(),
+            br#"{"a":"\f"}"#.as_slice(),
+        ] {
+            assert_eq!(
+                validate_json_limits_before_parse(bad_ctrl, &STDIO_MCP_LIMITS),
+                Err(JsonLimitError::DisallowedControlChar)
+            );
+        }
+        assert_eq!(
+            validate_json_limits_before_parse(br#"{"a":"\n"}"#, &IPC_HELLO_LIMITS),
+            Err(JsonLimitError::DisallowedControlChar)
+        );
+        assert_eq!(
+            validate_json_limits_before_parse(br#"{"a":[]}"#, &IPC_HELLO_LIMITS),
+            Err(JsonLimitError::MaxArrayItemsExceeded)
+        );
+
+        // Numbers.
+        let num65 = format!(r#"{{"n":{}}}"#, "1".repeat(65));
+        assert_eq!(
+            validate_json_limits_before_parse(num65.as_bytes(), &STDIO_MCP_LIMITS),
+            Err(JsonLimitError::NumberTooLong)
+        );
+        for bad_num in [
+            br#"{"n":01}"#.as_slice(),
+            br#"{"n":-01}"#.as_slice(),
+            br#"{"n":+1}"#.as_slice(),
+            br#"{"n":1.}"#.as_slice(),
+            br#"{"n":1.e2}"#.as_slice(),
+            br#"{"n":1e}"#.as_slice(),
+            br#"{"n":1e+}"#.as_slice(),
+            br#"{"n":123abc}"#.as_slice(),
+        ] {
+            assert!(
+                validate_json_limits_before_parse(bad_num, &STDIO_MCP_LIMITS).is_err(),
+                "must reject invalid number {:?}",
+                std::str::from_utf8(bad_num)
+            );
+        }
+        for oor_num in [
+            br#"{"n":1e309}"#.as_slice(),
+            br#"{"n":18446744073709551616}"#.as_slice(),
+            br#"{"n":-9223372036854775809}"#.as_slice(),
+        ] {
+            assert_eq!(
+                validate_json_limits_before_parse(oor_num, &STDIO_MCP_LIMITS),
+                Err(JsonLimitError::NumberOutOfRange)
+            );
+        }
+
+        // Partial boundaries & trailing characters.
+        for bad_syntax in [
+            b"".as_slice(),
+            br#"{"a":"abc"#.as_slice(),
+            br#"{"a":"abc\"#.as_slice(),
+            br#"{"a":"\u12"#.as_slice(),
+            br#"{"a":-"#.as_slice(),
+            br#"{"a":1"#.as_slice(),
+            br#"{"a":1,}"#.as_slice(),
+            br#"{"a":[1,]}"#.as_slice(),
+            br#"{"a":1]"#.as_slice(),
+            br#"{"a":1}{"b":2}"#.as_slice(),
+        ] {
+            assert!(
+                validate_json_limits_before_parse(bad_syntax, &STDIO_MCP_LIMITS).is_err(),
+                "must reject malformed JSON {:?}",
+                std::str::from_utf8(bad_syntax)
+            );
+        }
+    }
+
+    #[test]
+    fn t10_ipc_response_and_hello_ack_protocol_invariants_full_matrix() {
+        // All 6 valid BridgeToolErrorCode variants succeed when ok == false & payload == null.
+        for code in [
+            BridgeToolErrorCode::ToolUnavailable,
+            BridgeToolErrorCode::InvalidArguments,
+            BridgeToolErrorCode::LimitExceeded,
+            BridgeToolErrorCode::Timeout,
+            BridgeToolErrorCode::Cancelled,
+            BridgeToolErrorCode::ExecutionFailed,
+        ] {
+            let wire = format!(
+                r#"{{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"{}","error_message":"{}"}}"#,
+                code.as_str(),
+                code.static_message()
+            );
+            let stats = validate_json_limits_before_parse(wire.as_bytes(), &IPC_TOOL_RESULT_LIMITS)
+                .unwrap();
+            let resp: BridgeIpcResponse = serde_json::from_slice(wire.as_bytes()).unwrap();
+            assert_eq!(
+                validate_ipc_response_invariants(&resp, wire.len(), &stats),
+                Ok(())
+            );
+        }
+
+        // Invalid error_code wire values rejected at serde_json::from_slice (closed enum).
+        for bad_wire in [
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"","error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"   ","error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"unknown_code","error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"ToolUnavailable","error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":123,"error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":true,"error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":{},"error_message":"m"}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":[],"error_message":"m"}"#,
+            // Missing payload field rejected at serde_json::from_slice.
+            r#"{"type":"tool_result","request_seq":1,"ok":true}"#,
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"error_code":"timeout","error_message":"m"}"#,
+        ] {
+            assert!(
+                serde_json::from_slice::<BridgeIpcResponse>(bad_wire.as_bytes()).is_err(),
+                "serde must reject {bad_wire}"
+            );
+        }
+
+        // Post-deserialize invariant rejections for ok: false & ok: true & runtime HelloAck.
+        let long_msg = "m".repeat(257);
+        let invariant_rejects = [
+            // ok: false missing/null error_code
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_message":"m"}"#.to_owned(),
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":null,"error_message":"m"}"#.to_owned(),
+            // ok: false missing/empty/whitespace/too-long error_message
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"timeout"}"#.to_owned(),
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"timeout","error_message":""}"#.to_owned(),
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"timeout","error_message":"   "}"#.to_owned(),
+            format!(r#"{{"type":"tool_result","request_seq":1,"ok":false,"payload":null,"error_code":"timeout","error_message":"{long_msg}"}}"#),
+            // ok: false non-null payload
+            r#"{"type":"tool_result","request_seq":1,"ok":false,"payload":{"a":1},"error_code":"timeout","error_message":"m"}"#.to_owned(),
+            // ok: true payload: null (both orders)
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":null}"#.to_owned(),
+            r#"{"type":"tool_result","request_seq":1,"payload":null,"ok":true}"#.to_owned(),
+            // ok: true with error_code / error_message
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":{"a":1},"error_code":"timeout"}"#.to_owned(),
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":{"a":1},"error_message":"err"}"#.to_owned(),
+            r#"{"type":"tool_result","request_seq":1,"ok":true,"payload":{"a":1},"error_message":""}"#.to_owned(),
+            // Runtime HelloAck rejected
+            r#"{"type":"hello_ack","ok":true,"tools":[]}"#.to_owned(),
+        ];
+        for wire in &invariant_rejects {
+            let resp: BridgeIpcResponse = serde_json::from_slice(wire.as_bytes()).unwrap();
+            let stats = JsonScanStats::default();
+            assert!(
+                validate_ipc_response_invariants(&resp, wire.len(), &stats).is_err(),
+                "invariant check must reject {wire}"
+            );
+        }
+
+        // Handshake HelloAck invariants.
+        assert_eq!(
+            validate_hello_ack_invariants(&BridgeIpcResponse::HelloAck {
+                ok: true,
+                tools: vec![],
+                error_code: None,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_hello_ack_invariants(&BridgeIpcResponse::HelloAck {
+                ok: true,
+                tools: vec![],
+                error_code: Some(BridgeHandshakeErrorCode::Expired),
+            }),
+            Err(ProtocolViolation::InvalidHelloAckContract)
+        );
+        assert_eq!(
+            validate_hello_ack_invariants(&BridgeIpcResponse::HelloAck {
+                ok: false,
+                tools: vec![],
+                error_code: None,
+            }),
+            Err(ProtocolViolation::InvalidHelloAckContract)
+        );
+        assert_eq!(
+            validate_hello_ack_invariants(&BridgeIpcResponse::HelloAck {
+                ok: false,
+                tools: vec![],
+                error_code: Some(BridgeHandshakeErrorCode::BindingMismatch),
+            }),
+            Ok(())
+        );
+        assert!(
+            serde_json::from_slice::<BridgeIpcResponse>(
+                br#"{"type":"hello_ack","ok":false,"error_code":""}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn t10_bounded_stdio_line_reader_enforces_exact_cap() {
+        let exact = format!("{}\n", "a".repeat(MAX_STDIO_LINE_BYTES));
+        let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(exact.into_bytes()));
+        let mut buf = Vec::new();
+        match read_bounded_stdio_line(&mut cursor, &mut buf)
+            .await
+            .unwrap()
+        {
+            BoundedStdioLine::Line(line) => assert_eq!(line.len(), MAX_STDIO_LINE_BYTES),
+            other => panic!("expected exact line, got {other:?}"),
+        }
+        assert_eq!(
+            read_bounded_stdio_line(&mut cursor, &mut buf)
+                .await
+                .unwrap(),
+            BoundedStdioLine::Eof
+        );
+
+        let too_long = vec![b'x'; 1_048_576]; // 1 MiB without '\n'
+        let mut cursor2 = tokio::io::BufReader::new(std::io::Cursor::new(too_long));
+        assert_eq!(
+            read_bounded_stdio_line(&mut cursor2, &mut buf)
+                .await
+                .unwrap(),
+            BoundedStdioLine::TooLong
+        );
+        // Must have stopped after consuming at most MAX_STDIO_LINE_BYTES + 1 bytes!
+        assert!(cursor2.get_ref().position() <= (MAX_STDIO_LINE_BYTES + 1 + 8192) as u64);
+    }
+
+    // ---- T11 / B9: FakeReaperBackend error & residual branches ----
+
+    type WaitScriptMap = Arc<Mutex<HashMap<u32, VecDeque<Result<WaitOutcome, i32>>>>>;
+
+    struct FakeReaperBackend {
+        wait_script: WaitScriptMap,
+        probe_results: Arc<Mutex<HashMap<u32, ProbeOutcome>>>,
+        wait_calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeReaperBackend {
+        fn new() -> Self {
+            Self {
+                wait_script: Arc::new(Mutex::new(HashMap::new())),
+                probe_results: Arc::new(Mutex::new(HashMap::new())),
+                wait_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl ReaperBackend for FakeReaperBackend {
+        fn kill_process_group(&self, _pgid: u32, _sig: i32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn kill_pid(&self, _pid: u32, _sig: i32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn waitpid_nohang(&self, pid: u32) -> Result<WaitOutcome, i32> {
+            self.wait_calls.fetch_add(1, Ordering::SeqCst);
+            let mut map = self.wait_script.lock().unwrap();
+            let q = map.entry(pid).or_default();
+            if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else {
+                q.front().copied().unwrap_or(Ok(WaitOutcome::StillRunning))
+            }
+        }
+        fn probe_alive(&self, pid: u32, _expected_starttime: u64) -> ProbeOutcome {
+            self.probe_results
+                .lock()
+                .unwrap()
+                .get(&pid)
+                .copied()
+                .unwrap_or(ProbeOutcome::Absent)
+        }
+    }
+
+    #[test]
+    fn t11_fake_reaper_covers_d_state_eintr_echild_einval_foreign_inode_and_handoff_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_root = tmp.path().join("rt");
+        let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_root).unwrap();
+        let inst_dir = Arc::new(
+            pinned_root
+                .create_exclusive_subdir_0700("d100-test01")
+                .unwrap(),
+        );
+
+        // 1. Drop on EINTR does at most ONE waitpid_nohang (no sync retry!), hands off to reaper,
+        //    and reaper cleans ledger on next Exited cycle.
+        let l1_di = inst_dir
+            .write_atomic_ledger("b11111111.pid.json", b"{}")
+            .unwrap();
+        let (tx, rx) = mpsc::sync_channel(16);
+        let residuals = Arc::new(Mutex::new(Vec::new()));
+
+        let drop_backend = FakeReaperBackend::new();
+        drop_backend
+            .wait_script
+            .lock()
+            .unwrap()
+            .insert(1001, VecDeque::from([Err(libc::EINTR)]));
+        let proc1 = OwnedBridgeProcess::new(
+            1001,
+            55,
+            Arc::clone(&inst_dir),
+            "b11111111.pid.json".into(),
+            l1_di,
+            tx.clone(),
+            Arc::clone(&residuals),
+            None,
+            None,
+        );
+        proc1.emergency_teardown_with(&drop_backend);
+        assert_eq!(
+            drop_backend.wait_calls.load(Ordering::SeqCst),
+            1,
+            "Drop must NOT retry EINTR"
+        );
+        assert!(
+            rt_root.join("d100-test01/b11111111.pid.json").exists(),
+            "ledger retained until reaped"
+        );
+
+        // Now run reaper backend covering:
+        // - 1001 (from Drop EINTR): Exited -> unlinks ledger
+        // - 1002 (D-state simulation): StillRunning past drain -> residual UnreapedAfterSigkill, ledger RETAINED
+        // - 1003 (ECHILD + reaped_by_host=true) -> unlinks ledger
+        // - 1004 (ECHILD + reaped_by_host=false + Absent) -> unlinks ledger
+        // - 1005 (ECHILD + reaped_by_host=false + Alive) -> residual EchildStillAlive, ledger RETAINED
+        // - 1006 (EINVAL x3) -> residual WaitpidError, ledger RETAINED, does NOT block 1007
+        // - 1007 (normal Exited alongside 1006) -> unlinks ledger
+        let l2 = inst_dir
+            .write_atomic_ledger("b22222222.pid.json", b"{}")
+            .unwrap();
+        let l3 = inst_dir
+            .write_atomic_ledger("b33333333.pid.json", b"{}")
+            .unwrap();
+        let l4 = inst_dir
+            .write_atomic_ledger("b44444444.pid.json", b"{}")
+            .unwrap();
+        let l5 = inst_dir
+            .write_atomic_ledger("b55555555.pid.json", b"{}")
+            .unwrap();
+        let l6 = inst_dir
+            .write_atomic_ledger("b66666666.pid.json", b"{}")
+            .unwrap();
+        let l7 = inst_dir
+            .write_atomic_ledger("b77777777.pid.json", b"{}")
+            .unwrap();
+
+        let rb = FakeReaperBackend::new();
+        {
+            let mut ws = rb.wait_script.lock().unwrap();
+            ws.insert(1001, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
+            ws.insert(1002, VecDeque::from([Ok(WaitOutcome::StillRunning)]));
+            ws.insert(1003, VecDeque::from([Err(libc::ECHILD)]));
+            ws.insert(1004, VecDeque::from([Err(libc::ECHILD)]));
+            ws.insert(1005, VecDeque::from([Err(libc::ECHILD)]));
+            ws.insert(1006, VecDeque::from([Err(libc::EINVAL)]));
+            ws.insert(1007, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
+        }
+        {
+            let mut pr = rb.probe_results.lock().unwrap();
+            pr.insert(1004, ProbeOutcome::Absent);
+            pr.insert(1005, ProbeOutcome::Alive);
+        }
+
+        let mk_ticket = |pid: u32, name: &str, di: (u64, u64), reaped: bool| ReapTicket {
+            pid,
+            expected_starttime_ticks: 99,
+            inst_dir: Arc::clone(&inst_dir),
+            ledger_name: name.into(),
+            ledger_dev_ino: di,
+            reaped_by_host: Arc::new(AtomicBool::new(reaped)),
+            ledger_claimed: Arc::new(AtomicBool::new(false)),
+            enqueued_at: Instant::now(),
+            consecutive_wait_errors: 0,
+            slow_notified: false,
+        };
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            1002,
+            "b22222222.pid.json",
+            l2,
+            false,
+        )))
+        .unwrap();
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            1003,
+            "b33333333.pid.json",
+            l3,
+            true,
+        )))
+        .unwrap();
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            1004,
+            "b44444444.pid.json",
+            l4,
+            false,
+        )))
+        .unwrap();
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            1005,
+            "b55555555.pid.json",
+            l5,
+            false,
+        )))
+        .unwrap();
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            1006,
+            "b66666666.pid.json",
+            l6,
+            false,
+        )))
+        .unwrap();
+        tx.send(SpawnerCommand::Reap(mk_ticket(
+            1007,
+            "b77777777.pid.json",
+            l7,
+            false,
+        )))
+        .unwrap();
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        tx.send(SpawnerCommand::DrainAndStop {
+            deadline: Instant::now() + Duration::from_millis(120),
+            reply_tx,
+        })
+        .unwrap();
+
+        run_reaper_loop(rx, rb, Arc::clone(&residuals));
+        let report = reply_rx
+            .try_recv()
+            .expect("reaper must return shutdown report");
+
+        assert!(!rt_root.join("d100-test01/b11111111.pid.json").exists());
+        assert!(
+            rt_root.join("d100-test01/b22222222.pid.json").exists(),
+            "D-state ledger MUST stay"
+        );
+        assert!(!rt_root.join("d100-test01/b33333333.pid.json").exists());
+        assert!(!rt_root.join("d100-test01/b44444444.pid.json").exists());
+        assert!(
+            rt_root.join("d100-test01/b55555555.pid.json").exists(),
+            "ECHILD+Alive ledger MUST stay"
+        );
+        assert!(
+            rt_root.join("d100-test01/b66666666.pid.json").exists(),
+            "WaitpidError ledger MUST stay"
+        );
+        assert!(
+            !rt_root.join("d100-test01/b77777777.pid.json").exists(),
+            "peer ticket 1007 must not be blocked"
+        );
+
+        assert!(report.residual_pids.contains(&ResidualProcess {
+            pid: 1002,
+            reason: ResidualReason::UnreapedAfterSigkill
+        }));
+        assert!(report.residual_pids.contains(&ResidualProcess {
+            pid: 1005,
+            reason: ResidualReason::EchildStillAlive
+        }));
+        assert!(report.residual_pids.contains(&ResidualProcess {
+            pid: 1006,
+            reason: ResidualReason::WaitpidError
+        }));
+
+        // 2. Foreign inode replacement refusal on safe_unlinkat (create new inode first, then rename over).
+        let orig_di = inst_dir
+            .write_atomic_ledger("b88888888.pid.json", b"orig")
+            .unwrap();
+        let foreign_tmp = rt_root.join("d100-test01/foreign.tmp");
+        std::fs::write(&foreign_tmp, b"foreign").unwrap();
+        std::fs::rename(&foreign_tmp, rt_root.join("d100-test01/b88888888.pid.json")).unwrap();
+        assert_eq!(
+            inst_dir
+                .safe_unlinkat("b88888888.pid.json", orig_di)
+                .unwrap(),
+            SafeUnlinkOutcome::InodeMismatch
+        );
+        assert!(
+            rt_root.join("d100-test01/b88888888.pid.json").exists(),
+            "foreign inode must NOT be unlinked"
+        );
+
+        // 3. Handoff failure (disconnected reaper channel) records ReaperHandoffFailed and keeps ledger.
+        let (dead_tx, dead_rx) = mpsc::sync_channel(1);
+        drop(dead_rx);
+        let l9 = inst_dir
+            .write_atomic_ledger("b99999999.pid.json", b"{}")
+            .unwrap();
+        let res_fail = Arc::new(Mutex::new(Vec::new()));
+        let still_backend = FakeReaperBackend::new();
+        let proc9 = OwnedBridgeProcess::new(
+            1009,
+            77,
+            Arc::clone(&inst_dir),
+            "b99999999.pid.json".into(),
+            l9,
+            dead_tx,
+            Arc::clone(&res_fail),
+            None,
+            None,
+        );
+        proc9.emergency_teardown_with(&still_backend);
+        assert!(rt_root.join("d100-test01/b99999999.pid.json").exists());
+        assert_eq!(
+            *res_fail.lock().unwrap(),
+            vec![ResidualProcess {
+                pid: 1009,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }]
+        );
+    }
+
+    // ---- T12 / B9: FakeSweepProcessBackend SIGKILL poll(pidfd) confirmation ----
+
+    struct FakeSweepBackend {
+        pidfd_supported: bool,
+        boot_id: String,
+        euid: u32,
+        orphan_pid: u32,
+        orphan_ppid: u32,
+        live_parent_exe: Option<(u64, u64)>,
+        orphan_starttime: u64,
+        exe_dev_ino: (u64, u64),
+        poll_outcome: PollExitOutcome,
+        signal_count: AtomicUsize,
+    }
+
+    impl SweepProcessBackend for FakeSweepBackend {
+        fn check_pidfd_supported(&self) -> Result<(), BridgeError> {
+            if self.pidfd_supported {
+                Ok(())
+            } else {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+        fn current_boot_id(&self) -> Result<String, BridgeError> {
+            Ok(self.boot_id.clone())
+        }
+        fn current_euid(&self) -> u32 {
+            self.euid
+        }
+        fn read_proc_stat(&self, pid: u32) -> Result<Option<LiveProcStat>, BridgeError> {
+            if pid == self.orphan_pid {
+                Ok(Some(LiveProcStat {
+                    state: b'D',
+                    ppid: self.orphan_ppid,
+                    starttime_ticks: self.orphan_starttime,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_proc_exe_dev_ino(&self, pid: u32) -> Result<Option<(u64, u64)>, BridgeError> {
+            if pid == self.orphan_pid {
+                Ok(Some(self.exe_dev_ino))
+            } else if pid == self.orphan_ppid {
+                Ok(self.live_parent_exe)
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_proc_uid(&self, pid: u32) -> Result<Option<u32>, BridgeError> {
+            if pid == self.orphan_pid {
+                Ok(Some(self.euid))
+            } else {
+                Ok(None)
+            }
+        }
+        fn read_proc_cmdline(&self, pid: u32) -> Result<Option<Vec<Vec<u8>>>, BridgeError> {
+            if pid == self.orphan_pid {
+                Ok(Some(vec![
+                    b"/usr/bin/clowder-daemon".to_vec(),
+                    b"mcp-bridge".to_vec(),
+                    b"--ipc-fd".to_vec(),
+                    b"3".to_vec(),
+                    b"--bootstrap-fd".to_vec(),
+                    b"4".to_vec(),
+                ]))
+            } else {
+                Ok(None)
+            }
+        }
+        fn pidfd_open(&self, pid: u32) -> Result<Option<i32>, BridgeError> {
+            if pid == self.orphan_pid {
+                Ok(Some(777))
+            } else {
+                Ok(None)
+            }
+        }
+        fn pidfd_send_signal(&self, _pidfd: i32, _sig: i32) -> Result<bool, BridgeError> {
+            self.signal_count.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn poll_pidfd_exit(&self, _pidfd: i32, _timeout: Duration) -> PollExitOutcome {
+            self.poll_outcome
+        }
+        fn close_pidfd(&self, _pidfd: i32) {}
+    }
+
+    #[test]
+    fn t12_fake_sweep_retains_ledger_on_sigkill_poll_timeout_and_cleans_on_pollin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_path = tmp.path().join("rt");
+        let root = PinnedRuntimeDir::open_or_create_0700(&rt_path).unwrap();
+        let env_id = "env_sweep_unit";
+        let env_hash = &sha256_hex(env_id.as_bytes())[..12];
+        let env_dir = root.open_or_create_subdir_0700(env_hash).unwrap();
+        let stale = env_dir
+            .create_exclusive_subdir_0700("d55555-deadbeef")
+            .unwrap();
+        let (_lock_fd, lock_di) = stale.create_exclusive_lock_file("instance.lock").unwrap();
+        drop(_lock_fd); // release lock to simulate dead daemon
+
+        let boot_id = "boot-test-123".to_owned();
+        let exe_di = (42u64, 9001u64);
+        let owner_ledger = OwnerLedger {
+            dir_dev: stale.dev_ino().0,
+            dir_ino: stale.dev_ino().1,
+            lock_dev: lock_di.0,
+            lock_ino: lock_di.1,
+            instance_nonce: "deadbeef".into(),
+            owner: ProcessIdentity {
+                pid: 55555,
+                starttime_ticks: 100,
+                boot_id: boot_id.clone(),
+                exe_dev: exe_di.0,
+                exe_ino: exe_di.1,
+            },
+        };
+        stale
+            .write_atomic_ledger("owner.json", &serde_json::to_vec(&owner_ledger).unwrap())
+            .unwrap();
+        let bridge_ledger = BridgeLedger {
+            dir_dev: stale.dev_ino().0,
+            dir_ino: stale.dev_ino().1,
+            owner_pid: 55555,
+            owner_starttime_ticks: 100,
+            owner_boot_id: boot_id.clone(),
+            bridge: ProcessIdentity {
+                pid: 66666,
+                starttime_ticks: 200,
+                boot_id: boot_id.clone(),
+                exe_dev: exe_di.0,
+                exe_ino: exe_di.1,
+            },
+        };
+        stale
+            .write_atomic_ledger(
+                "b12345678.pid.json",
+                &serde_json::to_vec(&bridge_ledger).unwrap(),
+            )
+            .unwrap();
+        drop(stale);
+
+        // 0. pidfd unsupported -> fail-closed!
+        let unsupported = FakeSweepBackend {
+            pidfd_supported: false,
+            boot_id: boot_id.clone(),
+            euid: unsafe { libc::geteuid() },
+            orphan_pid: 66666,
+            orphan_ppid: 1,
+            live_parent_exe: None,
+            orphan_starttime: 200,
+            exe_dev_ino: exe_di,
+            poll_outcome: PollExitOutcome::TimedOut,
+            signal_count: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            sweep_stale_bridge_runtimes_with(&unsupported, &root, env_id, exe_di, None),
+            Err(BridgeError::UnsupportedPlatform)
+        );
+        assert_eq!(unsupported.signal_count.load(Ordering::SeqCst), 0);
+
+        // 0b. Forged ledger targeting live bridge under live parent Daemon (`live_ppid > 1` with matching exe)
+        //     -> skipped_live_parent_bridge == 1, ZERO signals sent, ledger & dir retained!
+        let live_parent = FakeSweepBackend {
+            pidfd_supported: true,
+            boot_id: boot_id.clone(),
+            euid: unsafe { libc::geteuid() },
+            orphan_pid: 66666,
+            orphan_ppid: 4242,
+            live_parent_exe: Some(exe_di),
+            orphan_starttime: 200,
+            exe_dev_ino: exe_di,
+            poll_outcome: PollExitOutcome::Exited,
+            signal_count: AtomicUsize::new(0),
+        };
+        let rep0 =
+            sweep_stale_bridge_runtimes_with(&live_parent, &root, env_id, exe_di, None).unwrap();
+        assert_eq!(rep0.skipped_live_parent_bridge, 1);
+        assert_eq!(rep0.terminated_orphans, 0);
+        assert_eq!(live_parent.signal_count.load(Ordering::SeqCst), 0);
+
+        // 1. SIGKILL followed by poll(pidfd) TimedOut (D-state) -> retain ALL ledger files & dir!
+        let d_state = FakeSweepBackend {
+            pidfd_supported: true,
+            boot_id: boot_id.clone(),
+            euid: unsafe { libc::geteuid() },
+            orphan_pid: 66666,
+            orphan_ppid: 1,
+            live_parent_exe: None,
+            orphan_starttime: 200,
+            exe_dev_ino: exe_di,
+            poll_outcome: PollExitOutcome::TimedOut,
+            signal_count: AtomicUsize::new(0),
+        };
+        let rep1 = sweep_stale_bridge_runtimes_with(&d_state, &root, env_id, exe_di, None).unwrap();
+        assert_eq!(rep1.skipped_residual_orphans, 1);
+        assert_eq!(rep1.terminated_orphans, 0);
+        assert_eq!(
+            rep1.residual_pids,
+            vec![ResidualProcess {
+                pid: 66666,
+                reason: ResidualReason::UnreapedAfterSigkill,
+            }]
+        );
+        let stale_path = rt_path.join(env_hash).join("d55555-deadbeef");
+        assert!(stale_path.join("b12345678.pid.json").exists());
+        assert!(stale_path.join("owner.json").exists());
+        assert!(stale_path.join("instance.lock").exists());
+
+        // 2. Subsequent sweep when poll(pidfd) returns Exited (POLLIN) -> cleans ledger & dir!
+        let exited = FakeSweepBackend {
+            pidfd_supported: true,
+            boot_id,
+            euid: unsafe { libc::geteuid() },
+            orphan_pid: 66666,
+            orphan_ppid: 1,
+            live_parent_exe: None,
+            orphan_starttime: 200,
+            exe_dev_ino: exe_di,
+            poll_outcome: PollExitOutcome::Exited,
+            signal_count: AtomicUsize::new(0),
+        };
+        let rep2 = sweep_stale_bridge_runtimes_with(&exited, &root, env_id, exe_di, None).unwrap();
+        assert_eq!(rep2.terminated_orphans, 1);
+        assert_eq!(rep2.removed_stale_dirs, 1);
+        assert!(rep2.residual_pids.is_empty());
+        assert!(!stale_path.exists());
+    }
+
+    // ---- T04/T05/T06/T10: Host IPC session raw SOCK_SEQPACKET security tests ----
+
+    #[tokio::test]
+    async fn t04_t05_t06_t10_host_session_handshake_cas_replay_revoke_and_dos_matrix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
+        let inst_dir = Arc::new(pinned_root.create_exclusive_subdir_0700("d1-unit").unwrap());
+
+        let self_pid = unsafe { libc::getpid() } as u32;
+        let self_stat = read_proc_stat_raw(self_pid).unwrap().unwrap();
+        let self_exe = read_proc_exe_dev_ino_raw(self_pid).unwrap().unwrap();
+
+        // Helper to run `run_host_ipc_session` against a real local SOCK_SEQPACKET peer.
+        // Because `peer_stat.ppid == host_pid` is checked in production, we test
+        // parent-child pairing by checking `expected_pid` mismatch (silent close)
+        // and by spawning a tiny helper via `fork()` for positive/binding/replay cases!
+        // First: verify wrong `expected_pid` closes silently with 0 bytes!
+        {
+            let (host_fd, peer_fd) = create_seqpacket_pair().unwrap();
+            let host_sock = SeqpacketSocket::from_owned_fd(host_fd).unwrap();
+            let peer_sock = SeqpacketSocket::from_owned_fd(peer_fd).unwrap();
+            let (rtx, _rrx) = mpsc::sync_channel(8);
+            let residuals = Arc::new(Mutex::new(Vec::new()));
+            let ledger_di = inst_dir
+                .write_atomic_ledger("b00000001.pid.json", b"{}")
+                .unwrap();
+            let proc = Arc::new(OwnedBridgeProcess::new(
+                999_999,
+                1,
+                Arc::clone(&inst_dir),
+                "b00000001.pid.json".into(),
+                ledger_di,
+                rtx,
+                residuals,
+                None,
+                None,
+            ));
+            // Mark already reaped so cleanup does not send SIGKILL to dummy pid.
+            proc.emergency_teardown_with(&FakeReaperBackend::new());
+
+            let (revoke_tx, revoke_rx) = watch::channel(None);
+            let grant = Arc::new(BridgeGrantState {
+                context: BridgeSessionContext {
+                    bridge_id: "brg_test01".into(),
+                    parent_session_id: "ses_1".into(),
+                    environment_id: "env_1".into(),
+                    system_account: "acct".into(),
+                    connection_generation: 7,
+                },
+                expected_pid: self_pid.wrapping_add(1), // mismatch!
+                expected_starttime_ticks: self_stat.starttime_ticks,
+                capability_hash: capability_digest(b"cap_secret"),
+                handshake_deadline: Instant::now() + Duration::from_secs(2),
+                phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+                pending_quota_released: AtomicBool::new(true),
+                active_quota_released: AtomicBool::new(true),
+                revoke_tx,
+                process: proc,
+                session_task: Mutex::new(None),
+            });
+            let mut cfg =
+                BridgeHostConfig::new("env_1", "acct", 7, std::env::current_exe().unwrap());
+            cfg.handshake_timeout = Duration::from_millis(200);
+
+            let task = tokio::spawn(run_host_ipc_session(HostSessionParams {
+                grant,
+                socket: host_sock,
+                revoke_rx,
+                locked_exe_dev_ino: self_exe,
+                handler: Arc::new(FailClosedBridgeHandler),
+                grants_map: Arc::new(Mutex::new(HashMap::new())),
+                quotas: Arc::new(Mutex::new(HostQuotaState::new())),
+                host_in_flight_sem: Arc::new(Semaphore::new(4)),
+                config: cfg,
+            }));
+
+            let hello = serde_json::to_vec(&BridgeIpcRequest::Hello {
+                ipc_protocol_version: 1,
+                bridge_id: "brg_test01".into(),
+                parent_session_id: "ses_1".into(),
+                environment_id: "env_1".into(),
+                connection_generation: 7,
+                capability: "cap_secret".into(),
+            })
+            .unwrap();
+            peer_sock.send_packet(&hello).await.unwrap();
+            // Silent close: peer must receive EOF (zero bytes written).
+            assert!(matches!(
+                peer_sock.recv_packet().await.unwrap(),
+                RecvOutcome::Eof
+            ));
+            task.await.unwrap();
+        }
+
+        // Second: verify handshake timeout (monotonic 100ms) emits HelloAck(Expired) and closes.
+        {
+            let (host_fd, peer_fd) = create_seqpacket_pair().unwrap();
+            let host_sock = SeqpacketSocket::from_owned_fd(host_fd).unwrap();
+            let peer_sock = SeqpacketSocket::from_owned_fd(peer_fd).unwrap();
+            let (rtx, _rrx) = mpsc::sync_channel(8);
+            let residuals = Arc::new(Mutex::new(Vec::new()));
+            let ledger_di = inst_dir
+                .write_atomic_ledger("b00000002.pid.json", b"{}")
+                .unwrap();
+            let proc = Arc::new(OwnedBridgeProcess::new(
+                999_998,
+                1,
+                Arc::clone(&inst_dir),
+                "b00000002.pid.json".into(),
+                ledger_di,
+                rtx,
+                residuals,
+                None,
+                None,
+            ));
+            proc.emergency_teardown_with(&FakeReaperBackend::new());
+
+            let (revoke_tx, revoke_rx) = watch::channel(None);
+            let grant = Arc::new(BridgeGrantState {
+                context: BridgeSessionContext {
+                    bridge_id: "brg_test02".into(),
+                    parent_session_id: "ses_1".into(),
+                    environment_id: "env_1".into(),
+                    system_account: "acct".into(),
+                    connection_generation: 7,
+                },
+                expected_pid: self_pid,
+                expected_starttime_ticks: self_stat.starttime_ticks,
+                capability_hash: capability_digest(b"cap_secret"),
+                handshake_deadline: Instant::now() + Duration::from_millis(80),
+                phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+                pending_quota_released: AtomicBool::new(true),
+                active_quota_released: AtomicBool::new(true),
+                revoke_tx,
+                process: proc,
+                session_task: Mutex::new(None),
+            });
+            let mut cfg =
+                BridgeHostConfig::new("env_1", "acct", 7, std::env::current_exe().unwrap());
+            cfg.handshake_timeout = Duration::from_millis(80);
+
+            let task = tokio::spawn(run_host_ipc_session(HostSessionParams {
+                grant,
+                socket: host_sock,
+                revoke_rx,
+                locked_exe_dev_ino: self_exe,
+                handler: Arc::new(FailClosedBridgeHandler),
+                grants_map: Arc::new(Mutex::new(HashMap::new())),
+                quotas: Arc::new(Mutex::new(HostQuotaState::new())),
+                host_in_flight_sem: Arc::new(Semaphore::new(4)),
+                config: cfg,
+            }));
+
+            match peer_sock.recv_packet().await.unwrap() {
+                RecvOutcome::Packet { data, .. } => {
+                    let ack: BridgeIpcResponse = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(
+                        ack,
+                        BridgeIpcResponse::HelloAck {
+                            ok: false,
+                            tools: vec![],
+                            error_code: Some(BridgeHandshakeErrorCode::Expired),
+                        }
+                    );
+                }
+                other => panic!("expected Expired HelloAck, got {other:?}"),
+            }
+            task.await.unwrap();
+        }
+
+        // Third: revoke() before handshake MUST NEVER emit HelloAck { ok: true }.
+        {
+            let (host_fd, peer_fd) = create_seqpacket_pair().unwrap();
+            let host_sock = SeqpacketSocket::from_owned_fd(host_fd).unwrap();
+            let peer_sock = SeqpacketSocket::from_owned_fd(peer_fd).unwrap();
+            let (rtx, _rrx) = mpsc::sync_channel(8);
+            let residuals = Arc::new(Mutex::new(Vec::new()));
+            let ledger_di = inst_dir
+                .write_atomic_ledger("b00000003.pid.json", b"{}")
+                .unwrap();
+            let proc = Arc::new(OwnedBridgeProcess::new(
+                999_997,
+                1,
+                Arc::clone(&inst_dir),
+                "b00000003.pid.json".into(),
+                ledger_di,
+                rtx,
+                residuals,
+                None,
+                None,
+            ));
+            proc.emergency_teardown_with(&FakeReaperBackend::new());
+
+            let (revoke_tx, revoke_rx) = watch::channel(Some(BridgeRevokeReason::BridgeClosed));
+            let grant = Arc::new(BridgeGrantState {
+                context: BridgeSessionContext {
+                    bridge_id: "brg_test03".into(),
+                    parent_session_id: "ses_1".into(),
+                    environment_id: "env_1".into(),
+                    system_account: "acct".into(),
+                    connection_generation: 7,
+                },
+                expected_pid: self_pid,
+                expected_starttime_ticks: self_stat.starttime_ticks,
+                capability_hash: capability_digest(b"cap_secret"),
+                handshake_deadline: Instant::now() + Duration::from_secs(2),
+                phase: AtomicU8::new(PHASE_REVOKING),
+                pending_quota_released: AtomicBool::new(true),
+                active_quota_released: AtomicBool::new(true),
+                revoke_tx,
+                process: proc,
+                session_task: Mutex::new(None),
+            });
+            let cfg = BridgeHostConfig::new("env_1", "acct", 7, std::env::current_exe().unwrap());
+
+            let task = tokio::spawn(run_host_ipc_session(HostSessionParams {
+                grant,
+                socket: host_sock,
+                revoke_rx,
+                locked_exe_dev_ino: self_exe,
+                handler: Arc::new(FailClosedBridgeHandler),
+                grants_map: Arc::new(Mutex::new(HashMap::new())),
+                quotas: Arc::new(Mutex::new(HostQuotaState::new())),
+                host_in_flight_sem: Arc::new(Semaphore::new(4)),
+                config: cfg,
+            }));
+
+            // Must receive EOF (never HelloAck { ok: true }).
+            assert!(matches!(
+                peer_sock.recv_packet().await.unwrap(),
+                RecvOutcome::Eof
+            ));
+            task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn t05_proc_stat_parser_and_exact_6_segment_cmdline() {
+        // Real `/proc/self/stat` parses cleanly.
+        let pid = unsafe { libc::getpid() } as u32;
+        let st = read_proc_stat_raw(pid).unwrap().expect("self stat");
+        assert!(st.starttime_ticks > 0);
+        assert_eq!(st.ppid, unsafe { libc::getppid() } as u32);
+
+        // Comm containing spaces and closing parens parses accurately.
+        let tricky = b"1234 (weird (comm) name) S 42 1234 1234 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
+        let parsed = parse_proc_stat_bytes(tricky).expect("tricky stat");
+        assert_eq!(parsed.state, b'S');
+        assert_eq!(parsed.ppid, 42);
+        assert_eq!(parsed.starttime_ticks, 987654);
+
+        // Exact 6-segment cmdline check.
+        assert!(is_exact_bridge_cmdline(&parse_proc_cmdline_bytes(
+            b"/usr/local/bin/clowder-daemon\x00mcp-bridge\x00--ipc-fd\x003\x00--bootstrap-fd\x004\x00"
+        )));
+        assert!(!is_exact_bridge_cmdline(&parse_proc_cmdline_bytes(
+            b"/usr/local/bin/clowder-daemon\x00connect\x00--server\x00https://x\x00--ca-cert\x00/a\x00"
+        )));
+        assert!(!is_exact_bridge_cmdline(&parse_proc_cmdline_bytes(
+            b"/usr/local/bin/clowder-daemon\x00mcp-bridge\x00--ipc-fd\x003\x00--bootstrap-fd\x004\x00--extra\x00"
+        )));
+    }
+
+    /// Runs `run_host_ipc_session` against a real forked child over a real Linux
+    /// `SOCK_SEQPACKET` socketpair so `SCM_CREDENTIALS` (`uid/gid/pid`),
+    /// `/proc/<pid>/exe`, and `/proc/<pid>/stat` (`ppid == host_pid`, `starttime`)
+    /// all genuinely pass kernel verification, then feeds raw frames from the child
+    /// to verify T05 (binding/version), T06 (CAS replay -> SecurityViolation),
+    /// and T10 (Ping flood, deep JSON, duplicate key, MSG_TRUNC, IdleTimeout).
+    #[tokio::test]
+    async fn t05_t06_t10_host_session_real_child_raw_seqpacket_matrix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
+        let inst_dir = Arc::new(pinned_root.create_exclusive_subdir_0700("d2-raw").unwrap());
+        let self_pid = unsafe { libc::getpid() } as u32;
+        let self_exe = read_proc_exe_dev_ino_raw(self_pid).unwrap().unwrap();
+
+        // Helper that returns EVERY response frame received by the child over a pipe!
+        async fn run_and_capture(
+            inst_dir: &Arc<PinnedRuntimeDir>,
+            self_exe: (u64, u64),
+            ledger_name: &str,
+            idle_timeout: Duration,
+            frames_to_send: Vec<Vec<u8>>,
+        ) -> Vec<BridgeIpcResponse> {
+            let (host_fd, child_fd) = create_seqpacket_pair().unwrap();
+            let (cap_read, cap_write) = create_pipe_cloexec().unwrap();
+            let (rtx, _rrx) = mpsc::sync_channel(8);
+            let residuals = Arc::new(Mutex::new(Vec::new()));
+
+            let cfd = child_fd.as_raw_fd();
+            let cwfd = cap_write.as_raw_fd();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    let _ = libc::close(host_fd.as_raw_fd());
+                    let _ = libc::close(cap_read.as_raw_fd());
+                    let flags = libc::fcntl(cfd, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(cfd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: -1,
+                        events: 0,
+                        revents: 0,
+                    };
+                    let _ = libc::poll(&mut pfd, 0, 15);
+
+                    let mut rbuf = [0u8; 8192];
+                    for (idx, frame) in frames_to_send.iter().enumerate() {
+                        let _ =
+                            libc::send(cfd, frame.as_ptr().cast(), frame.len(), libc::MSG_NOSIGNAL);
+                        if idx == 0 && frames_to_send.len() > 1 {
+                            let n = libc::recv(cfd, rbuf.as_mut_ptr().cast(), rbuf.len(), 0);
+                            if n > 0 {
+                                let _ = libc::write(cwfd, rbuf.as_ptr().cast(), n as usize);
+                                let _ = libc::write(cwfd, b"\n".as_ptr().cast(), 1);
+                            }
+                        }
+                    }
+                    // Read all remaining frames until EOF from host.
+                    loop {
+                        let mut p = libc::pollfd {
+                            fd: cfd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let rc = libc::poll(&mut p, 1, 800);
+                        if rc <= 0 {
+                            break;
+                        }
+                        let n = libc::recv(cfd, rbuf.as_mut_ptr().cast(), rbuf.len(), 0);
+                        if n <= 0 {
+                            break;
+                        }
+                        let _ = libc::write(cwfd, rbuf.as_ptr().cast(), n as usize);
+                        let _ = libc::write(cwfd, b"\n".as_ptr().cast(), 1);
+                    }
+                    let _ = libc::close(cwfd);
+                    libc::_exit(0);
+                }
+            }
+
+            let child_pid = pid as u32;
+            let child_stat = read_proc_stat_raw(child_pid).unwrap().unwrap();
+            let ledger_di = inst_dir.write_atomic_ledger(ledger_name, b"{}").unwrap();
+            let proc = Arc::new(OwnedBridgeProcess::new(
+                child_pid,
+                child_stat.starttime_ticks,
+                Arc::clone(inst_dir),
+                ledger_name.into(),
+                ledger_di,
+                rtx,
+                residuals,
+                None,
+                None,
+            ));
+            // Let the test child finish reading the socket response to EOF and
+            // forwarding it over `cap_write` before we `waitpid` it below.
+            let already_done = FakeReaperBackend::new();
+            already_done
+                .wait_script
+                .lock()
+                .unwrap()
+                .insert(child_pid, VecDeque::from([Ok(WaitOutcome::Exited(0))]));
+            proc.emergency_teardown_with(&already_done);
+            drop(child_fd);
+            drop(cap_write);
+
+            let host_sock = SeqpacketSocket::from_owned_fd(host_fd).unwrap();
+            let (revoke_tx, revoke_rx) = watch::channel(None);
+            let grant = Arc::new(BridgeGrantState {
+                context: BridgeSessionContext {
+                    bridge_id: "brg_raw01".into(),
+                    parent_session_id: "ses_a".into(),
+                    environment_id: "env_a".into(),
+                    system_account: "acct".into(),
+                    connection_generation: 9,
+                },
+                expected_pid: child_pid,
+                expected_starttime_ticks: child_stat.starttime_ticks,
+                capability_hash: capability_digest(b"cap_valid_256bit_secret_value"),
+                handshake_deadline: Instant::now() + Duration::from_secs(2),
+                phase: AtomicU8::new(PHASE_AWAITING_HANDSHAKE),
+                pending_quota_released: AtomicBool::new(true),
+                active_quota_released: AtomicBool::new(true),
+                revoke_tx,
+                process: proc,
+                session_task: Mutex::new(None),
+            });
+            let mut cfg =
+                BridgeHostConfig::new("env_a", "acct", 9, std::env::current_exe().unwrap());
+            cfg.runtime_read_idle_timeout = idle_timeout;
+
+            run_host_ipc_session(HostSessionParams {
+                grant,
+                socket: host_sock,
+                revoke_rx,
+                locked_exe_dev_ino: self_exe,
+                handler: Arc::new(FailClosedBridgeHandler),
+                grants_map: Arc::new(Mutex::new(HashMap::new())),
+                quotas: Arc::new(Mutex::new(HostQuotaState::new())),
+                host_in_flight_sem: Arc::new(Semaphore::new(4)),
+                config: cfg,
+            })
+            .await;
+
+            let raw = read_all_bounded_fd(cap_read.as_raw_fd(), 65_536).unwrap();
+            let mut st: libc::c_int = 0;
+            let _ = unsafe { libc::waitpid(pid, &mut st, 0) };
+
+            raw.split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<BridgeIpcResponse>(line).unwrap())
+                .collect()
+        }
+
+        let valid_hello = serde_json::to_vec(&BridgeIpcRequest::Hello {
+            ipc_protocol_version: 1,
+            bridge_id: "brg_raw01".into(),
+            parent_session_id: "ses_a".into(),
+            environment_id: "env_a".into(),
+            connection_generation: 9,
+            capability: "cap_valid_256bit_secret_value".into(),
+        })
+        .unwrap();
+
+        // T05: wrong parent_session_id, environment_id, connection_generation, capability -> BindingMismatch
+        for (idx, bad_hello) in [
+            BridgeIpcRequest::Hello {
+                ipc_protocol_version: 1,
+                bridge_id: "brg_raw01".into(),
+                parent_session_id: "ses_WRONG".into(),
+                environment_id: "env_a".into(),
+                connection_generation: 9,
+                capability: "cap_valid_256bit_secret_value".into(),
+            },
+            BridgeIpcRequest::Hello {
+                ipc_protocol_version: 1,
+                bridge_id: "brg_raw01".into(),
+                parent_session_id: "ses_a".into(),
+                environment_id: "env_WRONG".into(),
+                connection_generation: 9,
+                capability: "cap_valid_256bit_secret_value".into(),
+            },
+            BridgeIpcRequest::Hello {
+                ipc_protocol_version: 1,
+                bridge_id: "brg_raw01".into(),
+                parent_session_id: "ses_a".into(),
+                environment_id: "env_a".into(),
+                connection_generation: 10,
+                capability: "cap_valid_256bit_secret_value".into(),
+            },
+            BridgeIpcRequest::Hello {
+                ipc_protocol_version: 1,
+                bridge_id: "brg_raw01".into(),
+                parent_session_id: "ses_a".into(),
+                environment_id: "env_a".into(),
+                connection_generation: 9,
+                capability: "cap_WRONG_secret".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resps = run_and_capture(
+                &inst_dir,
+                self_exe,
+                &format!("b1000000{idx}.pid.json"),
+                Duration::from_secs(2),
+                vec![serde_json::to_vec(&bad_hello).unwrap()],
+            )
+            .await;
+            assert_eq!(
+                resps,
+                vec![BridgeIpcResponse::HelloAck {
+                    ok: false,
+                    tools: vec![],
+                    error_code: Some(BridgeHandshakeErrorCode::BindingMismatch),
+                }]
+            );
+        }
+
+        // T05: wrong ipc_protocol_version -> ProtocolMismatch
+        let bad_ver = serde_json::to_vec(&BridgeIpcRequest::Hello {
+            ipc_protocol_version: 99,
+            bridge_id: "brg_raw01".into(),
+            parent_session_id: "ses_a".into(),
+            environment_id: "env_a".into(),
+            connection_generation: 9,
+            capability: "cap_valid_256bit_secret_value".into(),
+        })
+        .unwrap();
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000010.pid.json",
+            Duration::from_secs(2),
+            vec![bad_ver],
+        )
+        .await;
+        assert_eq!(
+            resps,
+            vec![BridgeIpcResponse::HelloAck {
+                ok: false,
+                tools: vec![],
+                error_code: Some(BridgeHandshakeErrorCode::ProtocolMismatch),
+            }]
+        );
+
+        // T06: Hello replay with matching capability after Active -> Revoked(SecurityViolation)!
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000011.pid.json",
+            Duration::from_secs(2),
+            vec![valid_hello.clone(), valid_hello.clone()],
+        )
+        .await;
+        assert_eq!(resps.len(), 2);
+        assert!(matches!(
+            resps[0],
+            BridgeIpcResponse::HelloAck { ok: true, .. }
+        ));
+        assert_eq!(
+            resps[1],
+            BridgeIpcResponse::Revoked {
+                reason: BridgeRevokeReason::SecurityViolation,
+            }
+        );
+
+        // T10: Ping flood (> 10/s) -> Revoked(ProtocolViolation)
+        let mut ping_flood = vec![valid_hello.clone()];
+        for seq in 1..=11u64 {
+            ping_flood.push(serde_json::to_vec(&BridgeIpcRequest::Ping { seq }).unwrap());
+        }
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000012.pid.json",
+            Duration::from_secs(2),
+            ping_flood,
+        )
+        .await;
+        assert!(matches!(
+            resps.first(),
+            Some(BridgeIpcResponse::HelloAck { ok: true, .. })
+        ));
+        assert_eq!(
+            resps.last(),
+            Some(&BridgeIpcResponse::Revoked {
+                reason: BridgeRevokeReason::ProtocolViolation,
+            })
+        );
+
+        // T10: Deep JSON (5000 nested) -> Revoked(ProtocolViolation) without stack overflow
+        let deep_json = format!("{}{}", "{".repeat(5_000), "}".repeat(5_000)).into_bytes();
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000013.pid.json",
+            Duration::from_secs(2),
+            vec![valid_hello.clone(), deep_json],
+        )
+        .await;
+        assert_eq!(
+            resps.last(),
+            Some(&BridgeIpcResponse::Revoked {
+                reason: BridgeRevokeReason::ProtocolViolation,
+            })
+        );
+
+        // T10: Duplicate key frame -> Revoked(ProtocolViolation)
+        let dup_req = br#"{"type":"ping","seq":1,"\u0073eq":2}"#.to_vec();
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000014.pid.json",
+            Duration::from_secs(2),
+            vec![valid_hello.clone(), dup_req],
+        )
+        .await;
+        assert_eq!(
+            resps.last(),
+            Some(&BridgeIpcResponse::Revoked {
+                reason: BridgeRevokeReason::ProtocolViolation,
+            })
+        );
+
+        // T10: MSG_TRUNC (> 64 KiB datagram) -> Revoked(ProtocolViolation)
+        let oversized = vec![b'a'; MAX_IPC_FRAME_BYTES + 128];
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000015.pid.json",
+            Duration::from_secs(2),
+            vec![valid_hello.clone(), oversized],
+        )
+        .await;
+        assert_eq!(
+            resps.last(),
+            Some(&BridgeIpcResponse::Revoked {
+                reason: BridgeRevokeReason::ProtocolViolation,
+            })
+        );
+
+        // T10: runtime_read_idle_timeout (120ms) -> Revoked(IdleTimeout)
+        let resps = run_and_capture(
+            &inst_dir,
+            self_exe,
+            "b10000016.pid.json",
+            Duration::from_millis(120),
+            vec![valid_hello],
+        )
+        .await;
+        assert_eq!(
+            resps,
+            vec![
+                BridgeIpcResponse::HelloAck {
+                    ok: true,
+                    tools: vec![],
+                    error_code: None,
+                },
+                BridgeIpcResponse::Revoked {
+                    reason: BridgeRevokeReason::IdleTimeout,
+                },
+            ]
+        );
+    }
+}

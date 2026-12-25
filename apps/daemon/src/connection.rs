@@ -1,6 +1,8 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clowder_protocol::{
@@ -29,6 +31,10 @@ use clowder_daemon::delegation::{
 };
 use clowder_daemon::files::FileService;
 use clowder_daemon::git::GitService;
+use clowder_daemon::mcp_bridge::{
+    BridgeError, BridgeHostConfig, BridgeRuntimeInstance, FailClosedBridgeHandler, LockedBinary,
+    McpBridgeHost, sweep_stale_bridge_runtimes,
+};
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
@@ -93,6 +99,28 @@ struct ConnectOnceRequest<'a, F> {
     registry: Arc<Mutex<TargetRegistry>>,
     shutdown: Pin<&'a mut F>,
     definitions: Vec<InstanceDef>,
+    bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
+    bridge_binary: Option<PathBuf>,
+    bridge_has_residuals: Arc<AtomicBool>,
+}
+
+struct BridgeRuntimeCleanupGuard {
+    runtime: Option<Arc<BridgeRuntimeInstance>>,
+    has_residuals: Arc<AtomicBool>,
+}
+
+impl BridgeRuntimeCleanupGuard {
+    fn shutdown_now(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown(self.has_residuals.load(Ordering::Acquire));
+        }
+    }
+}
+
+impl Drop for BridgeRuntimeCleanupGuard {
+    fn drop(&mut self) {
+        self.shutdown_now();
+    }
 }
 
 fn classify_connect_error(error: WsError) -> ConnectFailure {
@@ -163,6 +191,9 @@ where
         registry,
         mut shutdown,
         definitions,
+        bridge_runtime,
+        bridge_binary,
+        bridge_has_residuals,
     } = request;
     // Target probes remain connection-scoped, while probed instance capabilities
     // are shared with ChatService so reconnect sync reports real capabilities.
@@ -217,6 +248,35 @@ where
     };
     println!("运行环境 {} 已连接中心服务。", ready.environment_id);
     let account_error = registry.lock().await.account_error();
+    let mut bridge_host = match (
+        ready
+            .connection_generation
+            .filter(|generation| *generation > 0),
+        bridge_runtime,
+        bridge_binary,
+    ) {
+        (Some(generation), Some(runtime), Some(binary)) => {
+            let mut cfg = BridgeHostConfig::new(
+                identity_environment_id,
+                identity_system_account,
+                generation,
+                binary,
+            );
+            cfg.runtime_instance = Some(runtime);
+            match McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)) {
+                Ok(host) => Some(host),
+                Err(BridgeError::UnsupportedPlatform) => None,
+                Err(error) => {
+                    eprintln!(
+                        "警告：本地 MCP bridge 宿主初始化失败（{}），该连接将不启用本地桥接。",
+                        error
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     if let Some(error) = account_error {
         eprintln!(
             "警告：当前运行环境实际系统账号核对未通过（{}），已拒绝目标探测。",
@@ -507,6 +567,12 @@ where
     }
     }.await;
     delegation.disconnect().await;
+    if let Some(host) = bridge_host.take() {
+        let report = host.shutdown().await;
+        if !report.residual_pids.is_empty() {
+            bridge_has_residuals.store(true, Ordering::Release);
+        }
+    }
     chat.detach_outbound(chat_generation);
     let _ = cancel_tx.send(true);
     probe_tasks.abort_all();
@@ -582,6 +648,67 @@ pub async fn run_connect(
         })?,
     );
 
+    let bridge_has_residuals = Arc::new(AtomicBool::new(false));
+    let bridge_binary = std::env::current_exe().ok();
+    let bridge_runtime = match LockedBinary::current_exe() {
+        Ok(locked_exe) => {
+            match sweep_stale_bridge_runtimes(
+                None,
+                Some(&state_dir),
+                &identity.environment_id,
+                &locked_exe,
+            ) {
+                Ok(report) => {
+                    if report.terminated_orphans > 0
+                        || !report.residual_pids.is_empty()
+                        || report.skipped_inconsistent_ledger > 0
+                    {
+                        eprintln!(
+                            "本地 MCP bridge 启动清扫摘要：已回收孤儿={}，残留={}，跳过活跃={}，跳过重用={}，跳过不一致={}。",
+                            report.terminated_orphans,
+                            report.residual_pids.len(),
+                            report.skipped_active_instances,
+                            report.skipped_pid_reused,
+                            report.skipped_inconsistent_ledger
+                        );
+                    }
+                }
+                Err(BridgeError::UnsupportedPlatform) => {}
+                Err(error) => {
+                    eprintln!("警告：本地 MCP bridge 启动清扫未完成（{}）。", error);
+                }
+            }
+            match BridgeRuntimeInstance::acquire(
+                None,
+                Some(&state_dir),
+                &identity.environment_id,
+                &locked_exe,
+            ) {
+                Ok(instance) => Some(Arc::new(instance)),
+                Err(BridgeError::UnsupportedPlatform) => None,
+                Err(error) => {
+                    eprintln!(
+                        "警告：本地 MCP bridge 运行目录加锁失败（{}），当前连接不启用本地桥接。",
+                        error
+                    );
+                    None
+                }
+            }
+        }
+        Err(BridgeError::UnsupportedPlatform) => None,
+        Err(error) => {
+            eprintln!(
+                "警告：无法锁定当前可执行文件用于本地 MCP bridge（{}）。",
+                error
+            );
+            None
+        }
+    };
+    let mut bridge_runtime_guard = BridgeRuntimeCleanupGuard {
+        runtime: bridge_runtime.clone(),
+        has_residuals: Arc::clone(&bridge_has_residuals),
+    };
+
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let outcome = async {
@@ -605,6 +732,9 @@ pub async fn run_connect(
                 registry: Arc::clone(&registry),
                 shutdown: shutdown.as_mut(),
                 definitions: definitions.clone(),
+                bridge_runtime: bridge_runtime.clone(),
+                bridge_binary: bridge_binary.clone(),
+                bridge_has_residuals: Arc::clone(&bridge_has_residuals),
             })
             .await;
             match result {
@@ -653,6 +783,7 @@ pub async fn run_connect(
     }
     .await;
     chat.shutdown().await;
+    bridge_runtime_guard.shutdown_now();
     outcome
 }
 

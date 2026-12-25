@@ -13,6 +13,7 @@ fn no_arguments_and_help_describe_the_daemon() {
         assert!(help.contains("守护进程"));
         assert!(help.contains("--help"));
         assert!(help.contains("--version"));
+        assert!(help.contains("mcp-bridge"));
     }
 }
 
@@ -63,4 +64,145 @@ fn invalid_utf8_arguments_fail_without_echoing_the_input() {
 
     let generic = Command::new(BIN).arg("unexpected").output().unwrap();
     assert_eq!(error, String::from_utf8(generic.stderr).unwrap());
+}
+
+#[test]
+fn cli_mcp_bridge_help_and_invalid_args() {
+    // `mcp-bridge --help` exits 0 with usage and empty stderr.
+    let help_out = Command::new(BIN)
+        .args(["mcp-bridge", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help_out.status.code(), Some(0));
+    assert!(help_out.stderr.is_empty());
+    let help = String::from_utf8(help_out.stdout).unwrap();
+    assert!(help.contains("mcp-bridge"));
+    assert!(help.contains("--ipc-fd 3"));
+    assert!(help.contains("--bootstrap-fd 4"));
+
+    // Strict fixed FD 3/4 contract: all invalid forms exit 2 with zero echo.
+    let invalid_cases: &[(&[&str], &str)] = &[
+        (&["mcp-bridge"], "mcp-bridge"),
+        (&["mcp-bridge", "--ipc-fd", "3"], "--ipc-fd"),
+        (&["mcp-bridge", "--bootstrap-fd", "4"], "--bootstrap-fd"),
+        (&["mcp-bridge", "--ipc-fd", "0", "--bootstrap-fd", "4"], "0"),
+        (&["mcp-bridge", "--ipc-fd", "1", "--bootstrap-fd", "4"], "1"),
+        (&["mcp-bridge", "--ipc-fd", "2", "--bootstrap-fd", "4"], "2"),
+        (&["mcp-bridge", "--ipc-fd", "4", "--bootstrap-fd", "4"], "4"),
+        (&["mcp-bridge", "--ipc-fd", "5", "--bootstrap-fd", "4"], "5"),
+        (
+            &["mcp-bridge", "--ipc-fd", "65", "--bootstrap-fd", "4"],
+            "65",
+        ),
+        (&["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "0"], "0"),
+        (&["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "1"], "1"),
+        (&["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "2"], "2"),
+        (&["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "3"], "3"),
+        (&["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "5"], "5"),
+        (
+            &["mcp-bridge", "--ipc-fd", "3", "--bootstrap-fd", "65"],
+            "65",
+        ),
+        (
+            &["mcp-bridge", "--ipc-fd", "4", "--bootstrap-fd", "3"],
+            "--ipc-fd",
+        ),
+        (&["mcp-bridge", "--ipc-fd=+3", "--bootstrap-fd=4"], "+3"),
+        (&["mcp-bridge", "--ipc-fd=3", "--bootstrap-fd=+4"], "+4"),
+        (&["mcp-bridge", "--ipc-fd=", "--bootstrap-fd=4"], "--ipc-fd"),
+        (
+            &[
+                "mcp-bridge",
+                "--ipc-fd",
+                "secret_val",
+                "--bootstrap-fd",
+                "4",
+            ],
+            "secret_val",
+        ),
+        (
+            &[
+                "mcp-bridge",
+                "--ipc-fd",
+                "3",
+                "--ipc-fd",
+                "3",
+                "--bootstrap-fd",
+                "4",
+            ],
+            "--ipc-fd",
+        ),
+        (
+            &[
+                "mcp-bridge",
+                "--ipc-fd",
+                "3",
+                "--bootstrap-fd",
+                "4",
+                "--bootstrap-fd",
+                "4",
+            ],
+            "--bootstrap-fd",
+        ),
+        (
+            &[
+                "mcp-bridge",
+                "--ipc-fd",
+                "3",
+                "--bootstrap-fd",
+                "4",
+                "--unknown-canary",
+            ],
+            "unknown-canary",
+        ),
+        (
+            &[
+                "mcp-bridge",
+                "--ipc-fd",
+                "3",
+                "--bootstrap-fd",
+                "4",
+                "positional-canary",
+            ],
+            "positional-canary",
+        ),
+        (&["mcp-bridge", "--ipc-fd", "3", "--help"], "--ipc-fd"),
+        (&["mcp-bridge", "--help", "--ipc-fd", "3"], "--ipc-fd"),
+    ];
+
+    for (args, forbidden_echo) in invalid_cases {
+        let out = Command::new(BIN).args(*args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {args:?}");
+        assert!(out.stdout.is_empty(), "stdout must be empty for {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("--help"),
+            "stderr must point to --help for {args:?}"
+        );
+        assert!(
+            !stderr.contains(forbidden_echo),
+            "stderr must not echo {forbidden_echo:?} for {args:?}: {stderr:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let out = Command::new(BIN)
+            .args([
+                OsStr::new("mcp-bridge"),
+                OsStr::new("--ipc-fd"),
+                OsStr::from_bytes(b"\xffCANARY"),
+                OsStr::new("--bootstrap-fd"),
+                OsStr::new("4"),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.contains(&0xff));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("CANARY"));
+    }
 }

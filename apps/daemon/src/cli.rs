@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clowder_daemon::mcp_bridge::{FIXED_BRIDGE_BOOTSTRAP_FD, FIXED_BRIDGE_IPC_FD};
 use clowder_protocol::PROTOCOL_VERSION;
 
 pub const NAME: &str = env!("CARGO_PKG_NAME");
@@ -12,6 +13,7 @@ pub enum Command {
     Version,
     Pair(PairArgs),
     Connect(ConnectArgs),
+    McpBridge(McpBridgeArgs),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -19,6 +21,7 @@ pub enum HelpTopic {
     Main,
     Pair,
     Connect,
+    McpBridge,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -38,6 +41,12 @@ pub struct ConnectArgs {
     pub instances: Option<PathBuf>,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct McpBridgeArgs {
+    pub ipc_fd: u32,
+    pub bootstrap_fd: u32,
+}
+
 impl Command {
     pub fn version_line() -> String {
         format!("{NAME} {VERSION} (protocol {PROTOCOL_VERSION})")
@@ -48,6 +57,7 @@ impl Command {
             HelpTopic::Main => main_help(),
             HelpTopic::Pair => pair_help(),
             HelpTopic::Connect => connect_help(),
+            HelpTopic::McpBridge => mcp_bridge_help(),
         }
     }
 }
@@ -60,6 +70,7 @@ fn main_help() -> String {
 子命令：\n\
   pair     从标准输入读取一次性配对邀请，等待已登录用户核对确认后保存运行环境身份\n\
   connect  使用已保存的运行环境身份主动通过 WSS 连接中心服务\n\
+  mcp-bridge  由守护进程拥有的内部 MCP bridge（固定 FD 3/4）\n\
 \n\
 pair/connect 选项：--server <https://主机:端口>、--ca-cert <PEM 路径>、--state-dir <目录>。\n\
 配对邀请只从标准输入读取，不出现在命令行参数、URL 或日志中。\n\
@@ -105,6 +116,18 @@ fn connect_help() -> String {
     )
 }
 
+fn mcp_bridge_help() -> String {
+    format!(
+        "Clowder 守护进程内部 MCP bridge（Mode A，仅限 Linux >= 5.3）。\n\
+用法：{NAME} mcp-bridge --ipc-fd 3 --bootstrap-fd 4\n\
+\n\
+选项：\n\
+  --ipc-fd 3        固定匿名 SOCK_SEQPACKET IPC 文件描述符（仅允许 3）\n\
+  --bootstrap-fd 4  固定一次性匿名 bootstrap 管道文件描述符（仅允许 4）\n\
+  --help            显示本帮助"
+    )
+}
+
 pub fn parse<I>(args: I) -> Result<Command, ParseError>
 where
     I: IntoIterator<Item = OsString>,
@@ -129,8 +152,54 @@ where
         }
         "pair" => parse_pair(args),
         "connect" => parse_connect(args),
+        "mcp-bridge" => parse_mcp_bridge(args),
         _ => Err(ParseError),
     }
+}
+
+fn parse_mcp_bridge<I>(args: I) -> Result<Command, ParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = args.into_iter();
+    let mut ipc = None;
+    let mut bootstrap = None;
+    while let Some(raw) = iter.next() {
+        let arg = to_str(raw)?;
+        if arg == "--help" {
+            if ipc.is_some() || bootstrap.is_some() || iter.next().is_some() {
+                return Err(ParseError);
+            }
+            return Ok(Command::Help(HelpTopic::McpBridge));
+        }
+        let (name, inline) = split_option(&arg);
+        if name != "--ipc-fd" && name != "--bootstrap-fd" {
+            return Err(ParseError);
+        }
+        let value = match inline {
+            Some(v) => v.to_owned(),
+            None => to_str(iter.next().ok_or(ParseError)?)?,
+        };
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ParseError);
+        }
+        let parsed = value.parse::<u32>().map_err(|_| ParseError)?;
+        match name {
+            "--ipc-fd" if ipc.is_none() => ipc = Some(parsed),
+            "--bootstrap-fd" if bootstrap.is_none() => bootstrap = Some(parsed),
+            _ => return Err(ParseError),
+        }
+    }
+    let (Some(ipc_fd), Some(bootstrap_fd)) = (ipc, bootstrap) else {
+        return Err(ParseError);
+    };
+    if ipc_fd != FIXED_BRIDGE_IPC_FD || bootstrap_fd != FIXED_BRIDGE_BOOTSTRAP_FD {
+        return Err(ParseError);
+    }
+    Ok(Command::McpBridge(McpBridgeArgs {
+        ipc_fd,
+        bootstrap_fd,
+    }))
 }
 
 fn parse_pair<I>(args: I) -> Result<Command, ParseError>
