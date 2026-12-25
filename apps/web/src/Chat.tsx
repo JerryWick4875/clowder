@@ -204,16 +204,24 @@ export type ReferenceObservation =
  * not replace the panel verdict (that verdict is what keeps the current draft
  * reference stale), yet the draft must not be able to send that same identity
  * again just because it equals the panel's last digest. Every entry is dropped
- * as soon as the panel reports a newer verdict for the target: a fresh read is
- * the user's re-verification, and the Server re-validates on every submit.
+ * as soon as the panel reports a verdict from a read that started after the
+ * refusal (`readToken`): that fresh read is the user's re-verification, and
+ * the Server re-validates on every submit. A verdict from a read that was
+ * already in flight when the refusal arrived says nothing about the refused
+ * identity, so the refusal stays.
  */
 export interface ReferenceRejections {
   sessionId: string
   kind: ReferenceKind
   path: string
   diffScope: ReferenceDiffScope | null
-  /** Refused identities (`referenceIdentity`) with the Server's code, oldest first. */
-  rejected: ReadonlyArray<{ identity: string; reason: string }>
+  /**
+   * Refused identities (`referenceIdentity`) with the Server's code, oldest
+   * first. `readToken` is the composer's read counter at the moment of the
+   * refusal (see `beginReferenceRead`): a panel read that started later
+   * carries a greater token.
+   */
+  rejected: ReadonlyArray<{ identity: string; reason: string; readToken: number }>
 }
 
 interface ChatRequest {
@@ -1945,7 +1953,10 @@ export const MAX_REFERENCE_OBSERVATIONS = 64
  * definitive Server refusal of a distinct identity for the same target with
  * no panel read in between (one failed submission per digest), so even a
  * handful is far beyond real use; the cap only guards against unbounded
- * growth and drops the oldest first.
+ * growth. Past it the oldest identities are dropped first, except for the
+ * ones a draft still carries or a panel currently offers to add (see
+ * `applyReferenceRejection`): dropping those would silently turn the stale
+ * reference sendable again, exactly like the per-target bound above.
  */
 export const MAX_REFERENCE_REJECTIONS_PER_TARGET = 8
 
@@ -1964,7 +1975,12 @@ function sameRejections(left: ReferenceRejections, right: ReferenceRejections): 
     left.rejected.length === right.rejected.length &&
     left.rejected.every((item, index) => {
       const other = right.rejected[index]
-      return other !== undefined && item.identity === other.identity && item.reason === other.reason
+      return (
+        other !== undefined &&
+        item.identity === other.identity &&
+        item.reason === other.reason &&
+        item.readToken === other.readToken
+      )
     })
   )
 }
@@ -1991,6 +2007,22 @@ function draftObservationKeys(drafts: Record<string, DraftEntry>): Set<string> {
     }
   }
   return keys
+}
+
+/**
+ * Full identities (`referenceIdentity`) of every reference a draft still
+ * carries. Within one target's refusals these are never evicted: the refusal
+ * that keeps a stale draft reference unsendable is keyed by identity, not by
+ * target, so protecting the target alone is not enough.
+ */
+function draftReferenceIdentities(drafts: Record<string, DraftEntry>): Set<string> {
+  const identities = new Set<string>()
+  for (const entry of Object.values(drafts)) {
+    for (const reference of entry.references) {
+      identities.add(referenceIdentity(reference))
+    }
+  }
+  return identities
 }
 
 /** Logical-target fields shared by every per-target table entry. */
@@ -2045,16 +2077,21 @@ export function applyReferenceObservation(
 
 /**
  * Records one Server refusal for a logical target: the refused identity
- * replaces its earlier entry (the Server's latest code wins) and moves to the
- * newest position while older refusals for the target are kept, bounded per
- * target by `MAX_REFERENCE_REJECTIONS_PER_TARGET`. The target itself follows
- * the same bounded, draft-protected policy as the verdict table, so a refusal
- * a stale draft reference depends on is never evicted by other targets.
+ * replaces its earlier entry (the Server's latest code and read token win)
+ * and moves to the newest position while older refusals for the target are
+ * kept, bounded per target by `MAX_REFERENCE_REJECTIONS_PER_TARGET`. Past
+ * that bound the oldest identities go first, skipping every identity in
+ * `protectedIdentities` and never the one just recorded (so the list may
+ * exceed the bound while more identities are protected than that). The
+ * target itself follows the same bounded, draft-protected policy as the
+ * verdict table, so a refusal a stale draft reference depends on is never
+ * evicted by other targets.
  */
 export function applyReferenceRejection(
   current: Record<string, ReferenceRejections>,
-  rejection: ReferenceTargetEntry & { identity: string; reason: string },
+  rejection: ReferenceTargetEntry & { identity: string; reason: string; readToken: number },
   protectedTargets: ReadonlySet<string> = new Set(),
+  protectedIdentities: ReadonlySet<string> = new Set(),
 ): Record<string, ReferenceRejections> {
   const key = observationKey(
     rejection.sessionId,
@@ -2065,10 +2102,24 @@ export function applyReferenceRejection(
   const rejected = (current[key]?.rejected ?? []).filter(
     (item) => item.identity !== rejection.identity,
   )
-  rejected.push({ identity: rejection.identity, reason: rejection.reason })
-  if (rejected.length > MAX_REFERENCE_REJECTIONS_PER_TARGET) {
-    rejected.splice(0, rejected.length - MAX_REFERENCE_REJECTIONS_PER_TARGET)
+  const newest = {
+    identity: rejection.identity,
+    reason: rejection.reason,
+    readToken: rejection.readToken,
   }
+  rejected.push(newest)
+  // The newest refusal is never the one dropped: when every older identity is
+  // protected the list simply grows past the bound.
+  const bounded: Array<{ identity: string; reason: string; readToken: number }> = []
+  let surplus = rejected.length - MAX_REFERENCE_REJECTIONS_PER_TARGET
+  for (const item of rejected.slice(0, -1)) {
+    if (surplus > 0 && !protectedIdentities.has(item.identity)) {
+      surplus -= 1
+      continue
+    }
+    bounded.push(item)
+  }
+  bounded.push(newest)
   return upsertTargetEntry(
     current,
     {
@@ -2076,7 +2127,7 @@ export function applyReferenceRejection(
       kind: rejection.kind,
       path: rejection.path,
       diffScope: rejection.diffScope,
-      rejected,
+      rejected: bounded,
     },
     sameRejections,
     protectedTargets,
@@ -2084,16 +2135,24 @@ export function applyReferenceRejection(
 }
 
 /**
- * Forgets every Server refusal remembered for one target: the panel just
- * reported a newer verdict for it, which is the user's re-verification.
+ * Forgets the Server refusals of one target that a panel read has
+ * re-verified: a verdict delivered for the read that started with
+ * `readToken` clears every refusal recorded before that read started and
+ * keeps the ones recorded while it was in flight (their `readToken` is at
+ * least the read's). When nothing is cleared the same object is returned.
  */
 export function clearReferenceRejections(
   current: Record<string, ReferenceRejections>,
   key: string,
+  readToken: number,
 ): Record<string, ReferenceRejections> {
-  if (!current[key]) return current
+  const existing = current[key]
+  if (!existing) return current
+  const kept = existing.rejected.filter((item) => item.readToken >= readToken)
+  if (kept.length === existing.rejected.length) return current
   const next = { ...current }
-  delete next[key]
+  if (kept.length === 0) delete next[key]
+  else next[key] = { ...existing, rejected: kept }
   return next
 }
 
@@ -3387,6 +3446,18 @@ export function Chat({
   const [referenceRejections, setReferenceRejections] = useState<
     Record<string, ReferenceRejections>
   >({})
+  // Issues one monotonic token per panel read of a reference target. The
+  // token is what orders a panel verdict against Server refusals of the same
+  // target: a refusal records the counter at that moment, a read that starts
+  // afterwards gets a greater token, so a verdict can tell which refusals it
+  // re-verified and which arrived while its own read was in flight. A single
+  // counter keeps that ordering without any per-target bookkeeping.
+  const referenceReadSeq = useRef(0)
+  // The reference each open panel currently offers to add (at most one per
+  // panel kind). Like draft references, these identities are never evicted
+  // from the refusal table: the user can put them into the draft with one
+  // click, without a read in between.
+  const previewCandidates = useRef(new Map<ReferenceKind, ChatReference>())
   const [sendingKeys, setSendingKeys] = useState<Record<string, boolean>>({})
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
@@ -3709,33 +3780,86 @@ export function Chat({
     [],
   )
 
-  const observeReference = useCallback((observation: ReferenceObservation) => {
-    // Evaluated per call against the latest rendered drafts: a reference the
-    // user has removed since is no longer protected, one just added is.
-    const protectedTargets = draftObservationKeys(draftsRef.current)
-    setReferenceObservations((current) =>
-      applyReferenceObservation(current, observation, protectedTargets),
-    )
-    // A new panel verdict is the user's re-verification of the target: Server
-    // refusals recorded since the previous verdict no longer apply, even when
-    // the verdict itself is unchanged (which leaves the table object as is).
-    const key = observationKey(
-      observation.sessionId,
-      observation.kind,
-      observation.path,
-      observation.diffScope,
-    )
-    setReferenceRejections((current) => clearReferenceRejections(current, key))
+  const beginReferenceRead = useCallback(() => {
+    referenceReadSeq.current += 1
+    return referenceReadSeq.current
   }, [])
+
+  const observeReference = useCallback(
+    (observation: ReferenceObservation, readToken?: number) => {
+      // Evaluated per call against the latest rendered drafts: a reference the
+      // user has removed since is no longer protected, one just added is.
+      const protectedTargets = draftObservationKeys(draftsRef.current)
+      setReferenceObservations((current) =>
+        applyReferenceObservation(current, observation, protectedTargets),
+      )
+      // A panel verdict is the user's re-verification of the target only for
+      // the refusals that already existed when its read started, even when
+      // the verdict itself is unchanged (which leaves the table object as
+      // is). Refusals recorded while that read was in flight are about a
+      // submission the read never saw, so they stay; a verdict without a
+      // token (a panel that reports a verdict without reading the target)
+      // clears nothing.
+      if (readToken === undefined) return
+      const key = observationKey(
+        observation.sessionId,
+        observation.kind,
+        observation.path,
+        observation.diffScope,
+      )
+      setReferenceRejections((current) => clearReferenceRejections(current, key, readToken))
+    },
+    [],
+  )
 
   const recordReferenceRejection = useCallback(
     (rejection: ReferenceTargetEntry & { identity: string; reason: string }) => {
+      // Protection is evaluated at eviction time against the latest rendered
+      // drafts and the panels' current candidates: the target (outer bound)
+      // and the full identities (inner bound) a draft still depends on, plus
+      // the ones a panel offers to add right now.
       const protectedTargets = draftObservationKeys(draftsRef.current)
+      const protectedIdentities = draftReferenceIdentities(draftsRef.current)
+      for (const candidate of previewCandidates.current.values()) {
+        protectedTargets.add(
+          observationKey(
+            candidate.binding.session_id,
+            candidate.kind,
+            candidate.path,
+            candidate.diff_scope,
+          ),
+        )
+        protectedIdentities.add(referenceIdentity(candidate))
+      }
       setReferenceRejections((current) =>
-        applyReferenceRejection(current, rejection, protectedTargets),
+        applyReferenceRejection(
+          current,
+          { ...rejection, readToken: referenceReadSeq.current },
+          protectedTargets,
+          protectedIdentities,
+        ),
       )
     },
     [],
+  )
+
+  // Panels report the reference they currently offer to add (null when none),
+  // so its refusal is protected from eviction like a draft's; at most one
+  // entry per panel kind is kept and unmounting clears it.
+  const noteReferenceCandidate = useCallback(
+    (kind: ReferenceKind, candidate: ChatReference | null) => {
+      if (candidate) previewCandidates.current.set(kind, candidate)
+      else previewCandidates.current.delete(kind)
+    },
+    [],
+  )
+  const noteFileCandidate = useCallback(
+    (candidate: ChatReference | null) => noteReferenceCandidate('file', candidate),
+    [noteReferenceCandidate],
+  )
+  const noteDiffCandidate = useCallback(
+    (candidate: ChatReference | null) => noteReferenceCandidate('diff', candidate),
+    [noteReferenceCandidate],
   )
 
   // References are added only inside an existing session (the Server rejects
@@ -4504,15 +4628,16 @@ export function Chat({
     /**
      * A definitive Server verdict against a submitted reference (stale digest,
      * binding/generation mismatch, truncated/binary/unreadable content) is
-     * remembered as a refusal of that exact identity (`referenceIdentity`);
-     * query failures carry no such verdict and leave everything untouched.
-     * Refusals are kept apart from the panel verdicts, so a manual retry that
-     * replays references the draft has updated since neither replaces the
-     * panel verdict that keeps the current draft reference stale, nor gets
-     * lost: putting the refused identity back into the draft keeps it stale
-     * until the panel reports a newer verdict for that target. With no draft
-     * reference for the target the refusal is kept just the same, so the
-     * identity starts out stale if it is restored into the draft later.
+     * remembered as a refusal of that exact identity (`referenceIdentity`)
+     * stamped with the current read token; query failures carry no such
+     * verdict and leave everything untouched. Refusals are kept apart from
+     * the panel verdicts, so a manual retry that replays references the draft
+     * has updated since neither replaces the panel verdict that keeps the
+     * current draft reference stale, nor gets lost: putting the refused
+     * identity back into the draft keeps it stale until a panel read that
+     * starts after the refusal reports its verdict. With no draft reference
+     * for the target the refusal is kept just the same, so the identity
+     * starts out stale if it is restored into the draft later.
      */
     function markReferencesStale(code: string) {
       if (references.length === 0 || !REFERENCE_FAILURE_CODES.has(code)) return
@@ -5990,6 +6115,8 @@ export function Chat({
           onAddReference={addDraftReference}
           referenceStatus={draftReferenceStatus}
           onReferenceObserved={observeReference}
+          beginReferenceRead={beginReferenceRead}
+          onReferenceCandidateChange={noteFileCandidate}
         />
       )}
       {diffPanelOpen && activeSessionId && (
@@ -6005,6 +6132,8 @@ export function Chat({
           onAddReference={addDraftReference}
           referenceStatus={draftReferenceStatus}
           onReferenceObserved={observeReference}
+          beginReferenceRead={beginReferenceRead}
+          onReferenceCandidateChange={noteDiffCandidate}
         />
       )}
       {delegationsPanelOpen && activeSessionId && (

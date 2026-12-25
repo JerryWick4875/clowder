@@ -1,6 +1,6 @@
 import { Badge, Button, Empty } from '@clowder/ui'
 import { FileDiff, GitBranch, GitCompare, RefreshCw } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
 import styles from './SessionDiff.module.css'
 
@@ -133,7 +133,15 @@ export interface SessionDiffProps {
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
   referenceStatus?: (candidate: ChatReference) => 'absent' | 'added' | 'changed'
   /** Reports the latest definitive verdict for a reference target. */
-  onReferenceObserved?: (observation: ReferenceObservation) => void
+  onReferenceObserved?: (observation: ReferenceObservation, readToken?: number) => void
+  /**
+   * Called when a diff read starts; returns the composer's token for that
+   * read, which the resulting verdict carries so the composer can tell
+   * whether a Server refusal of the target predates the read.
+   */
+  beginReferenceRead?: () => number
+  /** Reports the reference the panel currently offers to add (null for none). */
+  onReferenceCandidateChange?: (candidate: ChatReference | null) => void
 }
 
 /**
@@ -688,6 +696,8 @@ export function SessionDiff({
   onAddReference,
   referenceStatus,
   onReferenceObserved,
+  beginReferenceRead,
+  onReferenceCandidateChange,
 }: SessionDiffProps) {
   const generationValid = validGeneration(connectionGeneration)
   const generation = generationValid ? connectionGeneration : 0
@@ -801,31 +811,22 @@ export function SessionDiff({
   // Only definitive verdicts reach the composer: a usable digest when the
   // diff is complete non-empty text, an "unusable" reason when the target
   // provably cannot be referenced. Cancellations, transient failures and
-  // malformed responses stay silent ("unknown" is not "changed").
+  // malformed responses stay silent ("unknown" is not "changed"). Every
+  // verdict carries the token its diff read started with, so the composer can
+  // keep refusals that arrived while that read was in flight.
   function reportReferenceObservation(
     path: string,
     scope: DiffScope,
     verdict: { digest: string } | { reason: string },
+    readToken?: number,
   ) {
     if (!onReferenceObserved) return
+    const base = { sessionId, kind: 'diff' as const, path, diffScope: scope }
     onReferenceObserved(
       'digest' in verdict
-        ? {
-            sessionId,
-            kind: 'diff',
-            path,
-            diffScope: scope,
-            status: 'usable',
-            digest: verdict.digest,
-          }
-        : {
-            sessionId,
-            kind: 'diff',
-            path,
-            diffScope: scope,
-            status: 'unusable',
-            reason: verdict.reason,
-          },
+        ? { ...base, status: 'usable', digest: verdict.digest }
+        : { ...base, status: 'unusable', reason: verdict.reason },
+      readToken,
     )
   }
 
@@ -914,6 +915,7 @@ export function SessionDiff({
     diffController.current = controller
     const generationAtRequest = generation
     const pathQuery = pathAtRequest ? `&path=${encodeURIComponent(pathAtRequest)}` : ''
+    const readToken = beginReferenceRead?.()
     void (async () => {
       const result = await fetchGitEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/git/diff?expected_generation=${generationAtRequest}&scope=${scopeAtRequest}${pathQuery}`,
@@ -949,7 +951,12 @@ export function SessionDiff({
           }),
         )
         if (REFERENCE_BREAKING_CODES.has(result.code)) {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: result.code })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: result.code },
+            readToken,
+          )
         }
         if (result.code === 'unauthenticated') notifySessionExpired()
         return
@@ -962,15 +969,28 @@ export function SessionDiff({
       ) {
         const digest = envelope.digest
         if (!envelope.complete || envelope.truncated) {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, {
-            reason: envelope.truncated ? 'truncated' : 'incomplete',
-          })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: envelope.truncated ? 'truncated' : 'incomplete' },
+            readToken,
+          )
         } else if (envelope.content.length === 0) {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: 'empty_diff' })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: 'empty_diff' },
+            readToken,
+          )
         } else if (typeof digest === 'string') {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest })
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest }, readToken)
         } else {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: 'incomplete' })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: 'incomplete' },
+            readToken,
+          )
         }
         setDiff(
           emptyDiff({
@@ -993,7 +1013,12 @@ export function SessionDiff({
           }),
         )
       } else if (contentKind === 'binary' || contentKind === 'invalid_utf8') {
-        reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: contentKind })
+        reportReferenceObservation(
+          pathAtRequest,
+          scopeAtRequest,
+          { reason: contentKind },
+          readToken,
+        )
         setDiff(
           emptyDiff({
             status: 'ready',
@@ -1078,27 +1103,37 @@ export function SessionDiff({
   const activePathLabel = selectedPath || '全部改动'
   // A reference is offered only for a complete, non-truncated, non-empty text
   // diff whose digest came from a binding still matching the live generation.
-  // Clean worktrees and empty diffs never offer a reference.
-  const referenceCandidate: ChatReference | null =
-    diff.status === 'ready' &&
-    diff.contentKind === 'diff' &&
-    diff.complete &&
-    !diff.truncated &&
-    diff.content !== null &&
-    diff.content.length > 0 &&
-    typeof diff.digest === 'string' &&
-    REFERENCE_SHA256.test(diff.digest) &&
-    diff.binding !== null &&
-    diff.binding.connection_generation === generation
-      ? {
-          kind: 'diff',
-          path: diff.path,
-          digest: diff.digest,
-          binding: diff.binding,
-          diff_scope: diff.scope,
-          baseline: baselineFor(diff.scope),
-        }
-      : null
+  // Clean worktrees and empty diffs never offer a reference. Memoized on the
+  // diff so the composer hears about the candidate only when it changes; it
+  // protects that identity's refusal from eviction, because the user can add
+  // it to the draft with one click and no read in between.
+  const referenceCandidate = useMemo<ChatReference | null>(
+    () =>
+      diff.status === 'ready' &&
+      diff.contentKind === 'diff' &&
+      diff.complete &&
+      !diff.truncated &&
+      diff.content !== null &&
+      diff.content.length > 0 &&
+      typeof diff.digest === 'string' &&
+      REFERENCE_SHA256.test(diff.digest) &&
+      diff.binding !== null &&
+      diff.binding.connection_generation === generation
+        ? {
+            kind: 'diff',
+            path: diff.path,
+            digest: diff.digest,
+            binding: diff.binding,
+            diff_scope: diff.scope,
+            baseline: baselineFor(diff.scope),
+          }
+        : null,
+    [diff, generation],
+  )
+  useEffect(() => {
+    onReferenceCandidateChange?.(referenceCandidate)
+    return () => onReferenceCandidateChange?.(null)
+  }, [onReferenceCandidateChange, referenceCandidate])
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 

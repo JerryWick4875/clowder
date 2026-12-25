@@ -125,7 +125,15 @@ export interface SessionFilesProps {
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
   referenceStatus?: (candidate: ChatReference) => 'absent' | 'added' | 'changed'
   /** Reports the latest definitive verdict for a reference target. */
-  onReferenceObserved?: (observation: ReferenceObservation) => void
+  onReferenceObserved?: (observation: ReferenceObservation, readToken?: number) => void
+  /**
+   * Called when a preview read starts; returns the composer's token for that
+   * read, which the resulting verdict carries so the composer can tell
+   * whether a Server refusal of the target predates the read.
+   */
+  beginReferenceRead?: () => number
+  /** Reports the reference the panel currently offers to add (null for none). */
+  onReferenceCandidateChange?: (candidate: ChatReference | null) => void
 }
 
 /**
@@ -587,6 +595,8 @@ export function SessionFiles({
   onAddReference,
   referenceStatus,
   onReferenceObserved,
+  beginReferenceRead,
+  onReferenceCandidateChange,
 }: SessionFilesProps) {
   const generationValid = validGeneration(connectionGeneration)
   const generation = generationValid ? connectionGeneration : 0
@@ -754,30 +764,23 @@ export function SessionFiles({
   // Only definitive verdicts reach the composer: a usable digest when the
   // preview is complete text, an "unusable" reason when the target provably
   // cannot be referenced. Cancellations, transient failures and malformed
-  // responses stay silent ("unknown" is not "changed").
+  // responses stay silent ("unknown" is not "changed"). A verdict read from
+  // the server carries the token its read started with, so the composer can
+  // keep refusals that arrived while that read was in flight; a verdict
+  // taken from the already loaded tree (no read of the path) carries none
+  // and clears no refusal.
   function reportReferenceObservation(
     path: string,
     verdict: { digest: string } | { reason: string },
+    readToken?: number,
   ) {
     if (!onReferenceObserved) return
+    const base = { sessionId, kind: 'file' as const, path, diffScope: null }
     onReferenceObserved(
       'digest' in verdict
-        ? {
-            sessionId,
-            kind: 'file',
-            path,
-            diffScope: null,
-            status: 'usable',
-            digest: verdict.digest,
-          }
-        : {
-            sessionId,
-            kind: 'file',
-            path,
-            diffScope: null,
-            status: 'unusable',
-            reason: verdict.reason,
-          },
+        ? { ...base, status: 'usable', digest: verdict.digest }
+        : { ...base, status: 'unusable', reason: verdict.reason },
+      readToken,
     )
   }
 
@@ -790,6 +793,7 @@ export function SessionFiles({
     if (focusCancel) pendingFocus.current = 'preview-cancel'
     setPreview(emptyPreview({ status: 'loading', path }))
     const generationAtRequest = generation
+    const readToken = beginReferenceRead?.()
     void (async () => {
       const result = await fetchFileEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/files/read?expected_generation=${generationAtRequest}&path=${encodeURIComponent(path)}`,
@@ -818,7 +822,7 @@ export function SessionFiles({
           }),
         )
         if (REFERENCE_BREAKING_CODES.has(result.code)) {
-          reportReferenceObservation(path, { reason: result.code })
+          reportReferenceObservation(path, { reason: result.code }, readToken)
         }
         if (result.code === 'unauthenticated') onSessionExpired()
         return
@@ -827,11 +831,13 @@ export function SessionFiles({
       if (envelope.content_kind === 'text' && typeof envelope.content === 'string') {
         const digest = envelope.digest
         if (envelope.complete && !envelope.truncated && typeof digest === 'string') {
-          reportReferenceObservation(envelope.path, { digest })
+          reportReferenceObservation(envelope.path, { digest }, readToken)
         } else {
-          reportReferenceObservation(envelope.path, {
-            reason: envelope.truncated ? 'truncated' : 'incomplete',
-          })
+          reportReferenceObservation(
+            envelope.path,
+            { reason: envelope.truncated ? 'truncated' : 'incomplete' },
+            readToken,
+          )
         }
         setPreview(
           emptyPreview({
@@ -852,7 +858,7 @@ export function SessionFiles({
         envelope.content_kind === 'binary' ||
         envelope.content_kind === 'invalid_utf8'
       ) {
-        reportReferenceObservation(envelope.path, { reason: envelope.content_kind })
+        reportReferenceObservation(envelope.path, { reason: envelope.content_kind }, readToken)
         setPreview(
           emptyPreview({
             status: 'ready',
@@ -879,6 +885,9 @@ export function SessionFiles({
     })()
   }
 
+  // A verdict derived from the loaded tree (an unreadable node) reports no
+  // read token: nothing was read for the path, so the composer keeps any
+  // refusal it holds for the target. The unusable verdict itself still holds.
   function showNodePreviewError(path: string, code: string) {
     previewController.current?.abort()
     previewEpoch.current += 1
@@ -1024,25 +1033,35 @@ export function SessionFiles({
   const previewPathLabel = preview.path
   // A reference is offered only for a complete, non-truncated text result
   // whose digest came from a binding still matching the live generation.
-  // Empty files qualify (their digest is the empty-byte SHA-256).
-  const referenceCandidate: ChatReference | null =
-    preview.status === 'ready' &&
-    preview.contentKind === 'text' &&
-    preview.complete &&
-    !preview.truncated &&
-    typeof preview.digest === 'string' &&
-    REFERENCE_SHA256.test(preview.digest) &&
-    preview.binding !== null &&
-    preview.binding.connection_generation === generation
-      ? {
-          kind: 'file',
-          path: preview.path,
-          digest: preview.digest,
-          binding: preview.binding,
-          diff_scope: null,
-          baseline: null,
-        }
-      : null
+  // Empty files qualify (their digest is the empty-byte SHA-256). Memoized on
+  // the preview so the composer hears about the candidate only when it
+  // changes; it protects that identity's refusal from eviction, because the
+  // user can add it to the draft with one click and no read in between.
+  const referenceCandidate = useMemo<ChatReference | null>(
+    () =>
+      preview.status === 'ready' &&
+      preview.contentKind === 'text' &&
+      preview.complete &&
+      !preview.truncated &&
+      typeof preview.digest === 'string' &&
+      REFERENCE_SHA256.test(preview.digest) &&
+      preview.binding !== null &&
+      preview.binding.connection_generation === generation
+        ? {
+            kind: 'file',
+            path: preview.path,
+            digest: preview.digest,
+            binding: preview.binding,
+            diff_scope: null,
+            baseline: null,
+          }
+        : null,
+    [preview, generation],
+  )
+  useEffect(() => {
+    onReferenceCandidateChange?.(referenceCandidate)
+    return () => onReferenceCandidateChange?.(null)
+  }, [onReferenceCandidateChange, referenceCandidate])
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 
