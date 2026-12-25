@@ -1,6 +1,8 @@
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clowder_protocol::{
@@ -29,6 +31,11 @@ use clowder_daemon::delegation::{
 };
 use clowder_daemon::files::FileService;
 use clowder_daemon::git::GitService;
+use clowder_daemon::mcp_bridge::{
+    BridgeError, BridgeHostConfig, BridgeRuntimeCleanupGuard, BridgeRuntimeCleanupWorker,
+    BridgeRuntimeInstance, FailClosedBridgeHandler, LockedBinary, McpBridgeHost,
+    sweep_stale_bridge_runtimes,
+};
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(300);
@@ -93,6 +100,30 @@ struct ConnectOnceRequest<'a, F> {
     registry: Arc<Mutex<TargetRegistry>>,
     shutdown: Pin<&'a mut F>,
     definitions: Vec<InstanceDef>,
+    bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
+    bridge_binary: Option<PathBuf>,
+    bridge_has_residuals: Arc<AtomicBool>,
+}
+
+/// Ensures that if `connect_once` is cancelled while an `McpBridgeHost` is
+/// active (before `host.shutdown().await` runs), any active grants or residuals
+/// conservatively set `bridge_has_residuals = true` so the outer
+/// `BridgeRuntimeCleanupGuard::drop` handoff retains ledgers instead of racing
+/// child reaping.
+struct BridgeHostCancelGuard {
+    host: Option<McpBridgeHost>,
+    has_residuals: Arc<AtomicBool>,
+}
+
+impl Drop for BridgeHostCancelGuard {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            if host.has_pending_work_or_residuals_nonblocking() {
+                self.has_residuals.store(true, Ordering::Release);
+            }
+            drop(host);
+        }
+    }
 }
 
 fn classify_connect_error(error: WsError) -> ConnectFailure {
@@ -163,6 +194,9 @@ where
         registry,
         mut shutdown,
         definitions,
+        bridge_runtime,
+        bridge_binary,
+        bridge_has_residuals,
     } = request;
     // Target probes remain connection-scoped, while probed instance capabilities
     // are shared with ChatService so reconnect sync reports real capabilities.
@@ -217,6 +251,38 @@ where
     };
     println!("运行环境 {} 已连接中心服务。", ready.environment_id);
     let account_error = registry.lock().await.account_error();
+    let mut bridge_host = BridgeHostCancelGuard {
+        host: match (
+            ready
+                .connection_generation
+                .filter(|generation| *generation > 0),
+            bridge_runtime,
+            bridge_binary,
+        ) {
+            (Some(generation), Some(runtime), Some(binary)) => {
+                let mut cfg = BridgeHostConfig::new(
+                    identity_environment_id,
+                    identity_system_account,
+                    generation,
+                    binary,
+                );
+                cfg.runtime_instance = Some(runtime);
+                match McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)) {
+                    Ok(host) => Some(host),
+                    Err(BridgeError::UnsupportedPlatform) => None,
+                    Err(error) => {
+                        eprintln!(
+                            "警告：本地 MCP bridge 宿主初始化失败（{}），该连接将不启用本地桥接。",
+                            error
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        },
+        has_residuals: Arc::clone(&bridge_has_residuals),
+    };
     if let Some(error) = account_error {
         eprintln!(
             "警告：当前运行环境实际系统账号核对未通过（{}），已拒绝目标探测。",
@@ -507,6 +573,12 @@ where
     }
     }.await;
     delegation.disconnect().await;
+    if let Some(host) = bridge_host.host.take() {
+        let report = host.shutdown().await;
+        if !report.residual_pids.is_empty() || report.runtime_cleanup_inconsistent {
+            bridge_has_residuals.store(true, Ordering::Release);
+        }
+    }
     chat.detach_outbound(chat_generation);
     let _ = cancel_tx.send(true);
     probe_tasks.abort_all();
@@ -553,6 +625,24 @@ pub async fn run_connect(
     args: ConnectArgs,
     state_dir: std::path::PathBuf,
 ) -> Result<(), DaemonError> {
+    run_connect_with_runtime_dir(args, state_dir, None).await
+}
+
+async fn run_connect_with_runtime_dir(
+    args: ConnectArgs,
+    state_dir: std::path::PathBuf,
+    explicit_bridge_runtime_dir: Option<&Path>,
+) -> Result<(), DaemonError> {
+    // Join any dedicated runtime-cleanup reapers an earlier `run_connect` in
+    // this process had to leave lingering after its bounded exit (B1 owner) and
+    // surface their residuals; never blocks on a still-live reaper.
+    let lingering = BridgeRuntimeCleanupWorker::reap_lingering();
+    if !lingering.is_empty() {
+        eprintln!(
+            "本地 MCP bridge 后台清理线程回收摘要：残留={}。",
+            lingering.len()
+        );
+    }
     let identity = state::load_identity(&state_dir).map_err(DaemonError::runtime)?;
     let origin = tls::normalize_server(&args.server).map_err(DaemonError::usage)?;
     if origin != identity.server {
@@ -582,6 +672,74 @@ pub async fn run_connect(
         })?,
     );
 
+    let bridge_has_residuals = Arc::new(AtomicBool::new(false));
+    let bridge_binary = std::env::current_exe().ok();
+    let bridge_runtime = match LockedBinary::current_exe() {
+        Ok(locked_exe) => {
+            match sweep_stale_bridge_runtimes(
+                explicit_bridge_runtime_dir,
+                Some(&state_dir),
+                &identity.environment_id,
+                &locked_exe,
+            ) {
+                Ok(report) => {
+                    if report.terminated_orphans > 0
+                        || !report.residual_pids.is_empty()
+                        || report.skipped_inconsistent_ledger > 0
+                    {
+                        eprintln!(
+                            "本地 MCP bridge 启动清扫摘要：已回收孤儿={}，残留={}，跳过活跃={}，跳过重用={}，跳过不一致={}。",
+                            report.terminated_orphans,
+                            report.residual_pids.len(),
+                            report.skipped_active_instances,
+                            report.skipped_pid_reused,
+                            report.skipped_inconsistent_ledger
+                        );
+                    }
+                }
+                Err(BridgeError::UnsupportedPlatform) => {}
+                Err(error) => {
+                    eprintln!("警告：本地 MCP bridge 启动清扫未完成（{}）。", error);
+                }
+            }
+            let acquire_residuals = std::sync::Mutex::new(Vec::new());
+            match BridgeRuntimeInstance::acquire_with_residuals(
+                explicit_bridge_runtime_dir,
+                Some(&state_dir),
+                &identity.environment_id,
+                &locked_exe,
+                Some(&acquire_residuals),
+            ) {
+                Ok(instance) => Some(Arc::new(instance)),
+                Err(BridgeError::UnsupportedPlatform) => None,
+                Err(error) => {
+                    let residual_count = acquire_residuals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .len();
+                    if residual_count > 0 {
+                        bridge_has_residuals.store(true, Ordering::Release);
+                    }
+                    eprintln!(
+                        "警告：本地 MCP bridge 运行目录加锁失败（{}，残留记录={}），当前连接不启用本地桥接。",
+                        error, residual_count
+                    );
+                    None
+                }
+            }
+        }
+        Err(BridgeError::UnsupportedPlatform) => None,
+        Err(error) => {
+            eprintln!(
+                "警告：无法锁定当前可执行文件用于本地 MCP bridge（{}）。",
+                error
+            );
+            None
+        }
+    };
+    let mut bridge_runtime_guard =
+        BridgeRuntimeCleanupGuard::new(bridge_runtime.clone(), Arc::clone(&bridge_has_residuals));
+
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let outcome = async {
@@ -605,6 +763,9 @@ pub async fn run_connect(
                 registry: Arc::clone(&registry),
                 shutdown: shutdown.as_mut(),
                 definitions: definitions.clone(),
+                bridge_runtime: bridge_runtime.clone(),
+                bridge_binary: bridge_binary.clone(),
+                bridge_has_residuals: Arc::clone(&bridge_has_residuals),
             })
             .await;
             match result {
@@ -653,6 +814,19 @@ pub async fn run_connect(
     }
     .await;
     chat.shutdown().await;
+    // Bounded, ordered runtime cleanup (B1): the reaper is stopped (or its
+    // ownership transferred to the process-wide lingering owner) BEFORE the
+    // ledger decision, so a wedged reaper can never race ledger deletion and
+    // nothing is ever detached or lost. Residuals are exported in the report.
+    let cleanup = bridge_runtime_guard.shutdown_now();
+    if !cleanup.residuals.is_empty() || !cleanup.reaper_stopped {
+        eprintln!(
+            "本地 MCP bridge 运行目录清理摘要：后台清理线程已停止={}，账本保留={}，残留={}。",
+            cleanup.reaper_stopped,
+            cleanup.ledger_retained,
+            cleanup.residuals.len()
+        );
+    }
     outcome
 }
 
@@ -693,5 +867,178 @@ mod chat_reference_tests {
             Some(clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES)
         );
         assert!(request.headers().contains_key("authorization"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod bridge_runtime_cleanup_guard_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_secure_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("create 0700 tempdir in /tmp");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        dir
+    }
+
+    /// B3-1 end-to-end production cancellation regression:
+    /// runs the REAL production `run_connect` path (no test-only handoff injection),
+    /// waits until `BridgeRuntimeInstance` is acquired and `connect_once` is in flight,
+    /// then cancels (aborts/drops) the `run_connect` future mid-flight.
+    /// Verifies Drop returns non-blockingly AND the production `"bridge-runtime-reaper"`
+    /// removes `owner.json`, `instance.lock`, and the instance directory off-thread.
+    #[tokio::test]
+    async fn b3_1_production_run_connect_cancellation_hands_off_runtime_cleanup_to_reaper() {
+        let tmp = make_secure_tempdir();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let runtime_dir = tmp.path().join("bridge_rt");
+        std::fs::create_dir(&runtime_dir).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Bind a local TCP listener that accepts and holds the socket open so
+        // `run_connect` stays inside `connect_once`'s TLS/WS connect future.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let ca_path = tmp.path().join("ca.pem");
+        std::fs::write(&ca_path, cert.cert.pem()).unwrap();
+
+        let server_origin = format!("https://127.0.0.1:{}", addr.port());
+        let env_id = "env_prod_cancel_194";
+        state::save_identity(
+            &state_dir,
+            &state::Identity {
+                server: server_origin.clone(),
+                environment_id: env_id.to_owned(),
+                device_name: "test-host".to_owned(),
+                system_account: "tester".to_owned(),
+                credential: "clw_credential_0123456789abcdefghijklmnop".to_owned(),
+            },
+        )
+        .expect("save test identity");
+
+        let args = ConnectArgs {
+            server: server_origin,
+            ca_cert: ca_path,
+            state_dir: Some(state_dir.clone()),
+            instances: None,
+        };
+
+        let rt_for_task = runtime_dir.clone();
+        let connect_task = tokio::spawn(async move {
+            run_connect_with_runtime_dir(args, state_dir, Some(&rt_for_task)).await
+        });
+
+        // Wait until `run_connect` has acquired `BridgeRuntimeInstance` and written
+        // `owner.json` + `instance.lock` under `runtime_dir/<env_hash>/d<pid>-<nonce>/`.
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut acquired_inst_path: Option<PathBuf> = None;
+        while std::time::Instant::now() < wait_deadline {
+            if let Ok(env_dirs) = std::fs::read_dir(&runtime_dir) {
+                for env_entry in env_dirs.flatten() {
+                    if let Ok(inst_dirs) = std::fs::read_dir(env_entry.path()) {
+                        for inst_entry in inst_dirs.flatten() {
+                            let p = inst_entry.path();
+                            if p.join("owner.json").exists() && p.join("instance.lock").exists() {
+                                acquired_inst_path = Some(p);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if acquired_inst_path.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let inst_path = acquired_inst_path.expect(
+            "run_connect must acquire BridgeRuntimeInstance and create owner.json/instance.lock",
+        );
+
+        // Cancel the real `run_connect` future mid-flight!
+        let cancel_started = std::time::Instant::now();
+        connect_task.abort();
+        let join_err = connect_task
+            .await
+            .expect_err("aborted run_connect task must report cancellation");
+        assert!(join_err.is_cancelled());
+        assert!(
+            cancel_started.elapsed() < Duration::from_millis(200),
+            "cancelling run_connect must drop guard non-blockingly"
+        );
+
+        // Production `BridgeRuntimeCleanupGuard::drop` handed off `ShutdownRuntime`
+        // to the dedicated `"bridge-runtime-reaper"` thread, which removes
+        // `owner.json`, `instance.lock`, and the instance directory off-thread.
+        let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while inst_path.exists() && std::time::Instant::now() < cleanup_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !inst_path.exists(),
+            "production run_connect cancellation must clean up {} via reaper handoff",
+            inst_path.display()
+        );
+        hold_accept.abort();
+
+        // Also verify `BridgeHostCancelGuard` + production `BridgeRuntimeCleanupGuard::new`:
+        // when an `McpBridgeHost` is cancelled without `shutdown().await` while idle,
+        // `has_residuals` remains `false` and the dedicated reaper removes the inst dir.
+        let rt_idle = tmp.path().join("bridge_rt_idle_host");
+        let locked_exe = LockedBinary::current_exe().expect("lock exe");
+        let inst_idle = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt_idle), None, "env_idle_host", &locked_exe)
+                .expect("acquire idle"),
+        );
+        let inst_idle_name = inst_idle.inst_dir_name().to_owned();
+        let has_res_idle = Arc::new(AtomicBool::new(false));
+        {
+            let _rt_guard = BridgeRuntimeCleanupGuard::new(
+                Some(Arc::clone(&inst_idle)),
+                Arc::clone(&has_res_idle),
+            );
+            let mut host_cfg = BridgeHostConfig::new(
+                "env_idle_host",
+                "tester",
+                1,
+                std::env::current_exe().unwrap(),
+            );
+            host_cfg.runtime_instance = Some(Arc::clone(&inst_idle));
+            let host = McpBridgeHost::new(host_cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+            let _host_guard = BridgeHostCancelGuard {
+                host: Some(host),
+                has_residuals: Arc::clone(&has_res_idle),
+            };
+            // Drop both guards simulating cancelled `connect_once` + `run_connect`.
+        }
+        assert!(!has_res_idle.load(Ordering::Acquire));
+        let env_idle_entries: Vec<_> = std::fs::read_dir(&rt_idle)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let inst_idle_path = env_idle_entries[0].join(&inst_idle_name);
+        let idle_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while inst_idle_path.exists() && std::time::Instant::now() < idle_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !inst_idle_path.exists(),
+            "cancelled idle host + production guard must clean up runtime dir via reaper handoff"
+        );
     }
 }

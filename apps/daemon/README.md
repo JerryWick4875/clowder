@@ -172,3 +172,34 @@ LITELLM_API_KEY=... LITELLM_BASE_URL=... cargo test -p clowder-daemon --test ope
 ```
 
 真实测试使用唯一临时 `instance/` XDG 根与 `work/` 目录，测试结束仅终止自己启动的子进程并删除临时根。
+## MCP Bridge 与受认证本地 IPC（Mode A，#194）
+
+`clowder-daemon` 内置内部子命令 `mcp-bridge`，为后续父会话跨设备委派（`#107`）提供 Clowder-owned MCP stdio 可执行、受认证本地 IPC 与 Mode A 生命周期所有权（详见 [ADR-0029](../../docs/adr/0029-mcp-bridge-ipc-and-ownership.md)）。
+
+### 子命令用法与退出码
+
+```bash
+clowder-daemon mcp-bridge --ipc-fd 3 --bootstrap-fd 4
+clowder-daemon mcp-bridge --help
+```
+
+- **严格固定 FD 参数**：仅接受 `--ipc-fd 3 --bootstrap-fd 4`（支持 `--flag=VALUE`）或单独 `--help`。任何缺参、非 `3`/`4`、互换、相等、重复、未知、多余或非 UTF-8 参数均返回退出码 **`2`**，向标准错误输出固定中文提示且**绝不回显非法输入**。
+- **退出码**：`0` 表示正常退出（`stdin` EOF 或 `SIGTERM`/`SIGINT` 优雅退出）；`1` 表示运行时失败（非 Linux、启动 FD 审计失败、FD 类型/对端不匹配、bootstrap 非法、握手超时或被拒、协议违规、`Revoked`、无换行超长 stdio 行、畸形熔断或心跳失联）；`2` 表示 CLI 参数错误。
+
+### 传输、FD 隔离、认证与私有协议 v1
+
+- **最低 Linux 内核与平台边界**：仅支持 **Linux `>= 5.3`**（推荐 `>= 5.9` 走 `SYS_close_range` 快速路径；`5.3–5.8` 在 `close_range` 返回 `ENOSYS` 时走零堆分配、async-signal-safe 的 `/proc/self/fd` `getdents64` + `lseek(0)` rewind 全量关闭循环）。非 Linux、缺少 `/proc`、`close_range` 返回非 `ENOSYS` 错误（如 seccomp `EPERM`）或 `pidfd_open`/`pidfd_send_signal`/`poll(pidfd)` 不可用均严格 **fail-closed**，不回退到 loopback TCP、`O_CLOEXEC` 或裸 `kill(pid, ...)`。
+- **零文件路径 IPC 与可证明 FD 隔离**：使用内核继承的匿名 `socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC)`（固定 FD 3）与一次性匿名 `pipe2(O_CLOEXEC)` bootstrap 管道（固定 FD 4），运行期目录不产生 `.sock` 或 `.desc.json`；子进程 `env_clear()`，capability 绝不进入 `argv`、`environ`、文件系统、日志或 `Debug`。子进程初始化 Tokio runtime 前执行 `/proc/self/fd` 启动审计，**全路径（含所有错误路径）无条件关闭 `scan_dir_fd` 并复核 `fcntl(F_GETFD) == EBADF`**，严格保证阶段 1 后仅存 `{0..=4}`、阶段 2 关闭 FD 4 后进 Tokio 前仅存 `{0..=3}`。
+- **握手认证顺序与宿主权威上下文**：宿主依次核验 `SCM_CREDENTIALS`（`uid/gid/pid`）→ `/proc/<pid>/exe` `(st_dev, st_ino)` → `/proc/<pid>/stat` `(ppid, starttime)` → 解析前受限 `Hello` → 常量时间 SHA-256 capability 与 `(bridge_id, parent_session_id, environment_id, connection_generation)` 四元全等 → `AtomicU8` CAS 单次兑换。`BridgeSessionContext` 唯一由宿主不可变 grant 构造，忽略工具参数中的任何身份字段。`connection.rs` 在正 `connection_generation` 连接默认挂载 `FailClosedBridgeHandler`（空工具集），并在全部正常/早退路径执行清理。
+- **私有 IPC v1、解析前扫描器与强制协议校验**：私有协议位于 `apps/daemon/src/mcp_bridge.rs`（`BRIDGE_IPC_PROTOCOL_VERSION = 1`），不修改 `packages/protocol`。全部入站 JSON 在 `serde_json` 前经零递归固定栈单遍扫描器（`MAX_SCANNER_STACK_DEPTH = 24`、`MAX_OPEN_KEY_SPANS = 1_024`、有界原始字节串/转义/代理对/数字）执行解码 UTF-8 归一化（含 `\u006f\u006b` 等），对全部 30 个协议字段与所有 JSON 对象拒绝重复键并按解码键名实施 `arguments`/`payload` 子树限额（`32 KiB`/相对深度 `16`）；stdio 禁用 `read_line`，采用 `65_537 B` 有界增量读。线缆错误码冻结为闭集枚举 `Option<BridgeToolErrorCode>`（6 变体），反序列化后强制校验 `validate_ipc_response_invariants` / `validate_hello_ack_invariants`（`ok == true` 必须 `payload` object 且错误字段为 `None`；`ok == false` 必须 `payload == null` 且有效枚举 `error_code` 与非空 `error_message`；运行期拒绝 `HelloAck`）；输出经 `sanitize_tool_payload` 拦截非对象、超限与保留敏感键，敏感键检查覆盖**任意嵌套深度**的对象、数组与对象内数组（值重新序列化后由同一固定栈扫描器 `validate_json_limits_rejecting_sensitive_keys` 在转义 / `\uXXXX` 解码后按 ASCII 大小写不敏感精确匹配键名，不做子串匹配；深度 `16` / 节点 `1_024` / 字节 `32 KiB` 超限一律 fail-closed），因此 `{"meta":{"token":…}}`、`{"items":[{"credential":…}]}` 等嵌套形态均在进入 IPC / stdio 前被拒绝。
+
+### Mode A 生命周期、账本与诚实安全边界
+
+- **常驻 `bridge-spawner-reaper` 与非阻塞 `Drop`**：宿主独占常驻 OS 线程统一承担 `fork/exec`（`PR_SET_PDEATHSIG(SIGTERM)` + `getppid()` 竞态检查 + `setpgid(0, 0)`）与异步收尸；正常关闭 `<= 500ms`，无响应强制升级 `<= 1.5s`；`Drop` 严格 O(1) 非阻塞（关 FD → `SIGKILL(-pgid/pid)` → 至多 1 次 `waitpid(WNOHANG)`，不在 `Drop` 内重试 `EINTR`），未确认退出即移交携带稳定 `Arc<PinnedRuntimeDir>` 的 `ReapTicket` 至 reaper。
+- **连接级运行目录清理交接、有界 join 与进程级 lingering owner**：`connect` 为运行目录实例另持有一个连接级 `bridge-runtime-reaper` 线程（`BridgeRuntimeCleanupGuard`，位于 `apps/daemon/src/mcp_bridge.rs`）。取消 / 早退路径 `Drop` 严格 O(1) 无阻塞移交 `ShutdownRuntime`，并把 worker 以 `try_lock` 交入进程级 lingering owner（注册表竞争时退回 detach）。正常退出 `shutdown_now()` 顺序固定且有界：先丢弃 handoff 发送端 → **先**对 reaper 做有界 `stop_and_join`（与宿主关闭一致的有界等待策略：先下发 250ms drain 期限，最多等待 750ms，仅在 `is_finished()` 后 `join`）→ **再**决定账本：只要有 residual 标记或 reaper 未确认停止，就以 `shutdown(true)` 保留 `owner.json` / `instance.lock` / 实例目录供下次启动清扫，绝不在线程仍可能使用目录时删除账本。reaper 卡在 `safe_unlinkat` / `safe_rmdir_child` 等阻塞路径时：调用方不被阻塞，无锁记录 `ReaperHandoffFailed` 并在返回的 `RuntimeCleanupExitReport` 中导出（账本清理失败同样导出 `RuntimeCleanupFailed`），worker（线程句柄 + 残量 sink）与保留的运行目录实例一起移交进程级 lingering owner 继续持有（不 detach、不丢失、不提前标完成、不重复清理），`reap_lingering()` 会 join 已退出的线程、导出累计残量并释放实例锁；`connect` 启动时调用一次 `reap_lingering()` 回收本进程此前遗留的线程。
+- **`PinnedRuntimeDir` 双锁账本与确认退出清扫**：运行期目录全程经 `PinnedRuntimeDir`（逐级 `O_NOFOLLOW | O_DIRECTORY`，绝不自动 chmod）操作；活跃实例同时持有 `inst_dirfd` 与固定 `instance.lock` 双 `flock(LOCK_EX)`，`owner.json` 与 `b*.pid.json` 原子创建并绑定 inode。启动清扫核验双锁、inode、`boot_id`、`starttime`、`exe` inode、6 段 `cmdline` 与 `live_ppid` 非活 Daemon，仅在 `poll(pidfd, POLLIN)` 确认退出后才 `safe_unlinkat` 删除账本；未确认退出（如 `D`-state 超时）时记入 `residual_pids` 并保留 `b*.pid.json`/`owner.json`/`instance.lock`/目录供下次启动继续清扫。
+- **诚实安全边界**：
+  1. **同 UID 隔离前提**：依赖 Linux 默认 Yama `kernel.yama.ptrace_scope >= 1`；不防御 `ptrace_scope == 0`、`CAP_SYS_PTRACE`、祖先进程或同 UID 篡改 `clowder-daemon` 可执行文件本身，`/proc/<pid>/exe` 校验是路径/二进制身份校验而非代码签名。
+  2. **同 UID 账本篡改限制**：崩溃恢复账本归属同 UID 且无跨 UID MAC，不声称防恶意同 UID 删改账本破坏崩溃恢复或直接 `kill(2)`；双锁/inode/6 段 `cmdline`/`live_ppid` 仅阻断锁替换与伪造账本诱导误杀活跃 Daemon 或其活跃 bridge。
+  3. **秘密内存驻留与 `D`-state**：`write_volatile` + `compiler_fence(SeqCst)` 仅尽力缩短已知明文缓冲驻留时间；不承诺对内核不可中断睡眠（`D`-state）进程即时回收（超时留 `residual_pids` 与账本）。
+  4. **Mode A-only 范围**：当前 `#194` 仅交付 Mode A（Daemon 直接拥有子进程）；Mode B（OpenCode `McpInjection` 外部启动）与 `#107` B2/B7 归属 adapter owner 后续票，本票不修改 `adapter.rs`/`opencode.rs`。

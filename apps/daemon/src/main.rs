@@ -68,6 +68,9 @@ fn main() -> ExitCode {
             };
             report(runtime.block_on(connection::run_connect(args, state_dir)))
         }
+        Command::McpBridge(args) => {
+            clowder_daemon::mcp_bridge::run_bridge_cli(args.ipc_fd, args.bootstrap_fd)
+        }
     }
 }
 

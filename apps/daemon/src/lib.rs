@@ -7,5 +7,6 @@ pub mod codex;
 pub mod delegation;
 pub mod files;
 pub mod git;
+pub mod mcp_bridge;
 pub mod opencode;
 pub mod targets;
