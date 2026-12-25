@@ -1729,17 +1729,34 @@ struct AdapterStartup {
 const DELEGATION_INTERRUPT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnInterruptState {
+enum InterruptAttemptOutcome {
+    /// Claimer exited before invoking `adapter.interrupt` (e.g. pre-call cancel
+    /// or capability check). No upstream call occurred and the gate reverted.
+    RevertedBeforeCall,
+    /// `adapter.interrupt` completed with `Ok(true)`.
+    Forwarded,
+    /// `adapter.interrupt` completed explicitly with `Ok(false)`.
+    NotActive,
+    /// `adapter.interrupt` completed with `Err(err)`, mapped to its `StopOutcome`.
+    Failed(StopOutcome),
+    /// `adapter.interrupt` was invoked, but timed out in the bounded grace
+    /// window or its caller was dropped/aborted before observing a response.
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleInterruptState {
     /// No `adapter.interrupt` call has been initiated yet for this turn.
     NotStarted,
-    /// Exactly one `adapter.interrupt` call is currently in flight.
-    InFlight,
     /// An `adapter.interrupt` call completed with `Ok(true)`.
     Forwarded,
-    /// A prior `adapter.interrupt` call completed explicitly with `Ok(false)`
-    /// or `Err(_)` (no call currently in flight). Explicit stop retries remain
-    /// permitted, while disconnect cleanup never issues a duplicate interrupt.
-    CompletedNotForwarded,
+    /// A prior `adapter.interrupt` call completed explicitly with `Ok(false)`.
+    CompletedNotActive,
+    /// A prior `adapter.interrupt` call completed with `Err(err)`.
+    /// Ordinary non-delegation chat permits a new explicit `chat_stop` retry
+    /// after completion; delegation turns conservatively treat `Err` as
+    /// non-retryable because upstream side effects may already have occurred.
+    CompletedFailed(StopOutcome),
     /// An `adapter.interrupt` call was initiated (so upstream side effects may
     /// have occurred) and did not return within its bounded grace window or
     /// its caller was dropped before observing a response. Outcome is unknown:
@@ -1748,84 +1765,169 @@ enum TurnInterruptState {
     OutcomeUnknown,
 }
 
+enum TurnInterruptGateState {
+    Idle(IdleInterruptState),
+    InFlight {
+        outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+    },
+}
+
+struct TurnInterruptGateInner {
+    state: TurnInterruptGateState,
+    is_delegation: bool,
+    external_closed: bool,
+}
+
 struct TurnInterruptGate {
-    state: std::sync::Mutex<TurnInterruptState>,
-    updates: tokio::sync::watch::Sender<TurnInterruptState>,
+    inner: std::sync::Mutex<TurnInterruptGateInner>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptClaimKind {
+    ExternalStop,
+    DelegationCancel,
+    DelegationCleanup,
 }
 
 struct InFlightInterruptGuard<'a> {
     gate: &'a TurnInterruptGate,
-    previous: TurnInterruptState,
+    previous: IdleInterruptState,
+    outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
     finished: bool,
 }
 
 enum InterruptClaim<'a> {
     Acquired(InFlightInterruptGuard<'a>),
-    InFlight(tokio::sync::watch::Receiver<TurnInterruptState>),
-    Already(TurnInterruptState),
+    InFlight(tokio::sync::watch::Receiver<Option<InterruptAttemptOutcome>>),
+    Already(IdleInterruptState),
 }
 
 impl TurnInterruptGate {
-    fn new() -> Self {
-        let (updates, _) = tokio::sync::watch::channel(TurnInterruptState::NotStarted);
+    fn new(is_delegation: bool) -> Self {
         Self {
-            state: std::sync::Mutex::new(TurnInterruptState::NotStarted),
-            updates,
+            inner: std::sync::Mutex::new(TurnInterruptGateInner {
+                state: TurnInterruptGateState::Idle(IdleInterruptState::NotStarted),
+                is_delegation,
+                external_closed: false,
+            }),
         }
     }
 
-    fn try_claim(&self, allow_retry_after_completed_failure: bool) -> InterruptClaim<'_> {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match *guard {
-            TurnInterruptState::NotStarted => {
-                *guard = TurnInterruptState::InFlight;
-                let _ = self.updates.send_replace(TurnInterruptState::InFlight);
-                InterruptClaim::Acquired(InFlightInterruptGuard {
-                    gate: self,
-                    previous: TurnInterruptState::NotStarted,
-                    finished: false,
-                })
-            }
-            TurnInterruptState::CompletedNotForwarded if allow_retry_after_completed_failure => {
-                *guard = TurnInterruptState::InFlight;
-                let _ = self.updates.send_replace(TurnInterruptState::InFlight);
-                InterruptClaim::Acquired(InFlightInterruptGuard {
-                    gate: self,
-                    previous: TurnInterruptState::CompletedNotForwarded,
-                    finished: false,
-                })
-            }
-            TurnInterruptState::InFlight => InterruptClaim::InFlight(self.updates.subscribe()),
-            other => InterruptClaim::Already(other),
-        }
+    /// Seal the gate against any new external stop/cancel initiation once
+    /// cleanup or active-request teardown begins. Already-in-flight attempts
+    /// still deliver their real outcome to waiters without re-calling
+    /// `adapter.interrupt`.
+    fn close_external(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.external_closed = true;
     }
 
-    fn set_state(&self, next: TurnInterruptState) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = next;
-        let _ = self.updates.send_replace(next);
+    fn try_claim(&self, kind: InterruptClaimKind) -> InterruptClaim<'_> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = match &inner.state {
+            TurnInterruptGateState::InFlight { outcome_tx } => {
+                return InterruptClaim::InFlight(outcome_tx.subscribe());
+            }
+            TurnInterruptGateState::Idle(idle) => *idle,
+        };
+        let can_acquire = match previous {
+            IdleInterruptState::NotStarted => match kind {
+                InterruptClaimKind::DelegationCleanup => true,
+                InterruptClaimKind::ExternalStop | InterruptClaimKind::DelegationCancel => {
+                    !inner.external_closed
+                }
+            },
+            IdleInterruptState::CompletedNotActive | IdleInterruptState::CompletedFailed(_) => {
+                kind == InterruptClaimKind::ExternalStop
+                    && !inner.is_delegation
+                    && !inner.external_closed
+            }
+            IdleInterruptState::Forwarded | IdleInterruptState::OutcomeUnknown => false,
+        };
+        if !can_acquire {
+            return InterruptClaim::Already(previous);
+        }
+        let (outcome_tx, _) = tokio::sync::watch::channel(None);
+        inner.state = TurnInterruptGateState::InFlight {
+            outcome_tx: outcome_tx.clone(),
+        };
+        InterruptClaim::Acquired(InFlightInterruptGuard {
+            gate: self,
+            previous,
+            outcome_tx,
+            finished: false,
+        })
+    }
+
+    fn complete_attempt(
+        &self,
+        outcome_tx: &tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+        next_idle: IdleInterruptState,
+        outcome: InterruptAttemptOutcome,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.state = TurnInterruptGateState::Idle(next_idle);
+        let _ = outcome_tx.send_replace(Some(outcome));
     }
 }
 
 impl InFlightInterruptGuard<'_> {
-    fn finish(mut self, next: TurnInterruptState) {
-        debug_assert_ne!(next, TurnInterruptState::InFlight);
+    fn finish_forwarded(mut self) {
         self.finished = true;
-        self.gate.set_state(next);
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::Forwarded,
+            InterruptAttemptOutcome::Forwarded,
+        );
+    }
+
+    fn finish_not_active(mut self) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::CompletedNotActive,
+            InterruptAttemptOutcome::NotActive,
+        );
+    }
+
+    fn finish_failed(mut self, stop_outcome: StopOutcome) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::CompletedFailed(stop_outcome),
+            InterruptAttemptOutcome::Failed(stop_outcome),
+        );
+    }
+
+    fn finish_unknown(mut self) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::OutcomeUnknown,
+            InterruptAttemptOutcome::OutcomeUnknown,
+        );
     }
 
     /// Restore the pre-claim state only when exiting before invoking
     /// `adapter.interrupt` (no upstream side effect could have occurred).
     fn revert_before_call(mut self) {
         self.finished = true;
-        self.gate.set_state(self.previous);
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            self.previous,
+            InterruptAttemptOutcome::RevertedBeforeCall,
+        );
     }
 }
 
 impl Drop for InFlightInterruptGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.gate.set_state(TurnInterruptState::OutcomeUnknown);
+            self.gate.complete_attempt(
+                &self.outcome_tx,
+                IdleInterruptState::OutcomeUnknown,
+                InterruptAttemptOutcome::OutcomeUnknown,
+            );
         }
     }
 }
@@ -1881,10 +1983,14 @@ impl Drop for ActiveRequestCleanupGuard {
                     false
                 }
             });
-            self.active_requests
+            if let Some(removed) = self
+                .active_requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.key);
+                .remove(&self.key)
+            {
+                removed.interrupt_gate.close_external();
+            }
         }
     }
 }
@@ -2719,9 +2825,10 @@ impl ChatService {
         turn_handle: &NativeTurnHandle,
         interrupt_gate: &std::sync::Arc<TurnInterruptGate>,
     ) {
+        interrupt_gate.close_external();
         let deadline = tokio::time::Instant::now() + DELEGATION_INTERRUPT_CLEANUP_TIMEOUT;
         loop {
-            match interrupt_gate.try_claim(false) {
+            match interrupt_gate.try_claim(InterruptClaimKind::DelegationCleanup) {
                 InterruptClaim::Acquired(claim_guard) => {
                     let outcome = tokio::time::timeout_at(
                         deadline,
@@ -2729,11 +2836,10 @@ impl ChatService {
                     )
                     .await;
                     match outcome {
-                        Ok(Ok(true)) => claim_guard.finish(TurnInterruptState::Forwarded),
-                        Ok(Ok(false)) | Ok(Err(_)) => {
-                            claim_guard.finish(TurnInterruptState::CompletedNotForwarded);
-                        }
-                        Err(_) => claim_guard.finish(TurnInterruptState::OutcomeUnknown),
+                        Ok(Ok(true)) => claim_guard.finish_forwarded(),
+                        Ok(Ok(false)) => claim_guard.finish_not_active(),
+                        Ok(Err(error)) => claim_guard.finish_failed(Self::map_stop_error(&error)),
+                        Err(_) => claim_guard.finish_unknown(),
                     }
                     return;
                 }
@@ -2742,15 +2848,14 @@ impl ChatService {
                     // produced upstream side effects. Wait boundedly for it to
                     // settle; only retry if the claimer reverted before calling
                     // `adapter.interrupt`.
-                    let Ok(Ok(state)) = tokio::time::timeout_at(
-                        deadline,
-                        rx.wait_for(|state| *state != TurnInterruptState::InFlight),
-                    )
-                    .await
-                    .map(|res| res.map(|guard| *guard)) else {
+                    let Ok(Ok(outcome)) =
+                        tokio::time::timeout_at(deadline, rx.wait_for(|outcome| outcome.is_some()))
+                            .await
+                            .map(|res| res.map(|guard| *guard))
+                    else {
                         return;
                     };
-                    if state == TurnInterruptState::NotStarted {
+                    if outcome == Some(InterruptAttemptOutcome::RevertedBeforeCall) {
                         continue;
                     }
                     return;
@@ -2994,6 +3099,10 @@ impl ChatService {
             }
         }
         if let Some(error) = failure {
+            // Seal external stop/cancel initiation immediately as soon as
+            // delegation failure/disconnect cleanup begins so stale stop tasks
+            // holding a cloned ActiveRequest can never start a new interrupt.
+            interrupt_gate.close_external();
             let stop_failure = matches!(
                 error,
                 ChatError::QueryFailed | ChatError::LimitExceeded | ChatError::Cancelled
@@ -3130,38 +3239,50 @@ impl ChatService {
             return Ok(active.cancel_requested.load(Ordering::SeqCst));
         };
         let claim_guard = loop {
-            match active.interrupt_gate.try_claim(true) {
+            match active
+                .interrupt_gate
+                .try_claim(InterruptClaimKind::DelegationCancel)
+            {
                 InterruptClaim::Acquired(guard) => break guard,
                 InterruptClaim::InFlight(mut rx) => {
-                    let state = tokio::select! {
+                    let outcome = tokio::select! {
                         biased;
                         _ = wait_for_cancel(cancel) => return Err(ChatError::Cancelled),
-                        res = rx.wait_for(|state| *state != TurnInterruptState::InFlight) => {
+                        res = rx.wait_for(|outcome| outcome.is_some()) => {
                             match res {
-                                Ok(guard) => *guard,
-                                Err(_) => TurnInterruptState::OutcomeUnknown,
+                                Ok(guard) => guard.unwrap_or(InterruptAttemptOutcome::OutcomeUnknown),
+                                Err(_) => InterruptAttemptOutcome::OutcomeUnknown,
                             }
                         }
                     };
-                    match state {
-                        TurnInterruptState::Forwarded => return Ok(true),
-                        TurnInterruptState::OutcomeUnknown => return Err(ChatError::QueryFailed),
-                        TurnInterruptState::NotStarted
-                        | TurnInterruptState::CompletedNotForwarded
-                        | TurnInterruptState::InFlight => continue,
+                    if *cancel.borrow() {
+                        return Err(ChatError::Cancelled);
+                    }
+                    match outcome {
+                        InterruptAttemptOutcome::RevertedBeforeCall => continue,
+                        InterruptAttemptOutcome::Forwarded => return Ok(true),
+                        InterruptAttemptOutcome::NotActive => return Ok(false),
+                        InterruptAttemptOutcome::Failed(_)
+                        | InterruptAttemptOutcome::OutcomeUnknown => {
+                            return Err(ChatError::QueryFailed);
+                        }
                     }
                 }
-                InterruptClaim::Already(TurnInterruptState::Forwarded) => return Ok(true),
-                InterruptClaim::Already(TurnInterruptState::OutcomeUnknown) => {
-                    return Err(ChatError::QueryFailed);
+                InterruptClaim::Already(idle) => {
+                    if *cancel.borrow() {
+                        return Err(ChatError::Cancelled);
+                    }
+                    match idle {
+                        IdleInterruptState::Forwarded => return Ok(true),
+                        IdleInterruptState::NotStarted | IdleInterruptState::CompletedNotActive => {
+                            return Ok(false);
+                        }
+                        IdleInterruptState::CompletedFailed(_)
+                        | IdleInterruptState::OutcomeUnknown => {
+                            return Err(ChatError::QueryFailed);
+                        }
+                    }
                 }
-                InterruptClaim::Already(
-                    TurnInterruptState::NotStarted
-                    | TurnInterruptState::InFlight
-                    | TurnInterruptState::CompletedNotForwarded,
-                ) => unreachable!(
-                    "try_claim(true) handles NotStarted, InFlight, and CompletedNotForwarded"
-                ),
             }
         };
         if *cancel.borrow() {
@@ -3198,7 +3319,7 @@ impl ChatService {
         };
         match interrupted {
             Some(Ok(true)) => {
-                claim_guard.finish(TurnInterruptState::Forwarded);
+                claim_guard.finish_forwarded();
                 self.clear_request_interactions(&key).await;
                 if *cancel.borrow() {
                     Err(ChatError::Cancelled)
@@ -3207,15 +3328,15 @@ impl ChatService {
                 }
             }
             Some(Ok(false)) => {
-                claim_guard.finish(TurnInterruptState::CompletedNotForwarded);
+                claim_guard.finish_not_active();
                 if *cancel.borrow() {
                     Err(ChatError::Cancelled)
                 } else {
                     Ok(false)
                 }
             }
-            Some(Err(_)) => {
-                claim_guard.finish(TurnInterruptState::CompletedNotForwarded);
+            Some(Err(error)) => {
+                claim_guard.finish_failed(Self::map_stop_error(&error));
                 if *cancel.borrow() {
                     Err(ChatError::Cancelled)
                 } else {
@@ -3223,7 +3344,7 @@ impl ChatService {
                 }
             }
             None => {
-                claim_guard.finish(TurnInterruptState::OutcomeUnknown);
+                claim_guard.finish_unknown();
                 Err(ChatError::Cancelled)
             }
         }
@@ -5036,6 +5157,7 @@ impl ChatService {
             .unwrap_or_else(|p| p.into_inner())
             .remove(key);
         if let Some(active) = removed {
+            active.interrupt_gate.close_external();
             active.adapter_tx.send_if_modified(|value| {
                 if value.is_none() {
                     *value = Some(None);
@@ -5054,6 +5176,7 @@ impl ChatService {
         instance_id: String,
         native_session_id: String,
         key: ActiveRequestKey,
+        is_delegation: bool,
     ) -> tokio::sync::watch::Sender<AdapterResolution> {
         let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
         self.active_requests
@@ -5067,20 +5190,21 @@ impl ChatService {
                     native_session_id,
                     adapter: adapter_rx,
                     adapter_tx: adapter_tx.clone(),
-                    interrupt_gate: std::sync::Arc::new(TurnInterruptGate::new()),
+                    interrupt_gate: std::sync::Arc::new(TurnInterruptGate::new(is_delegation)),
                     cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
                 },
             );
         adapter_tx
     }
 
-    fn register_active_request_placeholder(
+    fn register_active_request_placeholder_with_kind(
         &self,
         environment_id: String,
         instance_id: String,
         native_session_id: String,
         session_id: String,
         request_id: String,
+        is_delegation: bool,
     ) -> ActiveRequestCleanupGuard {
         let key = ActiveRequestKey {
             session_id,
@@ -5091,8 +5215,27 @@ impl ChatService {
             instance_id,
             native_session_id,
             key.clone(),
+            is_delegation,
         );
         ActiveRequestCleanupGuard::new(std::sync::Arc::clone(&self.active_requests), key, ready_tx)
+    }
+
+    fn register_active_request_placeholder(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        session_id: String,
+        request_id: String,
+    ) -> ActiveRequestCleanupGuard {
+        self.register_active_request_placeholder_with_kind(
+            environment_id,
+            instance_id,
+            native_session_id,
+            session_id,
+            request_id,
+            false,
+        )
     }
 
     /// Reserve a child request before its submit ACK is visible and return an
@@ -5106,12 +5249,13 @@ impl ChatService {
         session_id: String,
         request_id: String,
     ) -> ActiveRequestCleanupGuard {
-        self.register_active_request_placeholder(
+        self.register_active_request_placeholder_with_kind(
             environment_id,
             instance_id,
             native_session_id,
             session_id,
             request_id,
+            true,
         )
     }
 
@@ -5588,49 +5732,52 @@ impl ChatService {
             return;
         }
         // Serialize repeated stop frames for the same active turn. The first
-        // caller performs the upstream interrupt; later callers observe the
-        // shared interrupt gate and never fabricate Accepted if an in-flight
-        // call ended with an unknown outcome.
+        // caller performs the upstream interrupt; concurrent waiters bind to
+        // that attempt's exact outcome without auto-retrying on failure, and
+        // never fabricate Accepted if an in-flight call ended unknown.
         let claim_guard = loop {
-            match active.interrupt_gate.try_claim(true) {
+            match active
+                .interrupt_gate
+                .try_claim(InterruptClaimKind::ExternalStop)
+            {
                 InterruptClaim::Acquired(guard) => break guard,
                 InterruptClaim::InFlight(mut rx) => {
-                    let state = match rx
-                        .wait_for(|state| *state != TurnInterruptState::InFlight)
-                        .await
-                    {
-                        Ok(guard) => *guard,
-                        Err(_) => TurnInterruptState::OutcomeUnknown,
+                    let outcome = match rx.wait_for(|outcome| outcome.is_some()).await {
+                        Ok(guard) => guard.unwrap_or(InterruptAttemptOutcome::OutcomeUnknown),
+                        Err(_) => InterruptAttemptOutcome::OutcomeUnknown,
                     };
-                    match state {
-                        TurnInterruptState::Forwarded => {
+                    match outcome {
+                        InterruptAttemptOutcome::RevertedBeforeCall => continue,
+                        InterruptAttemptOutcome::Forwarded => {
                             self.send_stop_ack(&replies, &stop, StopOutcome::Accepted);
                             return;
                         }
-                        TurnInterruptState::OutcomeUnknown => {
+                        InterruptAttemptOutcome::NotActive => {
+                            self.send_stop_ack(&replies, &stop, StopOutcome::NotActive);
+                            return;
+                        }
+                        InterruptAttemptOutcome::Failed(stop_outcome) => {
+                            self.send_stop_ack(&replies, &stop, stop_outcome);
+                            return;
+                        }
+                        InterruptAttemptOutcome::OutcomeUnknown => {
                             self.send_stop_ack(&replies, &stop, StopOutcome::Failed);
                             return;
                         }
-                        TurnInterruptState::NotStarted
-                        | TurnInterruptState::CompletedNotForwarded
-                        | TurnInterruptState::InFlight => continue,
                     }
                 }
-                InterruptClaim::Already(TurnInterruptState::Forwarded) => {
-                    self.send_stop_ack(&replies, &stop, StopOutcome::Accepted);
+                InterruptClaim::Already(idle) => {
+                    let outcome = match idle {
+                        IdleInterruptState::Forwarded => StopOutcome::Accepted,
+                        IdleInterruptState::NotStarted | IdleInterruptState::CompletedNotActive => {
+                            StopOutcome::NotActive
+                        }
+                        IdleInterruptState::CompletedFailed(stop_outcome) => stop_outcome,
+                        IdleInterruptState::OutcomeUnknown => StopOutcome::Failed,
+                    };
+                    self.send_stop_ack(&replies, &stop, outcome);
                     return;
                 }
-                InterruptClaim::Already(TurnInterruptState::OutcomeUnknown) => {
-                    self.send_stop_ack(&replies, &stop, StopOutcome::Failed);
-                    return;
-                }
-                InterruptClaim::Already(
-                    TurnInterruptState::NotStarted
-                    | TurnInterruptState::InFlight
-                    | TurnInterruptState::CompletedNotForwarded,
-                ) => unreachable!(
-                    "try_claim(true) handles NotStarted, InFlight, and CompletedNotForwarded"
-                ),
             }
         };
         let outcome = match adapter
@@ -5638,7 +5785,7 @@ impl ChatService {
             .await
         {
             Ok(true) => {
-                claim_guard.finish(TurnInterruptState::Forwarded);
+                claim_guard.finish_forwarded();
                 // A confirmed interrupt cancels pending permissions/forms
                 // upstream; drop local pending entries so late replies cannot
                 // still target them before terminal(interrupted) arrives.
@@ -5646,12 +5793,13 @@ impl ChatService {
                 StopOutcome::Accepted
             }
             Ok(false) => {
-                claim_guard.finish(TurnInterruptState::CompletedNotForwarded);
+                claim_guard.finish_not_active();
                 StopOutcome::NotActive
             }
             Err(error) => {
-                claim_guard.finish(TurnInterruptState::CompletedNotForwarded);
-                Self::map_stop_error(&error)
+                let outcome = Self::map_stop_error(&error);
+                claim_guard.finish_failed(outcome);
+                outcome
             }
         };
         self.send_stop_ack(&replies, &stop, outcome);
