@@ -1557,6 +1557,50 @@ async fn approval_question_round_trip_through_chat_service() {
     chat.shutdown().await;
 }
 
+fn wait_for_marker(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "synchronization marker {} was not published",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn write_controlled_stdio_script(dir: &Path) -> PathBuf {
+    let path = dir.join(format!("controlled-stdio-{}.py", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"#!/usr/bin/python3
+import os
+import sys
+import time
+
+mode = sys.argv[1]
+if mode == "read-one-then-stop":
+    os.read(0, 1)
+    with open(sys.argv[2], "w") as handle:
+        handle.write("locked")
+        handle.flush()
+    time.sleep(30)
+elif mode == "slow-reader":
+    with open(sys.argv[2], "wb") as handle:
+        while True:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                break
+            handle.write(chunk)
+            handle.flush()
+            time.sleep(0.01)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 #[tokio::test]
 async fn stdio_process_shutdown_is_bounded() {
     let work = TempDir::new().unwrap();
@@ -1808,6 +1852,196 @@ async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_std
     );
     assert_eq!(process.pid(), None);
     assert!(process.has_exited());
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_expired_write_timeout_poisons_with_zero_bytes_written() {
+    let work = TempDir::new().unwrap();
+    let received = work.path().join("received-expired.bin");
+    let script = work.path().join("record-stdin.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nexec cat > '{}'\n", received.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let process = BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap();
+
+    let error = process
+        .write_stdin_timeout(b"expired-frame-must-not-be-written\n", Duration::ZERO)
+        .expect_err("an already-expired deadline must not write any bytes");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("expired write must poison stdin");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+
+    process.shutdown().await;
+    let content = std::fs::read(&received).unwrap_or_default();
+    assert!(
+        content.is_empty(),
+        "expired writer must write zero bytes, got {} bytes",
+        content.len()
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_concurrent_writers_share_absolute_deadlines() {
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("first-writer-locked.marker");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("read-one-then-stop").arg(&ready);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+
+    let first_process = Arc::clone(&process);
+    let first_payload = vec![b'a'; 512 * 1024];
+    let first_started = Instant::now();
+    let first = std::thread::spawn(move || {
+        first_process.write_stdin_timeout(&first_payload, Duration::from_secs(2))
+    });
+    wait_for_marker(&ready, Duration::from_secs(2));
+
+    let second_started = Instant::now();
+    let second_error = process
+        .write_stdin_timeout(b"second-frame\n", Duration::from_millis(150))
+        .expect_err("queued writer must observe its own short deadline");
+    let second_elapsed = second_started.elapsed();
+    assert_eq!(second_error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        second_elapsed < Duration::from_millis(600),
+        "queued writer must not inherit the first writer's deadline; elapsed={second_elapsed:?}"
+    );
+
+    let first_error = first.join().expect("first writer thread must finish");
+    assert_eq!(
+        first_error
+            .expect_err("queued timeout must wake and close the active writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        first_started.elapsed() < Duration::from_secs(1),
+        "active writer must be preempted with the queued writer's timeout; elapsed={:?}",
+        first_started.elapsed()
+    );
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("timed-out shared stdin must stay poison-closed");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+    process.shutdown().await;
+    assert!(!pid_alive(child_pid));
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_short_writer_deadline_holds_across_partial_writes() {
+    let work = TempDir::new().unwrap();
+    let received = work.path().join("slow-reader.bin");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("slow-reader").arg(&received);
+    let process = BoundedStdioProcess::spawn(cmd, policy).unwrap();
+    let payload = vec![b'a'; 1024 * 1024];
+    let started = Instant::now();
+    let error = process
+        .write_stdin_timeout(&payload, Duration::from_millis(150))
+        .expect_err("partial writes must still stop at the absolute deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "partial-write loop must not continue past its deadline; elapsed={elapsed:?}"
+    );
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("partial timed-out frame must poison stdin");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+    let report = process.shutdown().await;
+    assert!(report.elapsed < Duration::from_secs(2));
+    let received_bytes = std::fs::metadata(&received)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    assert!(
+        received_bytes < payload.len() as u64,
+        "timed-out writer must stop before sending the full payload: {received_bytes} bytes"
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_close_stdin_preempts_active_and_queued_writers() {
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("close-preempt-locked.marker");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("read-one-then-stop").arg(&ready);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+
+    let active_process = Arc::clone(&process);
+    let active_payload = vec![b'a'; 512 * 1024];
+    let active = std::thread::spawn(move || {
+        active_process.write_stdin_timeout(&active_payload, Duration::from_secs(10))
+    });
+    wait_for_marker(&ready, Duration::from_secs(2));
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let queued_process = Arc::clone(&process);
+    let queued = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        queued_process.write_stdin_timeout(b"queued-frame\n", Duration::from_secs(10))
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("queued writer must start");
+
+    let close_started = Instant::now();
+    process.close_stdin();
+    let active_error = active.join().expect("active writer thread must finish");
+    let queued_error = queued.join().expect("queued writer thread must finish");
+    assert_eq!(
+        active_error
+            .expect_err("close_stdin must preempt active writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        queued_error
+            .expect_err("close_stdin must preempt queued writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        close_started.elapsed() < Duration::from_millis(500),
+        "close_stdin must wake all stdin writers promptly; elapsed={:?}",
+        close_started.elapsed()
+    );
+    let after_close = process
+        .write_stdin(b"later")
+        .expect_err("closed stdin must reject later writes");
+    assert_eq!(after_close.kind(), std::io::ErrorKind::BrokenPipe);
+    process.shutdown().await;
+    assert!(!pid_alive(child_pid));
 }
 
 #[tokio::test]

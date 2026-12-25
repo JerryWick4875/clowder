@@ -100,6 +100,8 @@ fn script_binary() -> PathBuf {
 fn write_fake_codex_script(dir: &Path, version_line: &str) -> PathBuf {
     let path = dir.join(format!("fake-codex-{}.py", unique_suffix()));
     let body = r#"#!/usr/bin/python3
+import array
+import fcntl
 import json
 import os
 import sys
@@ -112,9 +114,12 @@ if "--version" in sys.argv:
     sys.exit(0)
 
 behavior = "text"
+signal_path = None
 for arg in sys.argv:
     if arg.startswith("--fake-behavior="):
         behavior = arg.split("=", 1)[1]
+    elif arg.startswith("--fake-signal="):
+        signal_path = arg.split("=", 1)[1]
 
 if behavior == "ignore-sigterm-silent-turn":
     import signal
@@ -199,6 +204,39 @@ for line in sys.stdin:
             "approvalPolicy": params.get("approvalPolicy"),
             "sandbox": {"type": "readOnly", "networkAccess": False}
         }})
+        if behavior == "stall-before-large-turn":
+            if signal_path:
+                with open(signal_path + ".stopped", "w") as handle:
+                    handle.write(str(os.getpid()))
+            try:
+                pipe_size = fcntl.fcntl(0, 1032)
+            except Exception:
+                pipe_size = 65536
+            if pipe_size <= 0:
+                pipe_size = 65536
+            last = -1
+            stable = 0
+            while True:
+                pending = 0
+                try:
+                    probe = array.array("i", [0])
+                    fcntl.ioctl(0, 0x541B, probe)
+                    pending = probe[0]
+                except Exception:
+                    pending = 0
+                if pending >= pipe_size and pending == last:
+                    stable += 1
+                    if stable >= 2:
+                        if signal_path:
+                            with open(signal_path + ".blocked", "w") as handle:
+                                handle.write(str(pending))
+                        break
+                else:
+                    stable = 0
+                last = pending
+                time.sleep(0.01)
+            while True:
+                time.sleep(1)
     elif method == "turn/start":
         if behavior == "hang-turn-start":
             continue
@@ -1757,6 +1795,199 @@ fn wait_pid_gone(pid: u32) {
     assert!(!pid_alive(pid), "pid {pid} must be reaped within bound");
 }
 
+struct GatedTransport {
+    inner: Arc<GatedTransportInner>,
+}
+
+struct GatedTransportInner {
+    state: Mutex<GatedTransportState>,
+    ready: Condvar,
+}
+
+struct GatedTransportState {
+    block_method: String,
+    block_entered: bool,
+    released: bool,
+    closed: bool,
+    attempts: Vec<String>,
+    sent: Vec<String>,
+}
+
+#[derive(Clone)]
+struct GatedHandle {
+    inner: Arc<GatedTransportInner>,
+}
+
+impl GatedTransport {
+    fn new(block_method: &str) -> (Arc<Self>, GatedHandle) {
+        let inner = Arc::new(GatedTransportInner {
+            state: Mutex::new(GatedTransportState {
+                block_method: block_method.to_owned(),
+                block_entered: false,
+                released: false,
+                closed: false,
+                attempts: Vec::new(),
+                sent: Vec::new(),
+            }),
+            ready: Condvar::new(),
+        });
+        let handle = GatedHandle {
+            inner: Arc::clone(&inner),
+        };
+        (Arc::new(Self { inner }), handle)
+    }
+}
+
+impl GatedHandle {
+    fn block_entered(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .block_entered
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    fn release(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.released = true;
+        self.inner.ready.notify_all();
+    }
+
+    fn attempts(&self) -> Vec<String> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .attempts
+            .clone()
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sent
+            .clone()
+    }
+}
+
+impl CodexTransport for GatedTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("<response>")
+            .to_owned();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.attempts.push(method.clone());
+        let should_block = method == state.block_method && !state.released;
+        if should_block {
+            state.block_entered = true;
+            self.inner.ready.notify_all();
+            while !state.released && !state.closed {
+                state = self
+                    .inner
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        if state.closed {
+            return Err(CodexClientError::Closed);
+        }
+        state.sent.push(method);
+        self.inner.ready.notify_all();
+        Ok(())
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if state.closed {
+                return Ok(None);
+            }
+            state = self
+                .inner
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        Box::pin(async move {
+            self.stop_blocking();
+        })
+    }
+
+    fn stop_blocking(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        self.inner.ready.notify_all();
+    }
+}
+
+async fn wait_for_condition(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition timed out");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn condition_within(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    true
+}
+
+fn single_blocking_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 async fn assert_old_adapter_rejects_new_turn(adapter: &CodexAdapter, project: &Path) {
     let turn_error = adapter
         .open_turn(
@@ -1908,8 +2139,6 @@ async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_
     let script = work.path().join("non-reading-codex-stdio.sh");
     std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let session_dir = work.path().join("session-tmp");
-    std::fs::create_dir_all(&session_dir).unwrap();
     let policy = StdioShutdownPolicy {
         eof_grace: Duration::from_millis(40),
         term_grace: Duration::from_millis(120),
@@ -1989,9 +2218,83 @@ async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_
     );
     assert!(transport.is_exited());
     assert_eq!(transport.pid(), None);
+}
 
-    std::fs::remove_dir_all(&session_dir).unwrap();
-    assert!(!session_dir.exists());
+#[tokio::test]
+async fn codex_adapter_stalled_large_turn_cleans_production_session_root() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let signal = work.path().join("stall-signal");
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let mut config = base_config(
+        &work,
+        script,
+        auth,
+        vec![
+            "--fake-behavior=stall-before-large-turn".into(),
+            format!("--fake-signal={}", signal.display()),
+        ],
+    );
+    config.request_timeout = Duration::from_millis(1200);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    assert!(env.session_root.exists());
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+
+    let open_adapter = Arc::clone(&adapter);
+    let native_session_id = session.info.id.clone();
+    let open = tokio::spawn(async move {
+        open_adapter
+            .open_turn(
+                &native_session_id,
+                TurnRequest {
+                    text: "a".repeat(512 * 1024),
+                    model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                    effort: Some("low".into()),
+                    config_options: Vec::new(),
+                },
+            )
+            .await
+    });
+    wait_for_condition(Duration::from_secs(5), || {
+        signal.with_extension("blocked").exists()
+    })
+    .await;
+    assert!(
+        signal.with_extension("blocked").exists(),
+        "controlled child must signal when the large turn/start write is blocked"
+    );
+    assert!(
+        env.session_root.exists(),
+        "production-managed session_root must be live before cleanup"
+    );
+
+    let error = match open.await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("blocked large turn/start must time out fail-closed"),
+    };
+    assert!(
+        matches!(error, AdapterError::Protocol(_)),
+        "unexpected {error:?}"
+    );
+    assert!(
+        !env.session_root.exists(),
+        "production lifecycle must automatically remove its session_root"
+    );
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    adapter.shutdown().await;
 }
 
 #[tokio::test]
@@ -2648,6 +2951,220 @@ async fn codex_client_closed_request_and_bounded_queue_overflow_fail_closed() {
         matches!(error, CodexClientError::Overflow),
         "overflow must fail pending request closed: {error:?}"
     );
+}
+
+#[test]
+fn codex_client_send_timeout_skips_queued_turn_start_after_worker_frees() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("never");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(150),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocker_entered = Arc::clone(&gate_entered);
+        let blocker_release = Arc::clone(&gate_release);
+        let blocker = tokio::task::spawn_blocking(move || {
+            {
+                let (lock, ready) = &*blocker_entered;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+            let (lock, ready) = &*blocker_release;
+            let mut guard = lock.lock().unwrap();
+            while !*guard {
+                guard = ready.wait(guard).unwrap();
+            }
+        });
+        wait_for_condition(Duration::from_secs(2), || *gate_entered.0.lock().unwrap()).await;
+
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "late"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+        let request_error = request.await.unwrap().unwrap_err();
+        let pending_after_timeout = client.pending_request_count();
+
+        {
+            let (lock, ready) = &*gate_release;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        blocker.await.unwrap();
+        // The marker runs after any queued blocking send closure has run.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(request_error, CodexClientError::Timeout);
+        assert_eq!(
+            pending_after_timeout, 0,
+            "timed-out request must unregister its pending entry"
+        );
+        assert!(
+            handle.attempts().is_empty(),
+            "queued turn/start must never reach transport.send after caller Timeout: {:?}",
+            handle.attempts()
+        );
+        assert!(handle.sent().is_empty());
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_inflight_send_timeout_closes_stream_and_clears_pending() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("turn/start");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(150),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "timed-out"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+
+        let request_error = request.await.unwrap().unwrap_err();
+        let closed_after_timeout = handle.is_closed();
+        let pending_after_timeout = client.pending_request_count();
+        // Release the gate before assertions so the pre-fix implementation's
+        // detached blocking task cannot keep the runtime alive.
+        handle.release();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(request_error, CodexClientError::Timeout);
+        assert_eq!(pending_after_timeout, 0);
+        assert!(
+            closed_after_timeout,
+            "in-flight timed-out write must wake the writer and close the stream"
+        );
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "timed-out in-flight frame must not complete as a sent frame"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_cancelled_queued_request_clears_pending_without_late_send() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("blocker");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let blocker_client = Arc::clone(&client);
+        let blocker =
+            tokio::spawn(async move { blocker_client.send_notification("blocker", None).await });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "cancelled"})))
+                .await
+        });
+        // Single worker + single blocking thread: once the pending entry is
+        // visible the request task has polled through to the queued send await.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.pending_request_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        request.abort();
+        let cancelled = request.await;
+        let pending_after_cancel = client.pending_request_count();
+
+        handle.release();
+        let blocker_result = blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert!(cancelled.is_err(), "request task must be cancelled");
+        assert_eq!(
+            pending_after_cancel, 0,
+            "cancelling the request future must remove its pending registration"
+        );
+        assert!(
+            blocker_result.is_ok(),
+            "unrelated in-flight send must finish"
+        );
+        assert_eq!(
+            handle.attempts(),
+            vec!["blocker".to_owned()],
+            "cancelled queued request must not execute after the gate opens"
+        );
+        assert_eq!(handle.sent(), vec!["blocker".to_owned()]);
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_cancelled_inflight_write_clears_pending_and_closes_stream() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("turn/start");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "cancelled"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+
+        request.abort();
+        assert!(request.await.is_err(), "request task must be cancelled");
+        let closed = condition_within(Duration::from_secs(1), || handle.is_closed()).await;
+        let pending_after_cancel = client.pending_request_count();
+        handle.release();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert!(
+            closed,
+            "cancelling an in-flight write must wake the writer and close the stream"
+        );
+        assert_eq!(
+            pending_after_cancel, 0,
+            "in-flight cancellation must remove the pending registration"
+        );
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "cancelled in-flight frame must not complete as a sent frame"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+    });
 }
 
 #[tokio::test]

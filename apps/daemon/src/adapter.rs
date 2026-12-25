@@ -1851,26 +1851,88 @@ impl BoundedStdioProcess {
         self.write_stdin_timeout(bytes, DEFAULT_STDIN_WRITE_TIMEOUT)
     }
 
-    /// Write bytes to stdin with an explicit bounded timeout. On timeout,
-    /// cancellation or pipe error the stdin handle is dropped (poisoned) so a
-    /// partial frame can never be appended to by later writes.
+    /// Acquire the stdin writer lock within the caller's absolute deadline.
+    /// Another writer may hold the lock during a bounded nonblocking write, so
+    /// queue waiters poll the wake pipe instead of blocking indefinitely on
+    /// the mutex. Timing out while queued closes the stream fail-closed so no
+    /// queued/partial frame can follow a timed-out peer.
+    fn lock_stdin_until(
+        &self,
+        deadline: Instant,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, Option<ChildStdin>>> {
+        loop {
+            if self.stdin_closed.load(Ordering::Acquire) {
+                return Err(stdin_closed_error("stdin is closed"));
+            }
+            match self.stdin.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        self.wake_stdin_waiters();
+                        if let Ok(mut guard) = self.stdin.try_lock() {
+                            self.poison_stdin_locked(&mut guard);
+                        }
+                        return Err(stdin_timeout_error());
+                    }
+                    #[cfg(unix)]
+                    {
+                        let wait_ms = remaining.as_millis().clamp(1, 5) as libc::c_int;
+                        let mut pfd = libc::pollfd {
+                            fd: self.wake_read.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            self.wake_stdin_waiters();
+                            return Err(err);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write bytes to stdin with an explicit bounded timeout. The deadline
+    /// covers queueing behind another writer and every syscall in the write
+    /// loop; expiry before or between syscalls never writes further bytes. On
+    /// timeout, cancellation or pipe error the stdin handle is dropped
+    /// (poisoned) so a partial frame can never be appended to by later writes.
     pub fn write_stdin_timeout(&self, bytes: &[u8], timeout: Duration) -> std::io::Result<()> {
         if self.stdin_closed.load(Ordering::Acquire) {
             return Err(stdin_closed_error("stdin is closed"));
         }
         let deadline = Instant::now() + timeout;
-        let mut guard = self
-            .stdin
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.lock_stdin_until(deadline)?;
         if self.stdin_closed.load(Ordering::Acquire) || guard.is_none() {
+            self.poison_stdin_locked(&mut guard);
             return Err(stdin_closed_error("stdin is closed"));
         }
         #[cfg(not(unix))]
         {
-            let stdin = guard
-                .as_mut()
-                .ok_or_else(|| stdin_closed_error("stdin is closed"))?;
+            if Instant::now() >= deadline {
+                self.poison_stdin_locked(&mut guard);
+                return Err(stdin_timeout_error());
+            }
+            let stdin = match guard.as_mut() {
+                Some(stdin) => stdin,
+                None => {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin is closed"));
+                }
+            };
             return std::io::Write::write_all(stdin, bytes);
         }
         #[cfg(unix)]
@@ -1881,9 +1943,16 @@ impl BoundedStdioProcess {
                     self.poison_stdin_locked(&mut guard);
                     return Err(stdin_closed_error("stdin is closed"));
                 }
+                if Instant::now() >= deadline {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_timeout_error());
+                }
                 let fd = match guard.as_ref() {
                     Some(stdin) => stdin.as_raw_fd(),
-                    None => return Err(stdin_closed_error("stdin is closed")),
+                    None => {
+                        self.poison_stdin_locked(&mut guard);
+                        return Err(stdin_closed_error("stdin is closed"));
+                    }
                 };
                 let written = unsafe {
                     libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset)
@@ -1942,9 +2011,6 @@ impl BoundedStdioProcess {
                             self.poison_stdin_locked(&mut guard);
                             return Err(stdin_closed_error("stdin pipe closed"));
                         }
-                        if pfds[0].revents & libc::POLLOUT != 0 {
-                            continue;
-                        }
                         continue;
                     }
                     _ => {
@@ -1952,6 +2018,10 @@ impl BoundedStdioProcess {
                         return Err(err);
                     }
                 }
+            }
+            if self.stdin_closed.load(Ordering::Acquire) {
+                self.poison_stdin_locked(&mut guard);
+                return Err(stdin_closed_error("stdin is closed"));
             }
             Ok(())
         }

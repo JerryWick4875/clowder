@@ -50,6 +50,54 @@ impl PendingResponse {
     }
 }
 
+struct PendingRegistration {
+    state: Arc<ClientState>,
+    id: u64,
+    pending: Arc<PendingResponse>,
+    registered: bool,
+}
+
+impl PendingRegistration {
+    fn new(state: Arc<ClientState>, id: u64, pending: Arc<PendingResponse>) -> Self {
+        Self {
+            state,
+            id,
+            pending,
+            registered: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.registered = true;
+    }
+
+    fn rollback(&mut self, error: CodexClientError) {
+        if self.registered {
+            self.state
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.id);
+            self.pending.complete(Err(error));
+            self.registered = false;
+        }
+    }
+}
+
+impl Drop for PendingRegistration {
+    fn drop(&mut self) {
+        if self.registered {
+            self.state
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.id);
+            self.pending.complete(Err(CodexClientError::Closed));
+            self.registered = false;
+        }
+    }
+}
+
 struct ClientState {
     transport: Arc<dyn CodexTransport>,
     request_timeout: Duration,
@@ -199,6 +247,17 @@ impl CodexClient {
         self.state.server_requests_seen.load(Ordering::SeqCst)
     }
 
+    /// Number of pending request registrations; diagnostic for cancellation
+    /// and timeout cleanup tests.
+    #[doc(hidden)]
+    pub fn pending_request_count(&self) -> usize {
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     pub async fn send_notification(
         &self,
         method: &str,
@@ -234,6 +293,8 @@ impl CodexClient {
         let pending = Arc::new(PendingResponse {
             tx: Mutex::new(Some(tx)),
         });
+        let mut pending_guard =
+            PendingRegistration::new(Arc::clone(&self.state), id, Arc::clone(&pending));
         {
             // Check closed and enqueue atomically with close_all, so a closed
             // connection fails immediately instead of writing a request that
@@ -254,6 +315,7 @@ impl CodexClient {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(id, Arc::clone(&pending));
+            pending_guard.arm();
         }
         let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
@@ -262,12 +324,7 @@ impl CodexClient {
         let deadline = Instant::now() + self.request_timeout;
         let transport = Arc::clone(&self.state.transport);
         if let Err(error) = send_transport_blocking(transport, frame, deadline).await {
-            self.state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&id);
-            pending.complete(Err(error));
+            pending_guard.rollback(error);
             return Err(error);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -280,12 +337,7 @@ impl CodexClient {
             Some(Ok(result)) => result,
             Some(Err(_)) => Err(self.closed_reason()),
             None => {
-                self.state
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&id);
-                pending.complete(Err(CodexClientError::Timeout));
+                pending_guard.rollback(CodexClientError::Timeout);
                 Err(CodexClientError::Timeout)
             }
         }
@@ -429,6 +481,81 @@ fn fail_closed_server_request(frame: &Value, policy: ApprovalFailClosedPolicy) -
     }
 }
 
+struct SendState {
+    cancelled: bool,
+    writing: bool,
+}
+
+struct SendControl {
+    state: Mutex<SendState>,
+    deadline: Instant,
+    transport: Arc<dyn CodexTransport>,
+}
+
+impl SendControl {
+    fn begin_write(&self) -> Result<(), CodexClientError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled {
+            return Err(CodexClientError::Closed);
+        }
+        if Instant::now() >= self.deadline {
+            state.cancelled = true;
+            return Err(CodexClientError::Timeout);
+        }
+        state.writing = true;
+        Ok(())
+    }
+
+    fn finish_write(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.writing = false;
+    }
+
+    fn cancel(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.cancelled {
+            return;
+        }
+        state.cancelled = true;
+        let writing = state.writing;
+        drop(state);
+        if writing {
+            // An in-flight write may have deposited a partial frame: wake the
+            // writer and close the transport stream fail-closed.
+            self.transport.stop_blocking();
+        }
+    }
+}
+
+struct SendAttempt {
+    control: Arc<SendControl>,
+    armed: bool,
+}
+
+impl SendAttempt {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SendAttempt {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.control.cancel();
+        }
+    }
+}
+
 async fn send_transport_blocking(
     transport: Arc<dyn CodexTransport>,
     frame: Value,
@@ -438,15 +565,40 @@ async fn send_transport_blocking(
     if remaining.is_zero() {
         return Err(CodexClientError::Timeout);
     }
-    match tokio::time::timeout(
-        remaining,
-        tokio::task::spawn_blocking(move || transport.send(frame)),
-    )
-    .await
-    {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(CodexClientError::Closed),
-        Err(_) => Err(CodexClientError::Timeout),
+    let control = Arc::new(SendControl {
+        state: Mutex::new(SendState {
+            cancelled: false,
+            writing: false,
+        }),
+        deadline,
+        transport,
+    });
+    let mut attempt = SendAttempt {
+        control: Arc::clone(&control),
+        armed: true,
+    };
+    let closure_control = Arc::clone(&control);
+    let task = tokio::task::spawn_blocking(move || {
+        // Confirm validity immediately before the actual transport write.
+        closure_control.begin_write()?;
+        let result = closure_control.transport.send(frame);
+        closure_control.finish_write();
+        result
+    });
+    match tokio::time::timeout(remaining, task).await {
+        Ok(Ok(result)) => {
+            attempt.disarm();
+            result
+        }
+        Ok(Err(_)) => {
+            attempt.disarm();
+            Err(CodexClientError::Closed)
+        }
+        Err(_) => {
+            attempt.disarm();
+            control.cancel();
+            Err(CodexClientError::Timeout)
+        }
     }
 }
 
