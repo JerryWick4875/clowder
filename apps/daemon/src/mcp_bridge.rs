@@ -520,10 +520,93 @@ pub const RUNTIME_REAPER_JOIN_BUDGET: Duration = Duration::from_millis(750);
 const RUNTIME_REAPER_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const RUNTIME_REAPER_JOIN_POLL: Duration = Duration::from_millis(5);
 
+/// Fast-path slot count of the bounded lock-free handoff residual table
+/// (`LockFreeHandoffResiduals`): a fixed `[AtomicU64; 64]` slab with zero
+/// heap allocation.
+pub(super) const HANDOFF_FALLBACK_SLOTS: usize = 64;
+/// Default overflow slot count of the bounded lock-free handoff residual
+/// table: a fixed 8 KiB `Box<[AtomicU64]>` allocated once at construction
+/// (tests inject smaller capacities via `with_overflow_capacity`). Together
+/// with the fast path this yields the provable hard bound `64 + 1024`
+/// unconsumed residual entries (#204).
+pub(super) const HANDOFF_OVERFLOW_SLOTS: usize = 1024;
+
+/// Capacity / overflow observability of the bounded lock-free handoff
+/// residual table (#204). Pure capacities and counters: it never carries a
+/// path, pid list, capability or any other sensitive value, so its `Debug`
+/// output and the derived stderr warning are safe to emit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffResidualMetrics {
+    /// Fixed fast-path slot count (`64`).
+    pub fast_capacity: usize,
+    /// Fixed overflow slot count (default `1024`; smaller in tests).
+    pub overflow_capacity: usize,
+    /// Slots currently holding an entry, including credits reserved by
+    /// `record` calls still probing (at most one per concurrent caller).
+    /// Structural hard bound of stored entries: `fast_capacity +
+    /// overflow_capacity`.
+    pub current_occupied: usize,
+    /// Historical maximum of `current_occupied` (never reset by draining).
+    pub peak_occupied: usize,
+    /// Cumulative number of entries stored in the overflow table (never
+    /// reset by draining).
+    pub overflow_entries_recorded: u64,
+    /// Cumulative number of `record` calls that found every slot occupied
+    /// by a distinct entry (never reset). Each event latches
+    /// `overflow_active` until the next `drain_into`, which surfaces it as
+    /// `ResidualReason::ReaperHandoffFailed`.
+    pub overflow_saturated_events: u64,
+    /// Sticky saturation latch: `true` from the first saturated `record`
+    /// until `drain_into` converts it into a `ReaperHandoffFailed` residual.
+    pub overflow_active: bool,
+}
+
+impl Default for HandoffResidualMetrics {
+    fn default() -> Self {
+        Self {
+            fast_capacity: HANDOFF_FALLBACK_SLOTS,
+            overflow_capacity: HANDOFF_OVERFLOW_SLOTS,
+            current_occupied: 0,
+            peak_occupied: 0,
+            overflow_entries_recorded: 0,
+            overflow_saturated_events: 0,
+            overflow_active: false,
+        }
+    }
+}
+
+impl HandoffResidualMetrics {
+    /// `true` once the table ever had to use its overflow region or dropped
+    /// a record to saturation. Gates the one-line sanitized stderr warning
+    /// emitted by the non-`Drop` shutdown paths.
+    pub(crate) fn overflow_observed(&self) -> bool {
+        self.overflow_entries_recorded > 0 || self.overflow_saturated_events > 0
+    }
+}
+
+/// One-line sanitized stderr warning for the non-`Drop` shutdown paths
+/// (#204): numeric capacities / occupancy / overflow counters only, never a
+/// path, pid list, capability or token.
+pub(crate) fn format_handoff_overflow_warning(metrics: &HandoffResidualMetrics) -> String {
+    format!(
+        "警告：本地 MCP bridge 无锁交接残量槽表发生过溢出（快路径容量={} 溢出容量={} 峰值占用={} 当前占用={} 溢出条目累计={} 饱和次数累计={} 溢出标记={}）。",
+        metrics.fast_capacity,
+        metrics.overflow_capacity,
+        metrics.peak_occupied,
+        metrics.current_occupied,
+        metrics.overflow_entries_recorded,
+        metrics.overflow_saturated_events,
+        metrics.overflow_active
+    )
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BridgeShutdownReport {
     pub residual_pids: Vec<ResidualProcess>,
     pub runtime_cleanup_inconsistent: bool,
+    /// Capacity / overflow metrics of the host's bounded lock-free handoff
+    /// residual table (#204): counters only, never paths or credentials.
+    pub handoff_metrics: HandoffResidualMetrics,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2710,47 +2793,78 @@ mod linux_impl {
         }
     }
 
-    /// Wait-free/lock-free fallback residual sink for strictly non-blocking
-    /// `Drop` paths when the shared `residuals` mutex is contended
-    /// (`TryLockError::WouldBlock`).
+    /// Bounded wait-free/lock-free fallback residual sink for strictly
+    /// non-blocking `Drop` paths when the shared `residuals` mutex is
+    /// contended (`TryLockError::WouldBlock`) — #204 hard memory bound.
     ///
-    /// - Fast path (first 64 distinct entries): wait-free `[AtomicU64; 64]` slab
-    ///   with zero heap allocation and zero overwriting of occupied slots.
-    /// - Overflow path (>64 distinct unconsumed entries): lock-free unbounded
-    ///   multi-block MPSC queue (`tokio::sync::mpsc::UnboundedSender<u64>`) with
-    ///   zero `Mutex::lock()` on the `record()` / `Drop` path and zero silent
-    ///   overwrites.
-    /// - Defensive `overflowed: AtomicBool`: set only if the overflow queue
-    ///   cannot accept an entry; ALWAYS read in `drain_into` and `snapshot_into`
-    ///   and surfaced as `ResidualReason::ReaperHandoffFailed`.
-    pub(super) const HANDOFF_FALLBACK_SLOTS: usize = 64;
-
-    struct OverflowReceiverState {
-        rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
-        retained: Vec<u64>,
-    }
-
+    /// Two fixed-capacity pure-atomic tables with a provable hard memory
+    /// bound (zero heap allocation and zero lock after construction; no
+    /// unbounded channel, no growing `retained` buffer):
+    /// - Fast path (first 64 distinct entries): wait-free `[AtomicU64; 64]`
+    ///   slab, zero overwriting of occupied slots.
+    /// - Overflow path (>64 distinct unconsumed entries): fixed
+    ///   `Box<[AtomicU64]>` of `overflow_capacity` slots (default
+    ///   `HANDOFF_OVERFLOW_SLOTS = 1024`, 8 KiB) allocated once in
+    ///   `with_overflow_capacity`; `record` linearly probes the whole table.
+    /// - Dedup: a repeated `(pid, reason)` never consumes an extra slot
+    ///   (a failed CAS whose current value equals the packed entry returns).
+    ///   The only exception is two *concurrent* recordings of the same
+    ///   entry whose probes started at different offsets and both landed
+    ///   before either saw the other: that wastes at most one bounded slot
+    ///   per such race, never breaks the hard cap, and `snapshot_into` /
+    ///   `drain_into` deduplicate on output.
+    /// - Saturation: when all `64 + overflow_capacity` slots hold distinct
+    ///   entries NOTHING is overwritten; `overflowed` is latched, the
+    ///   saturated counter is bumped, and `snapshot_into` / `drain_into`
+    ///   surface it as `ResidualReason::ReaperHandoffFailed`.
+    /// - `record` (the `Drop` path) never calls `Mutex::lock()`, never
+    ///   allocates, never performs I/O and never panics; dropping this type
+    ///   only frees the single overflow allocation.
+    /// - Occupancy accounting is credit-based: `record` reserves its credit
+    ///   in `occupied_count` BEFORE publishing an entry and releases it on
+    ///   every non-storing exit, so a concurrent `drain_into` can never
+    ///   subtract a cleared slot whose credit does not exist yet (the
+    ///   counter cannot drift). `has_any_nonblocking` is therefore
+    ///   conservatively `true` while a `record` call is in flight.
     pub(super) struct LockFreeHandoffResiduals {
         entries: [AtomicU64; HANDOFF_FALLBACK_SLOTS],
         cursor: AtomicUsize,
-        overflow_tx: tokio::sync::mpsc::UnboundedSender<u64>,
-        overflow_rx: Mutex<OverflowReceiverState>,
-        overflow_pending: AtomicUsize,
+        overflow_entries: Box<[AtomicU64]>,
+        overflow_cursor: AtomicUsize,
+        /// Test-only switch that makes the overflow table behave as
+        /// unavailable (fast path only), exercising the saturation branch
+        /// without filling `HANDOFF_OVERFLOW_SLOTS` slots.
+        #[cfg(test)]
+        overflow_closed_for_test: AtomicBool,
+        occupied_count: AtomicUsize,
+        peak_occupied: AtomicUsize,
+        overflow_entries_recorded: AtomicU64,
+        overflow_saturated_events: AtomicU64,
         overflowed: AtomicBool,
     }
 
     impl LockFreeHandoffResiduals {
         pub(super) fn new() -> Self {
-            let (overflow_tx, overflow_rx) = tokio::sync::mpsc::unbounded_channel();
+            Self::with_overflow_capacity(HANDOFF_OVERFLOW_SLOTS)
+        }
+
+        /// Constructs the table with an explicit overflow capacity (tests
+        /// inject small values such as `0` / `16` / `64` to exercise the
+        /// hard bound). This is the only allocation of this type's lifetime.
+        pub(super) fn with_overflow_capacity(overflow_capacity: usize) -> Self {
             Self {
                 entries: std::array::from_fn(|_| AtomicU64::new(0)),
                 cursor: AtomicUsize::new(0),
-                overflow_tx,
-                overflow_rx: Mutex::new(OverflowReceiverState {
-                    rx: overflow_rx,
-                    retained: Vec::new(),
-                }),
-                overflow_pending: AtomicUsize::new(0),
+                overflow_entries: std::iter::repeat_with(|| AtomicU64::new(0))
+                    .take(overflow_capacity)
+                    .collect(),
+                overflow_cursor: AtomicUsize::new(0),
+                #[cfg(test)]
+                overflow_closed_for_test: AtomicBool::new(false),
+                occupied_count: AtomicUsize::new(0),
+                peak_occupied: AtomicUsize::new(0),
+                overflow_entries_recorded: AtomicU64::new(0),
+                overflow_saturated_events: AtomicU64::new(0),
                 overflowed: AtomicBool::new(false),
             }
         }
@@ -2777,118 +2891,174 @@ mod linux_impl {
             }
         }
 
-        pub(super) fn record(&self, pid: u32, reason: ResidualReason) {
-            let packed = Self::pack(pid, reason);
-            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
-            for offset in 0..HANDOFF_FALLBACK_SLOTS {
-                let idx = (start + offset) % HANDOFF_FALLBACK_SLOTS;
-                match self.entries[idx].compare_exchange(
-                    0,
-                    packed,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return,
-                    Err(existing) if existing == packed => return,
+        /// Lock-free insert of one packed entry into a fixed slot table by
+        /// linear probing from `start`: `Some(true)` = stored in a free slot,
+        /// `Some(false)` = already present (deduplicated, no slot consumed),
+        /// `None` = every slot holds a different entry (saturated; an
+        /// occupied slot is NEVER overwritten).
+        fn probe_insert(slots: &[AtomicU64], start: usize, packed: u64) -> Option<bool> {
+            let cap = slots.len();
+            for offset in 0..cap {
+                let idx = (start + offset) % cap;
+                match slots[idx].compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some(true),
+                    Err(existing) if existing == packed => return Some(false),
                     Err(_) => {}
                 }
             }
+            None
+        }
+
+        pub(super) fn record(&self, pid: u32, reason: ResidualReason) {
+            let packed = Self::pack(pid, reason);
+            // Reserve the occupancy credit BEFORE publishing an entry so a
+            // concurrent `drain_into` never subtracts a cleared slot whose
+            // credit does not exist yet (see the type-level invariant).
+            self.occupied_count.fetch_add(1, Ordering::AcqRel);
+            let fast_start = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
+            if let Some(stored) = Self::probe_insert(&self.entries, fast_start, packed) {
+                self.finish_record(stored);
+                return;
+            }
             // Fast-path slab is full of distinct unconsumed entries: NEVER
-            // overwrite any occupied slot. Push into the lock-free unbounded
-            // MPSC block queue (zero Mutex::lock on sender/Drop path).
-            self.overflow_pending.fetch_add(1, Ordering::Release);
-            if self.overflow_tx.send(packed).is_err() {
-                self.overflow_pending.fetch_sub(1, Ordering::AcqRel);
-                self.overflowed.store(true, Ordering::Release);
+            // overwrite any occupied slot; fall through to the fixed
+            // overflow table (or saturate when it cannot accept entries).
+            if !self.overflow_accepts_entries() {
+                self.finish_record_saturated();
+                return;
+            }
+            let overflow_start =
+                self.overflow_cursor.fetch_add(1, Ordering::Relaxed) % self.overflow_entries.len();
+            if let Some(stored) = Self::probe_insert(&self.overflow_entries, overflow_start, packed)
+            {
+                if stored {
+                    self.overflow_entries_recorded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.finish_record(stored);
+                return;
+            }
+            // Whole table (64 + overflow_capacity distinct entries) is full.
+            self.finish_record_saturated();
+        }
+
+        /// Consumes the reserved occupancy credit on a storing insert
+        /// (`stored == true`, also refreshing the peak) or releases it on a
+        /// deduplicated insert (`stored == false`).
+        #[inline(always)]
+        fn finish_record(&self, stored: bool) {
+            if stored {
+                let now = self.occupied_count.load(Ordering::Acquire);
+                self.peak_occupied.fetch_max(now, Ordering::AcqRel);
+            } else {
+                self.occupied_count.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        /// Releases the reserved credit (nothing was stored) and latches the
+        /// sticky overflow marker together with its saturated counter.
+        #[inline(always)]
+        fn finish_record_saturated(&self) {
+            self.occupied_count.fetch_sub(1, Ordering::AcqRel);
+            self.overflow_saturated_events
+                .fetch_add(1, Ordering::Relaxed);
+            self.overflowed.store(true, Ordering::Release);
+        }
+
+        /// `true` when the overflow table may accept entries: it has at
+        /// least one slot and is not closed by a test.
+        #[inline(always)]
+        fn overflow_accepts_entries(&self) -> bool {
+            #[cfg(not(test))]
+            {
+                !self.overflow_entries.is_empty()
+            }
+            #[cfg(test)]
+            {
+                !self.overflow_entries.is_empty()
+                    && !self.overflow_closed_for_test.load(Ordering::Acquire)
             }
         }
 
         pub(super) fn has_any_nonblocking(&self) -> bool {
-            self.overflow_pending.load(Ordering::Acquire) > 0
-                || self.overflowed.load(Ordering::Acquire)
-                || self.entries.iter().any(|s| s.load(Ordering::Acquire) != 0)
+            if self.overflowed.load(Ordering::Acquire)
+                || self.occupied_count.load(Ordering::Acquire) > 0
+            {
+                return true;
+            }
+            // Defense-in-depth linearizable fallback: the fixed 8.5 KiB of
+            // slots (L1-resident, < 1 µs) are scanned only when the O(1)
+            // counters read empty, so a published entry can never yield a
+            // false `false`.
+            self.entries.iter().any(|s| s.load(Ordering::Acquire) != 0)
+                || self
+                    .overflow_entries
+                    .iter()
+                    .any(|s| s.load(Ordering::Acquire) != 0)
         }
 
         pub(super) fn drain_into(&self, out: &mut Vec<ResidualProcess>) {
+            let mut drained = 0usize;
             for slot in &self.entries {
-                let packed = slot.swap(0, Ordering::AcqRel);
-                if let Some(item) = Self::unpack(packed) {
+                if let Some(item) = Self::unpack(slot.swap(0, Ordering::AcqRel)) {
+                    drained += 1;
                     Self::push_unique(out, item);
                 }
             }
-            let mut drained_overflow = 0usize;
-            {
-                let mut state = self
-                    .overflow_rx
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                for packed in state.retained.drain(..) {
-                    drained_overflow += 1;
-                    if let Some(item) = Self::unpack(packed) {
-                        Self::push_unique(out, item);
-                    }
-                }
-                while let Ok(packed) = state.rx.try_recv() {
-                    drained_overflow += 1;
-                    if let Some(item) = Self::unpack(packed) {
-                        Self::push_unique(out, item);
-                    }
+            for slot in &self.overflow_entries {
+                if let Some(item) = Self::unpack(slot.swap(0, Ordering::AcqRel)) {
+                    drained += 1;
+                    Self::push_unique(out, item);
                 }
             }
-            if drained_overflow > 0 {
-                self.overflow_pending
-                    .fetch_sub(drained_overflow, Ordering::AcqRel);
+            if drained > 0 {
+                self.occupied_count.fetch_sub(drained, Ordering::AcqRel);
             }
             if self.overflowed.swap(false, Ordering::AcqRel) {
-                Self::push_unique(
-                    out,
-                    ResidualProcess {
-                        pid: std::process::id(),
-                        reason: ResidualReason::ReaperHandoffFailed,
-                    },
-                );
+                Self::push_unique(out, Self::handoff_failed_marker());
             }
         }
 
         pub(super) fn snapshot_into(&self, out: &mut Vec<ResidualProcess>) {
             for slot in &self.entries {
-                let packed = slot.load(Ordering::Acquire);
-                if let Some(item) = Self::unpack(packed) {
+                if let Some(item) = Self::unpack(slot.load(Ordering::Acquire)) {
                     Self::push_unique(out, item);
                 }
             }
-            {
-                let mut state = self
-                    .overflow_rx
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                while let Ok(packed) = state.rx.try_recv() {
-                    state.retained.push(packed);
-                }
-                for &packed in &state.retained {
-                    if let Some(item) = Self::unpack(packed) {
-                        Self::push_unique(out, item);
-                    }
+            for slot in &self.overflow_entries {
+                if let Some(item) = Self::unpack(slot.load(Ordering::Acquire)) {
+                    Self::push_unique(out, item);
                 }
             }
             if self.overflowed.load(Ordering::Acquire) {
-                Self::push_unique(
-                    out,
-                    ResidualProcess {
-                        pid: std::process::id(),
-                        reason: ResidualReason::ReaperHandoffFailed,
-                    },
-                );
+                Self::push_unique(out, Self::handoff_failed_marker());
+            }
+        }
+
+        /// Non-blocking capacity / overflow observability (#204).
+        pub(super) fn metrics(&self) -> HandoffResidualMetrics {
+            HandoffResidualMetrics {
+                fast_capacity: HANDOFF_FALLBACK_SLOTS,
+                overflow_capacity: self.overflow_entries.len(),
+                current_occupied: self.occupied_count.load(Ordering::Acquire),
+                peak_occupied: self.peak_occupied.load(Ordering::Acquire),
+                overflow_entries_recorded: self.overflow_entries_recorded.load(Ordering::Acquire),
+                overflow_saturated_events: self.overflow_saturated_events.load(Ordering::Acquire),
+                overflow_active: self.overflowed.load(Ordering::Acquire),
+            }
+        }
+
+        #[inline(always)]
+        fn handoff_failed_marker() -> ResidualProcess {
+            ResidualProcess {
+                pid: std::process::id(),
+                reason: ResidualReason::ReaperHandoffFailed,
             }
         }
 
         #[cfg(test)]
         pub(super) fn close_overflow_for_test(&self) {
-            let mut state = self
-                .overflow_rx
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            state.rx.close();
+            self.overflow_closed_for_test.store(true, Ordering::Release);
         }
     }
 
@@ -4945,7 +5115,7 @@ mod linux_impl {
 
         /// Best-effort residual snapshot that never waits on the residuals
         /// mutex (`try_lock`): whatever the mutex does not yield right now is
-        /// read from the wait-free fallback ring instead. Used on bounded
+        /// read from the wait-free fallback table instead. Used on bounded
         /// exit paths right after a `ReaperHandoffFailed` was recorded via
         /// `record_residual_nonblocking`, which stores into exactly one of the
         /// two sinks, so the record is always observable here.
@@ -4957,6 +5127,13 @@ mod linux_impl {
             };
             self.handoff_fallback.snapshot_into(&mut out);
             out
+        }
+
+        /// Non-blocking capacity / overflow metrics of the bounded lock-free
+        /// handoff residual table shared with this worker's reaper (#204):
+        /// counters only, never paths or credentials.
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            self.handoff_fallback.metrics()
         }
 
         /// `true` once the dedicated reaper thread has exited (or was already
@@ -6249,6 +6426,7 @@ mod linux_impl {
                         .unwrap_or_else(|poison| poison.into_inner())
                         .clone(),
                     runtime_cleanup_inconsistent: false,
+                    handoff_metrics: handoff_fallback.metrics(),
                 };
                 if let Some(tx) = drain_reply.take() {
                     let _ = tx.send(report);
@@ -7087,7 +7265,7 @@ mod linux_impl {
         }
 
         /// Returns a non-destructive snapshot of all currently recorded
-        /// residuals (merging the lock-free Drop fallback ring).
+        /// residuals (merging the bounded lock-free Drop fallback table).
         pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
             let mut out = self
                 .reaper_residuals
@@ -7096,6 +7274,13 @@ mod linux_impl {
                 .clone();
             self.handoff_fallback.snapshot_into(&mut out);
             out
+        }
+
+        /// Non-blocking capacity / overflow metrics of the bounded lock-free
+        /// handoff residual table shared with the `bridge-spawner-reaper`
+        /// (#204): counters only, never paths or credentials.
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            self.handoff_fallback.metrics()
         }
 
         pub fn locked_binary_dev_ino(&self) -> (u64, u64) {
@@ -7547,9 +7732,12 @@ mod linux_impl {
         pub async fn shutdown(&self) -> BridgeShutdownReport {
             self.closed.store(true, Ordering::Release);
             if self.shutdown_completed.swap(true, Ordering::AcqRel) {
+                // Idempotent re-entry: no second stderr warning (the first
+                // call already reported any handoff overflow).
                 return BridgeShutdownReport {
                     residual_pids: self.residual_snapshot(),
                     runtime_cleanup_inconsistent: false,
+                    handoff_metrics: self.handoff_fallback.metrics(),
                 };
             }
             self.reconcile_closed_grants();
@@ -7669,6 +7857,10 @@ mod linux_impl {
             // Merge all residuals (including any recorded by the reaper during
             // its final exit steps or by a bounded join timeout) BEFORE
             // deciding whether `runtime_instance.shutdown(...)` retains ledgers.
+            // Handoff-table metrics are captured right before this final
+            // drain so the report reflects the occupancy that produced the
+            // residuals; cumulative counters survive the drain anyway.
+            let handoff_metrics = self.handoff_fallback.metrics();
             {
                 let mut guard = self
                     .reaper_residuals
@@ -7710,6 +7902,12 @@ mod linux_impl {
                         reason: ResidualReason::RuntimeCleanupFailed,
                     });
                 }
+            }
+            report.handoff_metrics = handoff_metrics;
+            // Non-`Drop` path only (#204): one sanitized line, numeric
+            // counters only, emitted solely when the table ever overflowed.
+            if handoff_metrics.overflow_observed() {
+                eprintln!("{}", format_handoff_overflow_warning(&handoff_metrics));
             }
             report
         }
@@ -9318,6 +9516,10 @@ mod non_linux_impl {
             Vec::new()
         }
 
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            HandoffResidualMetrics::default()
+        }
+
         pub(super) fn reaper_finished(&self) -> bool {
             true
         }
@@ -9380,6 +9582,10 @@ mod non_linux_impl {
 
         pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
             Vec::new()
+        }
+
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            HandoffResidualMetrics::default()
         }
 
         pub fn spawn_owned_bridge(
@@ -9577,6 +9783,10 @@ pub struct RuntimeCleanupExitReport {
     /// timeout), `RuntimeCleanupFailed` (ledger cleanup error), or anything
     /// the reaper recorded. Never empty when `!reaper_stopped`.
     pub residuals: Vec<ResidualProcess>,
+    /// Capacity / overflow metrics of the dedicated reaper's bounded
+    /// lock-free handoff residual table (#204): counters only, never paths
+    /// or credentials. Default capacities when no reaper was spawned.
+    pub handoff_metrics: HandoffResidualMetrics,
 }
 
 /// Owns the connection-level `BridgeRuntimeInstance` plus its dedicated
@@ -9660,6 +9870,12 @@ impl BridgeRuntimeCleanupGuard {
             Some(joined) if reaper_stopped => joined.residual_snapshot(),
             _ => Vec::new(),
         };
+        // Captured while the worker (and its residual sinks) is still owned
+        // here, i.e. before a still-alive reaper moves to the lingering owner.
+        let handoff_metrics = worker
+            .as_ref()
+            .map(BridgeRuntimeCleanupWorker::handoff_residual_metrics)
+            .unwrap_or_default();
         let mut has_residuals =
             self.has_residuals.load(Ordering::Acquire) || !reaper_stopped || !residuals.is_empty();
         let runtime = self.runtime.take();
@@ -9688,10 +9904,16 @@ impl BridgeRuntimeCleanupGuard {
                 residuals.len()
             );
         }
+        // Non-`Drop` path only (#204): one sanitized line, numeric counters
+        // only, emitted solely when the handoff table ever overflowed.
+        if handoff_metrics.overflow_observed() {
+            eprintln!("{}", format_handoff_overflow_warning(&handoff_metrics));
+        }
         RuntimeCleanupExitReport {
             reaper_stopped,
             ledger_retained,
             residuals,
+            handoff_metrics,
         }
     }
 }
@@ -15932,6 +16154,429 @@ pub(crate) mod tests {
             pid: self_pid,
             reason: ResidualReason::ReaperHandoffFailed,
         }));
+    }
+
+    /// #204 regression: the handoff table has a PROVABLE hard memory bound.
+    /// With `with_overflow_capacity(16)` (total `64 + 16 = 80`), 200 distinct
+    /// `(pid, reason)` entries plus re-recorded duplicates must never
+    /// overwrite an occupied slot, duplicates must never consume a slot or
+    /// count as saturation, repeated `snapshot_into` must be idempotent and
+    /// non-growing, and `drain_into` must clear the live state while the
+    /// cumulative metrics stay observable.
+    #[test]
+    fn handoff_residuals_hard_cap_never_overwrites_and_reports_saturation_metrics() {
+        // PIDs >= 2^24 can never collide with the `std::process::id()` marker
+        // (Linux `pid_max` <= 4_194_304), so the `+1` counts below are exact.
+        const PID_BASE: u32 = 16_000_000;
+        const OVERFLOW_CAP: usize = 16;
+        const HARD_CAP: usize = HANDOFF_FALLBACK_SLOTS + OVERFLOW_CAP;
+        let all_reasons = [
+            ResidualReason::UnreapedAfterSigkill,
+            ResidualReason::EchildStillAlive,
+            ResidualReason::WaitpidError,
+            ResidualReason::ReaperHandoffFailed,
+            ResidualReason::SignalFailed,
+            ResidualReason::AcquireRollbackFailed,
+            ResidualReason::RuntimeCleanupFailed,
+        ];
+        let self_pid = std::process::id();
+        let marker = ResidualProcess {
+            pid: self_pid,
+            reason: ResidualReason::ReaperHandoffFailed,
+        };
+
+        // --- Part 1: hard cap 64 + 16 = 80 with 200 distinct + 80 duplicates ---
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(OVERFLOW_CAP);
+        assert_eq!(
+            fb.metrics(),
+            HandoffResidualMetrics {
+                fast_capacity: HANDOFF_FALLBACK_SLOTS,
+                overflow_capacity: OVERFLOW_CAP,
+                ..HandoffResidualMetrics::default()
+            }
+        );
+        assert!(!fb.has_any_nonblocking());
+
+        let mut expected = Vec::with_capacity(HARD_CAP);
+        for i in 0..200u32 {
+            let pid = PID_BASE + i;
+            let reason = all_reasons[(i as usize) % all_reasons.len()];
+            fb.record(pid, reason);
+            if (i as usize) < HARD_CAP {
+                expected.push(ResidualProcess { pid, reason });
+            }
+        }
+        // Re-recording the first 80 entries must be deduplicated: no extra
+        // slot, no saturation event, no change in occupancy.
+        for item in &expected {
+            fb.record(item.pid, item.reason);
+        }
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, HARD_CAP, "{metrics:?}");
+        assert_eq!(metrics.peak_occupied, HARD_CAP, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        assert_eq!(
+            metrics.overflow_saturated_events, 120,
+            "the 120 over-cap distinct entries must each count one saturation event"
+        );
+        assert!(metrics.overflow_active);
+        assert!(fb.has_any_nonblocking());
+
+        // 10 idempotent snapshots: the 80 exact entries plus the
+        // `ReaperHandoffFailed` marker, never growing, never destructive.
+        for pass in 1..=10 {
+            let mut snap = Vec::new();
+            fb.snapshot_into(&mut snap);
+            assert_eq!(
+                snap.len(),
+                HARD_CAP + 1,
+                "snapshot pass {pass} must return exactly 80 entries + marker"
+            );
+            for item in &expected {
+                assert!(
+                    snap.contains(item),
+                    "snapshot pass {pass} missing {:?} (slot overwritten?)",
+                    item
+                );
+            }
+            assert!(
+                snap.contains(&marker),
+                "snapshot pass {pass} missing marker"
+            );
+        }
+        assert_eq!(fb.metrics().current_occupied, HARD_CAP);
+
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), HARD_CAP + 1);
+        for item in &expected {
+            assert!(drained.contains(item), "drain missing {:?}", item);
+        }
+        assert!(drained.contains(&marker));
+        assert!(!fb.has_any_nonblocking());
+
+        // Live state cleared, cumulative history retained and observable.
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0);
+        assert!(!after.overflow_active);
+        assert_eq!(after.peak_occupied, HARD_CAP);
+        assert_eq!(after.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        assert_eq!(after.overflow_saturated_events, 120);
+
+        // After the drain the table is fully reusable: a fresh distinct
+        // entry lands in the fast path with no overflow latch.
+        fb.record(PID_BASE + 999, ResidualReason::WaitpidError);
+        let reused = fb.metrics();
+        assert_eq!(reused.current_occupied, 1);
+        assert!(!reused.overflow_active);
+        assert_eq!(reused.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        let mut reused_snap = Vec::new();
+        fb.snapshot_into(&mut reused_snap);
+        assert_eq!(
+            reused_snap,
+            vec![ResidualProcess {
+                pid: PID_BASE + 999,
+                reason: ResidualReason::WaitpidError,
+            }]
+        );
+
+        // --- Part 2: zero overflow capacity => fast path only (64) ---
+        let fb_fast_only = LockFreeHandoffResiduals::with_overflow_capacity(0);
+        assert_eq!(fb_fast_only.metrics().overflow_capacity, 0);
+        for i in 0..(HANDOFF_FALLBACK_SLOTS + 3) as u32 {
+            fb_fast_only.record(PID_BASE + 2_000 + i, ResidualReason::EchildStillAlive);
+        }
+        let fast_only = fb_fast_only.metrics();
+        assert_eq!(fast_only.current_occupied, HANDOFF_FALLBACK_SLOTS);
+        assert_eq!(fast_only.peak_occupied, HANDOFF_FALLBACK_SLOTS);
+        assert_eq!(fast_only.overflow_entries_recorded, 0);
+        assert_eq!(fast_only.overflow_saturated_events, 3);
+        assert!(fast_only.overflow_active);
+        let mut fast_only_snap = Vec::new();
+        fb_fast_only.snapshot_into(&mut fast_only_snap);
+        assert_eq!(fast_only_snap.len(), HANDOFF_FALLBACK_SLOTS + 1);
+        for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+            assert!(fast_only_snap.contains(&ResidualProcess {
+                pid: PID_BASE + 2_000 + i,
+                reason: ResidualReason::EchildStillAlive,
+            }));
+        }
+        assert!(fast_only_snap.contains(&marker));
+    }
+
+    /// #204 regression: under sustained `residuals` mutex contention with a
+    /// stopped reaper (nothing drains), 8 threads hammering the `Drop`-path
+    /// `record_residual_nonblocking` 10,000 times (over-cap distinct PIDs
+    /// interleaved with repeated PIDs) must stay strictly bounded and
+    /// non-blocking: every thread finishes fast without panicking, the table
+    /// never exceeds `64 + cap` occupied slots, and the saturation surfaces
+    /// as an observable `ReaperHandoffFailed` on the next drain.
+    #[test]
+    fn handoff_residuals_sustained_mutex_contention_with_stopped_reaper_stays_bounded() {
+        const PID_BASE: u32 = 16_000_000;
+        const OVERFLOW_CAP: usize = 64;
+        const HARD_CAP: usize = HANDOFF_FALLBACK_SLOTS + OVERFLOW_CAP;
+        const THREADS: u32 = 8;
+        const CALLS_PER_THREAD: u32 = 1_250; // 10,000 recordings in total
+        let all_reasons = [
+            ResidualReason::UnreapedAfterSigkill,
+            ResidualReason::EchildStillAlive,
+            ResidualReason::WaitpidError,
+            ResidualReason::ReaperHandoffFailed,
+            ResidualReason::SignalFailed,
+            ResidualReason::AcquireRollbackFailed,
+            ResidualReason::RuntimeCleanupFailed,
+        ];
+
+        let residuals = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let fallback = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(
+            OVERFLOW_CAP,
+        ));
+
+        // Simulate a reaper that stopped without draining while the shared
+        // `residuals` mutex stays held: every recording must go lock-free.
+        let held = residuals.lock().unwrap();
+        let started = Instant::now();
+        let mut handles = Vec::with_capacity(THREADS as usize);
+        for t in 0..THREADS {
+            let r = Arc::clone(&residuals);
+            let f = Arc::clone(&fallback);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..CALLS_PER_THREAD {
+                    let (pid, reason) = if j % 2 == 0 {
+                        // Over-cap distinct entries: 8 x 625 = 5,000 distinct.
+                        (
+                            PID_BASE + t * 2_000 + j,
+                            all_reasons[((t + j) as usize) % all_reasons.len()],
+                        )
+                    } else {
+                        // Repeated entries shared by every thread: 50 distinct.
+                        (
+                            PID_BASE + 20_000 + (j % 50),
+                            ResidualReason::ReaperHandoffFailed,
+                        )
+                    };
+                    record_residual_nonblocking(&r, &f, pid, reason);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("recording thread must not panic");
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            held.is_empty(),
+            "held mutex must have forced all 10,000 recordings onto the lock-free table"
+        );
+        drop(held);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "10,000 lock-free recordings must complete quickly, took {elapsed:?}"
+        );
+
+        let metrics = fallback.metrics();
+        assert!(
+            metrics.current_occupied <= HARD_CAP,
+            "hard cap violated: {metrics:?}"
+        );
+        assert_eq!(metrics.current_occupied, HARD_CAP, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        assert!(metrics.overflow_saturated_events > 0, "{metrics:?}");
+        assert!(
+            metrics.overflow_saturated_events <= 10_000 - HARD_CAP as u64,
+            "{metrics:?}"
+        );
+        assert!(metrics.overflow_active);
+        // Peak counts reserved credits too, so under 8 concurrent recorders
+        // it may exceed the stored-entry bound by at most one per thread.
+        assert!(
+            metrics.peak_occupied >= HARD_CAP
+                && metrics.peak_occupied <= HARD_CAP + THREADS as usize,
+            "{metrics:?}"
+        );
+        assert!(fallback.has_any_nonblocking());
+
+        // `snapshot_into` and `drain_into` deduplicate on output, so both
+        // yield the same set. Cross-thread repeats of one `(pid, reason)`
+        // may concurrently land in two slots (both probes started at
+        // different offsets before either CAS completed); that only wastes
+        // a bounded slot and never breaks the hard cap or the output.
+        let mut snapshot = Vec::new();
+        fallback.snapshot_into(&mut snapshot);
+        assert!(
+            snapshot.len() >= 2 && snapshot.len() <= HARD_CAP + 1,
+            "{snapshot:?}"
+        );
+        let marker = ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        };
+        assert!(
+            snapshot.contains(&marker),
+            "saturation marker missing: {snapshot:?}"
+        );
+        assert!(snapshot.iter().all(|r| r == &marker || r.pid >= PID_BASE));
+
+        let mut drained = Vec::new();
+        fallback.drain_into(&mut drained);
+        assert_eq!(
+            drained.len(),
+            snapshot.len(),
+            "drain must export the snapshot set"
+        );
+        assert!(drained.contains(&marker));
+        let after = fallback.metrics();
+        assert_eq!(after.current_occupied, 0);
+        assert!(!after.overflow_active);
+        assert_eq!(after.peak_occupied, metrics.peak_occupied);
+        assert_eq!(
+            after.overflow_entries_recorded,
+            metrics.overflow_entries_recorded
+        );
+        assert_eq!(
+            after.overflow_saturated_events,
+            metrics.overflow_saturated_events
+        );
+    }
+
+    /// #204 observability: `HandoffResidualMetrics` and the derived one-line
+    /// shutdown warning carry numeric capacities / counters only — never a
+    /// `/`, path, pid list or credential — and the default report exposes
+    /// the production `64 + 1024` capacities with zeroed counters.
+    #[test]
+    fn handoff_residual_metrics_and_shutdown_warning_line_are_sanitized() {
+        let default = HandoffResidualMetrics::default();
+        assert_eq!(default.fast_capacity, 64);
+        assert_eq!(default.overflow_capacity, 1024);
+        assert_eq!(default.fast_capacity, HANDOFF_FALLBACK_SLOTS);
+        assert_eq!(default.overflow_capacity, HANDOFF_OVERFLOW_SLOTS);
+        assert_eq!(default.current_occupied, 0);
+        assert_eq!(default.peak_occupied, 0);
+        assert_eq!(default.overflow_entries_recorded, 0);
+        assert_eq!(default.overflow_saturated_events, 0);
+        assert!(!default.overflow_active);
+        assert!(!default.overflow_observed());
+        assert!(!format!("{default:?}").contains('/'));
+
+        let report = BridgeShutdownReport::default();
+        assert_eq!(report.handoff_metrics, default);
+        assert!(!format!("{report:?}").contains('/'));
+
+        let overflowed = HandoffResidualMetrics {
+            current_occupied: 1088,
+            peak_occupied: 1088,
+            overflow_entries_recorded: 1024,
+            overflow_saturated_events: 7,
+            overflow_active: true,
+            ..HandoffResidualMetrics::default()
+        };
+        assert!(overflowed.overflow_observed());
+        assert!(!format!("{overflowed:?}").contains('/'));
+        let line = format_handoff_overflow_warning(&overflowed);
+        assert_eq!(line.lines().count(), 1, "exactly one stderr line: {line}");
+        assert!(!line.contains('/'), "no path separator: {line}");
+        for needle in ["64", "1024", "1088", "7", "true"] {
+            assert!(line.contains(needle), "warning must carry {needle}: {line}");
+        }
+        // Only the overflow counters gate the warning, never the capacities.
+        assert!(
+            HandoffResidualMetrics {
+                overflow_entries_recorded: 1,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+        assert!(
+            HandoffResidualMetrics {
+                overflow_saturated_events: 1,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+        assert!(
+            !HandoffResidualMetrics {
+                current_occupied: 1088,
+                peak_occupied: 1088,
+                overflow_active: true,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+    }
+
+    /// #204 production wiring: the dedicated runtime-cleanup reaper shares
+    /// its bounded handoff table with `BridgeRuntimeCleanupWorker`, whose
+    /// `handoff_residual_metrics()` exposes the default `64 + 1024` hard cap
+    /// and the saturation produced by a held-mutex burst; the sticky marker
+    /// surfaces as an observable `ReaperHandoffFailed` once the reaper
+    /// drains, while the cumulative counters stay exported afterwards.
+    #[test]
+    fn bridge_runtime_cleanup_worker_handoff_metrics_expose_default_caps_and_saturation() {
+        const PID_BASE: u32 = 16_000_000;
+        let hard_cap = HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS;
+        let (handoff, mut worker) = BridgeRuntimeCleanupHandoff::spawn_dedicated().unwrap();
+        let initial = worker.handoff_residual_metrics();
+        assert_eq!(initial, HandoffResidualMetrics::default());
+        assert_eq!(initial.fast_capacity, 64);
+        assert_eq!(initial.overflow_capacity, 1024);
+
+        // Reaper stopped (never drains) + shared `residuals` mutex held:
+        // twice the hard cap in distinct entries must saturate at exactly
+        // `64 + 1024` occupied slots.
+        let held = worker.residuals.lock().unwrap();
+        for i in 0..(2 * hard_cap) as u32 {
+            record_residual_nonblocking(
+                &worker.residuals,
+                &worker.handoff_fallback,
+                PID_BASE + i,
+                ResidualReason::ReaperHandoffFailed,
+            );
+        }
+        let saturated = worker.handoff_residual_metrics();
+        assert_eq!(saturated.current_occupied, hard_cap, "{saturated:?}");
+        assert_eq!(saturated.peak_occupied, hard_cap, "{saturated:?}");
+        assert_eq!(
+            saturated.overflow_entries_recorded,
+            HANDOFF_OVERFLOW_SLOTS as u64
+        );
+        assert_eq!(
+            saturated.overflow_saturated_events, hard_cap as u64,
+            "{saturated:?}"
+        );
+        assert!(saturated.overflow_active);
+        assert!(saturated.overflow_observed());
+        assert!(held.is_empty());
+        // While the mutex stays held the reaper cannot drain, so the
+        // best-effort `try_residual_snapshot` (mutex `WouldBlock` => fallback
+        // table only) deterministically sees the whole saturated table.
+        let snapshot = worker.try_residual_snapshot();
+        assert_eq!(snapshot.len(), hard_cap + 1);
+        assert!(snapshot.iter().any(
+            |r| r.pid == std::process::id() && r.reason == ResidualReason::ReaperHandoffFailed
+        ));
+        drop(held);
+
+        // The healthy reaper drains the table on its next loop pass and then
+        // exits; after the bounded join there is no concurrent drainer left,
+        // so the exported set is exactly the drained table plus the marker.
+        assert_eq!(worker.stop_and_join(), RuntimeReaperStopOutcome::Joined);
+        drop(handoff);
+        let exported = worker.residual_snapshot();
+        assert_eq!(exported.len(), hard_cap + 1, "{exported:?}");
+        assert!(exported.iter().any(
+            |r| r.pid == std::process::id() && r.reason == ResidualReason::ReaperHandoffFailed
+        ));
+        let after = worker.handoff_residual_metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active);
+        assert_eq!(after.peak_occupied, hard_cap);
+        assert_eq!(
+            after.overflow_entries_recorded,
+            HANDOFF_OVERFLOW_SLOTS as u64
+        );
+        assert_eq!(after.overflow_saturated_events, hard_cap as u64);
+        assert!(after.overflow_observed());
     }
 
     /// Non-blocking production residual sink regression:
