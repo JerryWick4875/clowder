@@ -44,7 +44,7 @@
 - 新增 `AdapterCapabilities`，明确声明并默认全闭（`false` / 空）：`interactions`、`supports_interrupt`、`supports_permission_reject_message`、`supports_history_replay`、`supports_steer`（Codex PD02 为 `false`；本阶段不实现外部 steer 协议）、`supports_tool_injection`、`supports_config_options` 与 `config_options`。
 - 新增 `CapabilitiesCache`，按 `(connection_generation, instance_id)` 与 `(connection_generation, instance_id, session_id)` 存储能力；会话级能力只能在实例能力已确认后保守收窄（`restrict_with`），不能放宽未启用的布尔位。会话已确认的空 `config_options` 列表保持为空，不继承实例列表。
 - 每次连接建立切换新代次（`attach_outbound*`）或当前活跃连接断开（`detach_outbound`）立即清空旧代次全部实例与会话能力；迟到的旧代次断开或并发探测写入均被忽略，未探测、探测失败或无法确认一律清空并 fail-closed。
-- 当缓存没有明确声明 `supports_permission_reject_message == true` 时，携带拒绝理由的权限拒绝在调用上游前即 fail-closed 返回 `InteractionOutcome::Unsupported`，并释放本地 claim 以便无附言重试。
+- 当缓存没有明确声明 `supports_permission_reject_message == true` 时，携带拒绝理由的权限拒绝在写入本地 claim 与调用上游前即 fail-closed 返回 `InteractionOutcome::Unsupported`，不创建 claim，因此不会产生 claim 冲突，调用方可无附言重试。
 
 ## 备选方案
 

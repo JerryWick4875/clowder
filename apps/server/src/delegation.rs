@@ -1387,7 +1387,11 @@ impl DelegationHandleManager {
         clock()
     }
 
-    pub fn set_clock_for_test(&self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) {
+    /// Test-only clock injection. Production builds do not compile this
+    /// method, so embedders cannot change TTL/frequency/cleanup timing through
+    /// the public API; production always uses `auth::now_unix_secs`.
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_test(&self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) {
         match self.clock.lock() {
             Ok(mut guard) => *guard = clock,
             Err(poisoned) => {
@@ -7064,6 +7068,28 @@ mod target_handle_unit_tests {
             }
         }
         assert!(hit_429, "total byte budget must enforce 429 limit_exceeded");
+    }
+
+    #[test]
+    fn manager_default_clock_is_system_time_and_test_clock_is_instance_local() {
+        let before = crate::auth::now_unix_secs();
+        let default_manager = DelegationHandleManager::new();
+        let observed = default_manager.now();
+        let after = crate::auth::now_unix_secs();
+        assert!(
+            observed >= before && observed <= after,
+            "production default clock must track system time"
+        );
+
+        default_manager.set_clock_for_test(Arc::new(|| 1_234_567));
+        assert_eq!(default_manager.now(), 1_234_567);
+        // Injection is scoped to the instance under test; another manager
+        // (production constructor) must keep using the system clock.
+        let other_manager = DelegationHandleManager::new();
+        assert!(
+            other_manager.now() > 1_234_567,
+            "test clock injection must not affect other managers"
+        );
     }
 
     #[test]

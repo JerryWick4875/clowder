@@ -2355,6 +2355,16 @@ async fn read_full_http_request(
     (request_line, headers, body)
 }
 
+fn is_peer_close_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
 async fn broker_client_request(
     base_url: &str,
     method: &str,
@@ -2372,11 +2382,36 @@ async fn broker_client_request(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     ));
-    stream.write_all(request.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    stream.flush().await.unwrap();
+    // Write headers and body in ONE syscall so an early-rejecting broker
+    // cannot observe only the headers, respond, and close while the body is
+    // still being sent (closing with unread bytes triggers TCP RST).
+    let mut wire = request.into_bytes();
+    wire.extend_from_slice(body);
+    if let Err(error) = stream.write_all(&wire).await {
+        assert!(
+            is_peer_close_error(&error),
+            "unexpected broker request write error: {error}"
+        );
+    }
+    if let Err(error) = stream.flush().await {
+        assert!(
+            is_peer_close_error(&error),
+            "unexpected broker request flush error: {error}"
+        );
+    }
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => response.extend_from_slice(&chunk[..read]),
+            // A broker that rejected a request without draining its body may
+            // close with unread bytes (RST). Once the complete response has
+            // been read, treat that transport reset as normal connection end.
+            Err(error) if is_peer_close_error(&error) && !response.is_empty() => break,
+            Err(error) => panic!("unexpected broker response read error: {error}"),
+        }
+    }
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")

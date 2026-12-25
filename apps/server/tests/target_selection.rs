@@ -2801,9 +2801,17 @@ async fn server_sync_done_narrows_per_session_without_clearing_other_sessions() 
     let mut first_cleared = Value::Null;
     for _ in 0..100 {
         first_cleared = session_detail(&server, &client, &cookie, &session_one).await;
-        if first_cleared["target_capabilities"]["capabilities"]["supports_interrupt"]["state"]
-            == json!("blocked")
-            && first_cleared["target_capabilities"]["interrupt_capability"] == json!("unknown")
+        // The previous `Scoped` record for session one already had
+        // `supports_interrupt` blocked/unknown (it only narrowed that field).
+        // Wait for the NeedsVerification fail-closed state across ALL fields,
+        // notably `interactions.permission`, so the poll cannot stop before
+        // the new sync_done frame is applied.
+        let caps = &first_cleared["target_capabilities"];
+        if caps["capabilities"]["supports_interrupt"]["state"] == json!("blocked")
+            && caps["capabilities"]["interactions"]["permission"]["state"] == json!("blocked")
+            && caps["interrupt_capability"] == json!("unknown")
+            && caps["supports_interrupt"] == json!(false)
+            && caps["interactions"] == json!([])
         {
             break;
         }

@@ -1,10 +1,12 @@
 //! Daemon-side safe file tree/read integration and V02 security tests (ADR-0022).
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +35,112 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+const PERMISSION_TEST_CHILD_ENV: &str = "CLOWDER_FILES_PERMISSION_TEST_CHILD";
+
+/// Run a filtered test in a copy of this integration-test binary and assert
+/// exactly one test executed and passed. Used by environment-shaping tests
+/// (unprivileged uid, long `TMPDIR`) without mutating the parent test process.
+fn run_filtered_self_test(
+    exe: &Path,
+    test_name: &str,
+    configure: impl FnOnce(&mut Command),
+) -> std::process::Output {
+    let mut cmd = Command::new(exe);
+    cmd.arg(test_name).arg("--exact").arg("--test-threads=1");
+    configure(&mut cmd);
+    let output = cmd.output().expect("spawn filtered self test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "filtered self test {test_name} failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("1 passed; 0 failed"),
+        "filtered self test {test_name} did not execute exactly one passing test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    output
+}
+
+fn unprivileged_ids() -> (libc::uid_t, libc::gid_t) {
+    let name = CString::new("nobody").unwrap();
+    // SAFETY: `getpwnam` returns either null or a pointer to static passwd data
+    // that is only read immediately here.
+    unsafe {
+        let passwd = libc::getpwnam(name.as_ptr());
+        if !passwd.is_null() {
+            let uid = (*passwd).pw_uid;
+            let gid = (*passwd).pw_gid;
+            if uid != 0 && gid != 0 {
+                return (uid, gid);
+            }
+        }
+    }
+    (65534, 65534)
+}
+
+/// Root bypasses DAC permission checks, so the real 000/no-search scenarios
+/// must run as a non-root uid. When already root, copy the test binary to a
+/// world-traversable short directory under `/tmp` and re-exec only this test
+/// after dropping groups/gid/uid. Non-root runs execute the body directly.
+fn run_unprivileged_if_root(test_name: &str) -> bool {
+    if std::env::var_os(PERMISSION_TEST_CHILD_ENV).is_some() {
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "permission test child must run as non-root"
+        );
+        return false;
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        return false;
+    }
+    let (uid, gid) = unprivileged_ids();
+    let staging = tempfile::Builder::new()
+        .prefix("clw-perm-")
+        .tempdir_in("/tmp")
+        .expect("create short root staging dir under /tmp");
+    std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let binary = staging.path().join("files-test");
+    std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run_filtered_self_test(&binary, test_name, |cmd| {
+        cmd.current_dir("/tmp")
+            .env_remove("TMPDIR")
+            .env(PERMISSION_TEST_CHILD_ENV, "1");
+        // SAFETY: only async-signal-safe credential setup syscalls run in the
+        // forked child before exec; the closure captures only integer ids.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::setgroups(0, std::ptr::null());
+                if libc::setgid(gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::geteuid() == 0 || libc::getegid() == 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                }
+                Ok(())
+            });
+        }
+    });
+    true
+}
+
+/// Short temp root for Unix socket paths: `sun_path` is limited to 108 bytes,
+/// so ignore a potentially long `TMPDIR` and prefer the standard short roots.
+fn short_socket_tempdir() -> tempfile::TempDir {
+    for base in ["/tmp", "/var/tmp"] {
+        if let Ok(dir) = tempfile::Builder::new().prefix("clw-s").tempdir_in(base) {
+            return dir;
+        }
+    }
+    tempfile::tempdir().unwrap()
+}
+
 struct DaemonFileFixture {
     _temp: tempfile::TempDir,
     state_dir: PathBuf,
@@ -50,7 +158,10 @@ struct DaemonFileFixture {
 
 impl DaemonFileFixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::new_with_temp(tempfile::tempdir().unwrap())
+    }
+
+    fn new_with_temp(temp: tempfile::TempDir) -> Self {
         let state_dir = temp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -330,7 +441,7 @@ async fn file_request_uses_persisted_session_binding() {
 
 #[tokio::test]
 async fn rejects_non_regular_file() {
-    let fx = DaemonFileFixture::new();
+    let fx = DaemonFileFixture::new_with_temp(short_socket_tempdir());
     let sub = fx.workspace.join("subdir");
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(fx.outside.join("secret.txt"), "outside").unwrap();
@@ -390,6 +501,24 @@ async fn rejects_non_regular_file() {
         .await;
     assert!(!tree_link.ok);
     assert_eq!(tree_link.error.as_deref(), Some("symlink_not_allowed"));
+}
+
+#[test]
+fn rejects_non_regular_file_stays_stable_under_long_tmpdir() {
+    // A TMPDIR longer than the 108-byte Unix socket path limit used to make
+    // the fixture socket bind fail with SUN_LEN. Re-run the test in a child
+    // process whose TMPDIR is deliberately too long for socket bindings.
+    let root = tempfile::tempdir().unwrap();
+    let long_root = root.path().join("x".repeat(120));
+    std::fs::create_dir_all(&long_root).unwrap();
+    assert!(long_root.as_os_str().len() > 107);
+    run_filtered_self_test(
+        &std::env::current_exe().unwrap(),
+        "rejects_non_regular_file",
+        |cmd| {
+            cmd.env("TMPDIR", &long_root);
+        },
+    );
 }
 
 #[tokio::test]
@@ -684,6 +813,9 @@ async fn expected_generation_mismatch_is_forbidden() {
 
 #[tokio::test]
 async fn tree_enforces_hard_depth_and_node_limits_and_permission_errors() {
+    if run_unprivileged_if_root("tree_enforces_hard_depth_and_node_limits_and_permission_errors") {
+        return;
+    }
     let fx = DaemonFileFixture::new();
     // Create a 10-level nested directory to exercise FILE_TREE_MAX_DEPTH (8).
     let mut deep = fx.workspace.clone();
@@ -735,22 +867,21 @@ async fn tree_enforces_hard_depth_and_node_limits_and_permission_errors() {
     assert_eq!(nodes_tree.nodes.len(), FILE_TREE_MAX_NODES);
     assert!(validate_file_response(&nodes_tree));
 
-    // Unreadable file returns `permission_denied` (skip assertion only if running as root).
-    if unsafe { libc::geteuid() } != 0 {
-        let locked = fx.workspace.join("locked.txt");
-        std::fs::write(&locked, "secret").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let denied = fx
-            .files
-            .handle(
-                fx.read_req("fil_perm_deny_00000003", "locked.txt", 1),
-                Some(1),
-            )
-            .await;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!denied.ok);
-        assert_eq!(denied.error.as_deref(), Some("permission_denied"));
-    }
+    // Unreadable file returns `permission_denied` (root runs this test as an
+    // unprivileged child so DAC checks are enforced instead of skipped).
+    let locked = fx.workspace.join("locked.txt");
+    std::fs::write(&locked, "secret").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fx
+        .files
+        .handle(
+            fx.read_req("fil_perm_deny_00000003", "locked.txt", 1),
+            Some(1),
+        )
+        .await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!denied.ok);
+    assert_eq!(denied.error.as_deref(), Some("permission_denied"));
 }
 
 #[tokio::test]
@@ -1046,7 +1177,7 @@ async fn timeout_retains_session_and_global_permits_until_worker_exits() {
 
 #[tokio::test]
 async fn tree_reports_unreadable_files_and_does_not_drop_fstatat_errors() {
-    if unsafe { libc::geteuid() } == 0 {
+    if run_unprivileged_if_root("tree_reports_unreadable_files_and_does_not_drop_fstatat_errors") {
         return;
     }
     let fx = DaemonFileFixture::new();
