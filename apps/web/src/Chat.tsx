@@ -1900,7 +1900,10 @@ function referenceStaleness(
  * Upper bound on remembered panel / Server verdicts. The table is keyed by
  * logical target and normally holds a handful of entries; the cap keeps a
  * long-lived tab bounded even when sessions and drafts churn. The least
- * recently observed targets are dropped first.
+ * recently observed targets are dropped first, except for targets a draft
+ * still references (`draftObservationKeys`): dropping their verdict would
+ * silently turn a stale draft reference sendable again, so those stay until
+ * a newer verdict replaces them or the draft lets go of them.
  */
 export const MAX_REFERENCE_OBSERVATIONS = 64
 
@@ -1915,15 +1918,42 @@ function sameObservation(left: ReferenceObservation, right: ReferenceObservation
 }
 
 /**
+ * Observation-table keys of every logical target a draft still references.
+ * Their verdicts are never evicted (see `applyReferenceObservation`): a
+ * stale reference must stay stale until the user updates or removes it, not
+ * become sendable because the panel happened to observe enough other targets
+ * afterwards.
+ */
+function draftObservationKeys(drafts: Record<string, DraftEntry>): Set<string> {
+  const keys = new Set<string>()
+  for (const entry of Object.values(drafts)) {
+    for (const reference of entry.references) {
+      keys.add(
+        observationKey(
+          reference.binding.session_id,
+          reference.kind,
+          reference.path,
+          reference.diff_scope,
+        ),
+      )
+    }
+  }
+  return keys
+}
+
+/**
  * Stores the latest verdict for one logical target and keeps the table
  * bounded: a changed verdict moves the target to the most-recent position and
  * the least recently observed entries are dropped past
- * `MAX_REFERENCE_OBSERVATIONS`. An identical verdict returns the same object
- * (keeping its position) so React can skip the update.
+ * `MAX_REFERENCE_OBSERVATIONS`, skipping every key in `protectedTargets`
+ * (so the table may exceed the cap while drafts reference more targets than
+ * that). An identical verdict returns the same object (keeping its position)
+ * so React can skip the update.
  */
 export function applyReferenceObservation(
   current: Record<string, ReferenceObservation>,
   observation: ReferenceObservation,
+  protectedTargets: ReadonlySet<string> = new Set(),
 ): Record<string, ReferenceObservation> {
   const key = observationKey(
     observation.sessionId,
@@ -1936,9 +1966,15 @@ export function applyReferenceObservation(
   const next = { ...current }
   delete next[key]
   next[key] = observation
-  const surplus = Object.keys(next).length - MAX_REFERENCE_OBSERVATIONS
+  const ordered = Object.keys(next)
+  let surplus = ordered.length - MAX_REFERENCE_OBSERVATIONS
   if (surplus > 0) {
-    for (const evicted of Object.keys(next).slice(0, surplus)) delete next[evicted]
+    for (const evicted of ordered) {
+      if (surplus <= 0) break
+      if (protectedTargets.has(evicted)) continue
+      delete next[evicted]
+      surplus -= 1
+    }
   }
   return next
 }
@@ -3222,7 +3258,8 @@ export function Chat({
   // Latest panel verdict per (session, kind, path, scope); survives panel
   // unmounts so a reference observed stale stays stale until re-added. The
   // table is bounded by MAX_REFERENCE_OBSERVATIONS (least recently observed
-  // targets are dropped first) so a long-lived tab cannot grow it without limit.
+  // targets are dropped first, never ones a draft still references) so a
+  // long-lived tab cannot grow it without limit.
   const [referenceObservations, setReferenceObservations] = useState<
     Record<string, ReferenceObservation>
   >({})
@@ -3547,7 +3584,12 @@ export function Chat({
   )
 
   const observeReference = useCallback((observation: ReferenceObservation) => {
-    setReferenceObservations((current) => applyReferenceObservation(current, observation))
+    // Evaluated per call against the latest rendered drafts: a reference the
+    // user has removed since is no longer protected, one just added is.
+    const protectedTargets = draftObservationKeys(draftsRef.current)
+    setReferenceObservations((current) =>
+      applyReferenceObservation(current, observation, protectedTargets),
+    )
   }, [])
 
   // References are added only inside an existing session (the Server rejects
@@ -4321,10 +4363,24 @@ export function Chat({
      * digest it was issued against, so only a draft reference that still
      * carries that exact digest is covered (a manual retry replays the
      * references the Server persisted, which the draft may have updated since).
+     *
+     * Before writing, the verdict is checked against the draft reference that
+     * owns the same logical target right now. The table keeps one verdict per
+     * target, so a verdict about a digest the draft no longer carries (the
+     * retry of an older request) must not be stored: it would replace the
+     * panel verdict that keeps the current draft reference stale and make it
+     * sendable again. With no draft reference for the target the verdict is
+     * stored as before, so a reference restored into the draft later starts
+     * out stale.
      */
     function markReferencesStale(code: string) {
       if (references.length === 0 || !REFERENCE_FAILURE_CODES.has(code)) return
+      const draftReferencesNow = draftsRef.current[startSessionId!]?.references ?? []
       for (const reference of references) {
+        const current = draftReferencesNow.find(
+          (item) => referenceTargetKey(item) === referenceTargetKey(reference),
+        )
+        if (current && referenceIdentity(current) !== referenceIdentity(reference)) continue
         observeReference({
           sessionId: startSessionId!,
           kind: reference.kind,

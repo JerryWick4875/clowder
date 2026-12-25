@@ -3053,6 +3053,7 @@ test('会话视图挂载 Git 差异面板：默认不请求，打开后按当前
 
 const DIGEST_A = 'a'.repeat(64)
 const DIGEST_B = 'b'.repeat(64)
+const DIGEST_C = 'c'.repeat(64)
 const DIGEST_D = 'd'.repeat(64)
 
 function refBinding(sessionId: string, generation = 7) {
@@ -3419,6 +3420,8 @@ test('刷新后内容截断或失去权限立即把草稿引用标失效并阻�
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
   expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
+  // Enter in the composer (not on the focused tree item) must not send.
+  await user.click(textbox)
   await user.keyboard('{Enter}')
   await new Promise((done) => setTimeout(done, 300))
   expect(posts).toHaveLength(0)
@@ -3950,6 +3953,112 @@ test('手动重试旧请求的 Server 判定只覆盖摘要一致的引用：摘
   expect(textbox).toHaveProperty('value', '当前草稿')
 })
 
+test('面板把草稿引用判失效后，手动重试旧请求（旧摘要）得到的 request_conflict 不覆盖面板判定、不解除当前草稿的失效；更新为面板最新摘要后恢复发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const persisted = fileReference('a.txt', DIGEST_A)
+  const detailWithUncertain = {
+    ...detailA,
+    requests: [
+      {
+        request_id: 'req_a_uncertain_00001',
+        session_id: 'clw_ses_a',
+        text: '带旧引用的原消息',
+        state: 'uncertain',
+        error: 'request_timeout',
+        created_at: 1,
+        updated_at: 2,
+        references: [persisted],
+      },
+    ],
+    events: [],
+  }
+  let aReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {},
+    { clw_ses_a: detailWithUncertain, clw_ses_b: detailB },
+  )
+  // a.txt reads: D1 (added to the draft), D2 (draft updated), D3 (panel only).
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      const digest = aReads === 1 ? DIGEST_A : aReads === 2 ? DIGEST_B : DIGEST_C
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${aReads}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('带旧引用的原消息')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '当前草稿')
+
+  // The draft still carries D1, so the retried request's verdict covers it.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([persisted])
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // The panel re-reads D2 and the draft is updated to it: fresh again.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+
+  // The panel re-reads D3: the draft's D2 is stale by the panel verdict.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // Retrying the old request replays D1 once more. That verdict is about D1,
+  // which the draft no longer carries: it must not replace the panel's D3
+  // verdict, which is what keeps the draft's D2 stale and send blocked.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([persisted])
+  // The retry control is re-enabled only after the verdict was processed.
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: '按原请求 ID 重试' })).toHaveProperty('disabled', false),
+  )
+  expect(screen.getByText(/请求标识与已有内容不一致/)).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.queryByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  // Enter in the composer (not on the focused retry control) must not send.
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(2)
+  expect(textbox).toHaveProperty('value', '当前草稿')
+
+  // Updating the draft to the panel's current digest restores sending.
+  await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(3))
+  expect(posts[2]?.references).toEqual([fileReference('a.txt', DIGEST_C)])
+  expect(posts[2]?.request_id).not.toBe('req_a_uncertain_00001')
+})
+
 test('引用观察表有上限：相同判定不新建对象，判定变化刷新新鲜度，超出上限时淘汰最久未观察的目标', () => {
   function usable(path: string, digest = DIGEST_A): ReferenceObservation {
     return {
@@ -4004,6 +4113,157 @@ test('引用观察表有上限：相同判定不新建对象，判定变化刷�
     reason: 'request_conflict',
     digest: DIGEST_A,
   })
+})
+
+test('引用观察表淘汰跳过草稿仍在引用的目标：超限时淘汰最久未观察的其他目标，解除引用后才可被淘汰', () => {
+  function target(sessionId: string, path: string): string {
+    return JSON.stringify([sessionId, 'file', path, ''])
+  }
+  function unusable(path: string): Extract<ReferenceObservation, { status: 'unusable' }> {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file',
+      path,
+      diffScope: null,
+      status: 'unusable',
+      reason: 'permission_denied',
+    }
+  }
+  const protectedTargets = new Set([target('clw_ses_a', 'a.txt')])
+  let table: Record<string, ReferenceObservation> = {}
+  table = applyReferenceObservation(table, unusable('a.txt'), protectedTargets)
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, unusable(`f${index}.txt`), protectedTargets)
+  }
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(applyReferenceObservation(table, unusable('a.txt'), protectedTargets)).toBe(table)
+
+  // a.txt is the oldest entry; the draft still references it, so the overflow
+  // drops the oldest unprotected target instead.
+  table = applyReferenceObservation(table, unusable('f64.txt'), protectedTargets)
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  let paths = Object.values(table).map((observation) => observation.path)
+  expect(paths).toContain('a.txt')
+  expect(paths).toContain('f64.txt')
+  expect(paths).not.toContain('f1.txt')
+  // A newer verdict for the protected target still replaces it in place.
+  table = applyReferenceObservation(
+    table,
+    { ...unusable('a.txt'), reason: 'file_not_found' },
+    protectedTargets,
+  )
+  expect(table[target('clw_ses_a', 'a.txt')]).toMatchObject({ reason: 'file_not_found' })
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+
+  // Protection is checked against the current drafts at eviction time and by
+  // exact key: once no draft references the target it is evicted like any
+  // other, and another session's draft does not protect it.
+  table = {}
+  table = applyReferenceObservation(table, unusable('a.txt'), protectedTargets)
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, unusable(`f${index}.txt`), protectedTargets)
+  }
+  table = applyReferenceObservation(
+    table,
+    unusable('f64.txt'),
+    new Set([target('clw_ses_b', 'a.txt')]),
+  )
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  paths = Object.values(table).map((observation) => observation.path)
+  expect(paths).not.toContain('a.txt')
+  expect(paths).toContain('f64.txt')
+
+  // Once nothing else is evictable, a protected table may exceed the cap
+  // rather than drop a verdict a draft depends on.
+  table = {}
+  for (let index = 1; index <= MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, unusable(`f${index}.txt`))
+  }
+  const allProtected = new Set([...Object.keys(table), target('clw_ses_a', 'f65.txt')])
+  const grown = applyReferenceObservation(table, unusable('f65.txt'), allProtected)
+  expect(Object.keys(grown)).toHaveLength(MAX_REFERENCE_OBSERVATIONS + 1)
+  expect(Object.keys(grown)).toContain(target('clw_ses_a', 'f65.txt'))
+})
+
+test('观察表淘汰不影响草稿引用：草稿引用被面板判失效后再观察 64 个其他目标仍禁用按钮与 Enter、不发请求；重新添加有效引用后恢复发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  // Unreadable tree nodes report their verdict as soon as they are activated,
+  // which is the cheapest way to observe 64 other targets through the panel.
+  const others = Array.from({ length: MAX_REFERENCE_OBSERVATIONS }, (_, index) => `f${index + 1}.txt`)
+  let aReads = 0
+  const base = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/tree?')) {
+      return json(
+        200,
+        fileEnvelope('tree', '', 'clw_ses_a', 7, {
+          nodes: [
+            refTreeNode('a.txt'),
+            ...others.map((path) => ({ ...refTreeNode(path), readable: false, error: 'permission_denied' })),
+          ],
+        }),
+      )
+    }
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      const digest = aReads === 1 ? DIGEST_A : aReads === 2 ? DIGEST_B : DIGEST_C
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${aReads}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  const tree = within(panel).getByRole('tree', { name: '工作区文件树' })
+  await user.click(await within(tree).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '淘汰测试')
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+
+  // The panel re-reads a.txt with a new digest: the draft's D1 is stale.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // 64 other targets overflow the table; a.txt is the oldest entry and would
+  // be evicted if verdicts for draft references were not kept.
+  for (const path of others) {
+    fireEvent.click(tree.querySelector<HTMLButtonElement>(`button[role="treeitem"][data-path="${path}"]`)!)
+  }
+  await waitFor(() => expect(within(panel).getByRole('alert').textContent).toContain('没有权限读取该项'))
+  expect(within(panel).getByText('f64.txt', { selector: 'code' })).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  // Enter in the composer (not on the focused tree item) must not send.
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(0)
+  expect(textbox).toHaveProperty('value', '淘汰测试')
+
+  // Removing the stale reference alone is enough to send without references.
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+
+  // Re-adding the complete, current read (D3) makes the draft sendable again.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('随消息提交')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_C)])
 })
 
 test('切换会话后旧会话面板的迟到预览响应不会把当前引用标失效，也不会改动其他会话的草稿引用', async () => {
