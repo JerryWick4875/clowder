@@ -452,9 +452,221 @@ pub fn validate_target_capability_projection(
     true
 }
 
-/// Deserialize the optional projection field tolerantly: a malformed or
-/// newer-shaped projection becomes `None` (and therefore `blocked`) instead of
-/// failing the whole frame. Everything else on the frame stays usable.
+/// Bounded reason why a present `TargetResponse.capabilities` field failed
+/// wire parsing or validation. Never retains arbitrary raw payload text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityParseErrorKind {
+    NullValue,
+    WrongType,
+    MalformedShape,
+    ValidationFailed,
+}
+
+/// Bounded diagnostic for `TargetCapabilitiesWire::PresentInvalid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityProjectionInvalid {
+    pub raw_present: bool,
+    pub parse_error_kind: CapabilityParseErrorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Tri-state parse result for `TargetResponse.capabilities` on the wire.
+/// Preserves the distinction between `Absent` (legacy Daemon compatibility
+/// path) and `PresentInvalid` (must fail closed, never falling back to cache).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetCapabilitiesWire {
+    Absent,
+    PresentValid(TargetCapabilityProjection),
+    PresentInvalid(CapabilityProjectionInvalid),
+}
+
+impl TargetCapabilitiesWire {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    pub fn is_present_invalid(&self) -> bool {
+        matches!(self, Self::PresentInvalid(_))
+    }
+
+    pub fn as_valid(&self) -> Option<&TargetCapabilityProjection> {
+        match self {
+            Self::PresentValid(projection) => Some(projection),
+            Self::Absent | Self::PresentInvalid(_) => None,
+        }
+    }
+}
+
+/// `TargetResponse` paired with the exact wire tri-state of its `capabilities`
+/// field. Server WSS ingress and `TargetBroker` use this wrapper so malformed
+/// or unknown-shaped projections are never silently normalized into `Absent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetResponseWire {
+    pub response: TargetResponse,
+    pub capabilities_wire: TargetCapabilitiesWire,
+}
+
+impl TargetResponseWire {
+    /// Lift an already-constructed `TargetResponse` (e.g. from unit tests) into
+    /// a tri-state wire wrapper.
+    pub fn from_response(response: TargetResponse) -> Self {
+        let capabilities_wire = match response.capabilities.clone() {
+            Some(projection) => TargetCapabilitiesWire::PresentValid(projection),
+            None => TargetCapabilitiesWire::Absent,
+        };
+        Self {
+            response,
+            capabilities_wire,
+        }
+    }
+
+    /// Projection visible to consumers: `None` for `!ok` or non-`PresentValid`.
+    pub fn effective_capabilities(&self) -> Option<&TargetCapabilityProjection> {
+        self.response
+            .ok
+            .then_some(self.capabilities_wire.as_valid())
+            .flatten()
+    }
+}
+
+fn validate_raw_capability_entry(value: &serde_json::Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.len() != 2 {
+        return false;
+    }
+    let Some(state) = obj.get("state").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(source) = obj.get("source").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match state {
+        "supported" | "unsupported" => matches!(source, "probe" | "adapter_projection"),
+        "blocked" => source == "unknown",
+        _ => false,
+    }
+}
+
+fn validate_raw_capability_projection_shape(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    const ALLOWED_TOP_KEYS: &[&str] = &[
+        "tool",
+        "instance_id",
+        "connection_generation",
+        "interactions",
+        "supports_interrupt",
+        "supports_history_replay",
+        "supports_permission_reject_message",
+        "supports_steer",
+        "supports_tool_injection",
+        "supports_config_options",
+        "config_options",
+    ];
+    for key in map.keys() {
+        if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
+            return false;
+        }
+    }
+    let Some(interactions) = map.get("interactions").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if interactions.len() != 2
+        || !interactions
+            .get("permission")
+            .is_some_and(validate_raw_capability_entry)
+        || !interactions
+            .get("question")
+            .is_some_and(validate_raw_capability_entry)
+    {
+        return false;
+    }
+    for key in [
+        "supports_interrupt",
+        "supports_history_replay",
+        "supports_permission_reject_message",
+        "supports_steer",
+        "supports_tool_injection",
+        "supports_config_options",
+    ] {
+        if !map.get(key).is_some_and(validate_raw_capability_entry) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse a `TargetResponse` JSON value while preserving the tri-state wire
+/// semantics of `capabilities`: `Absent`, `PresentValid`, or `PresentInvalid`.
+pub fn parse_target_response_value(
+    value: serde_json::Value,
+) -> Result<TargetResponseWire, serde_json::Error> {
+    let Some(mut obj) = value.as_object().cloned() else {
+        // Delegate to `TargetResponse` so serde produces its standard error.
+        let response: TargetResponse = serde_json::from_value(value)?;
+        return Ok(TargetResponseWire::from_response(response));
+    };
+    let bounded_request_id = obj
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    let capabilities_wire = match obj.remove("capabilities") {
+        None => TargetCapabilitiesWire::Absent,
+        Some(serde_json::Value::Null) => {
+            TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+                raw_present: true,
+                parse_error_kind: CapabilityParseErrorKind::NullValue,
+                request_id: bounded_request_id,
+            })
+        }
+        Some(serde_json::Value::Object(cap_map)) => {
+            if !validate_raw_capability_projection_shape(&cap_map) {
+                TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+                    raw_present: true,
+                    parse_error_kind: CapabilityParseErrorKind::MalformedShape,
+                    request_id: bounded_request_id,
+                })
+            } else {
+                match serde_json::from_value::<TargetCapabilityProjection>(
+                    serde_json::Value::Object(cap_map),
+                ) {
+                    Ok(projection) => TargetCapabilitiesWire::PresentValid(projection),
+                    Err(_) => TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+                        raw_present: true,
+                        parse_error_kind: CapabilityParseErrorKind::MalformedShape,
+                        request_id: bounded_request_id,
+                    }),
+                }
+            }
+        }
+        Some(_) => TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+            raw_present: true,
+            parse_error_kind: CapabilityParseErrorKind::WrongType,
+            request_id: bounded_request_id,
+        }),
+    };
+    let mut response: TargetResponse = serde_json::from_value(serde_json::Value::Object(obj))?;
+    response.capabilities = capabilities_wire.as_valid().cloned();
+    Ok(TargetResponseWire {
+        response,
+        capabilities_wire,
+    })
+}
+
+/// Parse a `TargetResponse` JSON string while preserving tri-state `capabilities`.
+pub fn parse_target_response(text: &str) -> Result<TargetResponseWire, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    parse_target_response_value(value)
+}
+
+/// Deserialize the optional projection field tolerantly on standalone
+/// `TargetResponse` values. Server ingress must use `parse_target_response`
+/// to distinguish `Absent` from `PresentInvalid`.
 fn deserialize_optional_capability_projection<'de, D>(
     deserializer: D,
 ) -> Result<Option<TargetCapabilityProjection>, D::Error>
@@ -4332,5 +4544,126 @@ mod chat_reference_tests {
             canonical_chat_references(&total).unwrap_err(),
             "invalid_request"
         );
+    }
+
+    #[test]
+    fn target_response_wire_preserves_tristate_capabilities_without_raw_payload() {
+        let base_json = serde_json::json!({
+            "type": TARGET_RESPONSE_TYPE,
+            "request_id": "tgt_tri_0001",
+            "environment_id": "env-demo",
+            "action": TARGET_ACTION_CHECK_DIRECTORY,
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": "/workspace/demo",
+            "canonical_directory": "/workspace/demo",
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "supports_delegation": true
+        });
+
+        // 1. Absent: legacy Daemon without capabilities field.
+        let absent = parse_target_response_value(base_json.clone()).unwrap();
+        assert_eq!(absent.capabilities_wire, TargetCapabilitiesWire::Absent);
+        assert!(absent.response.capabilities.is_none());
+        assert!(absent.effective_capabilities().is_none());
+
+        // 2. PresentValid: full valid projection.
+        let valid_projection = TargetCapabilityProjection {
+            tool: TOOL_OPENCODE.into(),
+            instance_id: "oc-demo".into(),
+            connection_generation: 3,
+            interactions: InteractionCapabilityEntries {
+                permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+            },
+            supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_history_replay: CapabilityEntry::confirmed(
+                true,
+                CapabilitySource::AdapterProjection,
+            ),
+            supports_permission_reject_message: CapabilityEntry::BLOCKED,
+            supports_steer: CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection),
+            supports_tool_injection: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_config_options: CapabilityEntry::BLOCKED,
+            config_options: Vec::new(),
+        };
+        let mut valid_json = base_json.clone();
+        valid_json["capabilities"] = serde_json::to_value(&valid_projection).unwrap();
+        let present_valid = parse_target_response_value(valid_json).unwrap();
+        assert_eq!(
+            present_valid.capabilities_wire,
+            TargetCapabilitiesWire::PresentValid(valid_projection.clone())
+        );
+        assert_eq!(
+            present_valid.effective_capabilities(),
+            Some(&valid_projection)
+        );
+
+        // 3. PresentInvalid: null, wrong type, malformed shape, unknown field,
+        // unknown state enum, or blocked+non-unknown source all stay PresentInvalid.
+        let cases = [
+            (serde_json::Value::Null, CapabilityParseErrorKind::NullValue),
+            (
+                serde_json::json!("secret_raw_payload_never_retained"),
+                CapabilityParseErrorKind::WrongType,
+            ),
+            (serde_json::json!(42), CapabilityParseErrorKind::WrongType),
+            (
+                serde_json::json!({
+                    "tool": "opencode",
+                    "instance_id": "oc-demo",
+                    "connection_generation": "3",
+                    "brand_new_field": "secret_value"
+                }),
+                CapabilityParseErrorKind::MalformedShape,
+            ),
+            (
+                {
+                    let mut bad_enum = serde_json::to_value(&valid_projection).unwrap();
+                    bad_enum["supports_steer"]["state"] = serde_json::json!("someday");
+                    bad_enum
+                },
+                CapabilityParseErrorKind::MalformedShape,
+            ),
+            (
+                {
+                    let mut bad_blocked = serde_json::to_value(&valid_projection).unwrap();
+                    bad_blocked["supports_config_options"] =
+                        serde_json::json!({"state": "blocked", "source": "probe"});
+                    bad_blocked
+                },
+                CapabilityParseErrorKind::MalformedShape,
+            ),
+            (
+                {
+                    let mut extra_key = serde_json::to_value(&valid_projection).unwrap();
+                    extra_key["extra"] = serde_json::json!(true);
+                    extra_key
+                },
+                CapabilityParseErrorKind::MalformedShape,
+            ),
+        ];
+
+        for (bad_cap, expected_kind) in cases {
+            let mut malformed = base_json.clone();
+            malformed["capabilities"] = bad_cap;
+            let parsed = parse_target_response(&malformed.to_string()).unwrap();
+            assert_eq!(
+                parsed.capabilities_wire,
+                TargetCapabilitiesWire::PresentInvalid(CapabilityProjectionInvalid {
+                    raw_present: true,
+                    parse_error_kind: expected_kind,
+                    request_id: Some("tgt_tri_0001".into()),
+                })
+            );
+            assert!(parsed.capabilities_wire.is_present_invalid());
+            assert!(parsed.response.capabilities.is_none());
+            assert!(parsed.effective_capabilities().is_none());
+            let debug_repr = format!("{:?}", parsed.capabilities_wire);
+            assert!(!debug_repr.contains("secret_raw_payload"));
+            assert!(!debug_repr.contains("secret_value"));
+        }
     }
 }

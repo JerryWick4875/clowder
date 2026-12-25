@@ -8,14 +8,18 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES, FileSessionBinding, GitDiffScope, ReferenceKind,
-    canonical_chat_references, is_valid_chat_request_id, is_valid_instance_id,
+    CapabilityEntry, CapabilitySource, CapabilityState, ChatReference, DAEMON_WS_MAX_MESSAGE_BYTES,
+    FileSessionBinding, GitDiffScope, ReferenceKind, TargetCapabilityProjection,
+    canonical_chat_references, is_known_tool, is_valid_chat_request_id, is_valid_instance_id,
     validate_chat_reference,
 };
 
-/// Top-level WSS frame `type` tags for delegation (11 frames total).
+/// Top-level WSS frame `type` tags for delegation (13 frames total including
+/// target handle resolution).
 pub const DELEGATION_CALL_TYPE: &str = "delegation_call";
 pub const DELEGATION_RESULT_TYPE: &str = "delegation_result";
+pub const DELEGATION_TARGET_RESOLVE_TYPE: &str = "delegation_target_resolve";
+pub const DELEGATION_TARGET_RESOLVED_TYPE: &str = "delegation_target_resolved";
 pub const DELEGATION_SUBMIT_TYPE: &str = "delegation_submit";
 pub const DELEGATION_SUBMIT_ACK_TYPE: &str = "delegation_submit_ack";
 pub const DELEGATION_EVENT_TYPE: &str = "delegation_event";
@@ -25,6 +29,13 @@ pub const DELEGATION_SYNC_BATCH_TYPE: &str = "delegation_sync_batch";
 pub const DELEGATION_SYNC_DONE_TYPE: &str = "delegation_sync_done";
 pub const DELEGATION_CANCEL_TYPE: &str = "delegation_cancel";
 pub const DELEGATION_CANCEL_ACK_TYPE: &str = "delegation_cancel_ack";
+
+/// Opaque target handle and catalog digest wire constants (S5 #195).
+pub const DELEGATION_TARGET_HANDLE_PREFIX: &str = "th_";
+pub const DELEGATION_TARGET_HANDLE_CHARS: usize = 46;
+pub const DELEGATION_TARGET_HANDLE_TTL_SECS: u64 = 120;
+pub const DELEGATION_CATALOG_DIGEST_HEX_LEN: usize = 64;
+pub const CATALOG_DIGEST_VERSION_PREFIX: &[u8] = b"clowder-catalog-v1";
 
 /// Unified hard limits for S5 delegation (v0.6 R2-A; strict reject, never truncate/trim).
 pub const MAX_DELEGATION_RESULT_SUMMARY_BYTES: usize = 16_384;
@@ -63,12 +74,14 @@ pub const MAX_SYNC_WAIT_TIMEOUT_SECS: u64 = 60;
 pub const DELEGATION_EVENTS_DEFAULT_LIMIT: usize = 50;
 pub const DELEGATION_EVENTS_MAX_LIMIT: usize = 200;
 
-/// Returns true when `frame_type` is one of the 11 recognized delegation WSS frame types.
+/// Returns true when `frame_type` is one of the recognized delegation WSS frame types.
 pub fn is_delegation_frame_type(frame_type: &str) -> bool {
     matches!(
         frame_type,
         DELEGATION_CALL_TYPE
             | DELEGATION_RESULT_TYPE
+            | DELEGATION_TARGET_RESOLVE_TYPE
+            | DELEGATION_TARGET_RESOLVED_TYPE
             | DELEGATION_SUBMIT_TYPE
             | DELEGATION_SUBMIT_ACK_TYPE
             | DELEGATION_EVENT_TYPE
@@ -398,6 +411,9 @@ pub fn is_valid_delegation_error_code(code: &str) -> bool {
             | "environment_offline"
             | "environment_revoked"
             | "target_unavailable"
+            | "target_handle_expired"
+            | "target_handle_used"
+            | "target_handle_redeeming"
             | "request_conflict"
             | "query_failed"
             | "capability_unsupported"
@@ -706,9 +722,9 @@ pub fn compute_delegation_fingerprint(
     Ok(sha256_hex(&bytes))
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex encoder so `clowder-protocol` computes the
-/// authoritative delegation fingerprint without adding crate dependencies.
-fn sha256_hex(data: &[u8]) -> String {
+/// Pure-Rust FIPS 180-4 SHA-256 raw digest so `clowder-protocol` computes
+/// authoritative fingerprints and catalog digests without extra crates.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -784,15 +800,376 @@ fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
+    let mut out = [0u8; 32];
+    for (idx, word) in h.into_iter().enumerate() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    encode_hex_lower(&sha256_bytes(data))
+}
+
+/// Strict tri-state capability state used in `resolved_target.capabilities`.
+/// Unlike `CapabilityState`, unknown wire values are rejected rather than folded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedCapabilityState {
+    Supported,
+    Unsupported,
+    Blocked,
+}
+
+impl ResolvedCapabilityState {
+    pub fn digest_byte(self) -> u8 {
+        match self {
+            Self::Supported => 0x01,
+            Self::Unsupported => 0x02,
+            Self::Blocked => 0x03,
+        }
+    }
+}
+
+/// Strict evidence source used in `resolved_target.capabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedCapabilitySource {
+    Probe,
+    AdapterProjection,
+    Unknown,
+}
+
+impl ResolvedCapabilitySource {
+    pub fn digest_byte(self) -> u8 {
+        match self {
+            Self::Probe => 0x01,
+            Self::AdapterProjection => 0x02,
+            Self::Unknown => 0x00,
+        }
+    }
+}
+
+/// Strict capability entry (`{state, source}`) for `resolved_target.capabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedCapabilityEntry {
+    pub state: ResolvedCapabilityState,
+    pub source: ResolvedCapabilitySource,
+}
+
+impl ResolvedCapabilityEntry {
+    pub const BLOCKED: Self = Self {
+        state: ResolvedCapabilityState::Blocked,
+        source: ResolvedCapabilitySource::Unknown,
+    };
+
+    pub fn is_valid(self) -> bool {
+        match self.state {
+            ResolvedCapabilityState::Supported | ResolvedCapabilityState::Unsupported => {
+                matches!(
+                    self.source,
+                    ResolvedCapabilitySource::Probe | ResolvedCapabilitySource::AdapterProjection
+                )
+            }
+            ResolvedCapabilityState::Blocked => self.source == ResolvedCapabilitySource::Unknown,
+        }
+    }
+
+    /// Convert a validated `TargetCapabilityProjection` entry into the strict
+    /// resolved representation. `Blocked` always normalizes to `blocked+unknown`.
+    pub fn from_projection_entry(entry: CapabilityEntry) -> Result<Self, &'static str> {
+        let converted = match entry.state {
+            CapabilityState::Supported => Self {
+                state: ResolvedCapabilityState::Supported,
+                source: match entry.source {
+                    CapabilitySource::Probe => ResolvedCapabilitySource::Probe,
+                    CapabilitySource::AdapterProjection => {
+                        ResolvedCapabilitySource::AdapterProjection
+                    }
+                    CapabilitySource::Unknown => return Err("capability_unsupported"),
+                },
+            },
+            CapabilityState::Unsupported => Self {
+                state: ResolvedCapabilityState::Unsupported,
+                source: match entry.source {
+                    CapabilitySource::Probe => ResolvedCapabilitySource::Probe,
+                    CapabilitySource::AdapterProjection => {
+                        ResolvedCapabilitySource::AdapterProjection
+                    }
+                    CapabilitySource::Unknown => return Err("capability_unsupported"),
+                },
+            },
+            CapabilityState::Blocked => Self::BLOCKED,
+        };
+        Ok(converted)
+    }
+}
+
+/// Strict interaction entries (`permission`, `question`) for `resolved_target.capabilities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedInteractionCapabilities {
+    pub permission: ResolvedCapabilityEntry,
+    pub question: ResolvedCapabilityEntry,
+}
+
+impl ResolvedInteractionCapabilities {
+    pub const BLOCKED: Self = Self {
+        permission: ResolvedCapabilityEntry::BLOCKED,
+        question: ResolvedCapabilityEntry::BLOCKED,
+    };
+}
+
+/// Where the verified tool identity in `resolved_target` came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedTargetToolSource {
+    Projection,
+    CatalogCache,
+}
+
+impl ResolvedTargetToolSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Projection => "projection",
+            Self::CatalogCache => "catalog_cache",
+        }
+    }
+}
+
+/// Strict capability summary carried inside `resolved_target`. Lists all 8
+/// tri-state capability entries from `TargetCapabilityProjection` plus
+/// `tool_source`, with no raw `config_options` array and no optional defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedTargetCapabilities {
+    pub interactions: ResolvedInteractionCapabilities,
+    pub supports_interrupt: ResolvedCapabilityEntry,
+    pub supports_history_replay: ResolvedCapabilityEntry,
+    pub supports_permission_reject_message: ResolvedCapabilityEntry,
+    pub supports_steer: ResolvedCapabilityEntry,
+    pub supports_tool_injection: ResolvedCapabilityEntry,
+    pub supports_config_options: ResolvedCapabilityEntry,
+    pub tool_source: ResolvedTargetToolSource,
+}
+
+impl ResolvedTargetCapabilities {
+    /// All-blocked projection for legacy Daemons whose `capabilities` field
+    /// was `absent` and whose tool was confirmed via same-generation catalog cache.
+    pub const fn all_blocked_catalog_cache() -> Self {
+        Self {
+            interactions: ResolvedInteractionCapabilities::BLOCKED,
+            supports_interrupt: ResolvedCapabilityEntry::BLOCKED,
+            supports_history_replay: ResolvedCapabilityEntry::BLOCKED,
+            supports_permission_reject_message: ResolvedCapabilityEntry::BLOCKED,
+            supports_steer: ResolvedCapabilityEntry::BLOCKED,
+            supports_tool_injection: ResolvedCapabilityEntry::BLOCKED,
+            supports_config_options: ResolvedCapabilityEntry::BLOCKED,
+            tool_source: ResolvedTargetToolSource::CatalogCache,
+        }
+    }
+
+    pub fn from_projection(projection: &TargetCapabilityProjection) -> Result<Self, &'static str> {
+        Ok(Self {
+            interactions: ResolvedInteractionCapabilities {
+                permission: ResolvedCapabilityEntry::from_projection_entry(
+                    projection.interactions.permission,
+                )?,
+                question: ResolvedCapabilityEntry::from_projection_entry(
+                    projection.interactions.question,
+                )?,
+            },
+            supports_interrupt: ResolvedCapabilityEntry::from_projection_entry(
+                projection.supports_interrupt,
+            )?,
+            supports_history_replay: ResolvedCapabilityEntry::from_projection_entry(
+                projection.supports_history_replay,
+            )?,
+            supports_permission_reject_message: ResolvedCapabilityEntry::from_projection_entry(
+                projection.supports_permission_reject_message,
+            )?,
+            supports_steer: ResolvedCapabilityEntry::from_projection_entry(
+                projection.supports_steer,
+            )?,
+            supports_tool_injection: ResolvedCapabilityEntry::from_projection_entry(
+                projection.supports_tool_injection,
+            )?,
+            supports_config_options: ResolvedCapabilityEntry::from_projection_entry(
+                projection.supports_config_options,
+            )?,
+            tool_source: ResolvedTargetToolSource::Projection,
+        })
+    }
+
+    /// The 8 capability entries in the canonical digest order (§5.2 item 4).
+    pub fn ordered_entries(&self) -> [ResolvedCapabilityEntry; 8] {
+        [
+            self.interactions.permission,
+            self.interactions.question,
+            self.supports_interrupt,
+            self.supports_history_replay,
+            self.supports_permission_reject_message,
+            self.supports_steer,
+            self.supports_tool_injection,
+            self.supports_config_options,
+        ]
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.ordered_entries()
+            .into_iter()
+            .all(ResolvedCapabilityEntry::is_valid)
+    }
+}
+
+/// Strict online-only status for `resolved_target.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedTargetStatus {
+    Online,
+}
+
+/// Strict authoritative target DTO returned by HTTP/WSS resolve responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedTarget {
+    pub environment_id: String,
+    pub instance_id: String,
+    pub system_account: String,
+    pub directory: String,
+    pub canonical_directory: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+    pub tool: String,
+    pub status: ResolvedTargetStatus,
+    pub connection_generation: u64,
+    pub catalog_digest: String,
+    pub supports_delegation: bool,
+    pub capabilities: ResolvedTargetCapabilities,
+}
+
+/// One verified `(provider_id, model_id, variant)` catalog member.
+/// Derived `Ord` compares UTF-8 byte sequences in `(provider_id, model_id, variant)` order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CatalogModelMember {
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: String,
+}
+
+/// Presence flag encoded into `catalog_digest`. `PresentInvalid` never produces a digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogCapabilitiesPresence {
+    Absent,
+    PresentValid,
+}
+
+impl CatalogCapabilitiesPresence {
+    pub fn digest_byte(self) -> u8 {
+        match self {
+            Self::Absent => 0x00,
+            Self::PresentValid => 0x01,
+        }
+    }
+}
+
+/// Authoritative inputs to `catalog_digest` (v0.5 §5.2).
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogDigestInput<'a> {
+    pub environment_id: &'a str,
+    pub connection_generation: u64,
+    pub instance_id: &'a str,
+    pub requested_directory: &'a str,
+    pub canonical_directory: &'a str,
+    pub tool: &'a str,
+    pub supports_delegation: bool,
+    pub capabilities_presence: CatalogCapabilitiesPresence,
+    pub capabilities: &'a ResolvedTargetCapabilities,
+    pub members: &'a [CatalogModelMember],
+}
+
+fn write_len_prefixed_str(buf: &mut Vec<u8>, value: &str) -> Result<(), &'static str> {
+    let len = u32::try_from(value.len()).map_err(|_| "limit_exceeded")?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+/// Encode the exact byte input to SHA-256 for `catalog_digest` (v0.5 §5.2):
+/// raw ASCII version prefix `clowder-catalog-v1` (no length prefix), followed by
+/// u32-LE length-prefixed UTF-8 strings, little-endian u64 generation, single-byte
+/// booleans/enums, the 8 ordered capability entries, and UTF-8 sorted & deduplicated
+/// verified `(provider_id, model_id, variant)` members.
+pub fn encode_catalog_digest_input(input: CatalogDigestInput<'_>) -> Result<Vec<u8>, &'static str> {
+    if !input.capabilities.is_valid() {
+        return Err("capability_unsupported");
+    }
+    if input.capabilities_presence == CatalogCapabilitiesPresence::Absent
+        && input
+            .capabilities
+            .ordered_entries()
+            .iter()
+            .any(|entry| *entry != ResolvedCapabilityEntry::BLOCKED)
+    {
+        return Err("capability_unsupported");
+    }
+    let mut sorted_members: Vec<&CatalogModelMember> = input.members.iter().collect();
+    sorted_members.sort_unstable();
+    sorted_members.dedup();
+
+    let mut buf = Vec::with_capacity(256 + sorted_members.len() * 48);
+    // Version prefix is written as raw ASCII bytes with NO length prefix.
+    buf.extend_from_slice(CATALOG_DIGEST_VERSION_PREFIX);
+    // 1. environment_id, connection_generation (u64 LE), instance_id,
+    //    requested_directory, canonical_directory, verified tool
+    write_len_prefixed_str(&mut buf, input.environment_id)?;
+    buf.extend_from_slice(&input.connection_generation.to_le_bytes());
+    write_len_prefixed_str(&mut buf, input.instance_id)?;
+    write_len_prefixed_str(&mut buf, input.requested_directory)?;
+    write_len_prefixed_str(&mut buf, input.canonical_directory)?;
+    write_len_prefixed_str(&mut buf, input.tool)?;
+    // 2. supports_delegation byte
+    buf.push(u8::from(input.supports_delegation));
+    // 3. capabilities_presence byte
+    buf.push(input.capabilities_presence.digest_byte());
+    // 4. 8 capability entries in fixed order (state byte, source byte)
+    for entry in input.capabilities.ordered_entries() {
+        buf.push(entry.state.digest_byte());
+        buf.push(entry.source.digest_byte());
+    }
+    // 5. sorted & deduplicated verified members
+    for member in sorted_members {
+        write_len_prefixed_str(&mut buf, &member.provider_id)?;
+        write_len_prefixed_str(&mut buf, &member.model_id)?;
+        write_len_prefixed_str(&mut buf, &member.variant)?;
+    }
+    Ok(buf)
+}
+
+/// Compute the 32-byte raw SHA-256 `catalog_digest`.
+pub fn compute_catalog_digest_bytes(
+    input: CatalogDigestInput<'_>,
+) -> Result<[u8; 32], &'static str> {
+    let encoded = encode_catalog_digest_input(input)?;
+    Ok(sha256_bytes(&encoded))
+}
+
+/// Compute the 64-character lowercase hex `catalog_digest`.
+pub fn compute_catalog_digest_hex(input: CatalogDigestInput<'_>) -> Result<String, &'static str> {
+    let bytes = compute_catalog_digest_bytes(input)?;
+    Ok(encode_hex_lower(&bytes))
 }
 
 /// Nested DTO 1: request input `target` (`deny_unknown_fields`).
@@ -918,7 +1295,7 @@ pub struct DelegationSyncStatus {
     pub supports_delegation: bool,
 }
 
-/// Frame 1/11: Parent Daemon -> Server `delegation_call`.
+/// Frame 1/13: Parent Daemon -> Server `delegation_call`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationCall {
@@ -937,11 +1314,49 @@ pub struct DelegationCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<DelegationTargetSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<DelegationChatReferenceWire>>,
+}
+
+/// Frame 12/13: Parent Daemon -> Server `delegation_target_resolve`.
+/// Intentionally carries no `request_key`, `environment_id`, `connection_generation`,
+/// or `expected_system_account`; Server binds those from the trusted WSS connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationTargetResolve {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub call_id: String,
+    pub parent_session_id: String,
+    pub target: DelegationTargetSpec,
+}
+
+/// Frame 13/13: Server -> Parent Daemon `delegation_target_resolved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationTargetResolved {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub call_id: String,
+    pub environment_id: String,
+    pub connection_generation: u64,
+    pub parent_session_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_target: Option<ResolvedTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 /// Frame 2/11: Server -> Parent Daemon `delegation_result`.
@@ -1173,7 +1588,158 @@ pub fn is_valid_delegation_label(value: &str, max_chars: usize) -> bool {
 
 pub fn is_valid_delegation_variant(value: &str) -> bool {
     value.chars().count() <= MAX_VARIANT_CHARS
+        && value.len() <= MAX_VARIANT_CHARS
         && !value.chars().any(|ch| ch == '\0' || ch.is_control())
+}
+
+pub fn is_valid_delegation_target_handle(value: &str) -> bool {
+    value.len() == DELEGATION_TARGET_HANDLE_CHARS
+        && value.starts_with(DELEGATION_TARGET_HANDLE_PREFIX)
+        && value[DELEGATION_TARGET_HANDLE_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn is_valid_catalog_digest(value: &str) -> bool {
+    value.len() == DELEGATION_CATALOG_DIGEST_HEX_LEN
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_valid_canonical_directory(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_DELEGATION_DIRECTORY_BYTES
+        && !value.chars().any(|ch| ch == '\0' || ch.is_control())
+        && std::path::Path::new(value).is_absolute()
+}
+
+pub fn validate_resolved_target(target: &ResolvedTarget) -> Result<(), &'static str> {
+    if !is_valid_environment_id(&target.environment_id)
+        || !is_valid_instance_id(&target.instance_id)
+        || target.instance_id.len() > MAX_SHORT_IDENTIFIER_CHARS
+        || !is_valid_system_account(&target.system_account)
+        || target.system_account.len() > MAX_SHORT_IDENTIFIER_CHARS
+        || !is_valid_delegation_directory(&target.directory)
+        || !is_valid_canonical_directory(&target.canonical_directory)
+        || !is_valid_delegation_label(&target.provider_id, MAX_MODEL_LABEL_CHARS)
+        || target.provider_id.len() > MAX_MODEL_LABEL_CHARS
+        || !is_valid_delegation_label(&target.model_id, MAX_MODEL_LABEL_CHARS)
+        || target.model_id.len() > MAX_MODEL_LABEL_CHARS
+        || !is_valid_delegation_variant(&target.variant)
+        || !is_known_tool(&target.tool)
+        || target.status != ResolvedTargetStatus::Online
+        || target.connection_generation == 0
+        || !is_valid_catalog_digest(&target.catalog_digest)
+        || !target.supports_delegation
+        || !target.capabilities.is_valid()
+    {
+        return Err("invalid_request");
+    }
+    Ok(())
+}
+
+pub fn validate_delegation_target_resolve(
+    frame: &DelegationTargetResolve,
+) -> Result<(), &'static str> {
+    if frame.message_type != DELEGATION_TARGET_RESOLVE_TYPE
+        || !is_valid_delegation_id(&frame.call_id)
+        || !is_valid_delegation_id(&frame.parent_session_id)
+    {
+        return Err("invalid_request");
+    }
+    validate_delegation_target_spec(&frame.target)?;
+    let bytes = serde_json::to_vec(frame).map_err(|_| "invalid_request")?;
+    if bytes.len() > DAEMON_WS_MAX_MESSAGE_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(())
+}
+
+pub fn validate_delegation_target_resolved(
+    frame: &DelegationTargetResolved,
+) -> Result<(), &'static str> {
+    if frame.message_type != DELEGATION_TARGET_RESOLVED_TYPE
+        || !is_valid_delegation_id(&frame.call_id)
+        || !is_valid_environment_id(&frame.environment_id)
+        || frame.connection_generation == 0
+        || !is_valid_delegation_id(&frame.parent_session_id)
+    {
+        return Err("invalid_request");
+    }
+    if frame.ok {
+        if frame.error.is_some() || frame.retry_after_secs.is_some() {
+            return Err("invalid_request");
+        }
+        let Some(handle) = frame.target_handle.as_deref() else {
+            return Err("invalid_request");
+        };
+        if !is_valid_delegation_target_handle(handle) {
+            return Err("invalid_request");
+        }
+        let Some(expires_at) = frame.expires_at else {
+            return Err("invalid_request");
+        };
+        if expires_at == 0 {
+            return Err("invalid_request");
+        }
+        let Some(resolved) = frame.resolved_target.as_ref() else {
+            return Err("invalid_request");
+        };
+        validate_resolved_target(resolved)?;
+    } else {
+        if frame.target_handle.is_some()
+            || frame.expires_at.is_some()
+            || frame.resolved_target.is_some()
+        {
+            return Err("invalid_request");
+        }
+        let Some(code) = frame.error.as_deref() else {
+            return Err("invalid_request");
+        };
+        if !is_valid_delegation_error_code(code) {
+            return Err("invalid_request");
+        }
+        if code == "limit_exceeded" {
+            if frame.retry_after_secs.is_none_or(|secs| secs == 0) {
+                return Err("invalid_request");
+            }
+        } else if frame.retry_after_secs.is_some() {
+            return Err("invalid_request");
+        }
+    }
+    let bytes = serde_json::to_vec(frame).map_err(|_| "invalid_request")?;
+    if bytes.len() > MAX_DELEGATION_RESULT_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(())
+}
+
+pub fn compact_delegation_target_resolved_error(
+    call_id: impl Into<String>,
+    environment_id: impl Into<String>,
+    connection_generation: u64,
+    parent_session_id: impl Into<String>,
+    error: &'static str,
+    retry_after_secs: Option<u64>,
+) -> DelegationTargetResolved {
+    DelegationTargetResolved {
+        message_type: DELEGATION_TARGET_RESOLVED_TYPE.to_owned(),
+        call_id: call_id.into(),
+        environment_id: environment_id.into(),
+        connection_generation,
+        parent_session_id: parent_session_id.into(),
+        ok: false,
+        target_handle: None,
+        expires_at: None,
+        resolved_target: None,
+        error: Some(error.to_owned()),
+        retry_after_secs: if error == "limit_exceeded" {
+            Some(retry_after_secs.unwrap_or(1).max(1))
+        } else {
+            None
+        },
+    }
 }
 
 pub fn is_valid_delegation_event_identity(
@@ -1292,6 +1858,7 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
             if call.request_key.is_some()
                 || call.delegation_id.is_some()
                 || call.target.is_some()
+                || call.target_handle.is_some()
                 || call.task_text.is_some()
                 || call.references.is_some()
             {
@@ -1308,10 +1875,17 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
             if !is_valid_request_key(request_key) {
                 return Err("invalid_request");
             }
-            let Some(target) = call.target.as_ref() else {
-                return Err("invalid_request");
-            };
-            validate_delegation_target_spec(target)?;
+            match (call.target.as_ref(), call.target_handle.as_deref()) {
+                (Some(target), None) => {
+                    validate_delegation_target_spec(target)?;
+                }
+                (None, Some(handle)) => {
+                    if !is_valid_delegation_target_handle(handle) {
+                        return Err("invalid_request");
+                    }
+                }
+                _ => return Err("invalid_request"),
+            }
             let Some(task_text) = call.task_text.as_deref() else {
                 return Err("invalid_request");
             };
@@ -1330,6 +1904,7 @@ pub fn validate_delegation_call(call: &DelegationCall) -> Result<(), &'static st
         DelegationCallAction::GetDelegation => {
             if call.request_key.is_some()
                 || call.target.is_some()
+                || call.target_handle.is_some()
                 || call.task_text.is_some()
                 || call.references.is_some()
             {
@@ -1882,6 +2457,7 @@ mod tests {
             request_key: Some("biz-task-2026-001".into()),
             delegation_id: None,
             target: Some(target_spec),
+            target_handle: None,
             task_text: Some("Inspect failing test".into()),
             wait_timeout_secs: Some(30),
             references: Some(vec![wire_ref.clone()]),
@@ -2183,5 +2759,333 @@ mod tests {
             canonical_delegation_references(&dup).unwrap_err(),
             "request_conflict"
         );
+    }
+
+    #[test]
+    fn target_resolve_frames_strict_dto_and_handle_selector_exclusivity() {
+        let valid_handle = format!("th_{}", "a".repeat(43));
+        assert!(is_valid_delegation_target_handle(&valid_handle));
+        assert!(!is_valid_delegation_target_handle("th_short"));
+        assert!(!is_valid_delegation_target_handle(&format!(
+            "xx_{}",
+            "a".repeat(43)
+        )));
+        assert!(!is_valid_delegation_target_handle(&format!(
+            "th_{}=",
+            "a".repeat(42)
+        )));
+
+        let spec = DelegationTargetSpec {
+            environment_id: "env_0123456789abcdef".into(),
+            instance_id: "opencode-work".into(),
+            system_account: "devuser".into(),
+            directory: "/workspace/repo".into(),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+        };
+
+        // delegation_target_resolve roundtrip & unknown field rejection (no request_key).
+        let resolve = DelegationTargetResolve {
+            message_type: DELEGATION_TARGET_RESOLVE_TYPE.into(),
+            call_id: "call_0123456789abcdef0123456".into(),
+            parent_session_id: "ses_parent0123456789abcdef01".into(),
+            target: spec.clone(),
+        };
+        validate_delegation_target_resolve(&resolve).unwrap();
+        let mut bad_resolve = serde_json::to_value(&resolve).unwrap();
+        bad_resolve["request_key"] = json!("should-be-rejected");
+        assert!(serde_json::from_value::<DelegationTargetResolve>(bad_resolve).is_err());
+
+        // Strict resolved_target with all 8 capability entries + tool_source.
+        let caps = ResolvedTargetCapabilities {
+            interactions: ResolvedInteractionCapabilities {
+                permission: ResolvedCapabilityEntry {
+                    state: ResolvedCapabilityState::Supported,
+                    source: ResolvedCapabilitySource::Probe,
+                },
+                question: ResolvedCapabilityEntry {
+                    state: ResolvedCapabilityState::Unsupported,
+                    source: ResolvedCapabilitySource::AdapterProjection,
+                },
+            },
+            supports_interrupt: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Supported,
+                source: ResolvedCapabilitySource::Probe,
+            },
+            supports_history_replay: ResolvedCapabilityEntry::BLOCKED,
+            supports_permission_reject_message: ResolvedCapabilityEntry::BLOCKED,
+            supports_steer: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Unsupported,
+                source: ResolvedCapabilitySource::AdapterProjection,
+            },
+            supports_tool_injection: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Supported,
+                source: ResolvedCapabilitySource::Probe,
+            },
+            supports_config_options: ResolvedCapabilityEntry::BLOCKED,
+            tool_source: ResolvedTargetToolSource::Projection,
+        };
+        let digest = compute_catalog_digest_hex(CatalogDigestInput {
+            environment_id: "env_0123456789abcdef",
+            connection_generation: 3,
+            instance_id: "opencode-work",
+            requested_directory: "/workspace/repo",
+            canonical_directory: "/workspace/repo",
+            tool: "opencode",
+            supports_delegation: true,
+            capabilities_presence: CatalogCapabilitiesPresence::PresentValid,
+            capabilities: &caps,
+            members: &[CatalogModelMember {
+                provider_id: "anthropic".into(),
+                model_id: "claude-sonnet".into(),
+                variant: "".into(),
+            }],
+        })
+        .unwrap();
+
+        let resolved_target = ResolvedTarget {
+            environment_id: "env_0123456789abcdef".into(),
+            instance_id: "opencode-work".into(),
+            system_account: "devuser".into(),
+            directory: "/workspace/repo".into(),
+            canonical_directory: "/workspace/repo".into(),
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+            tool: "opencode".into(),
+            status: ResolvedTargetStatus::Online,
+            connection_generation: 3,
+            catalog_digest: digest,
+            supports_delegation: true,
+            capabilities: caps,
+        };
+        let resolved_ok = DelegationTargetResolved {
+            message_type: DELEGATION_TARGET_RESOLVED_TYPE.into(),
+            call_id: resolve.call_id.clone(),
+            environment_id: "env_parent0123456789".into(),
+            connection_generation: 4,
+            parent_session_id: resolve.parent_session_id.clone(),
+            ok: true,
+            target_handle: Some(valid_handle.clone()),
+            expires_at: Some(1_700_000_120),
+            resolved_target: Some(resolved_target.clone()),
+            error: None,
+            retry_after_secs: None,
+        };
+        validate_delegation_target_resolved(&resolved_ok).unwrap();
+        let rt: DelegationTargetResolved =
+            serde_json::from_str(&serde_json::to_string(&resolved_ok).unwrap()).unwrap();
+        assert_eq!(rt, resolved_ok);
+
+        // Reject missing capability entry, unknown field, blocked+probe, supported+unknown,
+        // non-online status, supports_delegation=false, non-absolute canonical_directory.
+        let mut missing_entry = serde_json::to_value(&resolved_target).unwrap();
+        missing_entry["capabilities"]
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_steer");
+        assert!(serde_json::from_value::<ResolvedTarget>(missing_entry).is_err());
+
+        let mut extra_cap_field = serde_json::to_value(&resolved_target).unwrap();
+        extra_cap_field["capabilities"]["config_options"] = json!([]);
+        assert!(serde_json::from_value::<ResolvedTarget>(extra_cap_field).is_err());
+
+        let mut bad_blocked = resolved_target.clone();
+        bad_blocked.capabilities.supports_config_options = ResolvedCapabilityEntry {
+            state: ResolvedCapabilityState::Blocked,
+            source: ResolvedCapabilitySource::Probe,
+        };
+        assert!(validate_resolved_target(&bad_blocked).is_err());
+
+        let mut bad_supported = resolved_target.clone();
+        bad_supported.capabilities.supports_interrupt = ResolvedCapabilityEntry {
+            state: ResolvedCapabilityState::Supported,
+            source: ResolvedCapabilitySource::Unknown,
+        };
+        assert!(validate_resolved_target(&bad_supported).is_err());
+
+        let mut bad_support_flag = resolved_target.clone();
+        bad_support_flag.supports_delegation = false;
+        assert!(validate_resolved_target(&bad_support_flag).is_err());
+
+        let mut bad_canonical = resolved_target.clone();
+        bad_canonical.canonical_directory = "relative/path".into();
+        assert!(validate_resolved_target(&bad_canonical).is_err());
+
+        let mut bad_status = serde_json::to_value(&resolved_target).unwrap();
+        bad_status["status"] = json!("offline");
+        assert!(serde_json::from_value::<ResolvedTarget>(bad_status).is_err());
+
+        // Error frame: limit_exceeded carries retry_after_secs; non-429 rejects it.
+        let resolved_429 = compact_delegation_target_resolved_error(
+            &resolve.call_id,
+            "env_parent0123456789",
+            4,
+            &resolve.parent_session_id,
+            "limit_exceeded",
+            Some(17),
+        );
+        validate_delegation_target_resolved(&resolved_429).unwrap();
+        assert_eq!(resolved_429.retry_after_secs, Some(17));
+
+        let mut bad_err_with_retry = compact_delegation_target_resolved_error(
+            &resolve.call_id,
+            "env_parent0123456789",
+            4,
+            &resolve.parent_session_id,
+            "capability_unsupported",
+            None,
+        );
+        bad_err_with_retry.retry_after_secs = Some(5);
+        assert!(validate_delegation_target_resolved(&bad_err_with_retry).is_err());
+
+        // Legacy DelegationResult MUST still reject retry_after_secs (deny_unknown_fields).
+        let legacy_429 = compact_delegation_result_error(
+            &resolve.call_id,
+            "env_parent0123456789",
+            4,
+            &resolve.parent_session_id,
+            "limit_exceeded",
+        );
+        validate_delegation_result(&legacy_429).unwrap();
+        let mut legacy_with_retry = serde_json::to_value(&legacy_429).unwrap();
+        assert!(legacy_with_retry.get("retry_after_secs").is_none());
+        legacy_with_retry["retry_after_secs"] = json!(10);
+        assert!(serde_json::from_value::<DelegationResult>(legacy_with_retry).is_err());
+
+        // DelegationCall delegate_task: exactly one of target or target_handle.
+        let mut call_handle = DelegationCall {
+            message_type: DELEGATION_CALL_TYPE.into(),
+            call_id: resolve.call_id.clone(),
+            environment_id: "env_parent0123456789".into(),
+            connection_generation: 4,
+            parent_session_id: resolve.parent_session_id.clone(),
+            expected_system_account: "owneruser".into(),
+            action: DelegationCallAction::DelegateTask,
+            request_key: Some("rk-handle-1".into()),
+            delegation_id: None,
+            target: None,
+            target_handle: Some(valid_handle.clone()),
+            task_text: Some("Run task".into()),
+            wait_timeout_secs: Some(30),
+            references: None,
+        };
+        validate_delegation_call(&call_handle).unwrap();
+
+        // Both target and target_handle -> rejected.
+        call_handle.target = Some(spec);
+        assert_eq!(
+            validate_delegation_call(&call_handle).unwrap_err(),
+            "invalid_request"
+        );
+        // Neither target nor target_handle -> rejected.
+        call_handle.target = None;
+        call_handle.target_handle = None;
+        assert_eq!(
+            validate_delegation_call(&call_handle).unwrap_err(),
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn catalog_digest_exact_encoding_prefix_order_dedup_and_presence_distinction() {
+        let caps_absent = ResolvedTargetCapabilities::all_blocked_catalog_cache();
+        let m1 = CatalogModelMember {
+            provider_id: "openai".into(),
+            model_id: "gpt-5".into(),
+            variant: "high".into(),
+        };
+        let m2 = CatalogModelMember {
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+        };
+        // Pass unsorted with duplicates; digest must match sorted deduplicated.
+        let encoded = encode_catalog_digest_input(CatalogDigestInput {
+            environment_id: "env_1",
+            connection_generation: 0x0102_0304_0506_0708,
+            instance_id: "oc-1",
+            requested_directory: "/work",
+            canonical_directory: "/real/work",
+            tool: "opencode",
+            supports_delegation: true,
+            capabilities_presence: CatalogCapabilitiesPresence::Absent,
+            capabilities: &caps_absent,
+            members: &[m1.clone(), m2.clone(), m1.clone()],
+        })
+        .unwrap();
+
+        // Raw ASCII version prefix without length prefix.
+        assert!(encoded.starts_with(b"clowder-catalog-v1"));
+        let mut cursor = b"clowder-catalog-v1".len();
+        let read_str = |buf: &[u8], pos: &mut usize| -> String {
+            let len = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap()) as usize;
+            *pos += 4;
+            let s = std::str::from_utf8(&buf[*pos..*pos + len])
+                .unwrap()
+                .to_owned();
+            *pos += len;
+            s
+        };
+        assert_eq!(read_str(&encoded, &mut cursor), "env_1");
+        assert_eq!(
+            u64::from_le_bytes(encoded[cursor..cursor + 8].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+        cursor += 8;
+        assert_eq!(read_str(&encoded, &mut cursor), "oc-1");
+        assert_eq!(read_str(&encoded, &mut cursor), "/work");
+        assert_eq!(read_str(&encoded, &mut cursor), "/real/work");
+        assert_eq!(read_str(&encoded, &mut cursor), "opencode");
+        assert_eq!(encoded[cursor], 0x01); // supports_delegation = true
+        cursor += 1;
+        assert_eq!(encoded[cursor], 0x00); // capabilities_presence = absent
+        cursor += 1;
+        for _ in 0..8 {
+            assert_eq!(&encoded[cursor..cursor + 2], &[0x03, 0x00]);
+            cursor += 2;
+        }
+        // Sorted & deduplicated members: anthropic before openai.
+        assert_eq!(read_str(&encoded, &mut cursor), "anthropic");
+        assert_eq!(read_str(&encoded, &mut cursor), "claude-sonnet");
+        assert_eq!(read_str(&encoded, &mut cursor), "");
+        assert_eq!(read_str(&encoded, &mut cursor), "openai");
+        assert_eq!(read_str(&encoded, &mut cursor), "gpt-5");
+        assert_eq!(read_str(&encoded, &mut cursor), "high");
+        assert_eq!(cursor, encoded.len());
+
+        // Absent vs PresentValid (even when all 8 entries are blocked) must yield distinct digests.
+        let d_absent = compute_catalog_digest_hex(CatalogDigestInput {
+            environment_id: "env_1",
+            connection_generation: 7,
+            instance_id: "oc-1",
+            requested_directory: "/work",
+            canonical_directory: "/real/work",
+            tool: "opencode",
+            supports_delegation: true,
+            capabilities_presence: CatalogCapabilitiesPresence::Absent,
+            capabilities: &caps_absent,
+            members: &[m2.clone(), m1.clone()],
+        })
+        .unwrap();
+        let mut caps_present_all_blocked = caps_absent;
+        caps_present_all_blocked.tool_source = ResolvedTargetToolSource::Projection;
+        let d_present = compute_catalog_digest_hex(CatalogDigestInput {
+            environment_id: "env_1",
+            connection_generation: 7,
+            instance_id: "oc-1",
+            requested_directory: "/work",
+            canonical_directory: "/real/work",
+            tool: "opencode",
+            supports_delegation: true,
+            capabilities_presence: CatalogCapabilitiesPresence::PresentValid,
+            capabilities: &caps_present_all_blocked,
+            members: &[m1, m2],
+        })
+        .unwrap();
+        assert_eq!(d_absent.len(), 64);
+        assert_eq!(d_present.len(), 64);
+        assert_ne!(d_absent, d_present);
     }
 }

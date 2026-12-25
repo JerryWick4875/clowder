@@ -26,16 +26,17 @@ use clowder_protocol::{
     ChatSyncSessionState, DAEMON_CAPABILITIES_HEADER, DAEMON_CAPABILITY_CHAT_REFERENCES,
     DAEMON_WS_MAX_MESSAGE_BYTES, DELEGATION_CALL_TYPE, DELEGATION_CANCEL_ACK_TYPE,
     DELEGATION_EVENT_TYPE, DELEGATION_SUBMIT_ACK_TYPE, DELEGATION_SYNC_BATCH_TYPE,
-    DELEGATION_SYNC_DONE_TYPE, DelegationCall, DelegationCancelAck, DelegationEventFrame,
-    DelegationSubmitAck, DelegationSyncBatch, DelegationSyncDone, FILE_ACTION_READ,
-    FILE_ACTION_TREE, FILE_REQUEST_TYPE, FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope,
-    FileRequest, FileResponse, FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS,
-    GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE, GitDiffScope, GitEnvelope, GitRequest, GitResponse,
-    InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
-    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_SESSIONS, MAX_DELEGATION_HTTP_BODY_BYTES,
-    PROTOCOL_VERSION, StopOutcome, TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references,
-    is_delegation_frame_type, is_valid_daemon_event_identity, is_valid_instance_id,
-    parse_chat_references_json, validate_chat_sync_batch, validate_chat_sync_done,
+    DELEGATION_SYNC_DONE_TYPE, DELEGATION_TARGET_RESOLVE_TYPE, DelegationCall, DelegationCancelAck,
+    DelegationEventFrame, DelegationSubmitAck, DelegationSyncBatch, DelegationSyncDone,
+    DelegationTargetResolve, FILE_ACTION_READ, FILE_ACTION_TREE, FILE_REQUEST_TYPE,
+    FILE_RESPONSE_TYPE, FILE_TREE_MAX_DEPTH, FileEnvelope, FileRequest, FileResponse,
+    FileSessionBinding, GIT_ACTION_DIFF, GIT_ACTION_STATUS, GIT_REQUEST_TYPE, GIT_RESPONSE_TYPE,
+    GitDiffScope, GitEnvelope, GitRequest, GitResponse, InteractionAnswerValue,
+    InteractionDecision, InteractionKind, InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES,
+    MAX_CHAT_SYNC_SESSIONS, MAX_DELEGATION_HTTP_BODY_BYTES, PROTOCOL_VERSION, StopOutcome,
+    TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references, is_delegation_frame_type,
+    is_valid_daemon_event_identity, is_valid_instance_id, parse_chat_references_json,
+    parse_target_response, validate_chat_sync_batch, validate_chat_sync_done,
     validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
     validate_target_capability_projection,
 };
@@ -105,6 +106,7 @@ pub struct AppState {
     pub targets: Arc<TargetBroker>,
     pub chat_events: broadcast::Sender<ChatBroadcast>,
     pub delegation_updates: broadcast::Sender<String>,
+    pub delegation_handles: Arc<crate::delegation::DelegationHandleManager>,
     pub chat_attempts: Arc<ChatAttemptTracker>,
 }
 
@@ -296,6 +298,13 @@ pub fn build_router(state: AppState) -> Router {
             )),
         )
         .route(
+            "/api/delegations/target/resolve",
+            post(
+                crate::delegation::resolve_delegation_target_http
+                    .layer(DefaultBodyLimit::max(MAX_DELEGATION_HTTP_BODY_BYTES + 4096)),
+            ),
+        )
+        .route(
             "/api/delegations",
             post(
                 crate::delegation::create_delegation_http
@@ -391,9 +400,14 @@ async fn api_guard(
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
             }
         };
-        let Some(required) =
+        let required = if request.method() == axum::http::Method::POST
+            && request.uri().path() == "/api/delegations/target/resolve"
+        {
+            Some(crate::token::Capability::Delegation)
+        } else {
             crate::token::required_capability(request.method().as_str(), request.uri().path())
-        else {
+        };
+        let Some(required) = required else {
             return error_response(StatusCode::FORBIDDEN, "forbidden");
         };
         if !bearer.effective_scope.contains(&required) {
@@ -2392,13 +2406,16 @@ async fn list_environment_instances(
             return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
         }
     };
-    // Remember each instance's tool for this generation so capability
-    // projections can name it even while still all `blocked`.
-    for instance in &instances {
-        state
-            .targets
-            .set_instance_tool(&record.id, generation, &instance.id, &instance.tool);
-    }
+    // Remember and reconcile each instance's tool for this generation so
+    // `list_instances` tool caches stay bound to the live generation and
+    // removed/re-registered instances invalidate old directory snapshots.
+    let catalog_entries: Vec<(String, String)> = instances
+        .iter()
+        .map(|inst| (inst.id.clone(), inst.tool.clone()))
+        .collect();
+    state
+        .targets
+        .reconcile_instance_tool_catalog(&record.id, generation, &catalog_entries);
     Json(json!({
         "environment": {
             "id": record.id,
@@ -7810,10 +7827,10 @@ async fn run_daemon_reader<St>(
                             if control.send(DaemonSocketControl::Send(pong)).is_err() {
                                 break;
                             }
-                        } else if let Ok(response) = serde_json::from_str::<TargetResponse>(text.as_str())
-                            && response.message_type == TARGET_RESPONSE_TYPE
+                        } else if let Ok(wire) = parse_target_response(text.as_str())
+                            && wire.response.message_type == TARGET_RESPONSE_TYPE
                         {
-                            state.targets.complete(&target_pending, response);
+                            state.targets.complete_wire(&target_pending, wire);
                         } else if let Ok(ack) = serde_json::from_str::<ChatAck>(text.as_str())
                             && ack.message_type == CHAT_ACK_TYPE
                         {
@@ -7900,6 +7917,23 @@ async fn run_daemon_reader<St>(
                                         tracing::warn!(
                                             environment_id = %environment_id,
                                             "delegation_call rejected: strict schema violation"
+                                        );
+                                    }
+                                }
+                                DELEGATION_TARGET_RESOLVE_TYPE => {
+                                    if let Ok(req) = serde_json::from_str::<DelegationTargetResolve>(text.as_str()) {
+                                        tokio::spawn(crate::delegation::handle_delegation_target_resolve(
+                                            state.clone(),
+                                            environment_id.clone(),
+                                            system_account.clone(),
+                                            generation,
+                                            req,
+                                            control.clone(),
+                                        ));
+                                    } else {
+                                        tracing::warn!(
+                                            environment_id = %environment_id,
+                                            "delegation_target_resolve rejected: strict schema violation"
                                         );
                                     }
                                 }
@@ -9322,8 +9356,20 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         targets: Arc::new(TargetBroker::new(presence)),
         chat_events,
         delegation_updates,
+        delegation_handles: Arc::new(crate::delegation::DelegationHandleManager::new()),
         chat_attempts: Arc::new(ChatAttemptTracker::default()),
     };
+    let cleanup_handles = Arc::clone(&state.delegation_handles);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            crate::delegation::DELEGATION_HANDLE_CLEANUP_INTERVAL_SECS,
+        ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            cleanup_handles.cleanup_now();
+        }
+    });
     crate::delegation::schedule_recovered_delivery_materializations(&state, recovered_followup_ids);
     let app = build_router(state);
     let handle = Handle::new();
@@ -11180,6 +11226,7 @@ mod daemon_connection_tests {
             targets: Arc::clone(&targets),
             chat_events,
             delegation_updates,
+            delegation_handles: Arc::new(crate::delegation::DelegationHandleManager::new()),
             chat_attempts: Arc::new(ChatAttemptTracker::default()),
         };
         ConnectionFixture {
@@ -13501,6 +13548,12 @@ mod daemon_connection_tests {
             "opencode-work",
             vec!["permission".into()],
         );
+        fixture.targets.set_instance_tool(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            "opencode",
+        );
         fixture.targets.set_delegation_capability(
             &fixture.environment_id,
             fixture.generation,
@@ -13824,6 +13877,7 @@ mod daemon_connection_tests {
                     model_id: "gpt-5".to_owned(),
                     variant: "default".to_owned(),
                 }),
+                target_handle: None,
                 task_text: Some("nested wss task".to_owned()),
                 references: Some(Vec::new()),
                 wait_timeout_secs: Some(5),
@@ -14510,6 +14564,12 @@ mod daemon_connection_tests {
             "opencode-work",
             true,
         );
+        fixture.targets.set_instance_tool(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            "opencode",
+        );
         fixture.targets.set_delegation_capability(
             &fixture.environment_id,
             fixture.generation,
@@ -14772,6 +14832,12 @@ mod daemon_connection_tests {
     #[tokio::test]
     async fn handler_cancel_settlement_write_failure_returns_500_without_stale_state() {
         let mut fixture = connection_fixture();
+        fixture.targets.set_instance_tool(
+            &fixture.environment_id,
+            fixture.generation,
+            "opencode-work",
+            "opencode",
+        );
         fixture.targets.set_delegation_capability(
             &fixture.environment_id,
             fixture.generation,
