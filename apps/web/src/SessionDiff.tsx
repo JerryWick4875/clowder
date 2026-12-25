@@ -1,7 +1,13 @@
 import { Badge, Button, Empty } from '@clowder/ui'
 import { FileDiff, GitBranch, GitCompare, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
+import {
+  REFERENCE_SHA256,
+  type ChatReference,
+  type ReferenceObservation,
+  type ReferenceRead,
+  type ReferenceTargetEntry,
+} from './Chat'
 import styles from './SessionDiff.module.css'
 
 type DiffScope = 'unstaged' | 'staged'
@@ -135,11 +141,13 @@ export interface SessionDiffProps {
   /** Reports the latest definitive verdict for a reference target. */
   onReferenceObserved?: (observation: ReferenceObservation, readToken?: number) => void
   /**
-   * Called when a diff read starts; returns the composer's token for that
-   * read, which the resulting verdict carries so the composer can tell
-   * whether a Server refusal of the target predates the read.
+   * Called when a diff read starts, with the target it reads; returns the
+   * composer's handle for that read, whose token the resulting verdict
+   * carries so the composer can tell whether a Server refusal of the target
+   * predates the read, and whose `end` the panel calls when it supersedes,
+   * cancels or abandons the read.
    */
-  beginReferenceRead?: () => number
+  beginReferenceRead?: (target: ReferenceTargetEntry) => ReferenceRead
   /** Reports the reference the panel currently offers to add (null for none). */
   onReferenceCandidateChange?: (candidate: ChatReference | null) => void
 }
@@ -736,6 +744,10 @@ export function SessionDiff({
   const diffEpoch = useRef(0)
   const statusController = useRef<AbortController | null>(null)
   const diffController = useRef<AbortController | null>(null)
+  // The composer's handle of the diff read in flight (null without
+  // `beginReferenceRead`); ended when the read is superseded, cancelled or
+  // the panel goes away. A read whose verdict was reported ends by itself.
+  const diffRead = useRef<ReferenceRead | null>(null)
   const statusStatusRef = useRef<HTMLDivElement>(null)
   const statusCancelRef = useRef<HTMLButtonElement>(null)
   const diffStatusRef = useRef<HTMLDivElement>(null)
@@ -813,7 +825,8 @@ export function SessionDiff({
   // provably cannot be referenced. Cancellations, transient failures and
   // malformed responses stay silent ("unknown" is not "changed"). Every
   // verdict carries the token its diff read started with, so the composer can
-  // keep refusals that arrived while that read was in flight.
+  // keep refusals that arrived while that read was in flight, and treats the
+  // digest as overtaken when one of them was evicted since.
   function reportReferenceObservation(
     path: string,
     scope: DiffScope,
@@ -895,6 +908,7 @@ export function SessionDiff({
 
   useEffect(() => {
     diffController.current?.abort()
+    diffRead.current?.end()
     const epoch = ++diffEpoch.current
     const scopeAtRequest = activeScope
     const pathAtRequest = selectedPath
@@ -915,7 +929,14 @@ export function SessionDiff({
     diffController.current = controller
     const generationAtRequest = generation
     const pathQuery = pathAtRequest ? `&path=${encodeURIComponent(pathAtRequest)}` : ''
-    const readToken = beginReferenceRead?.()
+    const read =
+      beginReferenceRead?.({
+        sessionId,
+        kind: 'diff',
+        path: pathAtRequest,
+        diffScope: scopeAtRequest,
+      }) ?? null
+    diffRead.current = read
     void (async () => {
       const result = await fetchGitEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/git/diff?expected_generation=${generationAtRequest}&scope=${scopeAtRequest}${pathQuery}`,
@@ -955,7 +976,7 @@ export function SessionDiff({
             pathAtRequest,
             scopeAtRequest,
             { reason: result.code },
-            readToken,
+            read?.token,
           )
         }
         if (result.code === 'unauthenticated') notifySessionExpired()
@@ -973,23 +994,23 @@ export function SessionDiff({
             pathAtRequest,
             scopeAtRequest,
             { reason: envelope.truncated ? 'truncated' : 'incomplete' },
-            readToken,
+            read?.token,
           )
         } else if (envelope.content.length === 0) {
           reportReferenceObservation(
             pathAtRequest,
             scopeAtRequest,
             { reason: 'empty_diff' },
-            readToken,
+            read?.token,
           )
         } else if (typeof digest === 'string') {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest }, readToken)
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest }, read?.token)
         } else {
           reportReferenceObservation(
             pathAtRequest,
             scopeAtRequest,
             { reason: 'incomplete' },
-            readToken,
+            read?.token,
           )
         }
         setDiff(
@@ -1017,7 +1038,7 @@ export function SessionDiff({
           pathAtRequest,
           scopeAtRequest,
           { reason: contentKind },
-          readToken,
+          read?.token,
         )
         setDiff(
           emptyDiff({
@@ -1051,6 +1072,7 @@ export function SessionDiff({
     })()
     return () => {
       controller.abort()
+      diffRead.current?.end()
       if (diffEpoch.current === epoch) diffEpoch.current += 1
     }
   }, [
@@ -1076,6 +1098,7 @@ export function SessionDiff({
     statusController.current?.abort()
     statusEpoch.current += 1
     diffController.current?.abort()
+    diffRead.current?.end()
     diffEpoch.current += 1
     pendingFocus.current = 'status-status'
     setStatus(emptyStatus({ status: 'cancelled' }))
@@ -1089,6 +1112,7 @@ export function SessionDiff({
 
   function cancelDiff() {
     diffController.current?.abort()
+    diffRead.current?.end()
     diffEpoch.current += 1
     pendingFocus.current = 'diff-status'
     setDiff(emptyDiff({ status: 'cancelled', scope: activeScope, path: selectedPath }))

@@ -14,7 +14,13 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react'
-import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
+import {
+  REFERENCE_SHA256,
+  type ChatReference,
+  type ReferenceObservation,
+  type ReferenceRead,
+  type ReferenceTargetEntry,
+} from './Chat'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -127,11 +133,13 @@ export interface SessionFilesProps {
   /** Reports the latest definitive verdict for a reference target. */
   onReferenceObserved?: (observation: ReferenceObservation, readToken?: number) => void
   /**
-   * Called when a preview read starts; returns the composer's token for that
-   * read, which the resulting verdict carries so the composer can tell
-   * whether a Server refusal of the target predates the read.
+   * Called when a preview read starts, with the target it reads; returns the
+   * composer's handle for that read, whose token the resulting verdict
+   * carries so the composer can tell whether a Server refusal of the target
+   * predates the read, and whose `end` the panel calls when it supersedes,
+   * cancels or abandons the read.
    */
-  beginReferenceRead?: () => number
+  beginReferenceRead?: (target: ReferenceTargetEntry) => ReferenceRead
   /** Reports the reference the panel currently offers to add (null for none). */
   onReferenceCandidateChange?: (candidate: ChatReference | null) => void
 }
@@ -627,6 +635,10 @@ export function SessionFiles({
   const previewEpoch = useRef(0)
   const treeController = useRef<AbortController | null>(null)
   const previewController = useRef<AbortController | null>(null)
+  // The composer's handle of the preview read in flight (null without
+  // `beginReferenceRead`); ended when the read is superseded, cancelled or
+  // the panel goes away. A read whose verdict was reported ends by itself.
+  const previewRead = useRef<ReferenceRead | null>(null)
   const treeRef = useRef<HTMLUListElement>(null)
   const treeStatusRef = useRef<HTMLDivElement>(null)
   const treeCancelRef = useRef<HTMLButtonElement>(null)
@@ -746,6 +758,7 @@ export function SessionFiles({
     return () => {
       controller.abort()
       previewController.current?.abort()
+      previewRead.current?.end()
       if (treeEpoch.current === epoch) treeEpoch.current += 1
       previewEpoch.current += 1
     }
@@ -766,8 +779,9 @@ export function SessionFiles({
   // cannot be referenced. Cancellations, transient failures and malformed
   // responses stay silent ("unknown" is not "changed"). A verdict read from
   // the server carries the token its read started with, so the composer can
-  // keep refusals that arrived while that read was in flight; a verdict
-  // taken from the already loaded tree (no read of the path) carries none
+  // keep refusals that arrived while that read was in flight, and treats the
+  // digest as overtaken when one of them was evicted since; a verdict taken
+  // from the already loaded tree (no read of the path) carries no token
   // and clears no refusal.
   function reportReferenceObservation(
     path: string,
@@ -787,13 +801,15 @@ export function SessionFiles({
   function startPreview(path: string, focusCancel = false) {
     if (blocker) return
     previewController.current?.abort()
+    previewRead.current?.end()
     const epoch = ++previewEpoch.current
     const controller = new AbortController()
     previewController.current = controller
     if (focusCancel) pendingFocus.current = 'preview-cancel'
     setPreview(emptyPreview({ status: 'loading', path }))
     const generationAtRequest = generation
-    const readToken = beginReferenceRead?.()
+    const read = beginReferenceRead?.({ sessionId, kind: 'file', path, diffScope: null }) ?? null
+    previewRead.current = read
     void (async () => {
       const result = await fetchFileEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/files/read?expected_generation=${generationAtRequest}&path=${encodeURIComponent(path)}`,
@@ -822,7 +838,7 @@ export function SessionFiles({
           }),
         )
         if (REFERENCE_BREAKING_CODES.has(result.code)) {
-          reportReferenceObservation(path, { reason: result.code }, readToken)
+          reportReferenceObservation(path, { reason: result.code }, read?.token)
         }
         if (result.code === 'unauthenticated') onSessionExpired()
         return
@@ -831,12 +847,12 @@ export function SessionFiles({
       if (envelope.content_kind === 'text' && typeof envelope.content === 'string') {
         const digest = envelope.digest
         if (envelope.complete && !envelope.truncated && typeof digest === 'string') {
-          reportReferenceObservation(envelope.path, { digest }, readToken)
+          reportReferenceObservation(envelope.path, { digest }, read?.token)
         } else {
           reportReferenceObservation(
             envelope.path,
             { reason: envelope.truncated ? 'truncated' : 'incomplete' },
-            readToken,
+            read?.token,
           )
         }
         setPreview(
@@ -858,7 +874,7 @@ export function SessionFiles({
         envelope.content_kind === 'binary' ||
         envelope.content_kind === 'invalid_utf8'
       ) {
-        reportReferenceObservation(envelope.path, { reason: envelope.content_kind }, readToken)
+        reportReferenceObservation(envelope.path, { reason: envelope.content_kind }, read?.token)
         setPreview(
           emptyPreview({
             status: 'ready',
@@ -890,6 +906,7 @@ export function SessionFiles({
   // refusal it holds for the target. The unusable verdict itself still holds.
   function showNodePreviewError(path: string, code: string) {
     previewController.current?.abort()
+    previewRead.current?.end()
     previewEpoch.current += 1
     setPreview(emptyPreview({ status: 'error', path, errorCode: code }))
     if (REFERENCE_BREAKING_CODES.has(code)) reportReferenceObservation(path, { reason: code })
@@ -1006,6 +1023,7 @@ export function SessionFiles({
 
   function cancelPreview() {
     previewController.current?.abort()
+    previewRead.current?.end()
     previewEpoch.current += 1
     pendingFocus.current = 'preview-status'
     setPreview(emptyPreview({ status: 'cancelled', path: preview.path }))

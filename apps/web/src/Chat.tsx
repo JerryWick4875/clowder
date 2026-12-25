@@ -177,6 +177,16 @@ export type ReferenceObservation =
       diffScope: ReferenceDiffScope | null
       status: 'usable'
       digest: string
+      /**
+       * The read that produced `digest` was overtaken (see
+       * `beginReferenceRead`): a Server refusal of the target that arrived
+       * while the read was in flight has since been evicted from the
+       * refusal table, so the digest tells what the target held but cannot
+       * vouch for that identity against the refusals. References with it
+       * stay stale until a fresh read; references with another digest are
+       * stale by mismatch as usual.
+       */
+      overtaken?: true
     }
   | {
       sessionId: string
@@ -208,7 +218,9 @@ export type ReferenceObservation =
  * refusal (`readToken`): that fresh read is the user's re-verification, and
  * the Server re-validates on every submit. A verdict from a read that was
  * already in flight when the refusal arrived says nothing about the refused
- * identity, so the refusal stays.
+ * identity, so the refusal stays. Should the refusal be evicted while that
+ * read is still in flight, the read is overtaken and its verdict cannot
+ * bring the identity back either (`overtakenReferenceReads`).
  */
 export interface ReferenceRejections {
   sessionId: string
@@ -1790,6 +1802,10 @@ function referenceUnusableReason(reason: string): string {
     case 'generation_mismatch':
     case 'target_generation_mismatch':
       return '运行环境连接代次已变化，引用绑定的代次已作废。'
+    // Not a Server code: the composer's own verdict for a digest read by a
+    // panel read that was overtaken by refusals (see `ReferenceObservation`).
+    case 'read_overtaken':
+      return '这次读取期间服务端拒绝了该项的引用，读取结果不能用于核对，请重新读取后再加入草稿引用。'
     default:
       return '文件或差异已不可用，引用失效。'
   }
@@ -1928,6 +1944,14 @@ function referenceStaleness(
         reason: 'content',
         detail: '文件或差异内容已变化，与加入草稿时的摘要不一致。',
       }
+    } else if (observation.overtaken) {
+      // The digest matches, but the read that produced it was overtaken by a
+      // refusal that has since been evicted: it cannot vouch for this identity.
+      return {
+        stale: true,
+        reason: 'content',
+        detail: referenceUnusableReason('read_overtaken'),
+      }
     }
   }
   return { stale: false }
@@ -1956,13 +1980,24 @@ export const MAX_REFERENCE_OBSERVATIONS = 64
  * growth. Past it the oldest identities are dropped first, except for the
  * ones a draft still carries or a panel currently offers to add (see
  * `applyReferenceRejection`): dropping those would silently turn the stale
- * reference sendable again, exactly like the per-target bound above.
+ * reference sendable again, exactly like the per-target bound above. What
+ * is dropped may be a refusal that arrived while a panel read of the target
+ * was in flight; such a read is then overtaken (`overtakenReferenceReads`)
+ * so that its late verdict cannot bring the dropped identity back.
  */
 export const MAX_REFERENCE_REJECTIONS_PER_TARGET = 8
 
 function sameObservation(left: ReferenceObservation, right: ReferenceObservation): boolean {
   if (left.status !== right.status) return false
-  if (left.status === 'usable') return right.status === 'usable' && left.digest === right.digest
+  if (left.status === 'usable') {
+    // An overtaken digest is a different verdict from a clean one: storing
+    // it must replace the clean verdict, not be skipped as "the same".
+    return (
+      right.status === 'usable' &&
+      left.digest === right.digest &&
+      left.overtaken === right.overtaken
+    )
+  }
   return (
     right.status === 'unusable' &&
     left.reason === right.reason &&
@@ -2021,6 +2056,54 @@ function draftReferenceIdentities(drafts: Record<string, DraftEntry>): Set<strin
     for (const reference of entry.references) {
       identities.add(referenceIdentity(reference))
     }
+  }
+  return identities
+}
+
+/**
+ * References the composer's one-click "恢复上次提交文本" can put back into the
+ * active draft: those of the last submission of the active composer while its
+ * retry record is still offered (`RetryRecord`). Like a draft reference they
+ * can return without a read in between, so their refusals and verdicts must
+ * not be evicted either; bounded by `MAX_DRAFT_REFERENCES` for the one
+ * record the composer shows.
+ */
+function restorableReferences(
+  feedback: Record<string, SubmissionFeedback>,
+  submissionKey: string,
+): ChatReference[] {
+  return feedback[submissionKey]?.retry?.references ?? []
+}
+
+/** Observation-table keys of every target a draft or a restorable submission still references. */
+function protectedTargetKeys(
+  drafts: Record<string, DraftEntry>,
+  feedback: Record<string, SubmissionFeedback>,
+  submissionKey: string,
+): Set<string> {
+  const keys = draftObservationKeys(drafts)
+  for (const reference of restorableReferences(feedback, submissionKey)) {
+    keys.add(
+      observationKey(
+        reference.binding.session_id,
+        reference.kind,
+        reference.path,
+        reference.diff_scope,
+      ),
+    )
+  }
+  return keys
+}
+
+/** Full identities of every reference a draft or a restorable submission still carries. */
+function protectedIdentityKeys(
+  drafts: Record<string, DraftEntry>,
+  feedback: Record<string, SubmissionFeedback>,
+  submissionKey: string,
+): Set<string> {
+  const identities = draftReferenceIdentities(drafts)
+  for (const reference of restorableReferences(feedback, submissionKey)) {
+    identities.add(referenceIdentity(reference))
   }
   return identities
 }
@@ -2132,6 +2215,66 @@ export function applyReferenceRejection(
     sameRejections,
     protectedTargets,
   )
+}
+
+/** A panel read of one reference target as the composer registers it (`beginReferenceRead`). */
+export interface ReferenceReadEntry {
+  /**
+   * The composer's read token: refusals of the target recorded at or after
+   * it arrived while the read was in flight (see `ReferenceRejections`).
+   */
+  readonly token: number
+}
+
+/** What `beginReferenceRead` hands back to a panel for one of its reads. */
+export interface ReferenceRead extends ReferenceReadEntry {
+  /**
+   * Ends the read — it was superseded by a newer read of the same panel,
+   * cancelled, or the panel unmounted — so it no longer counts as in
+   * flight. A read whose verdict was reported ends by itself; ending a
+   * read twice is harmless.
+   */
+  end(): void
+}
+
+/**
+ * The in-flight panel reads (`reads`: logical target → read) that the write
+ * of `recorded` — which turned `previous` into `next` — left unable to vouch
+ * for their target: a refusal of that target that arrived after the read
+ * started (`readToken` at least the read's) is gone from `next`, whether it
+ * was one of the target's older refusals (inner bound), the one just
+ * recorded (outer bound, dropped at once when every other target is
+ * protected) or the target's whole entry (outer bound). Eviction is the only
+ * way a refusal leaves the table without a panel re-verifying it, and once
+ * it is gone the read's late verdict cannot tell which identities the Server
+ * refused, so it must neither lift the remaining refusals nor vouch for the
+ * digest it delivers. A refusal that arrived before the read started does
+ * not count: the read's verdict would have cleared it anyway.
+ */
+export function overtakenReferenceReads(
+  previous: Record<string, ReferenceRejections>,
+  next: Record<string, ReferenceRejections>,
+  recorded: ReferenceTargetEntry & { identity: string; readToken: number },
+  reads: ReadonlyMap<string, ReferenceReadEntry>,
+): ReadonlySet<string> {
+  const recordedKey = observationKey(
+    recorded.sessionId,
+    recorded.kind,
+    recorded.path,
+    recorded.diffScope,
+  )
+  const overtaken = new Set<string>()
+  for (const [key, read] of reads) {
+    const kept = new Set((next[key]?.rejected ?? []).map((item) => item.identity))
+    const evicted: Array<{ identity: string; readToken: number }> = (
+      previous[key]?.rejected ?? []
+    ).filter((item) => !kept.has(item.identity))
+    if (key === recordedKey && !kept.has(recorded.identity)) {
+      evicted.push({ identity: recorded.identity, readToken: recorded.readToken })
+    }
+    if (evicted.some((item) => item.readToken >= read.token)) overtaken.add(key)
+  }
+  return overtaken
 }
 
 /**
@@ -3453,6 +3596,13 @@ export function Chat({
   // re-verified and which arrived while its own read was in flight. A single
   // counter keeps that ordering without any per-target bookkeeping.
   const referenceReadSeq = useRef(0)
+  // Panel reads in flight, keyed by logical target: the entry a read
+  // registered when it began (`beginReferenceRead`) with its token and
+  // whether it was overtaken (`overtakenReferenceReads`). A panel keeps one
+  // read at a time and a read ends when its verdict is reported, when the
+  // panel supersedes or cancels it or when the panel unmounts, so the map
+  // never holds more than one entry per open panel.
+  const referenceReads = useRef(new Map<string, { token: number; overtaken: boolean }>())
   // The reference each open panel currently offers to add (at most one per
   // panel kind). Like draft references, these identities are never evicted
   // from the refusal table: the user can put them into the draft with one
@@ -3496,6 +3646,8 @@ export function Chat({
   showDelegationsRef.current = showDelegations
   const draftsRef = useRef(drafts)
   draftsRef.current = drafts
+  const feedbackRef = useRef(feedback)
+  feedbackRef.current = feedback
   const detailRef = useRef<ChatDetail | null>(null)
   detailRef.current = detail
   const sessionsRef = useRef<ChatSession[] | null>(null)
@@ -3780,18 +3932,60 @@ export function Chat({
     [],
   )
 
-  const beginReferenceRead = useCallback(() => {
+  /**
+   * Registers a panel read of `target` as in flight and hands the panel its
+   * handle: the token orders the read's verdict against Server refusals of
+   * the target, and `end` unregisters it. One entry per target: a read that
+   * begins while an older one of the same target is still registered
+   * replaces it (the panels end superseded reads themselves, this only
+   * keeps the registry bounded).
+   */
+  const beginReferenceRead = useCallback((target: ReferenceTargetEntry): ReferenceRead => {
     referenceReadSeq.current += 1
-    return referenceReadSeq.current
+    const key = observationKey(target.sessionId, target.kind, target.path, target.diffScope)
+    const entry = { token: referenceReadSeq.current, overtaken: false }
+    referenceReads.current.set(key, entry)
+    return {
+      token: entry.token,
+      end: () => {
+        if (referenceReads.current.get(key) === entry) referenceReads.current.delete(key)
+      },
+    }
   }, [])
 
   const observeReference = useCallback(
     (observation: ReferenceObservation, readToken?: number) => {
+      const key = observationKey(
+        observation.sessionId,
+        observation.kind,
+        observation.path,
+        observation.diffScope,
+      )
+      // The read this verdict belongs to, if it is still registered. Its
+      // verdict settles it.
+      const read = readToken === undefined ? undefined : referenceReads.current.get(key)
+      const inFlight = read !== undefined && read.token === readToken
+      // A read that lost a refusal to eviction (see `overtakenReferenceReads`)
+      // still tells what the target held, but cannot vouch for that digest
+      // against the refusals recorded while it was in flight: the digest is
+      // kept as overtaken (references with it stay stale until a fresh read)
+      // and the verdict lifts no refusal. Panels report a verdict before
+      // ending their read, so a read still in flight here is this verdict's.
+      const overtaken = inFlight && read.overtaken
+      if (inFlight) referenceReads.current.delete(key)
+      const verdict: ReferenceObservation =
+        overtaken && observation.status === 'usable'
+          ? { ...observation, overtaken: true }
+          : observation
       // Evaluated per call against the latest rendered drafts: a reference the
       // user has removed since is no longer protected, one just added is.
-      const protectedTargets = draftObservationKeys(draftsRef.current)
+      const protectedTargets = protectedTargetKeys(
+        draftsRef.current,
+        feedbackRef.current,
+        currentSubmissionKey.current,
+      )
       setReferenceObservations((current) =>
-        applyReferenceObservation(current, observation, protectedTargets),
+        applyReferenceObservation(current, verdict, protectedTargets),
       )
       // A panel verdict is the user's re-verification of the target only for
       // the refusals that already existed when its read started, even when
@@ -3799,14 +3993,8 @@ export function Chat({
       // is). Refusals recorded while that read was in flight are about a
       // submission the read never saw, so they stay; a verdict without a
       // token (a panel that reports a verdict without reading the target)
-      // clears nothing.
-      if (readToken === undefined) return
-      const key = observationKey(
-        observation.sessionId,
-        observation.kind,
-        observation.path,
-        observation.diffScope,
-      )
+      // or from an overtaken read clears nothing.
+      if (readToken === undefined || overtaken) return
       setReferenceRejections((current) => clearReferenceRejections(current, key, readToken))
     },
     [],
@@ -3815,11 +4003,19 @@ export function Chat({
   const recordReferenceRejection = useCallback(
     (rejection: ReferenceTargetEntry & { identity: string; reason: string }) => {
       // Protection is evaluated at eviction time against the latest rendered
-      // drafts and the panels' current candidates: the target (outer bound)
-      // and the full identities (inner bound) a draft still depends on, plus
-      // the ones a panel offers to add right now.
-      const protectedTargets = draftObservationKeys(draftsRef.current)
-      const protectedIdentities = draftReferenceIdentities(draftsRef.current)
+      // drafts, the restorable submission and the panels' current candidates:
+      // the target (outer bound) and the full identities (inner bound) a
+      // draft still depends on, plus the ones a panel offers to add right now.
+      const protectedTargets = protectedTargetKeys(
+        draftsRef.current,
+        feedbackRef.current,
+        currentSubmissionKey.current,
+      )
+      const protectedIdentities = protectedIdentityKeys(
+        draftsRef.current,
+        feedbackRef.current,
+        currentSubmissionKey.current,
+      )
       for (const candidate of previewCandidates.current.values()) {
         protectedTargets.add(
           observationKey(
@@ -3831,14 +4027,24 @@ export function Chat({
         )
         protectedIdentities.add(referenceIdentity(candidate))
       }
-      setReferenceRejections((current) =>
-        applyReferenceRejection(
-          current,
-          { ...rejection, readToken: referenceReadSeq.current },
-          protectedTargets,
-          protectedIdentities,
-        ),
-      )
+      // Stamped before the updater runs: React may run or replay the updater
+      // later, when a newer read may already have begun, and the record must
+      // not be ordered against that read by accident.
+      const stamped = { ...rejection, readToken: referenceReadSeq.current }
+      setReferenceRejections((current) => {
+        const next = applyReferenceRejection(current, stamped, protectedTargets, protectedIdentities)
+        if (next !== current) {
+          // Evicting a refusal that arrived while a read of the same target
+          // is in flight overtakes that read. Marking is idempotent, so a
+          // replayed updater changes nothing; a read that already ended is
+          // no longer registered and nothing is marked for it.
+          for (const key of overtakenReferenceReads(current, next, stamped, referenceReads.current)) {
+            const read = referenceReads.current.get(key)
+            if (read) read.overtaken = true
+          }
+        }
+        return next
+      })
     },
     [],
   )
