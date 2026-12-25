@@ -900,14 +900,15 @@ struct ProcessSnapshot {
     /// at snapshot capture (crash/exit before cleaning). Such a turn always
     /// fails closed to `NeedsVerification`, never `TerminalInterrupted`.
     leader_alive_at_capture: bool,
-    /// Sticky across scans: a process holding `leader_pid` with a start_time
-    /// different from the recorded leader was observed, whatever its state
-    /// (alive, zombie or dead). The PID was reused, so the isolated leader
-    /// pgid may now be the reusing process' own group; it must never
-    /// attribute new processes again, even after the reuser is reaped or
-    /// disappears and only its former group members remain. Confirmed
-    /// identities already in `tracked` and controlled-env attribution are
-    /// unaffected.
+    /// Sticky for the snapshot's lifetime: a process holding `leader_pid`
+    /// with a start_time different from the recorded leader was observed by
+    /// any read path (`observe_leader_entry`: full scans and the single
+    /// post-shutdown read), whatever its state (alive, zombie or dead). The
+    /// PID was reused, so the isolated leader pgid may now be the reusing
+    /// process' own group; it must never attribute new processes again,
+    /// even after the reuser is reaped or disappears and only its former
+    /// group members remain. Confirmed identities already in `tracked` and
+    /// controlled-env attribution are unaffected.
     leader_identity_conflict: bool,
     tracked: HashMap<u32, TrackedProcess>,
     owned_roots: Vec<PathBuf>,
@@ -987,6 +988,23 @@ fn read_all_proc() -> HashMap<u32, ProcEntry> {
     entries
 }
 
+/// The one place that interprets whatever process currently holds
+/// `snapshot.leader_pid`, for every read path: the full scans
+/// (`capture_snapshot`, `merge_descendants`, `refresh_live`) and the single
+/// post-shutdown read (`reinclude_leader_after_shutdown`). A different
+/// `start_time` proves the PID was reused and is recorded permanently
+/// whatever the state (`S`, `Z` or `X`): the reuser may be reaped before the
+/// next scan, which must not then re-enable the isolated leader pgid
+/// attribution (#183). Returns true only for the recorded leader itself,
+/// still alive.
+fn observe_leader_entry(snapshot: &mut ProcessSnapshot, entry: &ProcEntry) -> bool {
+    if entry.start_time != snapshot.leader_start_time {
+        snapshot.leader_identity_conflict = true;
+        return false;
+    }
+    entry.alive()
+}
+
 fn capture_snapshot(
     identity: Option<ProcessIdentity>,
     current_pid: Option<u32>,
@@ -998,22 +1016,21 @@ fn capture_snapshot(
     // pid/start_time/pgid plus owned roots so orphans can be scanned safely.
     let identity = identity.or_else(|| current_pid.and_then(read_process_identity))?;
     let entries = read_all_proc();
-    let leader_entry = entries
-        .get(&identity.pid)
-        .filter(|leader| leader.start_time == identity.start_time && leader.alive());
-    let leader_alive_at_capture = leader_entry.is_some();
-    let leader_pgid = leader_entry
-        .map(|leader| leader.pgid)
-        .unwrap_or(identity.pgid);
     let mut snapshot = ProcessSnapshot {
         leader_pid: identity.pid,
         leader_start_time: identity.start_time,
-        leader_pgid,
-        leader_alive_at_capture,
+        leader_pgid: identity.pgid,
+        leader_alive_at_capture: false,
         leader_identity_conflict: false,
         tracked: HashMap::new(),
         owned_roots: owned_roots.to_vec(),
     };
+    if let Some(entry) = entries.get(&identity.pid)
+        && observe_leader_entry(&mut snapshot, entry)
+    {
+        snapshot.leader_alive_at_capture = true;
+        snapshot.leader_pgid = entry.pgid;
+    }
     merge_descendants(&mut snapshot, &entries);
     Some(snapshot)
 }
@@ -1021,17 +1038,10 @@ fn capture_snapshot(
 fn merge_descendants(snapshot: &mut ProcessSnapshot, entries: &HashMap<u32, ProcEntry>) {
     let self_pid = std::process::id();
     let self_pgid = current_self_pgid();
-    let leader_entry = entries.get(&snapshot.leader_pid);
-    let leader_alive = leader_entry
-        .is_some_and(|leader| leader.start_time == snapshot.leader_start_time && leader.alive());
-    // Any process holding `leader_pid` with a different start_time proves the
-    // PID was reused, regardless of its current state: a zombie reuser still
-    // leaves its own group behind, and a reaped one leaves the ambiguity. The
-    // conflict is recorded permanently so a later scan cannot re-enable the
-    // isolated pgid attribution once the reuser is no longer alive (#183).
-    if leader_entry.is_some_and(|leader| leader.start_time != snapshot.leader_start_time) {
-        snapshot.leader_identity_conflict = true;
-    }
+    let leader_alive = match entries.get(&snapshot.leader_pid) {
+        Some(entry) => observe_leader_entry(snapshot, entry),
+        None => false,
+    };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for entry in entries.values() {
         if entry.pid == snapshot.leader_pid || entry.pid == self_pid {
@@ -1167,8 +1177,7 @@ fn refresh_live(
     entries: &HashMap<u32, ProcEntry>,
 ) -> HashMap<u32, ProcEntry> {
     if let Some(leader) = entries.get(&snapshot.leader_pid)
-        && leader.start_time == snapshot.leader_start_time
-        && leader.alive()
+        && observe_leader_entry(snapshot, leader)
     {
         snapshot.leader_pgid = leader.pgid;
     }
@@ -1328,6 +1337,26 @@ async fn rescan_until_gone(
     }
 }
 
+/// Post-shutdown leader re-inclusion from the single `/proc/<leader_pid>/stat`
+/// read in `second_boundary_cleanup` (not a full table). The read goes
+/// through `observe_leader_entry` like every scan: a reusing process seen
+/// only here, even a zombie reaped before the next scan, permanently closes
+/// the isolated leader pgid attribution. Only the recorded leader itself,
+/// still alive, is re-added as an owned target.
+fn reinclude_leader_after_shutdown(snapshot: &mut ProcessSnapshot, leader: Option<ProcEntry>) {
+    let Some(entry) = leader else {
+        return;
+    };
+    if observe_leader_entry(snapshot, &entry) {
+        snapshot
+            .tracked
+            .entry(snapshot.leader_pid)
+            .or_insert(TrackedProcess {
+                start_time: entry.start_time,
+            });
+    }
+}
+
 async fn second_boundary_cleanup(
     snapshot: &mut ProcessSnapshot,
     timeouts: &InterruptTimeouts,
@@ -1338,18 +1367,9 @@ async fn second_boundary_cleanup(
     // preserves controlled codex-home for persistent chat sessions.
     cleanup.shutdown_and_cleanup().await;
     // Re-include the leader as an owned target after shutdown in case the
-    // transport reported completion without the process exiting.
-    if let Some(leader) = read_proc_entry(snapshot.leader_pid)
-        && leader.start_time == snapshot.leader_start_time
-        && leader.alive()
-    {
-        snapshot
-            .tracked
-            .entry(snapshot.leader_pid)
-            .or_insert(TrackedProcess {
-                start_time: leader.start_time,
-            });
-    }
+    // transport reported completion without the process exiting. This
+    // single read observes leader PID reuse exactly like every scan (#183).
+    reinclude_leader_after_shutdown(snapshot, read_proc_entry(snapshot.leader_pid));
     // Always re-collect descendants/pgids/env orphans after shutdown so
     // processes spawned during the shutdown window are discovered and cleaned.
     let live = refresh_live(snapshot, &read_all_proc());
@@ -1695,6 +1715,10 @@ mod tests {
             !pgids.contains(&CONFLICT_UNRELATED[2]),
             "{phase}: unrelated pgid must never be a signal target"
         );
+        assert!(
+            !pgids.contains(&snapshot.leader_pid),
+            "{phase}: reused leader pgid must never be a signal target"
+        );
     }
 
     fn assert_stays_signal_target(
@@ -1769,21 +1793,25 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn merge_descendants_keeps_controlled_env_attribution_after_leader_identity_conflict() {
-        struct EnvChildGuard(std::process::Child);
-        impl Drop for EnvChildGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+    struct EnvChildGuard(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EnvChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        let leader_pid = 4_000_110u32;
-        assert_ne!(leader_pid, current_self_pgid());
-        // A real controlled-env orphan (synthetic entries carry no environ)
-        // that sits in neither the leader pgid nor the leader ppid tree.
+    }
+
+    /// Spawn a real `sleep` child with a cleared environment whose `HOME`
+    /// lives under the returned temp dir, so only `owned_roots` can
+    /// attribute it (`proc_has_controlled_env`); synthetic entries carry no
+    /// environ. Returns the guard (kills and reaps on drop), the root and
+    /// the child's `/proc` entry.
+    #[cfg(target_os = "linux")]
+    fn spawn_controlled_env_orphan() -> (EnvChildGuard, tempfile::TempDir, ProcEntry) {
         let env_root = tempfile::tempdir().expect("controlled env root");
-        let env_child = EnvChildGuard(
+        let child = EnvChildGuard(
             std::process::Command::new("sleep")
                 .arg("60")
                 .env_clear()
@@ -1795,8 +1823,19 @@ mod tests {
                 .spawn()
                 .expect("spawn controlled env orphan"),
         );
-        let env_pid = env_child.0.id();
-        let env_entry = read_proc_entry(env_pid).expect("controlled env orphan stat");
+        let entry = read_proc_entry(child.0.id()).expect("controlled env orphan stat");
+        (child, env_root, entry)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn merge_descendants_keeps_controlled_env_attribution_after_leader_identity_conflict() {
+        let leader_pid = 4_000_110u32;
+        assert_ne!(leader_pid, current_self_pgid());
+        // A real controlled-env orphan that sits in neither the leader pgid
+        // nor the leader ppid tree.
+        let (_env_child, env_root, env_entry) = spawn_controlled_env_orphan();
+        let env_pid = env_entry.pid;
         let mut snapshot = test_snapshot(leader_pid, leader_pid);
         snapshot.owned_roots = vec![env_root.path().to_path_buf()];
 
@@ -1810,6 +1849,162 @@ mod tests {
             assert_unrelated_group_excluded(&snapshot, &live, phase);
             assert_stays_signal_target(&snapshot, &live, env_pid, "controlled-env orphan", phase);
         }
+    }
+
+    /// Drive the post-shutdown window `second_boundary_cleanup` must not
+    /// lose (#183): the single `/proc/<leader_pid>/stat` read right after
+    /// `shutdown_and_cleanup` is the **first** observation of a process that
+    /// reused the recorded leader PID (no earlier scan saw it); the reuser
+    /// is then reaped, so every full scan only finds its former group
+    /// members plus `keep`, the identities that must stay owned targets.
+    fn assert_second_boundary_reuse_window(
+        keep: &[ProcEntry],
+        owned_roots: Vec<PathBuf>,
+        what: &str,
+    ) {
+        let leader_pid = 4_000_120u32;
+        assert_ne!(leader_pid, current_self_pgid());
+        let confirmed = test_entry(CONFLICT_CONFIRMED, 1, leader_pid, 'S', 101);
+        let mut survivors = vec![confirmed];
+        survivors.extend_from_slice(keep);
+        for (observed, state) in [("alive", 'S'), ("zombie", 'Z'), ("dead", 'X')] {
+            let phase = format!("{what}: reuser {observed} at the post-shutdown single read");
+            // First pass while the real leader was alive: its same-pgid child
+            // is a confirmed member and `keep` was legitimately attributed;
+            // no reuse has been observed yet.
+            let mut snapshot = test_snapshot(leader_pid, leader_pid);
+            snapshot.owned_roots = owned_roots.clone();
+            let mut entries = HashMap::new();
+            entries.insert(leader_pid, test_entry(leader_pid, 1, leader_pid, 'S', 100));
+            entries.insert(CONFLICT_CONFIRMED, confirmed);
+            entries.extend(keep.iter().map(|entry| (entry.pid, *entry)));
+            let live = refresh_live(&mut snapshot, &entries);
+            assert_stays_signal_target(
+                &snapshot,
+                &live,
+                CONFLICT_CONFIRMED,
+                "confirmed member",
+                &format!("{phase} / before shutdown"),
+            );
+            for entry in keep {
+                assert_stays_signal_target(
+                    &snapshot,
+                    &live,
+                    entry.pid,
+                    what,
+                    &format!("{phase} / before shutdown"),
+                );
+            }
+            assert!(
+                !snapshot.leader_identity_conflict,
+                "{phase}: precondition, no conflict before shutdown"
+            );
+
+            // `shutdown_and_cleanup` ran; the single read observes the
+            // reuser for the first time. It must never be re-included.
+            reinclude_leader_after_shutdown(
+                &mut snapshot,
+                Some(test_entry(leader_pid, 1, leader_pid, state, 999)),
+            );
+            assert!(
+                !snapshot.tracked.contains_key(&leader_pid),
+                "{phase}: reuser must not be re-included as owned"
+            );
+
+            // The reuser is reaped; the full scans only find its former group
+            // members. Without the single read's observation the isolated
+            // leader pgid would reopen and sweep them in as signal targets.
+            for scan in ["first scan", "second scan"] {
+                let phase = format!("{phase} / reuser reaped, {scan}");
+                let entries = conflict_phase_entries(leader_pid, None, &survivors);
+                let live = refresh_live(&mut snapshot, &entries);
+                assert_unrelated_group_excluded(&snapshot, &live, &phase);
+                assert_stays_signal_target(
+                    &snapshot,
+                    &live,
+                    CONFLICT_CONFIRMED,
+                    "confirmed member",
+                    &phase,
+                );
+                for entry in keep {
+                    assert_stays_signal_target(&snapshot, &live, entry.pid, what, &phase);
+                }
+                assert_eq!(
+                    snapshot.leader_pgid, leader_pid,
+                    "{phase}: leader pgid must never follow the reuser"
+                );
+            }
+            assert!(
+                snapshot.leader_identity_conflict,
+                "{phase}: the single read's observation must stay recorded"
+            );
+        }
+    }
+
+    #[test]
+    fn second_boundary_leader_read_records_reused_leader_pid_before_any_scan() {
+        // A child of the confirmed member in its own pgid: trusted ppid
+        // descent must keep expanding it after the conflict.
+        let confirmed_child = test_entry(4_000_106, CONFLICT_CONFIRMED, 4_000_106, 'S', 102);
+        assert_second_boundary_reuse_window(
+            &[confirmed_child],
+            Vec::new(),
+            "confirmed member's child",
+        );
+
+        let leader_pid = 4_000_120u32;
+        // Positive: the recorded leader itself, still alive after shutdown,
+        // is re-included as an owned target without any conflict, and its
+        // same-pgid member stays attributed.
+        let member = 4_000_107u32;
+        let mut snapshot = test_snapshot(leader_pid, leader_pid);
+        let mut entries = HashMap::new();
+        entries.insert(leader_pid, test_entry(leader_pid, 1, leader_pid, 'S', 100));
+        entries.insert(member, test_entry(member, 1, leader_pid, 'S', 105));
+        reinclude_leader_after_shutdown(&mut snapshot, Some(entries[&leader_pid]));
+        assert!(!snapshot.leader_identity_conflict);
+        let live = refresh_live(&mut snapshot, &entries);
+        assert_stays_signal_target(
+            &snapshot,
+            &live,
+            leader_pid,
+            "real leader",
+            "after shutdown",
+        );
+        assert_stays_signal_target(
+            &snapshot,
+            &live,
+            member,
+            "same-pgid member",
+            "after shutdown",
+        );
+
+        // The recorded leader itself already exited (zombie with the
+        // recorded start_time): not re-included, and no conflict either.
+        let mut snapshot = test_snapshot(leader_pid, leader_pid);
+        reinclude_leader_after_shutdown(
+            &mut snapshot,
+            Some(test_entry(leader_pid, 1, leader_pid, 'Z', 100)),
+        );
+        assert!(!snapshot.leader_identity_conflict);
+        assert!(snapshot.tracked.is_empty());
+
+        // Nothing holds the leader pid: nothing changes.
+        let mut snapshot = test_snapshot(leader_pid, leader_pid);
+        reinclude_leader_after_shutdown(&mut snapshot, None);
+        assert!(!snapshot.leader_identity_conflict);
+        assert!(snapshot.tracked.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_boundary_leader_read_keeps_controlled_env_attribution() {
+        let (_env_child, env_root, env_entry) = spawn_controlled_env_orphan();
+        assert_second_boundary_reuse_window(
+            &[env_entry],
+            vec![env_root.path().to_path_buf()],
+            "controlled-env orphan",
+        );
     }
 
     #[test]
