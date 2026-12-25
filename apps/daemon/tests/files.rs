@@ -1,10 +1,12 @@
 //! Daemon-side safe file tree/read integration and V02 security tests (ADR-0022).
 
-use std::ffi::OsStr;
+use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +35,243 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+const PERMISSION_TEST_CHILD_ENV: &str = "CLOWDER_FILES_PERMISSION_TEST_CHILD";
+
+/// Run a filtered test in a copy of this integration-test binary and assert
+/// exactly one test executed and passed. Used by environment-shaping tests
+/// (unprivileged uid, long `TMPDIR`) without mutating the parent test process.
+fn run_filtered_self_test(
+    exe: &Path,
+    test_name: &str,
+    configure: impl FnOnce(&mut Command),
+) -> std::process::Output {
+    let mut cmd = Command::new(exe);
+    cmd.arg(test_name).arg("--exact").arg("--test-threads=1");
+    configure(&mut cmd);
+    let output = cmd.output().expect("spawn filtered self test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "filtered self test {test_name} failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("1 passed; 0 failed"),
+        "filtered self test {test_name} did not execute exactly one passing test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    output
+}
+
+fn passwd_name_is_resolvable(passwd: &libc::passwd) -> bool {
+    if passwd.pw_name.is_null() {
+        return false;
+    }
+    // SAFETY: `pw_name` is a non-null NUL-terminated string from the passwd
+    // lookup that wrote into caller-owned storage still alive here.
+    let name = unsafe { CStr::from_ptr(passwd.pw_name) };
+    matches!(name.to_str(), Ok(text) if !text.is_empty())
+}
+
+fn resolvable_non_root_account(name: &str) -> Option<(libc::uid_t, libc::gid_t)> {
+    let name = CString::new(name).ok()?;
+    let mut size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    if size < 16_384 {
+        size = 16_384;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getpwnam_r` writes the passwd record and strings into the
+    // caller-owned buffer/passwd and only reports a hit through `result`.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut passwd,
+            buffer.as_mut_ptr() as *mut libc::c_char,
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if rc != 0
+        || result.is_null()
+        || passwd.pw_uid == 0
+        || passwd.pw_gid == 0
+        || !passwd_name_is_resolvable(&passwd)
+    {
+        return None;
+    }
+    // Confirm the `getpwuid_r` lookup used by `targets::current_system_account`
+    // resolves the selected identity after setuid.
+    if !uid_resolves_to_non_root_account(passwd.pw_uid, passwd.pw_gid) {
+        return None;
+    }
+    Some((passwd.pw_uid, passwd.pw_gid))
+}
+
+fn uid_resolves_to_non_root_account(uid: libc::uid_t, gid: libc::gid_t) -> bool {
+    let mut size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    if size < 16_384 {
+        size = 16_384;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getpwuid_r` writes into caller-owned storage and reports a hit
+    // only via the non-null `result` pointer.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut passwd,
+            buffer.as_mut_ptr() as *mut libc::c_char,
+            buffer.len(),
+            &mut result,
+        )
+    };
+    rc == 0
+        && !result.is_null()
+        && passwd.pw_uid == uid
+        && passwd.pw_gid == gid
+        && passwd.pw_uid != 0
+        && passwd.pw_gid != 0
+        && passwd_name_is_resolvable(&passwd)
+}
+
+fn unprivileged_ids() -> (libc::uid_t, libc::gid_t) {
+    for name in ["nobody", "daemon", "bin", "games"] {
+        if let Some(ids) = resolvable_non_root_account(name) {
+            return ids;
+        }
+    }
+    panic!("no resolvable non-root system account for permission tests");
+}
+
+/// Drop supplementary groups, primary gid, and uid before exec. Every step is
+/// fail-closed: failures return an error so the spawn aborts before exec.
+///
+/// SAFETY: only async-signal-safe credential syscalls run in the forked child.
+unsafe fn drop_to_unprivileged_identity(uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result<()> {
+    // SAFETY: called in the forked child before exec; all calls are
+    // async-signal-safe credential/identity syscalls.
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setgid(gid) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::setuid(uid) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::getuid() != uid
+            || libc::geteuid() != uid
+            || libc::getgid() != gid
+            || libc::getegid() != gid
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
+        if libc::getuid() == 0 || libc::getgid() == 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
+        if libc::getgroups(0, std::ptr::null_mut()) != 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
+    }
+    Ok(())
+}
+
+/// Root bypasses DAC permission checks, so the real 000/no-search scenarios
+/// must run as a non-root uid. When already root, copy the test binary into a
+/// short 0700 directory under `/tmp`, prepare the binary while the directory
+/// stays private, then open only the traverse bit needed by the child and
+/// re-exec only this test after dropping groups/gid/uid. Non-root runs execute
+/// the body directly.
+fn run_unprivileged_if_root(test_name: &str) -> bool {
+    if std::env::var_os(PERMISSION_TEST_CHILD_ENV).is_some() {
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "permission test child must run as non-root"
+        );
+        return false;
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        return false;
+    }
+    let (uid, gid) = unprivileged_ids();
+    let staging = tempfile::Builder::new()
+        .prefix("clw-perm-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("create short root staging dir under /tmp");
+    let staging_mode = std::fs::metadata(staging.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        staging_mode, 0o700,
+        "root staging dir must be created private (0700), got {staging_mode:o}"
+    );
+    let binary = staging.path().join("files-test");
+    std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The child only needs to traverse into the directory, not list it.
+    std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    run_filtered_self_test(&binary, test_name, |cmd| {
+        cmd.current_dir("/tmp")
+            .env_remove("TMPDIR")
+            .env(PERMISSION_TEST_CHILD_ENV, "1");
+        // SAFETY: only async-signal-safe credential setup syscalls run in the
+        // forked child before exec; the closure captures only integer ids.
+        unsafe {
+            cmd.pre_exec(move || drop_to_unprivileged_identity(uid, gid));
+        }
+    });
+    true
+}
+
+#[test]
+fn unprivileged_ids_select_a_resolvable_non_root_account() {
+    let (uid, gid) = unprivileged_ids();
+    assert_ne!(uid, 0);
+    assert_ne!(gid, 0);
+    assert!(
+        uid_resolves_to_non_root_account(uid, gid),
+        "selected account uid={uid} gid={gid} must resolve via getpwuid_r"
+    );
+}
+
+#[test]
+fn dropped_identity_setup_fails_closed_before_exec() {
+    let (uid, _gid) = unprivileged_ids();
+    let mut cmd = Command::new("/bin/true");
+    // `setgroups` fails with EPERM for a non-root test process; as root the
+    // invalid gid `(gid_t)-1` is rejected by `setgid`. Either failure must
+    // abort the spawn before exec instead of being swallowed.
+    unsafe {
+        cmd.pre_exec(move || drop_to_unprivileged_identity(uid, libc::gid_t::MAX));
+    }
+    let error = cmd
+        .spawn()
+        .expect_err("impossible credential drop must fail the spawn");
+    assert!(
+        matches!(error.raw_os_error(), Some(code) if code == libc::EPERM || code == libc::EINVAL),
+        "unexpected credential drop error: {error}"
+    );
+}
+
+/// Short temp root for Unix socket paths: `sun_path` is limited to 108 bytes,
+/// so ignore a potentially long `TMPDIR` and prefer the standard short roots.
+fn short_socket_tempdir() -> tempfile::TempDir {
+    for base in ["/tmp", "/var/tmp"] {
+        if let Ok(dir) = tempfile::Builder::new().prefix("clw-s").tempdir_in(base) {
+            return dir;
+        }
+    }
+    tempfile::tempdir().unwrap()
+}
+
 struct DaemonFileFixture {
     _temp: tempfile::TempDir,
     state_dir: PathBuf,
@@ -50,7 +289,10 @@ struct DaemonFileFixture {
 
 impl DaemonFileFixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::new_with_temp(tempfile::tempdir().unwrap())
+    }
+
+    fn new_with_temp(temp: tempfile::TempDir) -> Self {
         let state_dir = temp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -330,7 +572,7 @@ async fn file_request_uses_persisted_session_binding() {
 
 #[tokio::test]
 async fn rejects_non_regular_file() {
-    let fx = DaemonFileFixture::new();
+    let fx = DaemonFileFixture::new_with_temp(short_socket_tempdir());
     let sub = fx.workspace.join("subdir");
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(fx.outside.join("secret.txt"), "outside").unwrap();
@@ -390,6 +632,24 @@ async fn rejects_non_regular_file() {
         .await;
     assert!(!tree_link.ok);
     assert_eq!(tree_link.error.as_deref(), Some("symlink_not_allowed"));
+}
+
+#[test]
+fn rejects_non_regular_file_stays_stable_under_long_tmpdir() {
+    // A TMPDIR longer than the 108-byte Unix socket path limit used to make
+    // the fixture socket bind fail with SUN_LEN. Re-run the test in a child
+    // process whose TMPDIR is deliberately too long for socket bindings.
+    let root = tempfile::tempdir().unwrap();
+    let long_root = root.path().join("x".repeat(120));
+    std::fs::create_dir_all(&long_root).unwrap();
+    assert!(long_root.as_os_str().len() > 107);
+    run_filtered_self_test(
+        &std::env::current_exe().unwrap(),
+        "rejects_non_regular_file",
+        |cmd| {
+            cmd.env("TMPDIR", &long_root);
+        },
+    );
 }
 
 #[tokio::test]
@@ -684,6 +944,9 @@ async fn expected_generation_mismatch_is_forbidden() {
 
 #[tokio::test]
 async fn tree_enforces_hard_depth_and_node_limits_and_permission_errors() {
+    if run_unprivileged_if_root("tree_enforces_hard_depth_and_node_limits_and_permission_errors") {
+        return;
+    }
     let fx = DaemonFileFixture::new();
     // Create a 10-level nested directory to exercise FILE_TREE_MAX_DEPTH (8).
     let mut deep = fx.workspace.clone();
@@ -735,22 +998,21 @@ async fn tree_enforces_hard_depth_and_node_limits_and_permission_errors() {
     assert_eq!(nodes_tree.nodes.len(), FILE_TREE_MAX_NODES);
     assert!(validate_file_response(&nodes_tree));
 
-    // Unreadable file returns `permission_denied` (skip assertion only if running as root).
-    if unsafe { libc::geteuid() } != 0 {
-        let locked = fx.workspace.join("locked.txt");
-        std::fs::write(&locked, "secret").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let denied = fx
-            .files
-            .handle(
-                fx.read_req("fil_perm_deny_00000003", "locked.txt", 1),
-                Some(1),
-            )
-            .await;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!denied.ok);
-        assert_eq!(denied.error.as_deref(), Some("permission_denied"));
-    }
+    // Unreadable file returns `permission_denied` (root runs this test as an
+    // unprivileged child so DAC checks are enforced instead of skipped).
+    let locked = fx.workspace.join("locked.txt");
+    std::fs::write(&locked, "secret").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fx
+        .files
+        .handle(
+            fx.read_req("fil_perm_deny_00000003", "locked.txt", 1),
+            Some(1),
+        )
+        .await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!denied.ok);
+    assert_eq!(denied.error.as_deref(), Some("permission_denied"));
 }
 
 #[tokio::test]
@@ -1046,7 +1308,7 @@ async fn timeout_retains_session_and_global_permits_until_worker_exits() {
 
 #[tokio::test]
 async fn tree_reports_unreadable_files_and_does_not_drop_fstatat_errors() {
-    if unsafe { libc::geteuid() } == 0 {
+    if run_unprivileged_if_root("tree_reports_unreadable_files_and_does_not_drop_fstatat_errors") {
         return;
     }
     let fx = DaemonFileFixture::new();

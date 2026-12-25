@@ -1355,7 +1355,11 @@ async fn bearer_client_key_repeats_original_and_conflicts_on_fingerprint_change(
         _credential,
         generation,
     ) = setup_chat_session().await;
-    let bearer = create_write_sessions_token(&server, &client, &cookie, &csrf).await;
+    let bearer = ws_keepalive_while(
+        &mut daemon,
+        create_write_sessions_token(&server, &client, &cookie, &csrf),
+    )
+    .await;
     let request_id = "req_key_submit_000001";
     let body = json!({
         "request_id": request_id,
@@ -1387,95 +1391,98 @@ async fn bearer_client_key_repeats_original_and_conflicts_on_fingerprint_change(
     )
     .await;
     assert_eq!(first.await.unwrap().unwrap().status(), 202);
-    let state = client
-        .get(server.url(&format!("/api/requests/{request_id}")))
-        .bearer_auth(&bearer)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(state.status(), 200);
-    let state = state.json::<Value>().await.unwrap();
-    assert_eq!(state["request"]["request_id"], request_id);
-    assert_eq!(state["request"]["state"], "accepted");
-    assert!(state.get("session_id").is_some());
-    assert!(state.get("connection_generation").is_some());
-    assert!(state.get("continuation_available").is_some());
-    insert_account(&fixture.db, "bob_request_state", "BobRequestState!password");
-    let (bob_cookie, _bob_csrf, _) = login_ok(
-        &server,
-        &client,
-        "bob_request_state",
-        "BobRequestState!password",
-    )
-    .await;
-    let foreign = client
-        .get(server.url(&format!("/api/requests/{request_id}")))
-        .header("Cookie", bob_cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(foreign.status(), 404);
-    assert_eq!(foreign.json::<Value>().await.unwrap()["error"], "not_found");
-    {
-        let conn = rusqlite::Connection::open(&fixture.db).unwrap();
-        conn.execute(
-            "INSERT INTO chat_session_recovery
-                (session_id, needs_verification, verification_reason,
-                 continuation_unavailable_reason, updated_at)
-             VALUES (?1, 1, 'server_restarted', 'session_mapping_missing', 99)
-             ON CONFLICT(session_id) DO UPDATE SET
-                needs_verification=1, verification_reason='server_restarted',
-                continuation_unavailable_reason='session_mapping_missing', updated_at=99",
-            rusqlite::params![session_id],
+    ws_keepalive_while(&mut daemon, async {
+        let state = client
+            .get(server.url(&format!("/api/requests/{request_id}")))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(state.status(), 200);
+        let state = state.json::<Value>().await.unwrap();
+        assert_eq!(state["request"]["request_id"], request_id);
+        assert_eq!(state["request"]["state"], "accepted");
+        assert!(state.get("session_id").is_some());
+        assert!(state.get("connection_generation").is_some());
+        assert!(state.get("continuation_available").is_some());
+        insert_account(&fixture.db, "bob_request_state", "BobRequestState!password");
+        let (bob_cookie, _bob_csrf, _) = login_ok(
+            &server,
+            &client,
+            "bob_request_state",
+            "BobRequestState!password",
         )
-        .unwrap();
-    }
-    let recovery = client
-        .get(server.url(&format!("/api/requests/{request_id}")))
-        .bearer_auth(&bearer)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(recovery.status(), 200);
-    let recovery = recovery.json::<Value>().await.unwrap();
-    assert_eq!(recovery["needs_verification"], true);
-    assert_eq!(recovery["continuation_available"], false);
-    assert_eq!(
-        recovery["continuation_unavailable_reason"],
-        "session_mapping_missing"
-    );
+        .await;
+        let foreign = client
+            .get(server.url(&format!("/api/requests/{request_id}")))
+            .header("Cookie", bob_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), 404);
+        assert_eq!(foreign.json::<Value>().await.unwrap()["error"], "not_found");
+        {
+            let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+            conn.execute(
+                "INSERT INTO chat_session_recovery
+                    (session_id, needs_verification, verification_reason,
+                     continuation_unavailable_reason, updated_at)
+                 VALUES (?1, 1, 'server_restarted', 'session_mapping_missing', 99)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    needs_verification=1, verification_reason='server_restarted',
+                    continuation_unavailable_reason='session_mapping_missing', updated_at=99",
+                rusqlite::params![session_id],
+            )
+            .unwrap();
+        }
+        let recovery = client
+            .get(server.url(&format!("/api/requests/{request_id}")))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovery.status(), 200);
+        let recovery = recovery.json::<Value>().await.unwrap();
+        assert_eq!(recovery["needs_verification"], true);
+        assert_eq!(recovery["continuation_available"], false);
+        assert_eq!(
+            recovery["continuation_unavailable_reason"],
+            "session_mapping_missing"
+        );
 
-    let mut repeated_body = body.clone();
-    repeated_body["request_id"] = json!("req_key_other_000001");
-    let repeated = client
-        .post(server.url("/api/sessions"))
-        .bearer_auth(&bearer)
-        .header("Idempotency-Key", "owner-key-1")
-        .json(&repeated_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(repeated.status(), 202);
-    assert_eq!(
-        repeated.json::<Value>().await.unwrap()["request"]["request_id"],
-        request_id
-    );
+        let mut repeated_body = body.clone();
+        repeated_body["request_id"] = json!("req_key_other_000001");
+        let repeated = client
+            .post(server.url("/api/sessions"))
+            .bearer_auth(&bearer)
+            .header("Idempotency-Key", "owner-key-1")
+            .json(&repeated_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), 202);
+        assert_eq!(
+            repeated.json::<Value>().await.unwrap()["request"]["request_id"],
+            request_id
+        );
 
-    let mut conflict_body = body.clone();
-    conflict_body["text"] = json!("changed");
-    let conflict = client
-        .post(server.url("/api/sessions"))
-        .bearer_auth(&bearer)
-        .header("Idempotency-Key", "owner-key-1")
-        .json(&conflict_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(conflict.status(), 409);
-    assert_eq!(
-        conflict.json::<Value>().await.unwrap(),
-        json!({"error":"idempotency_conflict","state":"failed"})
-    );
+        let mut conflict_body = body.clone();
+        conflict_body["text"] = json!("changed");
+        let conflict = client
+            .post(server.url("/api/sessions"))
+            .bearer_auth(&bearer)
+            .header("Idempotency-Key", "owner-key-1")
+            .json(&conflict_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), 409);
+        assert_eq!(
+            conflict.json::<Value>().await.unwrap(),
+            json!({"error":"idempotency_conflict","state":"failed"})
+        );
+    })
+    .await;
     assert!(
         next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
             .await

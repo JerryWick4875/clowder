@@ -519,6 +519,34 @@ pub async fn ws_receive_json(stream: &mut WsStream) -> serde_json::Value {
     }
 }
 
+/// Drive `future` while keeping a daemon websocket alive with client "ping"
+/// frames every 500ms (well below the server's 3s liveness timeout). Tests
+/// often perform HTTP work while holding a daemon connection without reading
+/// it; without this keepalive the server closes the socket and a later helper
+/// pong write fails with BrokenPipe.
+pub async fn ws_keepalive_while<T>(
+    stream: &mut WsStream,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    tokio::pin!(future);
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            output = &mut future => return output,
+            _ = heartbeat.tick() => {
+                stream
+                    .send(Message::Text("ping".into()))
+                    .await
+                    .expect("daemon keepalive ping failed");
+            }
+        }
+    }
+}
+
 pub async fn ws_expect_close(stream: &mut WsStream, expected_code: u16) {
     use futures_util::SinkExt;
     use futures_util::StreamExt;

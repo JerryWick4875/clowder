@@ -2130,137 +2130,273 @@ async fn recovery_id_mismatch_and_unsupported_history_replay_enter_needs_verific
         chat.shutdown().await;
     }
 
-    // Restart Daemon and run reconnect sync under two failure cases:
-    // (a) Adapter reports unsupported history replay -> NeedsVerification(history_incomplete).
-    let restarted = Arc::new(
-        ChatService::new("env_rec", account(), vec![def], &state_dir)
-            .unwrap()
-            .with_adapter_registry(build_registry(factory)),
+    // Each failure branch gets a fresh restarted Daemon/connection so cached
+    // instance/session capabilities never leak from one subcase to the next.
+    type Restarted = (
+        Arc<ChatService>,
+        mpsc::UnboundedSender<Message>,
+        mpsc::UnboundedReceiver<Message>,
     );
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    restarted.attach_outbound_with_server_generation(tx.clone(), Some(2));
+    let fresh_restarted = || -> Restarted {
+        let service = Arc::new(
+            ChatService::new("env_rec", account(), vec![def.clone()], &state_dir)
+                .unwrap()
+                .with_adapter_registry(build_registry(
+                    Arc::clone(&factory) as Arc<dyn AdapterFactory>
+                )),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        service.attach_outbound_with_server_generation(tx.clone(), Some(2));
+        (service, tx, rx)
+    };
 
-    // Unknown instance capability must skip recover_turn entirely.
-    let done_unknown = run_recovery_sync(&restarted, tx.clone(), &mut rx, 2).await;
-    assert_eq!(
-        done_unknown["sessions"][0]["state"],
-        json!("needs_verification")
-    );
-    assert_eq!(
-        done_unknown["sessions"][0]["reason"],
-        json!("history_incomplete")
-    );
-    assert_eq!(fake_state.lock().unwrap().recover_calls, 0);
+    // (a1) Probe returns no confirmed capabilities: adopt_session and
+    // recover_turn must both be skipped.
+    {
+        let (before_adopted, before_recover) = {
+            let mut st = fake_state.lock().unwrap();
+            st.probe_capabilities = None;
+            st.probe_error = None;
+            st.session_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.recovery_behavior = RecoveryBehavior::Unsupported;
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
 
-    // Explicitly unsupported history replay also skips the adapter call.
-    restarted.set_instance_adapter_capabilities("acp-work", AdapterCapabilities::default());
-    let done_false = run_recovery_sync(&restarted, tx.clone(), &mut rx, 2).await;
-    assert_eq!(
-        done_false["sessions"][0]["reason"],
-        json!("history_incomplete")
-    );
-    assert_eq!(fake_state.lock().unwrap().recover_calls, 0);
+        let (restarted, tx, mut rx) = fresh_restarted();
+        let done_probe_none = run_recovery_sync(&restarted, tx, &mut rx, 2).await;
+        assert_eq!(
+            done_probe_none["sessions"][0]["state"],
+            json!("needs_verification")
+        );
+        assert_eq!(
+            done_probe_none["sessions"][0]["reason"],
+            json!("history_incomplete")
+        );
+        let (adopted, recover) = {
+            let st = fake_state.lock().unwrap();
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+        assert_eq!(
+            adopted, before_adopted,
+            "unconfirmed probe must not call adopt_session"
+        );
+        assert_eq!(recover, before_recover);
+        restarted.shutdown().await;
+    }
 
-    // A supported instance with adopt_session == None must still skip replay.
-    restarted.set_instance_adapter_capabilities(
-        "acp-work",
-        AdapterCapabilities {
-            supports_history_replay: true,
-            ..AdapterCapabilities::default()
-        },
-    );
-    let done_unadopted = run_recovery_sync(&restarted, tx.clone(), &mut rx, 2).await;
-    assert_eq!(
-        done_unadopted["sessions"][0]["reason"],
-        json!("history_incomplete")
-    );
-    assert_eq!(fake_state.lock().unwrap().recover_calls, 0);
+    // (a2) Probe fails: fail closed without adopt_session or recover_turn.
+    {
+        let (before_adopted, before_recover) = {
+            let mut st = fake_state.lock().unwrap();
+            st.probe_capabilities = None;
+            st.probe_error = Some(AdapterError::Unsupported("probe unavailable".into()));
+            st.session_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.recovery_behavior = RecoveryBehavior::Unsupported;
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
 
-    fake_state.lock().unwrap().session_capabilities = Some(AdapterCapabilities {
-        supports_history_replay: true,
-        ..AdapterCapabilities::default()
-    });
-    fake_state.lock().unwrap().recovery_behavior = RecoveryBehavior::Unsupported;
-    restarted
-        .handle_sync_request(
-            ChatSyncRequest {
-                message_type: CHAT_SYNC_REQUEST_TYPE.into(),
-                environment_id: "env_rec".into(),
-                connection_generation: 2,
-                expected_system_account: account(),
-                sync_round_id: None,
-                chunk_index: None,
-                chunk_count: None,
-                final_chunk: None,
-                sessions: vec![ChatSyncSessionCursor {
-                    session_id: "clw_ses_rec_fake".into(),
-                    last_daemon_seq: 0,
-                    active_request_id: Some("req_recovery_fake_01".into()),
-                    unverified_request_id: None,
-                    has_accepted_request: true,
-                }],
-            },
-            tx.clone(),
-        )
-        .await;
-    let done_unsupported = recv_type(&mut rx, "chat_sync_done").await;
-    assert_eq!(
-        done_unsupported["sessions"][0]["state"],
-        json!("needs_verification")
-    );
-    assert_eq!(
-        done_unsupported["sessions"][0]["reason"],
-        json!("history_incomplete")
-    );
-    assert_eq!(fake_state.lock().unwrap().recover_calls, 1);
+        let (restarted, tx, mut rx) = fresh_restarted();
+        let done_probe_error = run_recovery_sync(&restarted, tx, &mut rx, 2).await;
+        assert_eq!(
+            done_probe_error["sessions"][0]["state"],
+            json!("needs_verification")
+        );
+        assert_eq!(
+            done_probe_error["sessions"][0]["reason"],
+            json!("history_incomplete")
+        );
+        let (adopted, recover) = {
+            let st = fake_state.lock().unwrap();
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+        assert_eq!(
+            adopted, before_adopted,
+            "failed probe must not call adopt_session"
+        );
+        assert_eq!(recover, before_recover);
+        restarted.shutdown().await;
+    }
+
+    // (a3) Session allows replay, but the instance capability says
+    // supports_history_replay=false. Session capabilities can only narrow,
+    // never widen, so adopt_session runs once and recover_turn is skipped.
+    {
+        let (before_adopted, before_recover) = {
+            let mut st = fake_state.lock().unwrap();
+            st.probe_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: false,
+                ..AdapterCapabilities::default()
+            });
+            st.probe_error = None;
+            st.session_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.recovery_behavior = RecoveryBehavior::Unsupported;
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+
+        let (restarted, tx, mut rx) = fresh_restarted();
+        let done_false = run_recovery_sync(&restarted, tx, &mut rx, 2).await;
+        assert_eq!(
+            done_false["sessions"][0]["state"],
+            json!("needs_verification")
+        );
+        assert_eq!(
+            done_false["sessions"][0]["reason"],
+            json!("history_incomplete")
+        );
+        assert!(
+            !restarted
+                .effective_capabilities("acp-work", Some("clw_ses_rec_fake"))
+                .supports_history_replay,
+            "session capability must not widen instance supports_history_replay=false"
+        );
+        let (adopted, recover) = {
+            let st = fake_state.lock().unwrap();
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+        assert_eq!(
+            adopted,
+            before_adopted + 1,
+            "instance replay=false branch must reach adopt before failing closed"
+        );
+        assert_eq!(recover, before_recover);
+        restarted.shutdown().await;
+    }
+
+    // (a4) Instance supports replay, but adopt_session returns None: the
+    // unconfirmed adoption gate must skip recover_turn.
+    {
+        let (before_adopted, before_recover) = {
+            let mut st = fake_state.lock().unwrap();
+            st.probe_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.probe_error = None;
+            st.session_capabilities = None;
+            st.recovery_behavior = RecoveryBehavior::Unsupported;
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+
+        let (restarted, tx, mut rx) = fresh_restarted();
+        let done_unadopted = run_recovery_sync(&restarted, tx, &mut rx, 2).await;
+        assert_eq!(
+            done_unadopted["sessions"][0]["state"],
+            json!("needs_verification")
+        );
+        assert_eq!(
+            done_unadopted["sessions"][0]["reason"],
+            json!("history_incomplete")
+        );
+        assert!(
+            restarted
+                .effective_capabilities("acp-work", Some("clw_ses_rec_fake"))
+                .supports_history_replay,
+            "instance replay support must be confirmed in the unadopted branch"
+        );
+        let (adopted, recover) = {
+            let st = fake_state.lock().unwrap();
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+        assert_eq!(
+            adopted,
+            before_adopted + 1,
+            "unadopted branch must have attempted adopt_session"
+        );
+        assert_eq!(recover, before_recover);
+        restarted.shutdown().await;
+    }
+
+    // (a5) Adapter reports unsupported history replay -> NeedsVerification(history_incomplete).
+    {
+        let (before_adopted, before_recover) = {
+            let mut st = fake_state.lock().unwrap();
+            st.probe_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.probe_error = None;
+            st.session_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.recovery_behavior = RecoveryBehavior::Unsupported;
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+
+        let (restarted, tx, mut rx) = fresh_restarted();
+        let done_unsupported = run_recovery_sync(&restarted, tx, &mut rx, 2).await;
+        assert_eq!(
+            done_unsupported["sessions"][0]["state"],
+            json!("needs_verification")
+        );
+        assert_eq!(
+            done_unsupported["sessions"][0]["reason"],
+            json!("history_incomplete")
+        );
+        let (adopted, recover) = {
+            let st = fake_state.lock().unwrap();
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+        assert_eq!(adopted, before_adopted + 1);
+        assert_eq!(recover, before_recover + 1);
+        restarted.shutdown().await;
+    }
 
     // (b) Adapter returns a TurnResult with a mismatched native session ID ->
     // MUST fail closed as NeedsVerification(session_binding_changed), never replay!
-    fake_state.lock().unwrap().recovery_behavior = RecoveryBehavior::Result(Box::new(TurnResult {
-        session_id: "native-DIFFERENT-session".into(),
-        inbox_id: "opaque-handle-rec-1".into(),
-        status: TurnStatus::Succeeded,
-        final_texts: Vec::new(),
-        deltas: Vec::new(),
-        tools: Vec::new(),
-        permissions: Vec::new(),
-        forms: Vec::new(),
-        unknown_events: Vec::new(),
-    }));
-    restarted
-        .handle_sync_request(
-            ChatSyncRequest {
-                message_type: CHAT_SYNC_REQUEST_TYPE.into(),
-                environment_id: "env_rec".into(),
-                connection_generation: 2,
-                expected_system_account: account(),
-                sync_round_id: None,
-                chunk_index: None,
-                chunk_count: None,
-                final_chunk: None,
-                sessions: vec![ChatSyncSessionCursor {
-                    session_id: "clw_ses_rec_fake".into(),
-                    last_daemon_seq: 0,
-                    active_request_id: Some("req_recovery_fake_01".into()),
-                    unverified_request_id: None,
-                    has_accepted_request: true,
-                }],
-            },
-            tx,
-        )
-        .await;
-    let done_mismatch = recv_type(&mut rx, "chat_sync_done").await;
-    assert_eq!(
-        done_mismatch["sessions"][0]["state"],
-        json!("needs_verification")
-    );
-    assert_eq!(
-        done_mismatch["sessions"][0]["reason"],
-        json!("session_binding_changed")
-    );
-    assert_eq!(fake_state.lock().unwrap().recover_calls, 2);
+    {
+        let (before_adopted, before_recover) = {
+            let mut st = fake_state.lock().unwrap();
+            st.probe_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.probe_error = None;
+            st.session_capabilities = Some(AdapterCapabilities {
+                supports_history_replay: true,
+                ..AdapterCapabilities::default()
+            });
+            st.recovery_behavior = RecoveryBehavior::Result(Box::new(TurnResult {
+                session_id: "native-DIFFERENT-session".into(),
+                inbox_id: "opaque-handle-rec-1".into(),
+                status: TurnStatus::Succeeded,
+                final_texts: Vec::new(),
+                deltas: Vec::new(),
+                tools: Vec::new(),
+                permissions: Vec::new(),
+                forms: Vec::new(),
+                unknown_events: Vec::new(),
+            }));
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
 
-    restarted.shutdown().await;
+        let (restarted, tx, mut rx) = fresh_restarted();
+        let done_mismatch = run_recovery_sync(&restarted, tx, &mut rx, 2).await;
+        assert_eq!(
+            done_mismatch["sessions"][0]["state"],
+            json!("needs_verification")
+        );
+        assert_eq!(
+            done_mismatch["sessions"][0]["reason"],
+            json!("session_binding_changed")
+        );
+        let (adopted, recover) = {
+            let st = fake_state.lock().unwrap();
+            (st.adopted_sessions.len(), st.recover_calls)
+        };
+        assert_eq!(adopted, before_adopted + 1);
+        assert_eq!(recover, before_recover + 1);
+        restarted.shutdown().await;
+    }
 }
 
 fn stdio_script(work: &TempDir, name: &str, body: &str) -> PathBuf {

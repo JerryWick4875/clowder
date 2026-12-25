@@ -1036,6 +1036,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn stale_starttime_is_never_signalled() {
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .env_clear()
@@ -1090,8 +1091,10 @@ mod tests {
         assert_eq!(stale.code(), "gateway_clean");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn lock_state_cross_checks_hermes_home_without_retaining_argv() {
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let work = tempfile::tempdir().unwrap();
         let home = work.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1174,6 +1177,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reparented_gateway_named_by_a_matching_lock_is_recognised() {
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let work = tempfile::tempdir().unwrap();
         let home = work.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1228,6 +1232,7 @@ mod tests {
     #[test]
     fn lock_records_merge_prefers_matching_home_and_flags_live_conflicts() {
         use serde_json::json;
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let work = tempfile::tempdir().unwrap();
         let home = work.path().join("home");
         std::fs::create_dir_all(&home).unwrap();

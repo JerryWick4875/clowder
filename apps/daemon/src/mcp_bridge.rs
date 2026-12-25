@@ -9737,7 +9737,7 @@ impl Drop for BridgeRuntimeCleanupGuard {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use super::linux_impl::*;
     use super::*;
     use std::collections::VecDeque;
@@ -9768,7 +9768,17 @@ mod tests {
     /// Sync `#[test]`s take it with `blocking_lock()` (never from inside a
     /// runtime), async tests with `.lock().await`; helpers never re-acquire it
     /// (tokio's mutex is not reentrant).
-    static PROCESS_ISOLATED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    ///
+    /// The same lock is also acquired by `git.rs` unit tests that spawn
+    /// `git` via `Command` + `pre_exec` and by `acp/gateway.rs` tests that
+    /// spawn `/bin/sleep` or `/bin/sh` (whose forked child inherits every FD
+    /// of this process, including an `flock`ed instance lock). Sharing this
+    /// test lock closes those cross-module fork windows, so the flock
+    /// assertions below can require immediate re-acquisition without retry.
+    /// It is not a crate-wide guarantee: other modules with process-spawning
+    /// tests are outside this coverage.
+    pub(crate) static PROCESS_ISOLATED_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     fn make_secure_tempdir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
@@ -15082,39 +15092,21 @@ mod tests {
         );
     }
 
-    /// Budget for re-acquiring a production `flock` that must have been released.
-    ///
-    /// Within this module every fork / flock / FD-count test is serialized by
-    /// `PROCESS_ISOLATED_TEST_LOCK`, so a *leaked* lock (an FD still owned by
-    /// this process or one of its threads) never becomes available. What the
-    /// lock cannot cover are child processes spawned by tests of *other*
-    /// modules in the same test binary (`Command` + `pre_exec` => `fork()` +
-    /// `execve`): between `fork()` and `execve()` such a child holds a copy of
-    /// every FD of this process, including an `flock`ed `instance.lock` this
-    /// test has just closed, and the copy disappears when `execve()` closes
-    /// `O_CLOEXEC` FDs a few milliseconds later. A bounded wait keeps the
-    /// assertion strict against real leaks while tolerating that transient.
-    const FLOCK_REACQUIRE_BUDGET: Duration = Duration::from_secs(3);
-
-    /// Tries `flock(LOCK_EX | LOCK_NB)` on `fd` until it succeeds or
-    /// `FLOCK_REACQUIRE_BUDGET` elapses. Returns `Err(errno)`; only
-    /// `EWOULDBLOCK` (= `EAGAIN` on Linux, lock momentarily held elsewhere) is
-    /// retried, any other error is returned at once so a closed/invalid FD
-    /// still fails immediately.
-    fn flock_exclusive_bounded(fd: std::os::fd::RawFd) -> Result<(), i32> {
-        let deadline = Instant::now() + FLOCK_REACQUIRE_BUDGET;
-        loop {
-            // SAFETY: `fd` is an open, owned FD of the caller.
-            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(());
-            }
-            let errno = io::Error::last_os_error()
+    /// Requires a production `flock` that must have been released to be
+    /// immediately re-acquirable. The fork/pre_exec/FD-sensitive tests in this
+    /// module share `PROCESS_ISOLATED_TEST_LOCK` with the process-spawning
+    /// tests in `git.rs` and `acp/gateway.rs`, so a failed immediate
+    /// acquisition inside that locked set means a real leak rather than a
+    /// transient cross-module fork window. Process-spawning tests in other
+    /// modules are not covered.
+    fn flock_exclusive(fd: std::os::fd::RawFd) -> Result<(), i32> {
+        // SAFETY: `fd` is an open, owned FD of the caller.
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error()
                 .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if errno != libc::EWOULDBLOCK || Instant::now() >= deadline {
-                return Err(errno);
-            }
-            std::thread::sleep(Duration::from_millis(5));
+                .unwrap_or(libc::EIO))
         }
     }
 
@@ -15128,9 +15120,9 @@ mod tests {
             .open(inst_path.join("instance.lock"))
             .expect("open instance.lock");
         assert_eq!(
-            flock_exclusive_bounded(lock_file.as_raw_fd()),
+            flock_exclusive(lock_file.as_raw_fd()),
             Ok(()),
-            "instance.lock flock must have been released (within {FLOCK_REACQUIRE_BUDGET:?})"
+            "instance.lock flock must have been released"
         );
         let dir_c = std::ffi::CString::new(inst_path.to_str().unwrap()).unwrap();
         // SAFETY: opening the retained 0700 instance directory owned by this test.
@@ -15142,9 +15134,9 @@ mod tests {
         };
         assert!(dir_fd >= 0, "open inst dir");
         assert_eq!(
-            flock_exclusive_bounded(dir_fd),
+            flock_exclusive(dir_fd),
             Ok(()),
-            "inst_dirfd flock must have been released (within {FLOCK_REACQUIRE_BUDGET:?})"
+            "inst_dirfd flock must have been released"
         );
         // SAFETY: `dir_fd` was just opened and verified `>= 0`.
         unsafe {
@@ -15778,14 +15770,14 @@ mod tests {
         // Prove the abandoned handoff released BOTH flocks (no leaked lock):
         // after the last handle is gone, a fresh open + non-blocking exclusive
         // `flock` on `instance.lock` and on the instance dir must succeed
-        // (bounded wait, see `FLOCK_REACQUIRE_BUDGET`).
+        // (immediate; no cross-module fork window remains).
         let lock_file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(inst_path.join("instance.lock"))
             .expect("open instance.lock");
         assert_eq!(
-            flock_exclusive_bounded(lock_file.as_raw_fd()),
+            flock_exclusive(lock_file.as_raw_fd()),
             Ok(()),
             "instance.lock flock must have been released by the abandoned handoff"
         );
@@ -15799,7 +15791,7 @@ mod tests {
         };
         assert!(dir_fd >= 0, "open inst dir");
         assert_eq!(
-            flock_exclusive_bounded(dir_fd),
+            flock_exclusive(dir_fd),
             Ok(()),
             "inst_dirfd flock must have been released by the abandoned handoff"
         );

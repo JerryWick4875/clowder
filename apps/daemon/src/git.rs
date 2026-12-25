@@ -4456,6 +4456,9 @@ mod unit_tests {
 
         #[tokio::test]
         async fn post_reverify_pre_spawn_config_and_worktree_config_swap_never_executes_evil() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             // Fires STRICTLY AFTER final `reverify_before_exec` passes and BEFORE `cmd.spawn()`.
             // Even in this true pre-spawn window, Git runs against the immutable shadow GIT_DIR,
             // so the evil filter/include/fsmonitor NEVER executes AND post-exec rejects the swap!
@@ -4620,6 +4623,9 @@ mod unit_tests {
 
         #[tokio::test]
         async fn post_reverify_pre_spawn_workspace_and_linked_metadata_swap_never_escapes() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             // 1. Workspace symlink swap strictly AFTER final reverify and BEFORE spawn.
             {
                 let fx = UnitGitFixture::new("nested/workspace");
@@ -4739,6 +4745,9 @@ mod unit_tests {
 
         #[tokio::test]
         async fn post_reverify_alternates_creation_is_blocked_structurally_by_shadow_dir() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             let fx = UnitGitFixture::new("workspace");
             clean_git(&fx.workspace, &["init", "-b", "main"]);
             std::fs::write(fx.workspace.join("a.txt"), "v1\n").unwrap();
@@ -4773,6 +4782,7 @@ mod unit_tests {
 
         #[test]
         fn dup_cloexec_min3_never_allocates_stdio_fd_range() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
             use std::os::fd::{AsFd, AsRawFd};
             let file = std::fs::File::open("/dev/null").unwrap();
             let dup = linux_git::dup_cloexec_min3(file.as_fd()).unwrap();
@@ -4811,6 +4821,9 @@ mod unit_tests {
 
         #[tokio::test]
         async fn pre_existing_symlinks_in_objects_pack_refs_and_reftable_are_rejected() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             let ext_secret = "EXTERNAL_LEAF_SECRET\n";
 
             // (a) Fanout directory `objects/<ab>` is a symlink.
@@ -4929,6 +4942,9 @@ mod unit_tests {
         #[tokio::test]
         async fn post_reverify_leaf_swaps_in_fanout_loose_pack_refs_and_reftable_never_read_external()
          {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             // (a) Fanout dir / loose object replaced with symlink to external object store
             // strictly AFTER final `reverify_before_exec` and BEFORE `cmd.spawn()`.
             {
@@ -5168,6 +5184,9 @@ mod unit_tests {
 
         #[tokio::test]
         async fn in_place_mutation_of_repo_refs_and_index_after_snapshot_does_not_affect_shadow() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             use std::io::Write;
 
             let fx = UnitGitFixture::new("ws-inplace-leaf");
@@ -5223,6 +5242,9 @@ mod unit_tests {
 
         #[tokio::test]
         async fn hardlinked_source_files_in_pack_loose_refs_reftable_and_meta_are_rejected() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
             // BLOCKER-2R-C regression: hardlinks (`st_nlink > 1`) from an external file
             // outside allowed roots into ANY metadata/object leaf must fail closed with
             // `git_metadata_outside_root` before spawning git.
@@ -5368,6 +5390,7 @@ mod unit_tests {
 
         #[test]
         fn shadow_copy_budget_accounts_for_synthesized_files_and_enforces_exact_caps_and_cancel() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
             use std::os::fd::AsFd;
             use std::os::unix::fs::MetadataExt;
 
@@ -5513,6 +5536,7 @@ mod unit_tests {
 
         #[test]
         fn ficlone_concurrent_source_growth_beyond_budget_fails_closed_and_cleans_shadow() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
             use std::os::fd::{AsFd, AsRawFd};
             use std::os::unix::fs::MetadataExt;
 
@@ -5750,6 +5774,7 @@ mod unit_tests {
 
         #[test]
         fn linked_reftable_worktree_shadow_budget_accounts_for_commondir_and_exact_caps() {
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
             use std::os::fd::AsFd;
             use std::os::unix::fs::MetadataExt;
 
@@ -5953,6 +5978,9 @@ mod reference_engine_tests {
 
     #[tokio::test]
     async fn reference_engine_enforces_concurrency_limit_and_releases_permits() {
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+            .lock()
+            .await;
         let (temp, engine, workspace) = setup();
         let tracker = Arc::new(GitConcurrencyTracker::new(1, 2));
         let first = tracker.try_acquire("session-a").expect("first permit");
@@ -6001,6 +6029,9 @@ mod reference_engine_tests {
 
     #[tokio::test]
     async fn reference_engine_zero_budget_fails_closed_and_releases_worker() {
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+            .lock()
+            .await;
         let (temp, engine, workspace) = setup();
         clean_git(&workspace, &["init", "-q"]);
         std::fs::write(workspace.join("tracked.txt"), "line1\n").unwrap();
@@ -6039,6 +6070,9 @@ mod reference_engine_tests {
 
     #[tokio::test]
     async fn reference_engine_cancels_slow_git_worker_on_budget_and_future_drop() {
+        let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+            .lock()
+            .await;
         let (temp, engine, workspace) = setup();
         clean_git(&workspace, &["init", "-q"]);
         std::fs::write(workspace.join("tracked.txt"), "line1\n").unwrap();
