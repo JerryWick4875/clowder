@@ -1574,6 +1574,8 @@ fn write_controlled_stdio_script(dir: &Path) -> PathBuf {
     std::fs::write(
         &path,
         r#"#!/usr/bin/python3
+import array
+import fcntl
 import os
 import sys
 import time
@@ -1584,6 +1586,39 @@ if mode == "read-one-then-stop":
     with open(sys.argv[2], "w") as handle:
         handle.write("locked")
         handle.flush()
+    time.sleep(30)
+elif mode == "full-pipe-then-stop":
+    try:
+        pipe_size = fcntl.fcntl(0, 1032)
+    except Exception:
+        pipe_size = 65536
+    if pipe_size <= 0:
+        pipe_size = 65536
+    last = -1
+    stable = 0
+    while True:
+        pending = 0
+        try:
+            probe = array.array("i", [0])
+            fcntl.ioctl(0, 0x541B, probe)
+            pending = probe[0]
+        except Exception:
+            pending = 0
+        if pending >= pipe_size:
+            if pending == last:
+                stable += 1
+            else:
+                stable = 0
+            last = pending
+            if stable >= 2:
+                with open(sys.argv[2], "w") as handle:
+                    handle.write(str(pending))
+                    handle.flush()
+                break
+        else:
+            last = -1
+            stable = 0
+        time.sleep(0.005)
     time.sleep(30)
 elif mode == "slow-reader":
     with open(sys.argv[2], "wb") as handle:
@@ -1774,9 +1809,8 @@ async fn bounded_stdio_process_write_stdin_timeout_on_non_reading_child_and_pois
 #[tokio::test]
 async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_stdin() {
     let work = TempDir::new().unwrap();
-    let script = work.path().join("blocked-writer-stdio.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = work.path().join("blocked-writer.marker");
+    let script = write_controlled_stdio_script(work.path());
     let policy = StdioShutdownPolicy {
         eof_grace: Duration::from_millis(40),
         term_grace: Duration::from_millis(120),
@@ -1785,14 +1819,16 @@ async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_std
     let payload = vec![b'a'; 512 * 1024];
 
     // Scenario A: async bounded shutdown preempts a writer blocked on a full pipe.
-    let process = Arc::new(BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap());
+    let mut cmd = Command::new(&script);
+    cmd.arg("full-pipe-then-stop").arg(&started);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
     let child_pid = process.pid().expect("spawned pid");
     let writer_process = Arc::clone(&process);
     let writer_payload = payload.clone();
     let writer = std::thread::spawn(move || {
         writer_process.write_stdin_timeout(&writer_payload, Duration::from_secs(10))
     });
-    std::thread::sleep(Duration::from_millis(80));
+    wait_for_marker(&started, Duration::from_secs(2));
     let probe_started = Instant::now();
     assert_eq!(process.pid(), Some(child_pid));
     assert!(!process.has_exited());
@@ -1817,14 +1853,17 @@ async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_std
     assert!(!pid_alive(child_pid), "shutdown must reap the child");
 
     // Scenario B: synchronous force_kill_blocking preempts a blocked writer and reaps.
-    let process = Arc::new(BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap());
+    let started_b = work.path().join("force-kill-writer.marker");
+    let mut cmd = Command::new(&script);
+    cmd.arg("full-pipe-then-stop").arg(&started_b);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
     let child_pid = process.pid().expect("spawned pid");
     let writer_process = Arc::clone(&process);
     let writer_payload = payload.clone();
     let writer = std::thread::spawn(move || {
         writer_process.write_stdin_timeout(&writer_payload, Duration::from_secs(10))
     });
-    std::thread::sleep(Duration::from_millis(80));
+    wait_for_marker(&started_b, Duration::from_secs(2));
     let probe_started = Instant::now();
     assert_eq!(process.pid(), Some(child_pid));
     assert!(!process.has_exited());
@@ -1882,7 +1921,7 @@ async fn bounded_stdio_process_expired_write_timeout_poisons_with_zero_bytes_wri
     assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
 
     process.shutdown().await;
-    let content = std::fs::read(&received).unwrap_or_default();
+    let content = std::fs::read(&received).expect("recorded stdin file must be readable");
     assert!(
         content.is_empty(),
         "expired writer must write zero bytes, got {} bytes",
@@ -1974,12 +2013,15 @@ async fn bounded_stdio_process_short_writer_deadline_holds_across_partial_writes
     assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
     let report = process.shutdown().await;
     assert!(report.elapsed < Duration::from_secs(2));
-    let received_bytes = std::fs::metadata(&received)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let received = std::fs::read(&received).expect("slow-reader record file must be readable");
     assert!(
-        received_bytes < payload.len() as u64,
-        "timed-out writer must stop before sending the full payload: {received_bytes} bytes"
+        !received.is_empty(),
+        "partial write test must observe progress before the deadline"
+    );
+    assert!(
+        received.len() < payload.len(),
+        "timed-out writer must stop before sending the full payload: {} bytes",
+        received.len()
     );
 }
 

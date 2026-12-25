@@ -6,11 +6,12 @@
 //! changing adapter state. Stderr is drained and discarded by
 //! `BoundedStdioProcess` and never enters errors or logs.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -105,6 +106,7 @@ struct ClientState {
     next_id: AtomicU64,
     notifications: Mutex<Option<broadcast::Sender<Value>>>,
     closed: Mutex<Option<CodexClientError>>,
+    send_gate: Arc<SendGate>,
     reader_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     dispatcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_lock: tokio::sync::Mutex<()>,
@@ -154,6 +156,7 @@ impl CodexClient {
             next_id: AtomicU64::new(1),
             notifications: Mutex::new(Some(notifications)),
             closed: Mutex::new(None),
+            send_gate: Arc::new(SendGate::new()),
             reader_thread: Mutex::new(None),
             dispatcher: Mutex::new(None),
             shutdown_lock: tokio::sync::Mutex::new(()),
@@ -277,7 +280,13 @@ impl CodexClient {
         }
         let transport = Arc::clone(&self.state.transport);
         let deadline = Instant::now() + self.request_timeout;
-        send_transport_blocking(transport, frame, deadline).await
+        send_transport_blocking(
+            transport,
+            frame,
+            deadline,
+            Arc::clone(&self.state.send_gate),
+        )
+        .await
     }
 
     /// Send one request and return the raw response frame (with `result` or
@@ -323,7 +332,14 @@ impl CodexClient {
         }
         let deadline = Instant::now() + self.request_timeout;
         let transport = Arc::clone(&self.state.transport);
-        if let Err(error) = send_transport_blocking(transport, frame, deadline).await {
+        if let Err(error) = send_transport_blocking(
+            transport,
+            frame,
+            deadline,
+            Arc::clone(&self.state.send_gate),
+        )
+        .await
+        {
             pending_guard.rollback(error);
             return Err(error);
         }
@@ -438,6 +454,11 @@ fn close_all(state: &Arc<ClientState>, error: CodexClientError) {
     if closed.is_none() {
         *closed = Some(error);
     }
+    let reason = closed.unwrap_or(error);
+    // Close the send permission gate under the same connection state lock so
+    // no queued send can pass begin_write after close_all publishes the reason.
+    state.send_gate.close(reason);
+    drop(closed);
     // Dropping the broadcast sender closes active turn notification streams.
     let sender = state
         .notifications
@@ -486,52 +507,158 @@ struct SendState {
     writing: bool,
 }
 
-struct SendControl {
-    state: Mutex<SendState>,
-    deadline: Instant,
-    transport: Arc<dyn CodexTransport>,
+struct SendGateState {
+    closed: Option<CodexClientError>,
+    active: Vec<Weak<SendControl>>,
 }
 
-impl SendControl {
-    fn begin_write(&self) -> Result<(), CodexClientError> {
-        let mut state = self
+struct SendGate {
+    state: Mutex<SendGateState>,
+}
+
+impl SendGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SendGateState {
+                closed: None,
+                active: Vec::new(),
+            }),
+        }
+    }
+
+    fn begin(&self, control: &Arc<SendControl>) -> Result<(), CodexClientError> {
+        let mut gate = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error) = gate.closed {
+            return Err(error);
+        }
+        let mut state = control
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.cancelled {
             return Err(CodexClientError::Closed);
         }
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= control.deadline {
             state.cancelled = true;
+            control.cancelled_flag.store(true, Ordering::Release);
             return Err(CodexClientError::Timeout);
         }
         state.writing = true;
+        gate.active.push(Arc::downgrade(control));
         Ok(())
     }
 
-    fn finish_write(&self) {
-        let mut state = self
+    fn finish(&self, control: &Arc<SendControl>) {
+        {
+            let mut state = control
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.writing = false;
+        }
+        let mut gate = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.writing = false;
+        gate.active.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|active| !Arc::ptr_eq(&active, control))
+        });
     }
 
-    fn cancel(&self) {
-        let mut state = self
+    fn close(&self, error: CodexClientError) {
+        let active = {
+            let mut gate = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if gate.closed.is_none() {
+                gate.closed = Some(error);
+            }
+            std::mem::take(&mut gate.active)
+        };
+        for weak in active {
+            if let Some(control) = weak.upgrade() {
+                let mut state = control
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.cancelled = true;
+                control.cancelled_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+struct SendControl {
+    state: Mutex<SendState>,
+    cancelled_flag: AtomicBool,
+    deadline: Instant,
+    gate: Arc<SendGate>,
+    transport: Arc<dyn CodexTransport>,
+}
+
+impl SendControl {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled_flag.load(Ordering::Acquire)
+    }
+
+    fn failure_reason(&self) -> Option<CodexClientError> {
+        {
+            let gate = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(error) = gate.closed {
+                return Some(error);
+            }
+        }
+        if Instant::now() >= self.deadline {
+            return Some(CodexClientError::Timeout);
+        }
+        let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.cancelled {
-            return;
-        }
-        state.cancelled = true;
-        let writing = state.writing;
-        drop(state);
+        state.cancelled.then_some(CodexClientError::Closed)
+    }
+
+    fn cancel(self: &Arc<Self>) {
+        let writing = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.cancelled {
+                return;
+            }
+            state.cancelled = true;
+            self.cancelled_flag.store(true, Ordering::Release);
+            state.writing
+        };
         if writing {
-            // An in-flight write may have deposited a partial frame: wake the
-            // writer and close the transport stream fail-closed.
-            self.transport.stop_blocking();
+            // Publish cancellation immediately, then move the potentially
+            // blocking stop/reap into an independent blocking thread so the
+            // Tokio worker never waits on stdin locks or process exit.
+            schedule_blocking_stop(Arc::clone(&self.transport));
+        }
+    }
+}
+
+fn schedule_blocking_stop(transport: Arc<dyn CodexTransport>) {
+    let fallback = Arc::clone(&transport);
+    let spawned = std::thread::Builder::new()
+        .name("clowder-codex-cancel-stop".to_owned())
+        .spawn(move || transport.stop_blocking());
+    if spawned.is_err() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn_blocking(move || fallback.stop_blocking()));
+        } else {
+            fallback.stop_blocking();
         }
     }
 }
@@ -556,10 +683,38 @@ impl Drop for SendAttempt {
     }
 }
 
+thread_local! {
+    static ACTIVE_SEND_CONTROL: RefCell<Option<Arc<SendControl>>> = const { RefCell::new(None) };
+}
+
+struct SendContextGuard {
+    previous: Option<Arc<SendControl>>,
+}
+
+impl SendContextGuard {
+    fn enter(control: Arc<SendControl>) -> Self {
+        let previous = ACTIVE_SEND_CONTROL.with(|slot| slot.borrow_mut().replace(control));
+        Self { previous }
+    }
+}
+
+impl Drop for SendContextGuard {
+    fn drop(&mut self) {
+        ACTIVE_SEND_CONTROL.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+fn active_send_control() -> Option<Arc<SendControl>> {
+    ACTIVE_SEND_CONTROL.with(|slot| slot.borrow().clone())
+}
+
 async fn send_transport_blocking(
     transport: Arc<dyn CodexTransport>,
     frame: Value,
     deadline: Instant,
+    gate: Arc<SendGate>,
 ) -> Result<(), CodexClientError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -570,7 +725,9 @@ async fn send_transport_blocking(
             cancelled: false,
             writing: false,
         }),
+        cancelled_flag: AtomicBool::new(false),
         deadline,
+        gate,
         transport,
     });
     let mut attempt = SendAttempt {
@@ -579,10 +736,12 @@ async fn send_transport_blocking(
     };
     let closure_control = Arc::clone(&control);
     let task = tokio::task::spawn_blocking(move || {
-        // Confirm validity immediately before the actual transport write.
-        closure_control.begin_write()?;
+        // Confirm validity against connection close, cancellation and the
+        // original deadline atomically before the actual transport write.
+        closure_control.gate.begin(&closure_control)?;
+        let _context = SendContextGuard::enter(Arc::clone(&closure_control));
         let result = closure_control.transport.send(frame);
-        closure_control.finish_write();
+        closure_control.gate.finish(&closure_control);
         result
     });
     match tokio::time::timeout(remaining, task).await {
@@ -592,6 +751,9 @@ async fn send_transport_blocking(
         }
         Ok(Err(_)) => {
             attempt.disarm();
+            // A panicked send closure may have left a partial frame in the
+            // stream: run cancellation cleanup before reporting closed.
+            control.cancel();
             Err(CodexClientError::Closed)
         }
         Err(_) => {
@@ -636,7 +798,7 @@ async fn dispatcher_loop(
             let response = fail_closed_server_request(&frame, server_request_policy);
             let transport = Arc::clone(&state.transport);
             let deadline = Instant::now() + state.request_timeout;
-            if send_transport_blocking(transport, response, deadline)
+            if send_transport_blocking(transport, response, deadline, Arc::clone(&state.send_gate))
                 .await
                 .is_err()
             {
@@ -839,9 +1001,25 @@ impl CodexTransport for StdioTransport {
             }
             Arc::clone(guard.process.as_ref().ok_or(CodexClientError::Closed)?)
         };
-        process
-            .write_stdin(&bytes)
-            .map_err(|_| CodexClientError::WriteFailed)
+        let send_control = active_send_control();
+        let write_result = match send_control.as_ref() {
+            Some(control) => {
+                process.write_stdin_until(&bytes, control.deadline, || control.is_cancelled())
+            }
+            None => process.write_stdin(&bytes),
+        };
+        write_result.map_err(|err| {
+            if let Some(control) = send_control.as_ref()
+                && let Some(error) = control.failure_reason()
+            {
+                return error;
+            }
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                CodexClientError::Timeout
+            } else {
+                CodexClientError::WriteFailed
+            }
+        })
     }
 
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {

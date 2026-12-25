@@ -5,6 +5,7 @@
 //! 0.179.0` verification lives in ignored tests at the bottom and requires a
 //! local ChatGPT login and read-only host `auth.json`.
 
+use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -205,9 +206,6 @@ for line in sys.stdin:
             "sandbox": {"type": "readOnly", "networkAccess": False}
         }})
         if behavior == "stall-before-large-turn":
-            if signal_path:
-                with open(signal_path + ".stopped", "w") as handle:
-                    handle.write(str(os.getpid()))
             try:
                 pipe_size = fcntl.fcntl(0, 1032)
             except Exception:
@@ -1806,11 +1804,13 @@ struct GatedTransportInner {
 
 struct GatedTransportState {
     block_method: String,
+    panic_method: Option<String>,
     block_entered: bool,
     released: bool,
     closed: bool,
     attempts: Vec<String>,
     sent: Vec<String>,
+    inbound: VecDeque<Value>,
 }
 
 #[derive(Clone)]
@@ -1820,14 +1820,24 @@ struct GatedHandle {
 
 impl GatedTransport {
     fn new(block_method: &str) -> (Arc<Self>, GatedHandle) {
+        Self::new_configured(block_method, None)
+    }
+
+    fn new_panicking(panic_method: &str) -> (Arc<Self>, GatedHandle) {
+        Self::new_configured("never", Some(panic_method))
+    }
+
+    fn new_configured(block_method: &str, panic_method: Option<&str>) -> (Arc<Self>, GatedHandle) {
         let inner = Arc::new(GatedTransportInner {
             state: Mutex::new(GatedTransportState {
                 block_method: block_method.to_owned(),
+                panic_method: panic_method.map(str::to_owned),
                 block_entered: false,
                 released: false,
                 closed: false,
                 attempts: Vec::new(),
                 sent: Vec::new(),
+                inbound: VecDeque::new(),
             }),
             ready: Condvar::new(),
         });
@@ -1882,6 +1892,16 @@ impl GatedHandle {
             .sent
             .clone()
     }
+
+    fn push_inbound(&self, frame: Value) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.inbound.push_back(frame);
+        self.inner.ready.notify_all();
+    }
 }
 
 impl CodexTransport for GatedTransport {
@@ -1897,6 +1917,9 @@ impl CodexTransport for GatedTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.attempts.push(method.clone());
+        if state.panic_method.as_deref() == Some(method.as_str()) {
+            panic!("controlled transport send panic");
+        }
         let should_block = method == state.block_method && !state.released;
         if should_block {
             state.block_entered = true;
@@ -1924,6 +1947,9 @@ impl CodexTransport for GatedTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
+            if let Some(frame) = state.inbound.pop_front() {
+                return Ok(Some(frame));
+            }
             if state.closed {
                 return Ok(None);
             }
@@ -1957,6 +1983,98 @@ impl CodexTransport for GatedTransport {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
         self.inner.ready.notify_all();
+    }
+}
+
+struct StdioProbeTransport {
+    inner: Arc<StdioTransport>,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CodexTransport for StdioProbeTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        {
+            let (lock, ready) = &*self.send_entered;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            ready.notify_all();
+        }
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
+struct ProductionStopGatedTransport {
+    inner: Arc<StdioTransport>,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+    send_release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CodexTransport for ProductionStopGatedTransport {
+    fn send(&self, _frame: Value) -> Result<(), CodexClientError> {
+        {
+            let (lock, ready) = &*self.send_entered;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            ready.notify_all();
+        }
+        let (lock, ready) = &*self.send_release;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*guard {
+            guard = ready
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        Err(CodexClientError::Closed)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
+struct GateOpenOnDrop {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for GateOpenOnDrop {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.gate;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        ready.notify_all();
     }
 }
 
@@ -2133,11 +2251,56 @@ async fn codex_process_shutdown_timeout_and_abnormal_exit_cleanup() {
     assert!(!crash_env.session_root.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_send() {
     let work = TempDir::new().unwrap();
-    let script = work.path().join("non-reading-codex-stdio.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    let script = work.path().join("non-reading-codex-stdio.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import array
+import fcntl
+import sys
+import time
+
+marker = sys.argv[1]
+try:
+    pipe_size = fcntl.fcntl(0, 1032)
+except Exception:
+    pipe_size = 65536
+if pipe_size <= 0:
+    pipe_size = 65536
+last = -1
+stable = 0
+while True:
+    pending = 0
+    try:
+        probe = array.array("i", [0])
+        fcntl.ioctl(0, 0x541B, probe)
+        pending = probe[0]
+    except Exception:
+        pending = 0
+    if pending >= pipe_size:
+        if pending == last:
+            stable += 1
+        else:
+            stable = 0
+        last = pending
+        if stable >= 2:
+            with open(marker, "w") as handle:
+                handle.write(str(pending))
+                handle.flush()
+            break
+    else:
+        last = -1
+        stable = 0
+    time.sleep(0.005)
+while True:
+    time.sleep(1)
+"#,
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let policy = StdioShutdownPolicy {
         eof_grace: Duration::from_millis(40),
@@ -2154,12 +2317,15 @@ async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_
     };
 
     // Scenario A: stop_blocking preempts a large send blocked on the full pipe.
-    let transport = Arc::new(StdioTransport::spawn(Command::new(&script), policy).unwrap());
+    let marker_a = work.path().join("full-a.marker");
+    let mut command = Command::new(&script);
+    command.arg(&marker_a);
+    let transport = Arc::new(StdioTransport::spawn(command, policy).unwrap());
     let child_pid = transport.pid().expect("spawned pid");
     let sender = Arc::clone(&transport);
     let frame = large_frame();
     let send_thread = std::thread::spawn(move || sender.send(frame));
-    std::thread::sleep(Duration::from_millis(80));
+    wait_for_condition(Duration::from_secs(2), || marker_a.exists()).await;
     let probe_started = Instant::now();
     assert_eq!(transport.pid(), Some(child_pid));
     assert!(!transport.is_exited());
@@ -2187,12 +2353,15 @@ async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_
     assert_eq!(transport.pid(), None);
 
     // Scenario B: async shutdown preempts a large send blocked on the full pipe.
-    let transport = Arc::new(StdioTransport::spawn(Command::new(&script), policy).unwrap());
+    let marker_b = work.path().join("full-b.marker");
+    let mut command = Command::new(&script);
+    command.arg(&marker_b);
+    let transport = Arc::new(StdioTransport::spawn(command, policy).unwrap());
     let child_pid = transport.pid().expect("spawned pid");
     let sender = Arc::clone(&transport);
     let frame = large_frame();
     let send_thread = std::thread::spawn(move || sender.send(frame));
-    std::thread::sleep(Duration::from_millis(80));
+    wait_for_condition(Duration::from_secs(2), || marker_b.exists()).await;
     let probe_started = Instant::now();
     assert_eq!(transport.pid(), Some(child_pid));
     assert!(!transport.is_exited());
@@ -2220,6 +2389,7 @@ async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_
     assert_eq!(transport.pid(), None);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn codex_adapter_stalled_large_turn_cleans_production_session_root() {
     let work = TempDir::new().unwrap();
@@ -2284,10 +2454,13 @@ async fn codex_adapter_stalled_large_turn_cleans_production_session_root() {
         Err(error) => error,
         Ok(_) => panic!("blocked large turn/start must time out fail-closed"),
     };
-    assert!(
-        matches!(error, AdapterError::Protocol(_)),
-        "unexpected {error:?}"
-    );
+    match &error {
+        AdapterError::Protocol(detail) => assert!(
+            detail.contains("timed out"),
+            "stalled large turn/start must close specifically as timeout, got {detail}"
+        ),
+        other => panic!("unexpected timeout error: {other:?}"),
+    }
     assert!(
         !env.session_root.exists(),
         "production lifecycle must automatically remove its session_root"
@@ -2980,6 +3153,9 @@ fn codex_client_send_timeout_skips_queued_turn_start_after_worker_frees() {
             }
         });
         wait_for_condition(Duration::from_secs(2), || *gate_entered.0.lock().unwrap()).await;
+        let _release_guard = GateOpenOnDrop {
+            gate: Arc::clone(&gate_release),
+        };
 
         let request_client = Arc::clone(&client);
         let request = tokio::spawn(async move {
@@ -3015,6 +3191,13 @@ fn codex_client_send_timeout_skips_queued_turn_start_after_worker_frees() {
         );
         assert!(handle.sent().is_empty());
         assert_eq!(client.pending_request_count(), 0);
+        // A send that timed out before acquiring the write permit must not
+        // close the healthy transport: a later notification still sends.
+        client
+            .send_notification("after-timeout", None)
+            .await
+            .expect("queued timeout must keep the transport healthy");
+        assert_eq!(handle.sent(), vec!["after-timeout".to_owned()]);
     });
 }
 
@@ -3041,7 +3224,8 @@ fn codex_client_inflight_send_timeout_closes_stream_and_clears_pending() {
         .await;
 
         let request_error = request.await.unwrap().unwrap_err();
-        let closed_after_timeout = handle.is_closed();
+        let closed_after_timeout =
+            condition_within(Duration::from_secs(1), || handle.is_closed()).await;
         let pending_after_timeout = client.pending_request_count();
         // Release the gate before assertions so the pre-fix implementation's
         // detached blocking task cannot keep the runtime alive.
@@ -3084,6 +3268,9 @@ fn codex_client_cancelled_queued_request_clears_pending_without_late_send() {
                 .request("turn/start", Some(json!({"input": "cancelled"})))
                 .await
         });
+        let _release_guard = GatedHandleReleaseOnDrop {
+            handle: handle.clone(),
+        };
         // Single worker + single blocking thread: once the pending entry is
         // visible the request task has polled through to the queued send await.
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3121,6 +3308,16 @@ fn codex_client_cancelled_queued_request_clears_pending_without_late_send() {
     });
 }
 
+struct GatedHandleReleaseOnDrop {
+    handle: GatedHandle,
+}
+
+impl Drop for GatedHandleReleaseOnDrop {
+    fn drop(&mut self) {
+        self.handle.release();
+    }
+}
+
 #[test]
 fn codex_client_cancelled_inflight_write_clears_pending_and_closes_stream() {
     let runtime = single_blocking_runtime();
@@ -3137,6 +3334,9 @@ fn codex_client_cancelled_inflight_write_clears_pending_and_closes_stream() {
                 .request("turn/start", Some(json!({"input": "cancelled"})))
                 .await
         });
+        let _release_guard = GatedHandleReleaseOnDrop {
+            handle: handle.clone(),
+        };
         wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
         wait_for_condition(Duration::from_secs(2), || {
             client.pending_request_count() == 1
@@ -3164,6 +3364,353 @@ fn codex_client_cancelled_inflight_write_clears_pending_and_closes_stream() {
             "cancelled in-flight frame must not complete as a sent frame"
         );
         assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_panicked_send_closes_stream_and_clears_pending() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new_panicking("turn/start");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let error = client
+            .request("turn/start", Some(json!({"input": "panic"})))
+            .await
+            .expect_err("panicked send closure must fail closed");
+        let closed = condition_within(Duration::from_secs(1), || handle.is_closed()).await;
+        let pending_after = client.pending_request_count();
+
+        assert_eq!(error, CodexClientError::Closed);
+        assert_eq!(pending_after, 0);
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(handle.sent().is_empty());
+        assert!(
+            closed,
+            "panicked in-flight send must trigger cancellation cleanup and close the stream"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_expired_request_waiting_stdin_lock_writes_zero_bytes() {
+    let work = TempDir::new().unwrap();
+    let full = work.path().join("stdin-full.marker");
+    let release = work.path().join("child-release.marker");
+    let recorded = work.path().join("recorded-stdin.bin");
+    let script = work.path().join("locked-stdin-codex.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import array
+import fcntl
+import os
+import sys
+import time
+
+full_path, release_path, output_path = sys.argv[1:4]
+try:
+    pipe_size = fcntl.fcntl(0, 1032)
+except Exception:
+    pipe_size = 65536
+if pipe_size <= 0:
+    pipe_size = 65536
+last = -1
+stable = 0
+while not os.path.exists(release_path):
+    pending = 0
+    try:
+        probe = array.array("i", [0])
+        fcntl.ioctl(0, 0x541B, probe)
+        pending = probe[0]
+    except Exception:
+        pending = 0
+    if pending >= pipe_size:
+        if pending == last:
+            stable += 1
+        else:
+            stable = 0
+        last = pending
+        if stable >= 2:
+            with open(full_path, "w") as handle:
+                handle.write(str(pending))
+                handle.flush()
+            break
+    else:
+        last = -1
+        stable = 0
+    time.sleep(0.005)
+while not os.path.exists(release_path):
+    time.sleep(0.005)
+with open(output_path, "wb") as handle:
+    while True:
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        handle.write(chunk)
+        handle.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut cmd = Command::new(&script);
+        cmd.arg(&full).arg(&release).arg(&recorded);
+        let inner = Arc::new(
+            StdioTransport::spawn(
+                cmd,
+                StdioShutdownPolicy {
+                    eof_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(200),
+                    poll_interval: Duration::from_millis(10),
+                },
+            )
+            .unwrap(),
+        );
+        let first_inner = Arc::clone(&inner);
+        let prime = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "prime",
+            "params": {"blob": "a".repeat(128 * 1024)}
+        });
+        let first_writer = std::thread::spawn(move || first_inner.send(prime));
+        wait_for_condition(Duration::from_secs(2), || full.exists()).await;
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport: Arc<dyn CodexTransport> = Arc::new(StdioProbeTransport {
+            inner: Arc::clone(&inner),
+            send_entered: Arc::clone(&entered),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(200),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "expired"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || *entered.0.lock().unwrap()).await;
+        // Let the client's blocking sender enter transport.send and queue on
+        // the stdin lock well before its 200ms request deadline.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let release_path = release.clone();
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            std::fs::write(release_path, "go").unwrap();
+        });
+        // Simulate scheduler delay on the only Tokio worker so the timeout
+        // branch cannot wake up before the stdin lock is released, the request
+        // deadline has passed, and the child has consumed the expired frame.
+        tokio::spawn(async {
+            std::thread::sleep(Duration::from_millis(900));
+        })
+        .await
+        .unwrap();
+        let error = request
+            .await
+            .unwrap()
+            .expect_err("expired request must time out");
+        release_thread.join().unwrap();
+        assert_eq!(error, CodexClientError::Timeout);
+        // A queued timeout fail-closes the shared stdin stream: the active
+        // prime writer may be preempted with BrokenPipe in the fixed path,
+        // while the expired request must still have written zero bytes.
+        let _prime_result = first_writer
+            .join()
+            .expect("prime writer thread must finish");
+        client.shutdown().await;
+        let bytes = std::fs::read(&recorded).expect("recorded stdin must be readable");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("\"method\":\"turn/start\""),
+            "expired request must write zero bytes after waiting on stdin lock"
+        );
+    });
+}
+
+#[test]
+fn codex_client_close_invalidates_queued_send_before_stop_runs() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("never");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocker_entered = Arc::clone(&gate_entered);
+        let blocker_release = Arc::clone(&gate_release);
+        let blocker = tokio::task::spawn_blocking(move || {
+            {
+                let (lock, ready) = &*blocker_entered;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+            let (lock, ready) = &*blocker_release;
+            let mut guard = lock.lock().unwrap();
+            while !*guard {
+                guard = ready.wait(guard).unwrap();
+            }
+        });
+        wait_for_condition(Duration::from_secs(2), || *gate_entered.0.lock().unwrap()).await;
+        let _release_guard = GateOpenOnDrop {
+            gate: Arc::clone(&gate_release),
+        };
+
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "queued-before-close"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+        handle.push_inbound(json!(["malformed"]));
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 0
+        })
+        .await;
+
+        {
+            let (lock, ready) = &*gate_release;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        blocker.await.unwrap();
+        let request_error = request
+            .await
+            .unwrap()
+            .expect_err("closed connection must fail queued request");
+        // Runs after the queued old send closure and the follow-up stop task.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(request_error, CodexClientError::Malformed);
+        assert_eq!(client.pending_request_count(), 0);
+        assert!(
+            handle.attempts().is_empty(),
+            "queued send must be invalidated before transport.send: {:?}",
+            handle.attempts()
+        );
+        assert!(
+            handle.sent().is_empty(),
+            "closed connection must not write any late frames"
+        );
+        assert!(
+            handle.is_closed(),
+            "stop_blocking must still run after the invalidated send"
+        );
+    });
+}
+
+#[test]
+fn codex_client_inflight_cancel_keeps_timer_progress_during_production_stop() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("ignore-term-stop-codex.py");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/python3\nimport signal\nimport time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True:\n    time.sleep(0.05)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let inner = Arc::new(
+            StdioTransport::spawn(
+                Command::new(&script),
+                StdioShutdownPolicy {
+                    eof_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(700),
+                    poll_interval: Duration::from_millis(10),
+                },
+            )
+            .unwrap(),
+        );
+        let pid = inner.pid().expect("spawned pid");
+        let send_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let send_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport: Arc<dyn CodexTransport> = Arc::new(ProductionStopGatedTransport {
+            inner: Arc::clone(&inner),
+            send_entered: Arc::clone(&send_entered),
+            send_release: Arc::clone(&send_release),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(100),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO)));
+        let timer_tick = Arc::clone(&timer_state);
+        let timer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = Instant::now();
+                let mut state = timer_tick.lock().unwrap();
+                let gap = now.saturating_duration_since(state.0);
+                state.0 = now;
+                if gap > state.1 {
+                    state.1 = gap;
+                }
+            }
+        });
+
+        let shutdown_inner = Arc::clone(&inner);
+        let shutdown_task = tokio::spawn(async move {
+            shutdown_inner.shutdown().await;
+        });
+        wait_for_condition(Duration::from_secs(1), || inner.pid().is_none()).await;
+        assert!(
+            !inner.is_exited(),
+            "shutdown must still be in its graceful production stop window"
+        );
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "cancelled-in-flight"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(1), || *send_entered.0.lock().unwrap()).await;
+        let error = request
+            .await
+            .unwrap()
+            .expect_err("in-flight request cancellation must time out");
+        {
+            let (lock, ready) = &*send_release;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        shutdown_task.await.unwrap();
+        // Let the timer observe the gap between its last pre-block tick and
+        // the first tick after the runtime worker becomes responsive again.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        timer.abort();
+        let max_gap = timer_state.lock().unwrap().1;
+
+        assert_eq!(error, CodexClientError::Timeout);
+        assert!(inner.is_exited());
+        assert!(!pid_alive(pid), "shutdown must reap the child process");
+        assert!(
+            max_gap < Duration::from_millis(250),
+            "in-flight cancel must not block the only Tokio worker during production stop; max timer gap={max_gap:?}"
+        );
+        client.shutdown().await;
     });
 }
 

@@ -1851,18 +1851,42 @@ impl BoundedStdioProcess {
         self.write_stdin_timeout(bytes, DEFAULT_STDIN_WRITE_TIMEOUT)
     }
 
+    fn poison_if_unlocked(&self) {
+        match self.stdin.try_lock() {
+            Ok(mut guard) => self.poison_stdin_locked(&mut guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                self.poison_stdin_locked(&mut poisoned.into_inner())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+
     /// Acquire the stdin writer lock within the caller's absolute deadline.
     /// Another writer may hold the lock during a bounded nonblocking write, so
     /// queue waiters poll the wake pipe instead of blocking indefinitely on
-    /// the mutex. Timing out while queued closes the stream fail-closed so no
-    /// queued/partial frame can follow a timed-out peer.
-    fn lock_stdin_until(
+    /// the mutex. Timing out or cancelling while queued closes the stream
+    /// fail-closed so no queued/partial frame can follow a timed-out peer.
+    fn lock_stdin_until<F>(
         &self,
         deadline: Instant,
-    ) -> std::io::Result<std::sync::MutexGuard<'_, Option<ChildStdin>>> {
+        cancelled: &mut F,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, Option<ChildStdin>>>
+    where
+        F: FnMut() -> bool,
+    {
         loop {
             if self.stdin_closed.load(Ordering::Acquire) {
                 return Err(stdin_closed_error("stdin is closed"));
+            }
+            if cancelled() {
+                self.wake_stdin_waiters();
+                self.poison_if_unlocked();
+                return Err(stdin_closed_error("stdin write cancelled"));
+            }
+            if Instant::now() >= deadline {
+                self.wake_stdin_waiters();
+                self.poison_if_unlocked();
+                return Err(stdin_timeout_error());
             }
             match self.stdin.try_lock() {
                 Ok(guard) => return Ok(guard),
@@ -1873,9 +1897,7 @@ impl BoundedStdioProcess {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         self.wake_stdin_waiters();
-                        if let Ok(mut guard) = self.stdin.try_lock() {
-                            self.poison_stdin_locked(&mut guard);
-                        }
+                        self.poison_if_unlocked();
                         return Err(stdin_timeout_error());
                     }
                     #[cfg(unix)]
@@ -1905,27 +1927,53 @@ impl BoundedStdioProcess {
         }
     }
 
-    /// Write bytes to stdin with an explicit bounded timeout. The deadline
-    /// covers queueing behind another writer and every syscall in the write
-    /// loop; expiry before or between syscalls never writes further bytes. On
-    /// timeout, cancellation or pipe error the stdin handle is dropped
-    /// (poisoned) so a partial frame can never be appended to by later writes.
-    pub fn write_stdin_timeout(&self, bytes: &[u8], timeout: Duration) -> std::io::Result<()> {
+    /// Write bytes to stdin while enforcing an absolute caller deadline and a
+    /// cancellation predicate. The deadline covers waiting for the stdin
+    /// writer lock and every syscall in the write loop; cancellation is checked
+    /// before each syscall and wake-poll iteration so an in-flight request can
+    /// stop without writing an expired or cancelled frame. On timeout,
+    /// cancellation, or pipe error the stdin handle is dropped (poisoned) so a
+    /// partial frame can never be appended to by later writes.
+    pub fn write_stdin_until<F>(
+        &self,
+        bytes: &[u8],
+        deadline: Instant,
+        mut cancelled: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnMut() -> bool,
+    {
         if self.stdin_closed.load(Ordering::Acquire) {
             return Err(stdin_closed_error("stdin is closed"));
         }
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.lock_stdin_until(deadline)?;
+        if cancelled() {
+            self.wake_stdin_waiters();
+            self.poison_if_unlocked();
+            return Err(stdin_closed_error("stdin write cancelled"));
+        }
+        if Instant::now() >= deadline {
+            self.wake_stdin_waiters();
+            self.poison_if_unlocked();
+            return Err(stdin_timeout_error());
+        }
+        let mut guard = self.lock_stdin_until(deadline, &mut cancelled)?;
         if self.stdin_closed.load(Ordering::Acquire) || guard.is_none() {
             self.poison_stdin_locked(&mut guard);
             return Err(stdin_closed_error("stdin is closed"));
         }
+        if cancelled() {
+            self.poison_stdin_locked(&mut guard);
+            return Err(stdin_closed_error("stdin write cancelled"));
+        }
+        if Instant::now() >= deadline {
+            self.poison_stdin_locked(&mut guard);
+            return Err(stdin_timeout_error());
+        }
         #[cfg(not(unix))]
         {
-            if Instant::now() >= deadline {
-                self.poison_stdin_locked(&mut guard);
-                return Err(stdin_timeout_error());
-            }
+            // Non-Unix stdio does not expose a nonblocking pipe write here, so
+            // cancellation/deadline checks only bound entry and post-write
+            // state; mid-write preemption is Unix-only.
             let stdin = match guard.as_mut() {
                 Some(stdin) => stdin,
                 None => {
@@ -1933,12 +1981,21 @@ impl BoundedStdioProcess {
                     return Err(stdin_closed_error("stdin is closed"));
                 }
             };
-            return std::io::Write::write_all(stdin, bytes);
+            let result = std::io::Write::write_all(stdin, bytes);
+            if result.is_ok() && (self.stdin_closed.load(Ordering::Acquire) || cancelled()) {
+                self.poison_stdin_locked(&mut guard);
+                return Err(stdin_closed_error("stdin write cancelled"));
+            }
+            return result;
         }
         #[cfg(unix)]
         {
             let mut offset = 0usize;
             while offset < bytes.len() {
+                if cancelled() {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin write cancelled"));
+                }
                 if self.stdin_closed.load(Ordering::Acquire) {
                     self.poison_stdin_locked(&mut guard);
                     return Err(stdin_closed_error("stdin is closed"));
@@ -1974,8 +2031,9 @@ impl BoundedStdioProcess {
                             self.poison_stdin_locked(&mut guard);
                             return Err(stdin_timeout_error());
                         }
-                        let timeout_ms =
-                            remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                        // Wake at least every 5ms so cancellation is observed
+                        // promptly even while the pipe is full.
+                        let timeout_ms = remaining.as_millis().clamp(1, 5) as libc::c_int;
                         let mut pfds = [
                             libc::pollfd {
                                 fd,
@@ -1998,8 +2056,14 @@ impl BoundedStdioProcess {
                             return Err(poll_err);
                         }
                         if rc == 0 {
-                            self.poison_stdin_locked(&mut guard);
-                            return Err(stdin_timeout_error());
+                            if Instant::now() >= deadline {
+                                self.poison_stdin_locked(&mut guard);
+                                return Err(stdin_timeout_error());
+                            }
+                            // Rounding down the remaining budget may wake just
+                            // before the absolute deadline or cancellation:
+                            // re-check at the loop top instead of timing out.
+                            continue;
                         }
                         if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
                             || self.stdin_closed.load(Ordering::Acquire)
@@ -2019,12 +2083,37 @@ impl BoundedStdioProcess {
                     }
                 }
             }
+            if cancelled() {
+                self.poison_stdin_locked(&mut guard);
+                return Err(stdin_closed_error("stdin write cancelled"));
+            }
             if self.stdin_closed.load(Ordering::Acquire) {
                 self.poison_stdin_locked(&mut guard);
                 return Err(stdin_closed_error("stdin is closed"));
             }
+            if Instant::now() >= deadline {
+                self.poison_stdin_locked(&mut guard);
+                return Err(stdin_timeout_error());
+            }
+            // A concurrent close may race with the final check above while we
+            // still hold the lock. Re-check after releasing and poison under
+            // the lock so the last writer always physically drops the pipe.
+            drop(guard);
+            if self.stdin_closed.load(Ordering::Acquire) {
+                self.poison_if_unlocked();
+            }
             Ok(())
         }
+    }
+
+    /// Write bytes to stdin with an explicit bounded timeout. The deadline
+    /// covers queueing behind another writer and every syscall in the write
+    /// loop; expiry before or between syscalls never writes further bytes. On
+    /// timeout, cancellation or pipe error the stdin handle is dropped
+    /// (poisoned) so a partial frame can never be appended to by later writes.
+    pub fn write_stdin_timeout(&self, bytes: &[u8], timeout: Duration) -> std::io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        self.write_stdin_until(bytes, deadline, || false)
     }
 
     /// Force-kill and reap the child synchronously without grace periods. Used
