@@ -1,7 +1,13 @@
 import { Badge, Button, Empty } from '@clowder/ui'
 import { FileDiff, GitBranch, GitCompare, RefreshCw } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  REFERENCE_SHA256,
+  type ChatReference,
+  type ReferenceObservation,
+  type ReferenceRead,
+  type ReferenceTargetEntry,
+} from './Chat'
 import styles from './SessionDiff.module.css'
 
 type DiffScope = 'unstaged' | 'staged'
@@ -133,7 +139,17 @@ export interface SessionDiffProps {
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
   referenceStatus?: (candidate: ChatReference) => 'absent' | 'added' | 'changed'
   /** Reports the latest definitive verdict for a reference target. */
-  onReferenceObserved?: (observation: ReferenceObservation) => void
+  onReferenceObserved?: (observation: ReferenceObservation, readToken?: number) => void
+  /**
+   * Called when a diff read starts, with the target it reads; returns the
+   * composer's handle for that read, whose token the resulting verdict
+   * carries so the composer can tell whether a Server refusal of the target
+   * predates the read, and whose `end` the panel calls when it supersedes,
+   * cancels or abandons the read.
+   */
+  beginReferenceRead?: (target: ReferenceTargetEntry) => ReferenceRead
+  /** Reports the reference the panel currently offers to add (null for none). */
+  onReferenceCandidateChange?: (candidate: ChatReference | null) => void
 }
 
 /**
@@ -688,6 +704,8 @@ export function SessionDiff({
   onAddReference,
   referenceStatus,
   onReferenceObserved,
+  beginReferenceRead,
+  onReferenceCandidateChange,
 }: SessionDiffProps) {
   const generationValid = validGeneration(connectionGeneration)
   const generation = generationValid ? connectionGeneration : 0
@@ -726,6 +744,10 @@ export function SessionDiff({
   const diffEpoch = useRef(0)
   const statusController = useRef<AbortController | null>(null)
   const diffController = useRef<AbortController | null>(null)
+  // The composer's handle of the diff read in flight (null without
+  // `beginReferenceRead`); ended when the read is superseded, cancelled or
+  // the panel goes away. A read whose verdict was reported ends by itself.
+  const diffRead = useRef<ReferenceRead | null>(null)
   const statusStatusRef = useRef<HTMLDivElement>(null)
   const statusCancelRef = useRef<HTMLButtonElement>(null)
   const diffStatusRef = useRef<HTMLDivElement>(null)
@@ -801,31 +823,23 @@ export function SessionDiff({
   // Only definitive verdicts reach the composer: a usable digest when the
   // diff is complete non-empty text, an "unusable" reason when the target
   // provably cannot be referenced. Cancellations, transient failures and
-  // malformed responses stay silent ("unknown" is not "changed").
+  // malformed responses stay silent ("unknown" is not "changed"). Every
+  // verdict carries the token its diff read started with, so the composer can
+  // keep refusals that arrived while that read was in flight, and treats the
+  // digest as overtaken when one of them was evicted since.
   function reportReferenceObservation(
     path: string,
     scope: DiffScope,
     verdict: { digest: string } | { reason: string },
+    readToken?: number,
   ) {
     if (!onReferenceObserved) return
+    const base = { sessionId, kind: 'diff' as const, path, diffScope: scope }
     onReferenceObserved(
       'digest' in verdict
-        ? {
-            sessionId,
-            kind: 'diff',
-            path,
-            diffScope: scope,
-            status: 'usable',
-            digest: verdict.digest,
-          }
-        : {
-            sessionId,
-            kind: 'diff',
-            path,
-            diffScope: scope,
-            status: 'unusable',
-            reason: verdict.reason,
-          },
+        ? { ...base, status: 'usable', digest: verdict.digest }
+        : { ...base, status: 'unusable', reason: verdict.reason },
+      readToken,
     )
   }
 
@@ -894,6 +908,7 @@ export function SessionDiff({
 
   useEffect(() => {
     diffController.current?.abort()
+    diffRead.current?.end()
     const epoch = ++diffEpoch.current
     const scopeAtRequest = activeScope
     const pathAtRequest = selectedPath
@@ -914,7 +929,15 @@ export function SessionDiff({
     diffController.current = controller
     const generationAtRequest = generation
     const pathQuery = pathAtRequest ? `&path=${encodeURIComponent(pathAtRequest)}` : ''
-    void (async () => {
+    const read =
+      beginReferenceRead?.({
+        sessionId,
+        kind: 'diff',
+        path: pathAtRequest,
+        diffScope: scopeAtRequest,
+      }) ?? null
+    diffRead.current = read
+    async function settleDiff() {
       const result = await fetchGitEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/git/diff?expected_generation=${generationAtRequest}&scope=${scopeAtRequest}${pathQuery}`,
         {
@@ -949,7 +972,12 @@ export function SessionDiff({
           }),
         )
         if (REFERENCE_BREAKING_CODES.has(result.code)) {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: result.code })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: result.code },
+            read?.token,
+          )
         }
         if (result.code === 'unauthenticated') notifySessionExpired()
         return
@@ -962,15 +990,28 @@ export function SessionDiff({
       ) {
         const digest = envelope.digest
         if (!envelope.complete || envelope.truncated) {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, {
-            reason: envelope.truncated ? 'truncated' : 'incomplete',
-          })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: envelope.truncated ? 'truncated' : 'incomplete' },
+            read?.token,
+          )
         } else if (envelope.content.length === 0) {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: 'empty_diff' })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: 'empty_diff' },
+            read?.token,
+          )
         } else if (typeof digest === 'string') {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest })
+          reportReferenceObservation(pathAtRequest, scopeAtRequest, { digest }, read?.token)
         } else {
-          reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: 'incomplete' })
+          reportReferenceObservation(
+            pathAtRequest,
+            scopeAtRequest,
+            { reason: 'incomplete' },
+            read?.token,
+          )
         }
         setDiff(
           emptyDiff({
@@ -993,7 +1034,12 @@ export function SessionDiff({
           }),
         )
       } else if (contentKind === 'binary' || contentKind === 'invalid_utf8') {
-        reportReferenceObservation(pathAtRequest, scopeAtRequest, { reason: contentKind })
+        reportReferenceObservation(
+          pathAtRequest,
+          scopeAtRequest,
+          { reason: contentKind },
+          read?.token,
+        )
         setDiff(
           emptyDiff({
             status: 'ready',
@@ -1023,9 +1069,22 @@ export function SessionDiff({
           }),
         )
       }
+    }
+    void (async () => {
+      try {
+        await settleDiff()
+      } finally {
+        // A read that ended without reporting a verdict (cancelled, transient
+        // failure, protocol error, superseded) leaves the composer's registry
+        // now instead of at the panel's next read. `end` is identity-checked,
+        // so a read whose verdict was delivered, or one a newer read of the
+        // same target already replaced, is untouched.
+        read?.end()
+      }
     })()
     return () => {
       controller.abort()
+      diffRead.current?.end()
       if (diffEpoch.current === epoch) diffEpoch.current += 1
     }
   }, [
@@ -1051,6 +1110,7 @@ export function SessionDiff({
     statusController.current?.abort()
     statusEpoch.current += 1
     diffController.current?.abort()
+    diffRead.current?.end()
     diffEpoch.current += 1
     pendingFocus.current = 'status-status'
     setStatus(emptyStatus({ status: 'cancelled' }))
@@ -1064,6 +1124,7 @@ export function SessionDiff({
 
   function cancelDiff() {
     diffController.current?.abort()
+    diffRead.current?.end()
     diffEpoch.current += 1
     pendingFocus.current = 'diff-status'
     setDiff(emptyDiff({ status: 'cancelled', scope: activeScope, path: selectedPath }))
@@ -1078,27 +1139,37 @@ export function SessionDiff({
   const activePathLabel = selectedPath || '全部改动'
   // A reference is offered only for a complete, non-truncated, non-empty text
   // diff whose digest came from a binding still matching the live generation.
-  // Clean worktrees and empty diffs never offer a reference.
-  const referenceCandidate: ChatReference | null =
-    diff.status === 'ready' &&
-    diff.contentKind === 'diff' &&
-    diff.complete &&
-    !diff.truncated &&
-    diff.content !== null &&
-    diff.content.length > 0 &&
-    typeof diff.digest === 'string' &&
-    REFERENCE_SHA256.test(diff.digest) &&
-    diff.binding !== null &&
-    diff.binding.connection_generation === generation
-      ? {
-          kind: 'diff',
-          path: diff.path,
-          digest: diff.digest,
-          binding: diff.binding,
-          diff_scope: diff.scope,
-          baseline: baselineFor(diff.scope),
-        }
-      : null
+  // Clean worktrees and empty diffs never offer a reference. Memoized on the
+  // diff so the composer hears about the candidate only when it changes; it
+  // protects that identity's refusal from eviction, because the user can add
+  // it to the draft with one click and no read in between.
+  const referenceCandidate = useMemo<ChatReference | null>(
+    () =>
+      diff.status === 'ready' &&
+      diff.contentKind === 'diff' &&
+      diff.complete &&
+      !diff.truncated &&
+      diff.content !== null &&
+      diff.content.length > 0 &&
+      typeof diff.digest === 'string' &&
+      REFERENCE_SHA256.test(diff.digest) &&
+      diff.binding !== null &&
+      diff.binding.connection_generation === generation
+        ? {
+            kind: 'diff',
+            path: diff.path,
+            digest: diff.digest,
+            binding: diff.binding,
+            diff_scope: diff.scope,
+            baseline: baselineFor(diff.scope),
+          }
+        : null,
+    [diff, generation],
+  )
+  useEffect(() => {
+    onReferenceCandidateChange?.(referenceCandidate)
+    return () => onReferenceCandidateChange?.(null)
+  }, [onReferenceCandidateChange, referenceCandidate])
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 

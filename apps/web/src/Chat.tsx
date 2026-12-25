@@ -177,6 +177,25 @@ export type ReferenceObservation =
       diffScope: ReferenceDiffScope | null
       status: 'usable'
       digest: string
+      /**
+       * The composer's read token of the panel read that produced `digest`
+       * (see `beginReferenceRead`); undefined for a verdict reported without
+       * a read. It orders the verdict against refusals of the target: one
+       * recorded at or after this token arrived while the read was in flight
+       * or after its verdict, and the read never saw it.
+       */
+      readToken?: number
+      /**
+       * The read that produced `digest` was overtaken (see
+       * `evictedReferenceRejections`): a Server refusal of the target that
+       * arrived no earlier than the read started has since been evicted from
+       * the refusal table — while the read was in flight or after its verdict
+       * was stored — so the digest tells what the target held but cannot
+       * vouch for that identity against the refusals. References with it stay
+       * stale until a fresh read; references with another digest are stale by
+       * mismatch as usual.
+       */
+      overtaken?: true
     }
   | {
       sessionId: string
@@ -190,10 +209,42 @@ export type ReferenceObservation =
        * covers only references with exactly that digest, so retrying an older
        * request must not mark a reference whose digest was updated afterwards
        * as stale. Panel verdicts leave it undefined: they describe the target
-       * regardless of digest.
+       * regardless of digest. Server verdicts about submitted references are
+       * kept as `ReferenceRejections` instead of entering the table.
        */
       digest?: string
     }
+
+/**
+ * Server verdicts against exact reference identities of one logical target,
+ * kept apart from the panel's latest verdict (`ReferenceObservation`): the
+ * observation table holds what the panel last saw, this holds what the Server
+ * refused since. A verdict about a digest the draft no longer carries must
+ * not replace the panel verdict (that verdict is what keeps the current draft
+ * reference stale), yet the draft must not be able to send that same identity
+ * again just because it equals the panel's last digest. Every entry is dropped
+ * as soon as the panel reports a verdict from a read that started after the
+ * refusal (`readToken`): that fresh read is the user's re-verification, and
+ * the Server re-validates on every submit. A verdict from a read that was
+ * already in flight when the refusal arrived says nothing about the refused
+ * identity, so the refusal stays. Should the refusal be evicted, every read
+ * it could have overtaken — still in flight, or already delivered as a stored
+ * verdict — is overtaken and can bring the identity back neither
+ * (`overtakenReferenceReads`, `overtakeReferenceObservations`).
+ */
+export interface ReferenceRejections {
+  sessionId: string
+  kind: ReferenceKind
+  path: string
+  diffScope: ReferenceDiffScope | null
+  /**
+   * Refused identities (`referenceIdentity`) with the Server's code, oldest
+   * first. `readToken` is the composer's read counter at the moment of the
+   * refusal (see `beginReferenceRead`): a panel read that started later
+   * carries a greater token.
+   */
+  rejected: ReadonlyArray<{ identity: string; reason: string; readToken: number }>
+}
 
 interface ChatRequest {
   request_id: string
@@ -1761,6 +1812,10 @@ function referenceUnusableReason(reason: string): string {
     case 'generation_mismatch':
     case 'target_generation_mismatch':
       return '运行环境连接代次已变化，引用绑定的代次已作废。'
+    // Not a Server code: the composer's own verdict for a digest read by a
+    // panel read that was overtaken by refusals (see `ReferenceObservation`).
+    case 'read_overtaken':
+      return '这次读取期间服务端拒绝了该项的引用，读取结果不能用于核对，请重新读取后再加入草稿引用。'
     default:
       return '文件或差异已不可用，引用失效。'
   }
@@ -1846,6 +1901,7 @@ function referenceStaleness(
     sessionId: string | null
     environment: TargetEnvironment | null
     observation: ReferenceObservation | undefined
+    rejections: ReferenceRejections | undefined
   },
 ): ReferenceStaleness {
   const { environment, observation } = context
@@ -1872,12 +1928,19 @@ function referenceStaleness(
   ) {
     return { stale: true, reason: 'binding', detail: '引用绑定的会话或运行环境与当前会话不一致。' }
   }
+  // A Server refusal of this exact identity stands until the panel reports a
+  // newer verdict for the target, even when the panel's last digest equals
+  // this one: that read happened before the refusal.
+  const refused = context.rejections?.rejected.find(
+    (item) => item.identity === referenceIdentity(reference),
+  )
+  if (refused) {
+    return { stale: true, reason: 'content', detail: referenceUnusableReason(refused.reason) }
+  }
   if (observation) {
     if (observation.status === 'unusable') {
-      // A Server verdict carries the digest it was issued against and covers
-      // only references with that digest: retrying an older request must not
-      // mark a reference whose digest was updated afterwards as stale. Panel
-      // verdicts carry no digest and describe the target as a whole.
+      // A digest-bearing verdict covers only references with that digest; the
+      // panel's digest-less verdicts describe the target as a whole.
       if (observation.digest === undefined || observation.digest === reference.digest) {
         return {
           stale: true,
@@ -1891,22 +1954,66 @@ function referenceStaleness(
         reason: 'content',
         detail: '文件或差异内容已变化，与加入草稿时的摘要不一致。',
       }
+    } else if (observation.overtaken) {
+      // The digest matches, but the read that produced it was overtaken by a
+      // refusal that has since been evicted: it cannot vouch for this identity.
+      return {
+        stale: true,
+        reason: 'content',
+        detail: referenceUnusableReason('read_overtaken'),
+      }
     }
   }
   return { stale: false }
 }
 
 /**
- * Upper bound on remembered panel / Server verdicts. The table is keyed by
- * logical target and normally holds a handful of entries; the cap keeps a
- * long-lived tab bounded even when sessions and drafts churn. The least
- * recently observed targets are dropped first.
+ * Upper bound on remembered panel verdicts and Server refusals. Each table
+ * is keyed by logical target and normally holds a handful of entries; the cap
+ * keeps a long-lived tab bounded even when sessions and drafts churn. The
+ * least recently updated targets are dropped first, except for the protected
+ * ones (`referenceProtection`): targets a draft or a restorable submission
+ * still references — dropping those would silently turn a stale draft
+ * reference sendable again — plus, per open panel, the reference it offers
+ * and the target of its latest read (bounded by one of each per panel kind),
+ * whose verdict, in flight or delivered, is what the next candidate is built
+ * from. They stay until a newer entry replaces them or whatever depends on
+ * them lets go. The bound is soft: after a change that triggers eviction a
+ * table holds at most `max(MAX_REFERENCE_OBSERVATIONS, protected targets)`
+ * entries; removing a draft reference, moving a panel on or repeating the
+ * identical entry does not shrink it, and with every entry protected a new
+ * unprotected one may be evicted at once.
  */
 export const MAX_REFERENCE_OBSERVATIONS = 64
 
+/**
+ * Refused identities remembered per logical target. Each one needs a
+ * definitive Server refusal of a distinct identity for the same target with
+ * no panel read in between (one failed submission per digest), so even a
+ * handful is far beyond real use; the cap only guards against unbounded
+ * growth. Past it the oldest identities are dropped first, except for the
+ * ones a draft still carries or a panel currently offers to add (see
+ * `applyReferenceRejection`): dropping those would silently turn the stale
+ * reference sendable again, exactly like the per-target bound above. What
+ * is dropped may be a refusal that arrived while a panel read of the target
+ * was in flight; such a read is then overtaken (`overtakenReferenceReads`)
+ * so that its late verdict cannot bring the dropped identity back.
+ */
+export const MAX_REFERENCE_REJECTIONS_PER_TARGET = 8
+
 function sameObservation(left: ReferenceObservation, right: ReferenceObservation): boolean {
   if (left.status !== right.status) return false
-  if (left.status === 'usable') return right.status === 'usable' && left.digest === right.digest
+  if (left.status === 'usable') {
+    // An overtaken digest, or the same digest from another read, is a
+    // different verdict from the stored one: storing it must replace that
+    // verdict (and refresh its position), not be skipped as "the same".
+    return (
+      right.status === 'usable' &&
+      left.digest === right.digest &&
+      left.readToken === right.readToken &&
+      left.overtaken === right.overtaken
+    )
+  }
   return (
     right.status === 'unusable' &&
     left.reason === right.reason &&
@@ -1914,32 +2021,428 @@ function sameObservation(left: ReferenceObservation, right: ReferenceObservation
   )
 }
 
+function sameRejections(left: ReferenceRejections, right: ReferenceRejections): boolean {
+  return (
+    left.rejected.length === right.rejected.length &&
+    left.rejected.every((item, index) => {
+      const other = right.rejected[index]
+      return (
+        other !== undefined &&
+        item.identity === other.identity &&
+        item.reason === other.reason &&
+        item.readToken === other.readToken
+      )
+    })
+  )
+}
+
 /**
- * Stores the latest verdict for one logical target and keeps the table
- * bounded: a changed verdict moves the target to the most-recent position and
- * the least recently observed entries are dropped past
- * `MAX_REFERENCE_OBSERVATIONS`. An identical verdict returns the same object
- * (keeping its position) so React can skip the update.
+ * Observation-table keys of every logical target a draft still references.
+ * Their verdicts are never evicted (see `applyReferenceObservation`): a
+ * stale reference must stay stale until the user updates or removes it, not
+ * become sendable because the panel happened to observe enough other targets
+ * afterwards. Server refusals for the same targets are protected alike.
  */
+function draftObservationKeys(drafts: Record<string, DraftEntry>): Set<string> {
+  const keys = new Set<string>()
+  for (const entry of Object.values(drafts)) {
+    for (const reference of entry.references) {
+      keys.add(
+        observationKey(
+          reference.binding.session_id,
+          reference.kind,
+          reference.path,
+          reference.diff_scope,
+        ),
+      )
+    }
+  }
+  return keys
+}
+
+/**
+ * Full identities (`referenceIdentity`) of every reference a draft still
+ * carries. Within one target's refusals these are never evicted: the refusal
+ * that keeps a stale draft reference unsendable is keyed by identity, not by
+ * target, so protecting the target alone is not enough.
+ */
+function draftReferenceIdentities(drafts: Record<string, DraftEntry>): Set<string> {
+  const identities = new Set<string>()
+  for (const entry of Object.values(drafts)) {
+    for (const reference of entry.references) {
+      identities.add(referenceIdentity(reference))
+    }
+  }
+  return identities
+}
+
+/**
+ * References the composers' one-click "恢复上次提交文本" can put back into a
+ * draft: those of every submission whose retry record is still offered
+ * (`RetryRecord`), not only the active composer's — switching sessions keeps
+ * the other records, and the user can switch back and restore one without a
+ * read in between. Bounded by `MAX_DRAFT_REFERENCES` per record; a record
+ * cleared by a confirmation or replaced by a new submission drops out with
+ * its feedback.
+ */
+function restorableReferences(feedback: Record<string, SubmissionFeedback>): ChatReference[] {
+  const references: ChatReference[] = []
+  for (const entry of Object.values(feedback)) {
+    references.push(...(entry.retry?.references ?? []))
+  }
+  return references
+}
+
+/** What a panel can put into a draft without another read: its current candidate and the target of its latest read. */
+interface ReferencePanels {
+  readonly candidates: ReadonlyMap<ReferenceKind, ChatReference>
+  readonly panelTargets: ReadonlyMap<ReferenceKind, string>
+}
+
+/**
+ * What must not be evicted from either table by a write happening now,
+ * evaluated at the moment of the write (see `ReferenceLedger`): the targets
+ * and full identities the drafts still depend on — draft references and
+ * restorable submissions — plus what each open panel can add with one click
+ * and no read in between. That is the reference it currently offers, and the
+ * target of its latest read: the verdict of that read, in flight or already
+ * delivered, is what its candidate is built from, so the target's records
+ * must survive from the moment the read begins — before any candidate exists
+ * — until the panel reads another target. Bounded by one candidate and one
+ * target per panel kind on top of the draft's own references.
+ */
+export function referenceProtection(
+  panels: ReferencePanels,
+  drafts: Record<string, DraftEntry>,
+  feedback: Record<string, SubmissionFeedback>,
+): { targets: Set<string>; identities: Set<string> } {
+  const targets = draftObservationKeys(drafts)
+  const identities = draftReferenceIdentities(drafts)
+  for (const reference of restorableReferences(feedback)) {
+    targets.add(
+      observationKey(
+        reference.binding.session_id,
+        reference.kind,
+        reference.path,
+        reference.diff_scope,
+      ),
+    )
+    identities.add(referenceIdentity(reference))
+  }
+  for (const candidate of panels.candidates.values()) {
+    targets.add(
+      observationKey(
+        candidate.binding.session_id,
+        candidate.kind,
+        candidate.path,
+        candidate.diff_scope,
+      ),
+    )
+    identities.add(referenceIdentity(candidate))
+  }
+  for (const key of panels.panelTargets.values()) targets.add(key)
+  return { targets, identities }
+}
+
+/** Logical-target fields shared by every per-target table entry. */
+export interface ReferenceTargetEntry {
+  sessionId: string
+  kind: ReferenceKind
+  path: string
+  diffScope: ReferenceDiffScope | null
+}
+
+/**
+ * Stores the latest entry for one logical target and keeps the table bounded:
+ * a changed entry moves the target to the most-recent position and the least
+ * recently updated entries are dropped past `MAX_REFERENCE_OBSERVATIONS`,
+ * skipping every key in `protectedTargets` (so the table may exceed the cap
+ * while drafts reference more targets than that). An identical entry returns
+ * the same object (keeping its position) so React can skip the update.
+ */
+function upsertTargetEntry<T extends ReferenceTargetEntry>(
+  current: Record<string, T>,
+  entry: T,
+  sameEntry: (left: T, right: T) => boolean,
+  protectedTargets: ReadonlySet<string>,
+): Record<string, T> {
+  const key = observationKey(entry.sessionId, entry.kind, entry.path, entry.diffScope)
+  const existing = current[key]
+  if (existing && sameEntry(existing, entry)) return current
+  const next = { ...current }
+  delete next[key]
+  next[key] = entry
+  const ordered = Object.keys(next)
+  let surplus = ordered.length - MAX_REFERENCE_OBSERVATIONS
+  if (surplus > 0) {
+    for (const evicted of ordered) {
+      if (surplus <= 0) break
+      if (protectedTargets.has(evicted)) continue
+      delete next[evicted]
+      surplus -= 1
+    }
+  }
+  return next
+}
+
+/** Stores the latest panel verdict for one logical target (see `upsertTargetEntry`). */
 export function applyReferenceObservation(
   current: Record<string, ReferenceObservation>,
   observation: ReferenceObservation,
+  protectedTargets: ReadonlySet<string> = new Set(),
 ): Record<string, ReferenceObservation> {
+  return upsertTargetEntry(current, observation, sameObservation, protectedTargets)
+}
+
+/**
+ * Records one Server refusal for a logical target: the refused identity
+ * replaces its earlier entry (the Server's latest code and read token win)
+ * and moves to the newest position while older refusals for the target are
+ * kept, bounded per target by `MAX_REFERENCE_REJECTIONS_PER_TARGET`. Past
+ * that bound the oldest identities go first, skipping every identity in
+ * `protectedIdentities` and never the one just recorded (so the list may
+ * exceed the bound while more identities are protected than that). The
+ * target itself follows the same bounded, draft-protected policy as the
+ * verdict table, so a refusal a stale draft reference depends on is never
+ * evicted by other targets.
+ */
+export function applyReferenceRejection(
+  current: Record<string, ReferenceRejections>,
+  rejection: ReferenceTargetEntry & { identity: string; reason: string; readToken: number },
+  protectedTargets: ReadonlySet<string> = new Set(),
+  protectedIdentities: ReadonlySet<string> = new Set(),
+): Record<string, ReferenceRejections> {
   const key = observationKey(
-    observation.sessionId,
-    observation.kind,
-    observation.path,
-    observation.diffScope,
+    rejection.sessionId,
+    rejection.kind,
+    rejection.path,
+    rejection.diffScope,
   )
-  const existing = current[key]
-  if (existing && sameObservation(existing, observation)) return current
-  const next = { ...current }
-  delete next[key]
-  next[key] = observation
-  const surplus = Object.keys(next).length - MAX_REFERENCE_OBSERVATIONS
-  if (surplus > 0) {
-    for (const evicted of Object.keys(next).slice(0, surplus)) delete next[evicted]
+  const rejected = (current[key]?.rejected ?? []).filter(
+    (item) => item.identity !== rejection.identity,
+  )
+  const newest = {
+    identity: rejection.identity,
+    reason: rejection.reason,
+    readToken: rejection.readToken,
   }
+  rejected.push(newest)
+  // The newest refusal is never the one dropped: when every older identity is
+  // protected the list simply grows past the bound.
+  const bounded: Array<{ identity: string; reason: string; readToken: number }> = []
+  let surplus = rejected.length - MAX_REFERENCE_REJECTIONS_PER_TARGET
+  for (const item of rejected.slice(0, -1)) {
+    if (surplus > 0 && !protectedIdentities.has(item.identity)) {
+      surplus -= 1
+      continue
+    }
+    bounded.push(item)
+  }
+  bounded.push(newest)
+  return upsertTargetEntry(
+    current,
+    {
+      sessionId: rejection.sessionId,
+      kind: rejection.kind,
+      path: rejection.path,
+      diffScope: rejection.diffScope,
+      rejected: bounded,
+    },
+    sameRejections,
+    protectedTargets,
+  )
+}
+
+/** A panel read of one reference target as the composer registers it (`beginReferenceRead`). */
+export interface ReferenceReadEntry {
+  /**
+   * The composer's read token: refusals of the target recorded at or after
+   * it arrived while the read was in flight (see `ReferenceRejections`).
+   */
+  readonly token: number
+}
+
+/** What `beginReferenceRead` hands back to a panel for one of its reads. */
+export interface ReferenceRead extends ReferenceReadEntry {
+  /**
+   * Ends the read — it was superseded by a newer read of the same panel,
+   * cancelled, or the panel unmounted — so it no longer counts as in
+   * flight. A read whose verdict was reported ends by itself; ending a
+   * read twice is harmless.
+   */
+  end(): void
+}
+
+/**
+ * The refusals the write of `recorded` — which turned `previous` into `next`
+ * — evicted, per logical target: every identity that was in `previous` but
+ * is not in `next`, plus the one just recorded when the outer bound dropped
+ * its whole entry at once (every other target protected). Eviction is the
+ * only way a refusal leaves the table without a panel re-verifying it, and
+ * each evicted refusal keeps the read token of the moment it arrived, which
+ * is what tells whose verdicts it overtakes (`overtakenReferenceReads`,
+ * `overtakeReferenceObservations`). A write that changes nothing evicts
+ * nothing.
+ */
+export function evictedReferenceRejections(
+  previous: Record<string, ReferenceRejections>,
+  next: Record<string, ReferenceRejections>,
+  recorded: ReferenceTargetEntry & { identity: string; readToken: number },
+): ReadonlyMap<string, ReadonlyArray<{ identity: string; readToken: number }>> {
+  const recordedKey = observationKey(
+    recorded.sessionId,
+    recorded.kind,
+    recorded.path,
+    recorded.diffScope,
+  )
+  const evicted = new Map<string, Array<{ identity: string; readToken: number }>>()
+  for (const key of new Set([...Object.keys(previous), ...Object.keys(next), recordedKey])) {
+    const kept = new Set((next[key]?.rejected ?? []).map((item) => item.identity))
+    const gone: Array<{ identity: string; readToken: number }> = (previous[key]?.rejected ?? [])
+      .filter((item) => !kept.has(item.identity))
+      .map((item) => ({ identity: item.identity, readToken: item.readToken }))
+    if (key === recordedKey && !kept.has(recorded.identity)) {
+      gone.push({ identity: recorded.identity, readToken: recorded.readToken })
+    }
+    if (gone.length > 0) evicted.set(key, gone)
+  }
+  return evicted
+}
+
+/**
+ * The in-flight panel reads (`reads`: logical target → read) that the write
+ * of `recorded` — which turned `previous` into `next` — left unable to vouch
+ * for their target: a refusal of that target that arrived after the read
+ * started (`readToken` at least the read's) is gone from `next`, whether it
+ * was one of the target's older refusals (inner bound), the one just
+ * recorded (outer bound, dropped at once when every other target is
+ * protected) or the target's whole entry (outer bound). Once it is gone the
+ * read's late verdict cannot tell which identities the Server refused, so it
+ * must neither lift the remaining refusals nor vouch for the digest it
+ * delivers. A refusal that arrived before the read started does not count:
+ * the read's verdict would have cleared it anyway.
+ */
+export function overtakenReferenceReads(
+  previous: Record<string, ReferenceRejections>,
+  next: Record<string, ReferenceRejections>,
+  recorded: ReferenceTargetEntry & { identity: string; readToken: number },
+  reads: ReadonlyMap<string, ReferenceReadEntry>,
+): ReadonlySet<string> {
+  const evicted = evictedReferenceRejections(previous, next, recorded)
+  const overtaken = new Set<string>()
+  for (const [key, read] of reads) {
+    if (evicted.get(key)?.some((item) => item.readToken >= read.token)) overtaken.add(key)
+  }
+  return overtaken
+}
+
+/**
+ * Flags the stored panel verdicts that the refusals evicted by a write
+ * overtake, the counterpart of `overtakenReferenceReads` for reads that have
+ * already ended: a `usable` verdict delivered for a read (`readToken`) that
+ * started no earlier than an evicted refusal of its target, and whose digest
+ * is the refused one (`identityDigest`), can no longer be matched against
+ * the refusals that arrived while that read was in flight — the read has
+ * ended, so its verdict cannot be flagged on arrival — and is marked
+ * `overtaken` in place. This covers the handoff in which a verdict is
+ * delivered, the refusal that overtakes it arrives, and only then does the
+ * panel register the candidate built from that verdict. A verdict about
+ * another digest vouches for no refused identity and stays as it is, as do
+ * verdicts without a token, unusable ones and already overtaken ones; when
+ * nothing changes the same object is returned.
+ */
+export function overtakeReferenceObservations(
+  observations: Record<string, ReferenceObservation>,
+  evicted: ReadonlyMap<string, ReadonlyArray<{ identity: string; readToken: number }>>,
+): Record<string, ReferenceObservation> {
+  let next = observations
+  for (const [key, items] of evicted) {
+    const observation = observations[key]
+    if (observation?.status !== 'usable' || observation.overtaken) continue
+    const { readToken, digest } = observation
+    if (
+      readToken !== undefined &&
+      items.some((item) => item.readToken >= readToken && identityDigest(item.identity) === digest)
+    ) {
+      if (next === observations) next = { ...observations }
+      next[key] = { ...observation, overtaken: true }
+    }
+  }
+  return next
+}
+
+/**
+ * The digest inside a canonical identity (`referenceIdentity`): the fifth
+ * field of the canonical tuple, after kind, path, diff scope and baseline.
+ * Null for anything that is not such an identity.
+ */
+function identityDigest(identity: string): string | null {
+  if (!identity.startsWith('[')) return null
+  let fields: unknown
+  try {
+    fields = JSON.parse(identity)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(fields) || typeof fields[4] !== 'string') return null
+  return fields[4]
+}
+
+/**
+ * The composer's authoritative bookkeeping of panel verdicts and Server
+ * refusals. Every event — a read beginning or ending, a verdict delivered, a
+ * refusal recorded, a panel's candidate changing — is applied to it
+ * synchronously in arrival order, and React renders its two tables as one
+ * snapshot: no decision depends on when React happens to run a state updater,
+ * so a refusal and a late verdict handled in the same batch see each other
+ * whichever arrives first.
+ */
+export interface ReferenceLedger {
+  observations: Record<string, ReferenceObservation>
+  rejections: Record<string, ReferenceRejections>
+  /**
+   * Panel reads in flight, keyed by logical target: the entry a read
+   * registered when it began (`beginReferenceRead`) with its token and
+   * whether it was overtaken. A panel keeps one read at a time and a read
+   * ends when its verdict is reported, when the panel supersedes or cancels
+   * it or when the panel unmounts, so the map never holds more than one
+   * entry per open panel.
+   */
+  readonly reads: Map<string, { token: number; overtaken: boolean }>
+  /** The reference each open panel currently offers to add, by panel kind. */
+  readonly candidates: Map<ReferenceKind, ChatReference>
+  /**
+   * The logical target of each panel's latest read, by panel kind: what the
+   * panel is loading or showing, and the target its next verdict and
+   * candidate belong to. It protects that target in both tables
+   * (`referenceProtection`) from the moment the read begins — before any
+   * candidate exists — until the panel reads another target; at most one
+   * entry per panel kind.
+   */
+  readonly panelTargets: Map<ReferenceKind, string>
+  /** Issues one monotonic token per panel read (see `ReferenceRejections`). */
+  seq: number
+}
+
+/**
+ * Forgets the Server refusals of one target that a panel read has
+ * re-verified: a verdict delivered for the read that started with
+ * `readToken` clears every refusal recorded before that read started and
+ * keeps the ones recorded while it was in flight (their `readToken` is at
+ * least the read's). When nothing is cleared the same object is returned.
+ */
+export function clearReferenceRejections(
+  current: Record<string, ReferenceRejections>,
+  key: string,
+  readToken: number,
+): Record<string, ReferenceRejections> {
+  const existing = current[key]
+  if (!existing) return current
+  const kept = existing.rejected.filter((item) => item.readToken >= readToken)
+  if (kept.length === existing.rejected.length) return current
+  const next = { ...current }
+  if (kept.length === 0) delete next[key]
+  else next[key] = { ...existing, rejected: kept }
   return next
 }
 
@@ -3219,13 +3722,45 @@ export function Chat({
   const [syncError, setSyncError] = useState('')
   const focusHistoryAfterLoad = useRef(false)
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({})
-  // Latest panel verdict per (session, kind, path, scope); survives panel
-  // unmounts so a reference observed stale stays stale until re-added. The
-  // table is bounded by MAX_REFERENCE_OBSERVATIONS (least recently observed
-  // targets are dropped first) so a long-lived tab cannot grow it without limit.
-  const [referenceObservations, setReferenceObservations] = useState<
-    Record<string, ReferenceObservation>
-  >({})
+  // The composer's authoritative reference bookkeeping (`ReferenceLedger`):
+  // the latest panel verdict per (session, kind, path, scope) — it survives
+  // panel unmounts so a reference observed stale stays stale until re-added —
+  // and the Server refusals of submitted references, kept in a table of their
+  // own (they must not replace the panel verdict of a target the draft moved
+  // on from, yet must keep the refused identity stale if it returns into the
+  // draft), both bounded by MAX_REFERENCE_OBSERVATIONS, plus the reads in
+  // flight, the panels' candidates and read targets. Every event is applied
+  // to the ledger synchronously, in arrival order; React only renders the
+  // two tables, as one snapshot.
+  const ledgerRef = useRef<ReferenceLedger>({
+    observations: {},
+    rejections: {},
+    reads: new Map(),
+    candidates: new Map(),
+    panelTargets: new Map(),
+    seq: 0,
+  })
+  const [referenceTables, setReferenceTables] = useState<{
+    observations: Record<string, ReferenceObservation>
+    rejections: Record<string, ReferenceRejections>
+  }>({ observations: {}, rejections: {} })
+  const publishedTables = useRef(referenceTables)
+  // Hands the ledger's tables to React as a value, never as an updater: the
+  // snapshot is what the next render sees, and a publish that changes
+  // neither table is skipped.
+  const publishReferenceTables = useCallback(() => {
+    const ledger = ledgerRef.current
+    const published = publishedTables.current
+    if (
+      published.observations === ledger.observations &&
+      published.rejections === ledger.rejections
+    ) {
+      return
+    }
+    publishedTables.current = { observations: ledger.observations, rejections: ledger.rejections }
+    setReferenceTables(publishedTables.current)
+  }, [])
+  const { observations: referenceObservations, rejections: referenceRejections } = referenceTables
   const [sendingKeys, setSendingKeys] = useState<Record<string, boolean>>({})
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
@@ -3264,6 +3799,8 @@ export function Chat({
   showDelegationsRef.current = showDelegations
   const draftsRef = useRef(drafts)
   draftsRef.current = drafts
+  const feedbackRef = useRef(feedback)
+  feedbackRef.current = feedback
   const detailRef = useRef<ChatDetail | null>(null)
   detailRef.current = detail
   const sessionsRef = useRef<ChatSession[] | null>(null)
@@ -3378,21 +3915,23 @@ export function Chat({
   const activeInteractionCapabilities = visibleDetail
     ? detailInteractionCapabilities(visibleDetail, activeEnvironment)
     : null
-  const draftReferenceStates = draftReferences.map((reference) => ({
-    reference,
-    staleness: referenceStaleness(reference, {
-      sessionId: activeSessionId,
-      environment: activeEnvironment,
-      observation: referenceObservations[
-        observationKey(
-          reference.binding.session_id,
-          reference.kind,
-          reference.path,
-          reference.diff_scope,
-        )
-      ],
-    }),
-  }))
+  const draftReferenceStates = draftReferences.map((reference) => {
+    const key = observationKey(
+      reference.binding.session_id,
+      reference.kind,
+      reference.path,
+      reference.diff_scope,
+    )
+    return {
+      reference,
+      staleness: referenceStaleness(reference, {
+        sessionId: activeSessionId,
+        environment: activeEnvironment,
+        observation: referenceObservations[key],
+        rejections: referenceRejections[key],
+      }),
+    }
+  })
   const staleReferenceStates = draftReferenceStates.filter((item) => item.staleness.stale)
   const sessionInteractions = useMemo(
     () =>
@@ -3546,9 +4085,141 @@ export function Chat({
     [],
   )
 
-  const observeReference = useCallback((observation: ReferenceObservation) => {
-    setReferenceObservations((current) => applyReferenceObservation(current, observation))
+  /** Protection from eviction for a write happening now (see `referenceProtection`): the ledger's candidates and read targets against the latest rendered drafts and feedback. */
+  const protectionNow = useCallback(
+    () => referenceProtection(ledgerRef.current, draftsRef.current, feedbackRef.current),
+    [],
+  )
+
+  /**
+   * Registers a panel read of `target` as in flight and hands the panel its
+   * handle: the token orders the read's verdict against Server refusals of
+   * the target, and `end` unregisters it. One entry per target: a read that
+   * begins while an older one of the same target is still registered
+   * replaces it (the panels end superseded reads themselves, this only
+   * keeps the registry bounded). From here on the panel of `target.kind` is
+   * reading this target, which protects the target's records in both tables
+   * until the panel reads another one.
+   */
+  const beginReferenceRead = useCallback((target: ReferenceTargetEntry): ReferenceRead => {
+    const ledger = ledgerRef.current
+    const key = observationKey(target.sessionId, target.kind, target.path, target.diffScope)
+    ledger.seq += 1
+    const entry = { token: ledger.seq, overtaken: false }
+    ledger.reads.set(key, entry)
+    ledger.panelTargets.set(target.kind, key)
+    return {
+      token: entry.token,
+      end: () => {
+        if (ledger.reads.get(key) === entry) ledger.reads.delete(key)
+      },
+    }
   }, [])
+
+  const observeReference = useCallback(
+    (observation: ReferenceObservation, readToken?: number) => {
+      const ledger = ledgerRef.current
+      const key = observationKey(
+        observation.sessionId,
+        observation.kind,
+        observation.path,
+        observation.diffScope,
+      )
+      // The read this verdict belongs to, if it is still registered. Its
+      // verdict settles it. Panels report a verdict before ending their
+      // read, so a read still in flight here is this verdict's.
+      const read = readToken === undefined ? undefined : ledger.reads.get(key)
+      const inFlight = read !== undefined && read.token === readToken
+      // A read that lost a refusal to eviction (see `overtakenReferenceReads`)
+      // still tells what the target held, but cannot vouch for that digest
+      // against the refusals recorded while it was in flight: the digest is
+      // kept as overtaken (references with it stay stale until a fresh read)
+      // and the verdict lifts no refusal.
+      const overtaken = inFlight && read.overtaken
+      if (inFlight) ledger.reads.delete(key)
+      // The verdict remembers the read it came from, so that a refusal of the
+      // target evicted later — the read has ended, its candidate may not even
+      // be registered yet — can still tell whether it overtook this read.
+      let verdict = observation
+      if (observation.status === 'usable' && readToken !== undefined) {
+        verdict = { ...observation, readToken }
+        if (overtaken) verdict = { ...verdict, overtaken: true }
+      }
+      // Protection is evaluated per write against the latest rendered drafts
+      // and the ledger: a reference the user has removed since is no longer
+      // protected, one just added is; the target of the panel's latest read
+      // is, from the moment that read began.
+      const { targets } = protectionNow()
+      ledger.observations = applyReferenceObservation(ledger.observations, verdict, targets)
+      // A panel verdict is the user's re-verification of the target only for
+      // the refusals that already existed when its read started, even when
+      // the verdict itself is unchanged (which leaves the table object as
+      // is). Refusals recorded while that read was in flight are about a
+      // submission the read never saw, so they stay; a verdict without a
+      // token (a panel that reports a verdict without reading the target)
+      // or from an overtaken read clears nothing.
+      if (readToken !== undefined && !overtaken) {
+        ledger.rejections = clearReferenceRejections(ledger.rejections, key, readToken)
+      }
+      publishReferenceTables()
+    },
+    [protectionNow, publishReferenceTables],
+  )
+
+  const recordReferenceRejection = useCallback(
+    (rejection: ReferenceTargetEntry & { identity: string; reason: string }) => {
+      const ledger = ledgerRef.current
+      // Protection is evaluated at eviction time against the latest rendered
+      // drafts, the restorable submissions and the panels' candidates and
+      // read targets: the target (outer bound) and the full identities
+      // (inner bound) something still depends on.
+      const { targets, identities } = protectionNow()
+      // Stamped with the counter as it is now: the write below happens at
+      // once, so the record is ordered against exactly the reads that began
+      // before this moment.
+      const stamped = { ...rejection, readToken: ledger.seq }
+      const previous = ledger.rejections
+      const next = applyReferenceRejection(previous, stamped, targets, identities)
+      if (next === previous) return
+      const evicted = evictedReferenceRejections(previous, next, stamped)
+      // Evicting a refusal that arrived while a read of the same target is in
+      // flight overtakes that read: its late verdict will be stored as
+      // overtaken and lift nothing. Marking is idempotent; a read that
+      // already ended is no longer registered.
+      for (const [key, read] of ledger.reads) {
+        if (!read.overtaken && evicted.get(key)?.some((item) => item.readToken >= read.token)) {
+          read.overtaken = true
+        }
+      }
+      // ... and so does one that arrived no earlier than a read whose verdict
+      // is already stored: that verdict is flagged overtaken in place, before
+      // the panel has had a chance to register the candidate built from it.
+      ledger.observations = overtakeReferenceObservations(ledger.observations, evicted)
+      ledger.rejections = next
+      publishReferenceTables()
+    },
+    [protectionNow, publishReferenceTables],
+  )
+
+  // Panels report the reference they currently offer to add (null when none),
+  // so its refusal is protected from eviction like a draft's; at most one
+  // entry per panel kind is kept and unmounting clears it.
+  const noteReferenceCandidate = useCallback(
+    (kind: ReferenceKind, candidate: ChatReference | null) => {
+      const candidates = ledgerRef.current.candidates
+      if (candidate) candidates.set(kind, candidate)
+      else candidates.delete(kind)
+    },
+    [],
+  )
+  const noteFileCandidate = useCallback(
+    (candidate: ChatReference | null) => noteReferenceCandidate('file', candidate),
+    [noteReferenceCandidate],
+  )
+  const noteDiffCandidate = useCallback(
+    (candidate: ChatReference | null) => noteReferenceCandidate('diff', candidate),
+    [noteReferenceCandidate],
+  )
 
   // References are added only inside an existing session (the Server rejects
   // non-empty references for new sessions with 409), and a late callback from
@@ -4315,24 +4986,28 @@ export function Chat({
     }
     /**
      * A definitive Server verdict against a submitted reference (stale digest,
-     * binding/generation mismatch, truncated/binary/unreadable content) marks
-     * the matching draft references stale right away; query failures carry no
-     * such verdict and leave them untouched. The verdict is recorded with the
-     * digest it was issued against, so only a draft reference that still
-     * carries that exact digest is covered (a manual retry replays the
-     * references the Server persisted, which the draft may have updated since).
+     * binding/generation mismatch, truncated/binary/unreadable content) is
+     * remembered as a refusal of that exact identity (`referenceIdentity`)
+     * stamped with the current read token; query failures carry no such
+     * verdict and leave everything untouched. Refusals are kept apart from
+     * the panel verdicts, so a manual retry that replays references the draft
+     * has updated since neither replaces the panel verdict that keeps the
+     * current draft reference stale, nor gets lost: putting the refused
+     * identity back into the draft keeps it stale until a panel read that
+     * starts after the refusal reports its verdict. With no draft reference
+     * for the target the refusal is kept just the same, so the identity
+     * starts out stale if it is restored into the draft later.
      */
     function markReferencesStale(code: string) {
       if (references.length === 0 || !REFERENCE_FAILURE_CODES.has(code)) return
       for (const reference of references) {
-        observeReference({
+        recordReferenceRejection({
           sessionId: startSessionId!,
           kind: reference.kind,
           path: reference.path,
           diffScope: reference.diff_scope,
-          status: 'unusable',
+          identity: referenceIdentity(reference),
           reason: code,
-          digest: reference.digest,
         })
       }
     }
@@ -5799,6 +6474,8 @@ export function Chat({
           onAddReference={addDraftReference}
           referenceStatus={draftReferenceStatus}
           onReferenceObserved={observeReference}
+          beginReferenceRead={beginReferenceRead}
+          onReferenceCandidateChange={noteFileCandidate}
         />
       )}
       {diffPanelOpen && activeSessionId && (
@@ -5814,6 +6491,8 @@ export function Chat({
           onAddReference={addDraftReference}
           referenceStatus={draftReferenceStatus}
           onReferenceObserved={observeReference}
+          beginReferenceRead={beginReferenceRead}
+          onReferenceCandidateChange={noteDiffCandidate}
         />
       )}
       {delegationsPanelOpen && activeSessionId && (

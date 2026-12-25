@@ -14,7 +14,13 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react'
-import { REFERENCE_SHA256, type ChatReference, type ReferenceObservation } from './Chat'
+import {
+  REFERENCE_SHA256,
+  type ChatReference,
+  type ReferenceObservation,
+  type ReferenceRead,
+  type ReferenceTargetEntry,
+} from './Chat'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -125,7 +131,17 @@ export interface SessionFilesProps {
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
   referenceStatus?: (candidate: ChatReference) => 'absent' | 'added' | 'changed'
   /** Reports the latest definitive verdict for a reference target. */
-  onReferenceObserved?: (observation: ReferenceObservation) => void
+  onReferenceObserved?: (observation: ReferenceObservation, readToken?: number) => void
+  /**
+   * Called when a preview read starts, with the target it reads; returns the
+   * composer's handle for that read, whose token the resulting verdict
+   * carries so the composer can tell whether a Server refusal of the target
+   * predates the read, and whose `end` the panel calls when it supersedes,
+   * cancels or abandons the read.
+   */
+  beginReferenceRead?: (target: ReferenceTargetEntry) => ReferenceRead
+  /** Reports the reference the panel currently offers to add (null for none). */
+  onReferenceCandidateChange?: (candidate: ChatReference | null) => void
 }
 
 /**
@@ -587,6 +603,8 @@ export function SessionFiles({
   onAddReference,
   referenceStatus,
   onReferenceObserved,
+  beginReferenceRead,
+  onReferenceCandidateChange,
 }: SessionFilesProps) {
   const generationValid = validGeneration(connectionGeneration)
   const generation = generationValid ? connectionGeneration : 0
@@ -617,6 +635,10 @@ export function SessionFiles({
   const previewEpoch = useRef(0)
   const treeController = useRef<AbortController | null>(null)
   const previewController = useRef<AbortController | null>(null)
+  // The composer's handle of the preview read in flight (null without
+  // `beginReferenceRead`); ended when the read is superseded, cancelled or
+  // the panel goes away. A read whose verdict was reported ends by itself.
+  const previewRead = useRef<ReferenceRead | null>(null)
   const treeRef = useRef<HTMLUListElement>(null)
   const treeStatusRef = useRef<HTMLDivElement>(null)
   const treeCancelRef = useRef<HTMLButtonElement>(null)
@@ -736,6 +758,7 @@ export function SessionFiles({
     return () => {
       controller.abort()
       previewController.current?.abort()
+      previewRead.current?.end()
       if (treeEpoch.current === epoch) treeEpoch.current += 1
       previewEpoch.current += 1
     }
@@ -754,43 +777,40 @@ export function SessionFiles({
   // Only definitive verdicts reach the composer: a usable digest when the
   // preview is complete text, an "unusable" reason when the target provably
   // cannot be referenced. Cancellations, transient failures and malformed
-  // responses stay silent ("unknown" is not "changed").
+  // responses stay silent ("unknown" is not "changed"). A verdict read from
+  // the server carries the token its read started with, so the composer can
+  // keep refusals that arrived while that read was in flight, and treats the
+  // digest as overtaken when one of them was evicted since; a verdict taken
+  // from the already loaded tree (no read of the path) carries no token
+  // and clears no refusal.
   function reportReferenceObservation(
     path: string,
     verdict: { digest: string } | { reason: string },
+    readToken?: number,
   ) {
     if (!onReferenceObserved) return
+    const base = { sessionId, kind: 'file' as const, path, diffScope: null }
     onReferenceObserved(
       'digest' in verdict
-        ? {
-            sessionId,
-            kind: 'file',
-            path,
-            diffScope: null,
-            status: 'usable',
-            digest: verdict.digest,
-          }
-        : {
-            sessionId,
-            kind: 'file',
-            path,
-            diffScope: null,
-            status: 'unusable',
-            reason: verdict.reason,
-          },
+        ? { ...base, status: 'usable', digest: verdict.digest }
+        : { ...base, status: 'unusable', reason: verdict.reason },
+      readToken,
     )
   }
 
   function startPreview(path: string, focusCancel = false) {
     if (blocker) return
     previewController.current?.abort()
+    previewRead.current?.end()
     const epoch = ++previewEpoch.current
     const controller = new AbortController()
     previewController.current = controller
     if (focusCancel) pendingFocus.current = 'preview-cancel'
     setPreview(emptyPreview({ status: 'loading', path }))
     const generationAtRequest = generation
-    void (async () => {
+    const read = beginReferenceRead?.({ sessionId, kind: 'file', path, diffScope: null }) ?? null
+    previewRead.current = read
+    async function settlePreview() {
       const result = await fetchFileEnvelope(
         `/api/sessions/${encodeURIComponent(sessionId)}/files/read?expected_generation=${generationAtRequest}&path=${encodeURIComponent(path)}`,
         {
@@ -818,7 +838,7 @@ export function SessionFiles({
           }),
         )
         if (REFERENCE_BREAKING_CODES.has(result.code)) {
-          reportReferenceObservation(path, { reason: result.code })
+          reportReferenceObservation(path, { reason: result.code }, read?.token)
         }
         if (result.code === 'unauthenticated') onSessionExpired()
         return
@@ -827,11 +847,13 @@ export function SessionFiles({
       if (envelope.content_kind === 'text' && typeof envelope.content === 'string') {
         const digest = envelope.digest
         if (envelope.complete && !envelope.truncated && typeof digest === 'string') {
-          reportReferenceObservation(envelope.path, { digest })
+          reportReferenceObservation(envelope.path, { digest }, read?.token)
         } else {
-          reportReferenceObservation(envelope.path, {
-            reason: envelope.truncated ? 'truncated' : 'incomplete',
-          })
+          reportReferenceObservation(
+            envelope.path,
+            { reason: envelope.truncated ? 'truncated' : 'incomplete' },
+            read?.token,
+          )
         }
         setPreview(
           emptyPreview({
@@ -852,7 +874,7 @@ export function SessionFiles({
         envelope.content_kind === 'binary' ||
         envelope.content_kind === 'invalid_utf8'
       ) {
-        reportReferenceObservation(envelope.path, { reason: envelope.content_kind })
+        reportReferenceObservation(envelope.path, { reason: envelope.content_kind }, read?.token)
         setPreview(
           emptyPreview({
             status: 'ready',
@@ -876,11 +898,27 @@ export function SessionFiles({
           }),
         )
       }
+    }
+    void (async () => {
+      try {
+        await settlePreview()
+      } finally {
+        // A read that ended without reporting a verdict (cancelled, transient
+        // failure, protocol error, superseded) leaves the composer's registry
+        // now instead of at the panel's next read. `end` is identity-checked,
+        // so a read whose verdict was delivered, or one a newer read of the
+        // same target already replaced, is untouched.
+        read?.end()
+      }
     })()
   }
 
+  // A verdict derived from the loaded tree (an unreadable node) reports no
+  // read token: nothing was read for the path, so the composer keeps any
+  // refusal it holds for the target. The unusable verdict itself still holds.
   function showNodePreviewError(path: string, code: string) {
     previewController.current?.abort()
+    previewRead.current?.end()
     previewEpoch.current += 1
     setPreview(emptyPreview({ status: 'error', path, errorCode: code }))
     if (REFERENCE_BREAKING_CODES.has(code)) reportReferenceObservation(path, { reason: code })
@@ -997,6 +1035,7 @@ export function SessionFiles({
 
   function cancelPreview() {
     previewController.current?.abort()
+    previewRead.current?.end()
     previewEpoch.current += 1
     pendingFocus.current = 'preview-status'
     setPreview(emptyPreview({ status: 'cancelled', path: preview.path }))
@@ -1024,25 +1063,35 @@ export function SessionFiles({
   const previewPathLabel = preview.path
   // A reference is offered only for a complete, non-truncated text result
   // whose digest came from a binding still matching the live generation.
-  // Empty files qualify (their digest is the empty-byte SHA-256).
-  const referenceCandidate: ChatReference | null =
-    preview.status === 'ready' &&
-    preview.contentKind === 'text' &&
-    preview.complete &&
-    !preview.truncated &&
-    typeof preview.digest === 'string' &&
-    REFERENCE_SHA256.test(preview.digest) &&
-    preview.binding !== null &&
-    preview.binding.connection_generation === generation
-      ? {
-          kind: 'file',
-          path: preview.path,
-          digest: preview.digest,
-          binding: preview.binding,
-          diff_scope: null,
-          baseline: null,
-        }
-      : null
+  // Empty files qualify (their digest is the empty-byte SHA-256). Memoized on
+  // the preview so the composer hears about the candidate only when it
+  // changes; it protects that identity's refusal from eviction, because the
+  // user can add it to the draft with one click and no read in between.
+  const referenceCandidate = useMemo<ChatReference | null>(
+    () =>
+      preview.status === 'ready' &&
+      preview.contentKind === 'text' &&
+      preview.complete &&
+      !preview.truncated &&
+      typeof preview.digest === 'string' &&
+      REFERENCE_SHA256.test(preview.digest) &&
+      preview.binding !== null &&
+      preview.binding.connection_generation === generation
+        ? {
+            kind: 'file',
+            path: preview.path,
+            digest: preview.digest,
+            binding: preview.binding,
+            diff_scope: null,
+            baseline: null,
+          }
+        : null,
+    [preview, generation],
+  )
+  useEffect(() => {
+    onReferenceCandidateChange?.(referenceCandidate)
+    return () => onReferenceCandidateChange?.(null)
+  }, [onReferenceCandidateChange, referenceCandidate])
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 

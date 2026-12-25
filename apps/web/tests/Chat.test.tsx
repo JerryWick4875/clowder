@@ -4,9 +4,16 @@ import { afterEach, expect, test, vi } from 'vitest'
 import {
   Chat,
   MAX_REFERENCE_OBSERVATIONS,
+  MAX_REFERENCE_REJECTIONS_PER_TARGET,
   applyReferenceObservation,
+  applyReferenceRejection,
+  clearReferenceRejections,
+  evictedReferenceRejections,
+  overtakeReferenceObservations,
+  overtakenReferenceReads,
   type ChatEventMessage,
   type ReferenceObservation,
+  type ReferenceRejections,
 } from '../src/Chat'
 import type { ChatTarget, TargetEnvironment } from '../src/TargetSelection'
 
@@ -3053,6 +3060,7 @@ test('会话视图挂载 Git 差异面板：默认不请求，打开后按当前
 
 const DIGEST_A = 'a'.repeat(64)
 const DIGEST_B = 'b'.repeat(64)
+const DIGEST_C = 'c'.repeat(64)
 const DIGEST_D = 'd'.repeat(64)
 
 function refBinding(sessionId: string, generation = 7) {
@@ -3277,6 +3285,82 @@ async function openSessionAWithFiles(user: ReturnType<typeof userEvent.setup>) {
   return screen.findByRole('complementary', { name: '文件面板' })
 }
 
+/**
+ * Session detail whose requests are uncertain ones that each persisted one of
+ * `persisted` (IDs `req_a_uncertain_00001`…).
+ */
+function detailWithUncertainReferences(
+  persisted: Array<ReturnType<typeof fileReference> | ReturnType<typeof diffReference>>,
+) {
+  return {
+    ...detailA,
+    requests: persisted.map((reference, index) => ({
+      request_id: `req_a_uncertain_${String(index + 1).padStart(5, '0')}`,
+      session_id: 'clw_ses_a',
+      text: '带旧引用的原消息',
+      state: 'uncertain',
+      error: 'request_timeout',
+      created_at: index + 1,
+      updated_at: index + 2,
+      references: [reference],
+    })),
+    events: [],
+  }
+}
+
+/** Session detail whose only request is an uncertain one that persisted `persisted` references. */
+function detailWithUncertainReference(persisted: ReturnType<typeof fileReference>) {
+  return detailWithUncertainReferences([persisted])
+}
+
+/** The manual-retry control of the n-th uncertain request of `detailWithUncertainReferences`. */
+function retryControl(index: number): HTMLElement {
+  const requestId = `req_a_uncertain_${String(index).padStart(5, '0')}`
+  return within(screen.getByRole('group', { name: `请求 ${requestId} 待核对操作` })).getByRole(
+    'button',
+    { name: '按原请求 ID 重试' },
+  )
+}
+
+const SERVER_CONFLICT_REASON = '服务端核对未通过：内容、会话绑定或连接代次与引用不一致。'
+
+/** Staleness detail of a reference whose digest came from a read the Server's refusals overtook (W-B1-R3). */
+const OVERTAKEN_READ_REASON =
+  '这次读取期间服务端拒绝了该项的引用，读取结果不能用于核对，请重新读取后再加入草稿引用。'
+
+/** Nine distinct digests of one target, one per refused history request. */
+const REFUSAL_DIGESTS = ['a', 'b', 'c', 'd', 'e', 'f', '1', '2', '3'].map((char) => char.repeat(64))
+
+/** A digest of the same target that none of `REFUSAL_DIGESTS` is about. */
+const DIGEST_UNREFUSED = '9'.repeat(64)
+
+/**
+ * `referenceFetchMock` whose a.txt reads answer with the given digests in
+ * order (the last one repeats) and record every read, so a test can spell out
+ * the panel's read sequence and assert that no read happened in between.
+ */
+function scriptedReferenceFetch(
+  onPost: Parameters<typeof referenceFetchMock>[0],
+  details: Parameters<typeof referenceFetchMock>[2],
+  digests: string[],
+) {
+  const reads: string[] = []
+  const base = referenceFetchMock(onPost, {}, details)
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      const digest = digests[Math.min(reads.length, digests.length - 1)]!
+      reads.push(digest)
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${reads.length}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  return { fetchMock, reads }
+}
+
 test('完整文件与完整差异可加入已有会话草稿并发送到续聊提交体（kind/path/digest/七维 binding），重复加入不重复，可移除，切换会话各自保留引用', async () => {
   const user = userEvent.setup()
   const posts: Record<string, unknown>[] = []
@@ -3419,6 +3503,8 @@ test('刷新后内容截断或失去权限立即把草稿引用标失效并阻�
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
   expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
+  // Enter in the composer (not on the focused tree item) must not send.
+  await user.click(textbox)
   await user.keyboard('{Enter}')
   await new Promise((done) => setTimeout(done, 300))
   expect(posts).toHaveLength(0)
@@ -3950,6 +4036,260 @@ test('手动重试旧请求的 Server 判定只覆盖摘要一致的引用：摘
   expect(textbox).toHaveProperty('value', '当前草稿')
 })
 
+test('面板把草稿引用判失效后，手动重试旧请求（旧摘要）得到的 request_conflict 不覆盖面板判定、不解除当前草稿的失效；更新为面板最新摘要后恢复发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const persisted = fileReference('a.txt', DIGEST_A)
+  const detailWithUncertain = {
+    ...detailA,
+    requests: [
+      {
+        request_id: 'req_a_uncertain_00001',
+        session_id: 'clw_ses_a',
+        text: '带旧引用的原消息',
+        state: 'uncertain',
+        error: 'request_timeout',
+        created_at: 1,
+        updated_at: 2,
+        references: [persisted],
+      },
+    ],
+    events: [],
+  }
+  let aReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {},
+    { clw_ses_a: detailWithUncertain, clw_ses_b: detailB },
+  )
+  // a.txt reads: D1 (added to the draft), D2 (draft updated), D3 (panel only).
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      const digest = aReads === 1 ? DIGEST_A : aReads === 2 ? DIGEST_B : DIGEST_C
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${aReads}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('带旧引用的原消息')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '当前草稿')
+
+  // The draft still carries D1, so the retried request's verdict covers it.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([persisted])
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // The panel re-reads D2 and the draft is updated to it: fresh again.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+
+  // The panel re-reads D3: the draft's D2 is stale by the panel verdict.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // Retrying the old request replays D1 once more. That verdict is about D1,
+  // which the draft no longer carries: it must not replace the panel's D3
+  // verdict, which is what keeps the draft's D2 stale and send blocked.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([persisted])
+  // The retry control is re-enabled only after the verdict was processed.
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: '按原请求 ID 重试' })).toHaveProperty('disabled', false),
+  )
+  expect(screen.getByText(/请求标识与已有内容不一致/)).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.queryByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  // Enter in the composer (not on the focused retry control) must not send.
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(2)
+  expect(textbox).toHaveProperty('value', '当前草稿')
+
+  // Updating the draft to the panel's current digest restores sending.
+  await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(3))
+  expect(posts[2]?.references).toEqual([fileReference('a.txt', DIGEST_C)])
+  expect(posts[2]?.request_id).not.toBe('req_a_uncertain_00001')
+})
+
+test('面板读回旧摘要后重试旧请求被 Server 拒绝：不重新读取就「更新草稿引用」放回旧摘要仍失效、禁用发送且 Enter 不发请求；重新读取并更新为有效摘要后恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const persisted = fileReference('a.txt', DIGEST_A)
+  // a.txt reads: D1 (added to the draft), D2 (draft updated), D1 again (the
+  // file reverted, so the draft's D2 is stale), then D3 for the recovery.
+  const { fetchMock, reads } = scriptedReferenceFetch(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    { clw_ses_a: detailWithUncertainReference(persisted), clw_ses_b: detailB },
+    [DIGEST_A, DIGEST_B, DIGEST_A, DIGEST_C],
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('带旧引用的原消息')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '当前草稿')
+
+  // D2 replaces D1 in the draft: fresh.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+
+  // The file reverts: the panel reads D1 again, which makes the draft's D2 stale.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(await screen.findByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // Retrying the old request replays D1 and the Server refuses it.
+  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([persisted])
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: '按原请求 ID 重试' })).toHaveProperty('disabled', false),
+  )
+  expect(await screen.findByText(/请求标识与已有内容不一致/)).toBeTruthy()
+  // The draft's D2 is still stale by the panel verdict, not by the Server's.
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.queryByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeNull()
+
+  // Without a new read the panel still shows D1. Putting it back into the
+  // draft must stay stale: the Server refused exactly this reference, and the
+  // panel's D1 verdict was obtained before that refusal.
+  await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.getByText('已更新草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  expect(reads).toEqual([DIGEST_A, DIGEST_B, DIGEST_A])
+  // Enter in the composer must not send the refused reference. The send path
+  // records the POST before its first await, so the count is final now.
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(1)
+  expect(textbox).toHaveProperty('value', '当前草稿')
+
+  // A new panel read (D3) is the re-verification: updating to it restores sending.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_4')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([fileReference('a.txt', DIGEST_C)])
+  expect(posts[1]?.request_id).not.toBe('req_a_uncertain_00001')
+})
+
+test('普通提交迟到的 request_conflict：发送期间草稿换成新摘要且面板读回旧摘要后，不重新读取就把旧摘要放回草稿仍失效、Enter 不发请求；重新读取到同一摘要后恢复发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const firstResponse = deferred<Response>()
+  // a.txt reads: D1 (added), D2 (draft updated while the POST is pending),
+  // D1 (the file reverted, so D2 is stale), D1 again (the re-verification).
+  const { fetchMock, reads } = scriptedReferenceFetch(
+    (_init, body) => {
+      posts.push(body)
+      return posts.length === 1 ? firstResponse.promise : json(202, { session: sessionA, request: {} })
+    },
+    { clw_ses_a: detailA, clw_ses_b: detailB },
+    [DIGEST_A, DIGEST_B, DIGEST_A, DIGEST_A],
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '带引用的新消息')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+
+  // While the POST is pending the draft moves on to D2, then the file reverts
+  // and the panel reads D1: D2 is stale by the panel verdict.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(await screen.findByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+
+  // The late refusal of D1 neither replaces that panel verdict ...
+  await act(async () => {
+    firstResponse.resolve(json(409, { error: 'request_conflict', state: 'failed' }))
+  })
+  expect(await screen.findByText(/请求标识与已有内容不一致/)).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.queryByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeNull()
+
+  // ... nor lets D1 back into the draft without a new read: the panel's D1
+  // verdict was obtained before the refusal.
+  await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.getByText('已更新草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  expect(reads).toEqual([DIGEST_A, DIGEST_B, DIGEST_A])
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(1)
+  expect(textbox).toHaveProperty('value', '带引用的新消息')
+
+  // Reading the file again is the re-verification even when the digest is
+  // unchanged: the draft's D1 is sendable again, under a new request ID. (The
+  // failed submission's own hint also mentions 已失效, so look at the list.)
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_4')).toBeTruthy()
+  const draftList = within(screen.getByRole('list', { name: '草稿引用' }))
+  await waitFor(() => expect(draftList.queryByText(/已失效/)).toBeNull())
+  expect(draftList.getByText('随消息提交')).toBeTruthy()
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  expect(posts[1]?.request_id).not.toBe(posts[0]?.request_id)
+})
+
 test('引用观察表有上限：相同判定不新建对象，判定变化刷新新鲜度，超出上限时淘汰最久未观察的目标', () => {
   function usable(path: string, digest = DIGEST_A): ReferenceObservation {
     return {
@@ -4004,6 +4344,1238 @@ test('引用观察表有上限：相同判定不新建对象，判定变化刷�
     reason: 'request_conflict',
     digest: DIGEST_A,
   })
+})
+
+test('引用观察表淘汰跳过草稿仍在引用的目标：超限时淘汰最久未观察的其他目标，解除引用后才可被淘汰', () => {
+  function target(sessionId: string, path: string): string {
+    return JSON.stringify([sessionId, 'file', path, ''])
+  }
+  function unusable(path: string): Extract<ReferenceObservation, { status: 'unusable' }> {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file',
+      path,
+      diffScope: null,
+      status: 'unusable',
+      reason: 'permission_denied',
+    }
+  }
+  const protectedTargets = new Set([target('clw_ses_a', 'a.txt')])
+  let table: Record<string, ReferenceObservation> = {}
+  table = applyReferenceObservation(table, unusable('a.txt'), protectedTargets)
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, unusable(`f${index}.txt`), protectedTargets)
+  }
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(applyReferenceObservation(table, unusable('a.txt'), protectedTargets)).toBe(table)
+
+  // a.txt is the oldest entry; the draft still references it, so the overflow
+  // drops the oldest unprotected target instead.
+  table = applyReferenceObservation(table, unusable('f64.txt'), protectedTargets)
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  let paths = Object.values(table).map((observation) => observation.path)
+  expect(paths).toContain('a.txt')
+  expect(paths).toContain('f64.txt')
+  expect(paths).not.toContain('f1.txt')
+  // A newer verdict for the protected target still replaces it in place.
+  table = applyReferenceObservation(
+    table,
+    { ...unusable('a.txt'), reason: 'file_not_found' },
+    protectedTargets,
+  )
+  expect(table[target('clw_ses_a', 'a.txt')]).toMatchObject({ reason: 'file_not_found' })
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+
+  // Protection is checked against the current drafts at eviction time and by
+  // exact key: once no draft references the target it is evicted like any
+  // other, and another session's draft does not protect it.
+  table = {}
+  table = applyReferenceObservation(table, unusable('a.txt'), protectedTargets)
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, unusable(`f${index}.txt`), protectedTargets)
+  }
+  table = applyReferenceObservation(
+    table,
+    unusable('f64.txt'),
+    new Set([target('clw_ses_b', 'a.txt')]),
+  )
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  paths = Object.values(table).map((observation) => observation.path)
+  expect(paths).not.toContain('a.txt')
+  expect(paths).toContain('f64.txt')
+
+  // Once nothing else is evictable, a protected table may exceed the cap
+  // rather than drop a verdict a draft depends on.
+  table = {}
+  for (let index = 1; index <= MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    table = applyReferenceObservation(table, unusable(`f${index}.txt`))
+  }
+  const allProtected = new Set([...Object.keys(table), target('clw_ses_a', 'f65.txt')])
+  const grown = applyReferenceObservation(table, unusable('f65.txt'), allProtected)
+  expect(Object.keys(grown)).toHaveLength(MAX_REFERENCE_OBSERVATIONS + 1)
+  expect(Object.keys(grown)).toContain(target('clw_ses_a', 'f65.txt'))
+})
+
+test('Server 拒绝按引用完整身份单独记录：同一身份不重复且取最新原因，不同身份累计且每目标有上限，超限淘汰跳过草稿仍在引用的目标，面板新判定只清除该目标的拒绝', () => {
+  function target(path: string): string {
+    return JSON.stringify(['clw_ses_a', 'file', path, ''])
+  }
+  function rejection(path: string, identity: string, reason = 'request_conflict', readToken = 0) {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file' as const,
+      path,
+      diffScope: null,
+      identity,
+      reason,
+      readToken,
+    }
+  }
+  let rejections: Record<string, ReferenceRejections> = {}
+  rejections = applyReferenceRejection(rejections, rejection('a.txt', 'D1'))
+  expect(rejections[target('a.txt')]?.rejected).toEqual([
+    { identity: 'D1', reason: 'request_conflict', readToken: 0 },
+  ])
+
+  // The same identity is recorded once: its entry moves to the newest
+  // position with the Server's latest code, and an identical record returns
+  // the same object.
+  rejections = applyReferenceRejection(rejections, rejection('a.txt', 'D2', 'invalid_request'))
+  rejections = applyReferenceRejection(rejections, rejection('a.txt', 'D1', 'invalid_request'))
+  expect(rejections[target('a.txt')]?.rejected).toEqual([
+    { identity: 'D2', reason: 'invalid_request', readToken: 0 },
+    { identity: 'D1', reason: 'invalid_request', readToken: 0 },
+  ])
+  expect(applyReferenceRejection(rejections, rejection('a.txt', 'D1', 'invalid_request'))).toBe(rejections)
+
+  // Distinct identities accumulate; past the per-target bound the oldest go
+  // (D2, which stayed at the front while D1 was re-recorded).
+  for (let index = 3; index <= MAX_REFERENCE_REJECTIONS_PER_TARGET + 1; index += 1) {
+    rejections = applyReferenceRejection(rejections, rejection('a.txt', `D${index}`))
+  }
+  const rejected = rejections[target('a.txt')]!.rejected
+  expect(rejected).toHaveLength(MAX_REFERENCE_REJECTIONS_PER_TARGET)
+  expect(rejected.map((item) => item.identity)).not.toContain('D2')
+  expect(rejected.map((item) => item.identity)).toContain('D1')
+  expect(rejected.at(-1)?.identity).toBe(`D${MAX_REFERENCE_REJECTIONS_PER_TARGET + 1}`)
+
+  // Targets follow the same bound as the verdict table: least recently
+  // updated first, never one a draft still references.
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    rejections = applyReferenceRejection(rejections, rejection(`f${index}.txt`, 'X'))
+  }
+  expect(Object.keys(rejections)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  const protectedTargets = new Set([target('a.txt')])
+  rejections = applyReferenceRejection(rejections, rejection('f64.txt', 'X'), protectedTargets)
+  expect(Object.keys(rejections)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(Object.keys(rejections)).toContain(target('a.txt'))
+  expect(Object.keys(rejections)).not.toContain(target('f1.txt'))
+  // An unprotected target is evicted in its turn (protection is evaluated at
+  // eviction time), and all-protected tables may exceed the cap rather than
+  // drop a refusal a draft depends on.
+  rejections = applyReferenceRejection(rejections, rejection('f65.txt', 'X'))
+  expect(Object.keys(rejections)).not.toContain(target('a.txt'))
+  expect(Object.keys(rejections)).toContain(target('f2.txt'))
+  const allProtected = new Set([...Object.keys(rejections), target('f66.txt')])
+  const grown = applyReferenceRejection(rejections, rejection('f66.txt', 'X'), allProtected)
+  expect(Object.keys(grown)).toHaveLength(MAX_REFERENCE_OBSERVATIONS + 1)
+  expect(Object.keys(grown)).toContain(target('f66.txt'))
+
+  // A new panel verdict for one target clears only that target's refusals;
+  // clearing a target without refusals returns the same object.
+  expect(clearReferenceRejections(grown, target('missing.txt'), 1)).toBe(grown)
+  expect(clearReferenceRejections(grown, target('a.txt'), 1)).toBe(grown)
+  rejections = clearReferenceRejections(grown, target('f66.txt'), 1)
+  expect(rejections[target('f66.txt')]).toBeUndefined()
+  expect(rejections[target('f65.txt')]).toBeDefined()
+  expect(Object.keys(rejections)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+})
+
+test('Server 拒绝的内层上限跳过草稿与面板预览仍在使用的身份：超限先淘汰无依赖的最旧身份，全部受保护时允许超过上限；面板判定只清除本次读取开始前的拒绝，读取期间新增的保留', () => {
+  function target(path: string): string {
+    return JSON.stringify(['clw_ses_a', 'file', path, ''])
+  }
+  function rejection(path: string, identity: string, readToken: number) {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file' as const,
+      path,
+      diffScope: null,
+      identity,
+      reason: 'request_conflict',
+      readToken,
+    }
+  }
+  function identities(table: Record<string, ReferenceRejections>, path: string): string[] {
+    return (table[target(path)]?.rejected ?? []).map((item) => item.identity)
+  }
+  const range = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, index) => `D${from + index}`)
+
+  // The draft carries D1, the oldest refusal. Nine refusals overflow the
+  // per-target bound: the oldest unprotected identity (D2) goes, not D1.
+  const draftIdentities = new Set(['D1'])
+  const none = new Set<string>()
+  let rejections: Record<string, ReferenceRejections> = {}
+  rejections = applyReferenceRejection(
+    rejections,
+    rejection('a.txt', 'D1', 0),
+    none,
+    draftIdentities,
+  )
+  for (const identity of range(2, MAX_REFERENCE_REJECTIONS_PER_TARGET + 1)) {
+    rejections = applyReferenceRejection(
+      rejections,
+      rejection('a.txt', identity, 0),
+      none,
+      draftIdentities,
+    )
+  }
+  expect(identities(rejections, 'a.txt')).toEqual([
+    'D1',
+    ...range(3, MAX_REFERENCE_REJECTIONS_PER_TARGET + 1),
+  ])
+
+  // Protection is evaluated at eviction time by exact identity: once the
+  // draft lets go of D1 it is evicted in its turn like any other.
+  rejections = applyReferenceRejection(rejections, rejection('a.txt', 'D10', 0))
+  expect(identities(rejections, 'a.txt')).toEqual(range(3, 10))
+
+  // The identity a panel currently offers to add is protected alike: D3 is
+  // the oldest, yet D4 goes when D11 is refused (a protected identity the
+  // table does not hold protects nothing).
+  rejections = applyReferenceRejection(
+    rejections,
+    rejection('a.txt', 'D11', 0),
+    none,
+    new Set(['D3', 'missing']),
+  )
+  expect(identities(rejections, 'a.txt')).toEqual(['D3', ...range(5, 11)])
+
+  // With every identity protected the list may exceed the bound rather than
+  // drop a refusal something depends on; the refusal just recorded is kept
+  // even though nothing protects it yet.
+  const allProtected = new Set(identities(rejections, 'a.txt'))
+  const grown = applyReferenceRejection(
+    rejections,
+    rejection('a.txt', 'D12', 0),
+    none,
+    allProtected,
+  )
+  expect(identities(grown, 'a.txt')).toEqual(['D3', ...range(5, 11), 'D12'])
+  expect(grown[target('a.txt')]?.rejected).toHaveLength(MAX_REFERENCE_REJECTIONS_PER_TARGET + 1)
+
+  // Read tokens order a panel verdict against refusals. Refusals before
+  // read 1 (token 1); D2 / Y are refused while read 1 is in flight.
+  let table: Record<string, ReferenceRejections> = {}
+  table = applyReferenceRejection(table, rejection('a.txt', 'D1', 0))
+  table = applyReferenceRejection(table, rejection('b.txt', 'X', 0))
+  table = applyReferenceRejection(table, rejection('a.txt', 'D2', 1))
+  table = applyReferenceRejection(table, rejection('b.txt', 'Y', 1))
+  // The verdict of read 1 for a.txt clears D1 only; b.txt is untouched.
+  table = clearReferenceRejections(table, target('a.txt'), 1)
+  expect(identities(table, 'a.txt')).toEqual(['D2'])
+  expect(identities(table, 'b.txt')).toEqual(['X', 'Y'])
+  // A read (token 2) that started after every refusal of b.txt clears them
+  // all, and the target's entry goes with them.
+  table = clearReferenceRejections(table, target('b.txt'), 2)
+  expect(table[target('b.txt')]).toBeUndefined()
+  expect(identities(table, 'a.txt')).toEqual(['D2'])
+  // A verdict for a read that started before every remaining refusal clears
+  // nothing and returns the same object, as does an unknown target.
+  expect(clearReferenceRejections(table, target('a.txt'), 0)).toBe(table)
+  expect(clearReferenceRejections(table, target('missing.txt'), 9)).toBe(table)
+
+  // Re-recording the same identity with the same code at the same token is
+  // the same record; at a later token it renews the refusal, so the verdict
+  // of a read that started before that renewal no longer clears it.
+  expect(applyReferenceRejection(table, rejection('a.txt', 'D2', 1))).toBe(table)
+  const renewed = applyReferenceRejection(table, rejection('a.txt', 'D2', 3))
+  expect(renewed).not.toBe(table)
+  expect(renewed[target('a.txt')]?.rejected).toEqual([
+    { identity: 'D2', reason: 'request_conflict', readToken: 3 },
+  ])
+  expect(clearReferenceRejections(renewed, target('a.txt'), 3)).toBe(renewed)
+  expect(identities(clearReferenceRejections(renewed, target('a.txt'), 4), 'a.txt')).toEqual([])
+})
+
+test('在途读取关联淘汰（纯函数）：读取发起后到达、且被内层 8 条或外层 64 目标容量淘汰的拒绝使该目标的在途读取失去核对资格；读取前到达的被淘汰拒绝、未淘汰的写入与其他目标的在途读取不受影响', () => {
+  function target(path: string): string {
+    return JSON.stringify(['clw_ses_a', 'file', path, ''])
+  }
+  function rejection(path: string, identity: string, readToken: number) {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file' as const,
+      path,
+      diffScope: null,
+      identity,
+      reason: 'request_conflict',
+      readToken,
+    }
+  }
+  function identities(table: Record<string, ReferenceRejections>, path: string): string[] {
+    return (table[target(path)]?.rejected ?? []).map((item) => item.identity)
+  }
+  const range = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, index) => `D${from + index}`)
+  const inFlight = (path: string, token: number) => new Map([[target(path), { token }]])
+
+  // Read 1 of a.txt is in flight. D1 was refused before it started (token
+  // 0), D2…D8 while it was in flight (token 1).
+  let previous = applyReferenceRejection({}, rejection('a.txt', 'D1', 0))
+  for (const identity of range(2, MAX_REFERENCE_REJECTIONS_PER_TARGET)) {
+    previous = applyReferenceRejection(previous, rejection('a.txt', identity, 1))
+  }
+  expect(identities(previous, 'a.txt')).toEqual(range(1, MAX_REFERENCE_REJECTIONS_PER_TARGET))
+  // The ninth refusal evicts D1, which the read's verdict would have cleared
+  // anyway: the read still counts, and an identical record (table as is)
+  // overtakes nothing.
+  let next = applyReferenceRejection(previous, rejection('a.txt', 'D9', 1))
+  expect(identities(next, 'a.txt')).toEqual(range(2, 9))
+  expect(overtakenReferenceReads(previous, next, rejection('a.txt', 'D9', 1), inFlight('a.txt', 1))).toEqual(new Set())
+  expect(overtakenReferenceReads(next, next, rejection('a.txt', 'D9', 1), inFlight('a.txt', 1))).toEqual(new Set())
+  // The tenth refusal evicts D2, refused after the read started: the read can
+  // no longer tell which identities the Server refused. A read of another
+  // target is untouched, and a read that started after every refusal
+  // (token 2) is the re-verification, not a casualty.
+  previous = next
+  next = applyReferenceRejection(previous, rejection('a.txt', 'D10', 1))
+  expect(identities(next, 'a.txt')).toEqual(range(3, 10))
+  const tenth = rejection('a.txt', 'D10', 1)
+  expect(overtakenReferenceReads(previous, next, tenth, inFlight('a.txt', 1))).toEqual(
+    new Set([target('a.txt')]),
+  )
+  expect(overtakenReferenceReads(previous, next, tenth, inFlight('b.txt', 1))).toEqual(new Set())
+  expect(overtakenReferenceReads(previous, next, tenth, inFlight('a.txt', 2))).toEqual(new Set())
+
+  // Outer bound: with every other target protected, the refusal just
+  // recorded is evicted at once and overtakes the read of its target, even
+  // though no older refusal was dropped.
+  let full = applyReferenceRejection({}, rejection('f1.txt', 'X', 0))
+  for (let index = 2; index <= MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    full = applyReferenceRejection(full, rejection(`f${index}.txt`, 'X', 0))
+  }
+  expect(Object.keys(full)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  const protectedOthers = new Set(Object.keys(full))
+  const atOnce = rejection('a.txt', 'D11', 1)
+  next = applyReferenceRejection(full, atOnce, protectedOthers)
+  expect(next[target('a.txt')]).toBeUndefined()
+  expect(Object.keys(next)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(overtakenReferenceReads(full, next, atOnce, inFlight('a.txt', 1))).toEqual(
+    new Set([target('a.txt')]),
+  )
+  // ... and so does a whole entry: a write for another target that evicts
+  // b.txt (the oldest unprotected entry), whose refusal arrived during
+  // b.txt's own read, overtakes that read only. A refusal that predates the
+  // read would have been cleared by its verdict, so its eviction overtakes
+  // nothing.
+  let table = applyReferenceRejection({}, rejection('b.txt', 'Y', 2))
+  table = applyReferenceRejection(table, rejection('a.txt', 'D1', 0))
+  for (let index = 1; index < MAX_REFERENCE_OBSERVATIONS - 1; index += 1) {
+    table = applyReferenceRejection(table, rejection(`f${index}.txt`, 'X', 0))
+  }
+  expect(Object.keys(table)).toHaveLength(MAX_REFERENCE_OBSERVATIONS)
+  expect(table[target('b.txt')]).toBeDefined()
+  const overflow = rejection('f99.txt', 'X', 0)
+  next = applyReferenceRejection(table, overflow)
+  expect(next[target('b.txt')]).toBeUndefined()
+  expect(next[target('a.txt')]).toBeDefined()
+  expect(
+    overtakenReferenceReads(
+      table,
+      next,
+      overflow,
+      new Map([
+        [target('a.txt'), { token: 1 }],
+        [target('b.txt'), { token: 2 }],
+      ]),
+    ),
+  ).toEqual(new Set([target('b.txt')]))
+  expect(overtakenReferenceReads(table, next, overflow, inFlight('b.txt', 3))).toEqual(new Set())
+})
+
+test('观察表淘汰不影响草稿引用：草稿引用被面板判失效后再观察 64 个其他目标仍禁用按钮与 Enter、不发请求；重新添加有效引用后恢复发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  // Unreadable tree nodes report their verdict as soon as they are activated,
+  // which is the cheapest way to observe 64 other targets through the panel.
+  const others = Array.from({ length: MAX_REFERENCE_OBSERVATIONS }, (_, index) => `f${index + 1}.txt`)
+  let aReads = 0
+  const base = referenceFetchMock((_init, body) => {
+    posts.push(body)
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/tree?')) {
+      return json(
+        200,
+        fileEnvelope('tree', '', 'clw_ses_a', 7, {
+          nodes: [
+            refTreeNode('a.txt'),
+            ...others.map((path) => ({ ...refTreeNode(path), readable: false, error: 'permission_denied' })),
+          ],
+        }),
+      )
+    }
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      const digest = aReads === 1 ? DIGEST_A : aReads === 2 ? DIGEST_B : DIGEST_C
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${aReads}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  const tree = within(panel).getByRole('tree', { name: '工作区文件树' })
+  await user.click(await within(tree).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '淘汰测试')
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+
+  // The panel re-reads a.txt with a new digest: the draft's D1 is stale.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+
+  // 64 other targets overflow the table; a.txt is the oldest entry and would
+  // be evicted if verdicts for draft references were not kept.
+  for (const path of others) {
+    fireEvent.click(tree.querySelector<HTMLButtonElement>(`button[role="treeitem"][data-path="${path}"]`)!)
+  }
+  await waitFor(() => expect(within(panel).getByRole('alert').textContent).toContain('没有权限读取该项'))
+  expect(within(panel).getByText('f64.txt', { selector: 'code' })).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  // Enter in the composer (not on the focused tree item) must not send.
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(posts).toHaveLength(0)
+  expect(textbox).toHaveProperty('value', '淘汰测试')
+
+  // Removing the stale reference alone is enough to send without references.
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false))
+
+  // Re-adding the complete, current read (D3) makes the draft sendable again.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('随消息提交')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_C)])
+})
+
+/**
+ * Nine uncertain history requests of a.txt (one digest each) whose retries all
+ * get `request_conflict`; a.txt reads DIGEST_A, then DIGEST_A again.
+ */
+function nineRefusalFetch(posts: Record<string, unknown>[]) {
+  return scriptedReferenceFetch(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {
+      clw_ses_a: detailWithUncertainReferences(
+        REFUSAL_DIGESTS.map((digest) => fileReference('a.txt', digest)),
+      ),
+      clw_ses_b: detailB,
+    },
+    [DIGEST_A, DIGEST_A],
+  )
+}
+
+/**
+ * Opens session A with the file panel, reads a.txt once (DIGEST_A), runs
+ * `arrange` (what the draft should look like before the refusals) and then
+ * retries the nine uncertain requests in order, each refused by the Server.
+ * DIGEST_A is refused first, so its refusal is the oldest of the target's
+ * nine once the ninth has arrived. No further read happens in between.
+ */
+async function refuseNineIdentities(
+  user: ReturnType<typeof userEvent.setup>,
+  posts: Record<string, unknown>[],
+  reads: string[],
+  arrange: (panel: HTMLElement) => Promise<void>,
+) {
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await arrange(panel)
+  for (let index = 1; index <= REFUSAL_DIGESTS.length; index += 1) {
+    await user.click(retryControl(index))
+    await waitFor(() => expect(posts).toHaveLength(index))
+    const refused = fileReference('a.txt', REFUSAL_DIGESTS[index - 1]!)
+    expect(posts[index - 1]?.references).toEqual([refused])
+    await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+  }
+  expect(reads).toEqual([DIGEST_A])
+  return panel
+}
+
+const sendButton = () => screen.getByRole('button', { name: '发送' })
+
+/**
+ * Asserts that `posts[index]` is the fresh, re-verified submission (S12): its
+ * references are exactly `references`, and its request ID is a non-empty
+ * string that none of the earlier POSTs used.
+ */
+function expectFreshRequest(posts: Record<string, unknown>[], index: number, references: unknown[]) {
+  const fresh = posts[index]
+  expect(fresh?.references).toEqual(references)
+  const requestId = fresh?.request_id
+  expect(typeof requestId).toBe('string')
+  expect((requestId as string).length).toBeGreaterThan(0)
+  expect(posts.slice(0, index).map((post) => post.request_id)).not.toContain(requestId)
+}
+
+/**
+ * Delivers held responses inside one React batch (W-B1-R4a): each `step` runs,
+ * then the response's handlers get a macrotask to complete, while React holds
+ * every update until the act scope ends — no `waitFor` in between lets React
+ * flush, so the handlers see each other's writes only through the composer's
+ * synchronous bookkeeping, never through rendered state.
+ */
+async function deliverInOneBatch(...steps: Array<() => void>) {
+  await act(async () => {
+    for (const step of steps) {
+      step()
+      await new Promise((done) => setTimeout(done, 0))
+    }
+  })
+}
+
+/**
+ * `nineRefusalFetch` for the W-B1-R3 orderings: a.txt answers `digests` in
+ * order on its reads (the last one repeats) except that the second read is
+ * held back (`heldRead`); `readCount()` tells how many a.txt reads were
+ * requested.
+ */
+function nineRefusalHeldReadFetch(posts: Record<string, unknown>[], digests: string[]) {
+  const heldRead = deferred<Response>()
+  let aReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {},
+    {
+      clw_ses_a: detailWithUncertainReferences(
+        REFUSAL_DIGESTS.map((digest) => fileReference('a.txt', digest)),
+      ),
+      clw_ses_b: detailB,
+    },
+  )
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      // The second read starts before the refusals; its response is delayed.
+      if (aReads === 2) return heldRead.promise
+      const digest = digests[Math.min(aReads - 1, digests.length - 1)]!
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, {
+          content: `CONTENT_${aReads}`,
+          digest,
+        }),
+      )
+    }
+    return base(input, init)
+  })
+  return { fetchMock, heldRead, readCount: () => aReads }
+}
+
+/**
+ * Opens session A with the file panel, reads a.txt once, runs `arrange` (the
+ * draft before the refusals), starts a second a.txt read whose response is
+ * held back and then retries the nine uncertain requests in order, each
+ * refused by the Server. The panel is still loading when the ninth refusal
+ * arrives: its candidate is withdrawn, so only what `arrange` put into the
+ * draft protects a.txt's refusals from eviction. No further read happens.
+ */
+async function refuseNineDuringRead(
+  user: ReturnType<typeof userEvent.setup>,
+  posts: Record<string, unknown>[],
+  readCount: () => number,
+  arrange: (panel: HTMLElement) => Promise<void>,
+) {
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await arrange(panel)
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('正在读取 a.txt…')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  for (let index = 1; index <= REFUSAL_DIGESTS.length; index += 1) {
+    await user.click(retryControl(index))
+    await waitFor(() => expect(posts).toHaveLength(index))
+    expect(posts[index - 1]?.references).toEqual([fileReference('a.txt', REFUSAL_DIGESTS[index - 1]!)])
+    await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+  }
+  expect(readCount()).toBe(2)
+  return panel
+}
+
+test('同一目标累计第 9 条 Server 拒绝时不淘汰草稿仍在引用的身份：仍失效（Server 原因）、禁用发送且 Enter 不发请求、POST 数量不变；真正重新读取后恢复并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const { fetchMock, reads } = nineRefusalFetch(posts)
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await refuseNineIdentities(user, posts, reads, async (panel) => {
+    await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '第九条拒绝')
+  })
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+
+  // The ninth refusal overflowed the per-target bound. The draft's DIGEST_A
+  // refusal is the oldest of the nine and would have been dropped if only the
+  // target (not the identity) were protected.
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  // Enter in the composer must not send. The send path records the POST
+  // before its first await, so the count is final now.
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '第九条拒绝')
+
+  // A real read is the re-verification even of the same digest: fresh again
+  // and sent under a new request ID.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(reads).toEqual([DIGEST_A, DIGEST_A])
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expect(posts[REFUSAL_DIGESTS.length]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  expect(posts[REFUSAL_DIGESTS.length]?.request_id).not.toBe('req_a_uncertain_00001')
+})
+
+test('草稿不含目标时面板当前预览的身份被 Server 拒绝，同目标累计到第 9 条也不丢失：直接「加入草稿引用」仍失效、禁发且 Enter 不发请求；重新读取后恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const { fetchMock, reads } = nineRefusalFetch(posts)
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  // The panel shows DIGEST_A but the draft does not carry it while the nine
+  // refusals arrive, so the identity is protected only as the panel's current
+  // candidate (the user can add it with one click, no read in between).
+  const panel = await refuseNineIdentities(user, posts, reads, async () => {
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '预览身份')
+  })
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  expect(screen.getByText('已加入草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '预览身份')
+
+  // A read that starts after the refusals clears them: the same DIGEST_A is
+  // sendable again, under a new request ID.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(reads).toEqual([DIGEST_A, DIGEST_A])
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expect(posts[REFUSAL_DIGESTS.length]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  expect(posts[REFUSAL_DIGESTS.length]?.request_id).not.toBe('req_a_uncertain_00001')
+})
+
+test('冲突前发起的旧读取响应迟到：不解除之后到达的 Server 拒绝，仍失效、禁用发送且 Enter 不发请求；之后真正重新读取同一摘要才恢复并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const heldRead = deferred<Response>()
+  let aReads = 0
+  const base = referenceFetchMock((_init, body) => {
+    posts.push(body)
+    return json(409, { error: 'request_conflict', state: 'failed' })
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      // The second read's response is held back; it shows the same DIGEST_A.
+      if (aReads === 2) return heldRead.promise
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, {
+          content: `CONTENT_${aReads}`,
+          digest: DIGEST_A,
+        }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '迟到读取')
+
+  // A second read starts and its response is delayed ...
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('正在读取 a.txt…')).toBeTruthy()
+  expect(aReads).toBe(2)
+
+  // ... while the draft's DIGEST_A is submitted and refused.
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(sendButton()).toHaveProperty('disabled', true)
+
+  // The delayed read started before the refusal, so its verdict (same
+  // digest, delivered now) cannot vouch for the refused identity.
+  await act(async () => {
+    heldRead.resolve(
+      json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: 'CONTENT_2', digest: DIGEST_A }),
+      ),
+    )
+  })
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(aReads).toBe(2)
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(1)
+  expect(textbox).toHaveProperty('value', '迟到读取')
+
+  // A read that starts after the refusal is the re-verification, even with
+  // the digest unchanged: fresh again, sent under a new request ID.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(aReads).toBe(3)
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  expect(posts[1]?.request_id).not.toBe(posts[0]?.request_id)
+})
+
+test('差异面板：冲突前发起的旧差异读取响应迟到不解除 Server 拒绝，仍失效且 Enter 不发请求；之后真正重新刷新同一摘要才恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const heldDiff = deferred<Response>()
+  let diffReads = 0
+  const base = referenceFetchMock((_init, body) => {
+    posts.push(body)
+    return json(409, { error: 'request_conflict', state: 'failed' })
+  })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/git/diff?')) {
+      diffReads += 1
+      // The second diff read (a refresh) is held back; same content, same digest.
+      if (diffReads === 2) return heldDiff.promise
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('甲的完整问题')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  const panel = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '差异迟到读取')
+
+  // A refresh starts a second diff read whose response is delayed ...
+  await user.click(within(panel).getByRole('button', { name: '刷新 Git 差异' }))
+  await waitFor(() => expect(diffReads).toBe(2))
+
+  // ... while the draft's diff reference is submitted and refused.
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]?.references).toEqual([diffReference('', DIGEST_D)])
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(sendButton()).toHaveProperty('disabled', true)
+
+  // The delayed read started before the refusal: its verdict keeps it.
+  const diffBody = () =>
+    gitDiffRefBody(
+      'clw_ses_a',
+      7,
+      'unstaged',
+      '',
+      'diff --git a/a.txt b/a.txt\n+A_DIFF\n',
+      DIGEST_D,
+    )
+  await act(async () => {
+    heldDiff.resolve(json(200, diffBody()))
+  })
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(1)
+  expect(textbox).toHaveProperty('value', '差异迟到读取')
+
+  // A refresh that starts after the refusal is the re-verification.
+  await user.click(within(panel).getByRole('button', { name: '刷新 Git 差异' }))
+  await waitFor(() => expect(diffReads).toBe(3))
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([diffReference('', DIGEST_D)])
+  expect(posts[1]?.request_id).not.toBe(posts[0]?.request_id)
+})
+
+test('草稿移除目标后重试旧请求被拒，再用「恢复上次提交文本」放回原摘要：仍按面板判定失效而不是被 Server 拒绝覆盖，Enter 不发请求；更新为面板当前摘要后恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  // a.txt reads: D2 (added to the draft), then D3 (the file changed).
+  const { fetchMock, reads } = scriptedReferenceFetch(
+    (_init, body) => {
+      posts.push(body)
+      // The draft's own submission comes back uncertain; the retried history
+      // request (D1) is refused with a definitive conflict.
+      return posts.length === 1
+        ? json(409, { error: 'request_timeout', state: 'uncertain' })
+        : json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    { clw_ses_a: detailWithUncertainReference(fileReference('a.txt', DIGEST_A)), clw_ses_b: detailB },
+    [DIGEST_B, DIGEST_C],
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findByText('带旧引用的原消息')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '不确定的提交')
+  await user.click(sendButton())
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_B)])
+
+  // The file changes: the panel's D3 makes the draft's D2 stale, and the
+  // user drops the reference.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(await screen.findByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+
+  // Retrying the history request replays D1 and the Server refuses it.
+  await user.click(retryControl(1))
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(posts[1]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
+  expect(await screen.findByText(/请求标识与已有内容不一致/)).toBeTruthy()
+  expect(reads).toEqual([DIGEST_B, DIGEST_C])
+
+  // Restoring the uncertain submission puts D2 back into the draft. The
+  // refusal was about D1, so D2 stays stale by the panel's verdict and the
+  // Server's text must not replace it; Enter sends nothing.
+  await user.click(screen.getByRole('button', { name: '恢复上次提交文本' }))
+  expect(textbox).toHaveProperty('value', '不确定的提交')
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.queryByText(SERVER_CONFLICT_REASON)).toBeNull()
+  expect(screen.getByRole('button', { name: '重试提交' })).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(2)
+  expect(posts.map((post) => (post.references as Array<{ digest: string }>)[0]?.digest)).toEqual([
+    DIGEST_B,
+    DIGEST_A,
+  ])
+
+  // Updating to the panel's D3 is a draft change under a new request ID.
+  await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(3))
+  expect(posts[2]?.references).toEqual([fileReference('a.txt', DIGEST_C)])
+  expect(posts[2]?.request_id).not.toBe(posts[0]?.request_id)
+})
+
+test('面板读取中草稿不含该目标：读取期间同目标 9 条 Server 拒绝淘汰了 D1，迟到的旧读取放回 D1 仍失效（提示重新读取）并禁发、Enter 不发请求、读取次数不变；真正重新读取后恢复并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const { fetchMock, heldRead, readCount } = nineRefusalHeldReadFetch(posts, [
+    REFUSAL_DIGESTS[0]!,
+  ])
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  // The draft never carries a.txt and the loading state withdrew the panel's
+  // candidate, so nothing protects D1's refusal when the ninth one overflows
+  // the per-target bound: D1's refusal is the one evicted.
+  const panel = await refuseNineDuringRead(user, posts, readCount, async () => {})
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+
+  // The read that started before the refusals now answers with the refused
+  // D1. Its digest is what the file held, but it can no longer be matched
+  // against the refusals that arrived while it was in flight.
+  await act(async () => {
+    heldRead.resolve(
+      json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, {
+          content: 'CONTENT_2',
+          digest: REFUSAL_DIGESTS[0]!,
+        }),
+      ),
+    )
+  })
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(readCount()).toBe(2)
+
+  // Putting D1 back into the draft is still possible, and still stale: not
+  // by a Server code that was evicted, but because the read that produced
+  // this digest was overtaken. Send stays disabled and Enter sends nothing.
+  await user.type(textbox, '读取期间被拒')
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  expect(screen.getByText('已加入草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(OVERTAKEN_READ_REASON)).toBeTruthy()
+  expect(screen.queryByText(SERVER_CONFLICT_REASON)).toBeNull()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '读取期间被拒')
+  expect(readCount()).toBe(2)
+
+  // A read that starts after the refusals is the re-verification: the same
+  // D1 is fresh again and sent under a new request ID.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(readCount()).toBe(3)
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expectFreshRequest(posts, REFUSAL_DIGESTS.length, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+})
+
+test('面板读取中草稿是同目标未被拒的另一摘要：读取期间 9 条 Server 拒绝淘汰了 D1，迟到的旧读取让草稿按摘要不一致失效、「更新草稿引用」为 D1 后仍失效（提示重新读取）并禁发、Enter 不发请求、读取次数不变；真正重新读取后更新为 D1 并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  // a.txt reads: the draft's own digest first, then the refused D1 that the
+  // file changed to (held back on the second read, answered again on the third).
+  const { fetchMock, heldRead, readCount } = nineRefusalHeldReadFetch(posts, [
+    DIGEST_UNREFUSED,
+    REFUSAL_DIGESTS[0]!,
+  ])
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  // The draft carries a digest none of the nine refusals is about: the
+  // target is protected (outer bound) but D1 is not (inner bound).
+  const panel = await refuseNineDuringRead(user, posts, readCount, async (panel) => {
+    await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '另一摘要在草稿')
+  })
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('随消息提交')).toBeTruthy()
+  expect(sendButton()).toHaveProperty('disabled', false)
+
+  // The stale read answers with the refused D1. The draft's own digest was
+  // never refused, yet it no longer matches what the file holds.
+  await act(async () => {
+    heldRead.resolve(
+      json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, {
+          content: 'CONTENT_2',
+          digest: REFUSAL_DIGESTS[0]!,
+        }),
+      ),
+    )
+  })
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(sendButton()).toHaveProperty('disabled', true)
+
+  // Updating the draft to D1 does not restore it: the digest comes from the
+  // overtaken read. Enter sends nothing either.
+  await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(OVERTAKEN_READ_REASON)).toBeTruthy()
+  expect(screen.queryByText(SERVER_CONFLICT_REASON)).toBeNull()
+  expect(screen.queryByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeNull()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '另一摘要在草稿')
+  expect(readCount()).toBe(2)
+
+  // A read that starts after the refusals is the re-verification: D1 is
+  // fresh again and sent under a new request ID.
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(readCount()).toBe(3)
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expectFreshRequest(posts, REFUSAL_DIGESTS.length, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+})
+
+test('草稿含 D1 而面板正在重新读取（候选已清空）：读取期间同目标第 9 条 Server 拒绝不淘汰草稿仍在引用的身份，迟到的旧读取也不解除它——仍失效（Server 原因）、禁发、Enter 不发请求；真正重新读取后恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const { fetchMock, heldRead, readCount } = nineRefusalHeldReadFetch(posts, [
+    REFUSAL_DIGESTS[0]!,
+  ])
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  // Unlike the candidate protection, the draft alone protects D1 here: the
+  // panel shows no candidate while the second read is in flight.
+  const panel = await refuseNineDuringRead(user, posts, readCount, async (panel) => {
+    await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '草稿单独保护')
+  })
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(screen.queryByText(OVERTAKEN_READ_REASON)).toBeNull()
+  expect(sendButton()).toHaveProperty('disabled', true)
+
+  // The late read (same D1) cannot vouch for an identity refused after it
+  // started.
+  await act(async () => {
+    heldRead.resolve(
+      json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, {
+          content: 'CONTENT_2',
+          digest: REFUSAL_DIGESTS[0]!,
+        }),
+      ),
+    )
+  })
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(screen.queryByText(OVERTAKEN_READ_REASON)).toBeNull()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '草稿单独保护')
+
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(readCount()).toBe(3)
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expectFreshRequest(posts, REFUSAL_DIGESTS.length, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+})
+
+test('差异面板：刷新读取中同目标 9 条 Server 拒绝淘汰了 D1，迟到的旧差异读取放回 D1 仍失效（提示重新读取）并禁发、Enter 不发请求、差异读取次数不变；真正重新读取后恢复并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const heldDiff = deferred<Response>()
+  let diffReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {},
+    {
+      clw_ses_a: detailWithUncertainReferences(
+        REFUSAL_DIGESTS.map((digest) => diffReference('', digest)),
+      ),
+      clw_ses_b: detailB,
+    },
+  )
+  const diffBody = (digest: string) =>
+    gitDiffRefBody('clw_ses_a', 7, 'unstaged', '', 'diff --git a/a.txt b/a.txt\n+A_DIFF\n', digest)
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/git/diff?')) {
+      diffReads += 1
+      // The refresh starts before the refusals; its response is delayed.
+      if (diffReads === 2) return heldDiff.promise
+      return json(200, diffBody(REFUSAL_DIGESTS[0]!))
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  const panel = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  expect(diffReads).toBe(1)
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '差异读取期间被拒')
+  // The refresh withdraws the candidate; the draft never carries the diff.
+  await user.click(within(panel).getByRole('button', { name: '刷新 Git 差异' }))
+  await waitFor(() => expect(diffReads).toBe(2))
+  expect(within(panel).queryByRole('button', { name: '加入草稿引用' })).toBeNull()
+  for (let index = 1; index <= REFUSAL_DIGESTS.length; index += 1) {
+    await user.click(retryControl(index))
+    await waitFor(() => expect(posts).toHaveLength(index))
+    expect(posts[index - 1]?.references).toEqual([diffReference('', REFUSAL_DIGESTS[index - 1]!)])
+    await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+  }
+  expect(diffReads).toBe(2)
+
+  // The refresh that started before the refusals answers with the refused D1.
+  await act(async () => {
+    heldDiff.resolve(json(200, diffBody(REFUSAL_DIGESTS[0]!)))
+  })
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  expect(diffReads).toBe(2)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(OVERTAKEN_READ_REASON)).toBeTruthy()
+  expect(screen.queryByText(SERVER_CONFLICT_REASON)).toBeNull()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '差异读取期间被拒')
+  expect(diffReads).toBe(2)
+
+  // A refresh that starts after the refusals is the re-verification.
+  await user.click(within(panel).getByRole('button', { name: '刷新 Git 差异' }))
+  await waitFor(() => expect(diffReads).toBe(3))
+  expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expectFreshRequest(posts, REFUSAL_DIGESTS.length, [diffReference('', REFUSAL_DIGESTS[0]!)])
+})
+
+test('移除草稿引用并关闭面板后重试旧请求，同目标累计第 9 条 Server 拒绝不淘汰「恢复上次提交文本」仍可一键放回的身份：恢复后仍失效（Server 原因）、禁发且 Enter 不发请求；重新读取后恢复', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  // a.txt reads D1 throughout; the draft's own submission comes back
+  // uncertain, the retried history requests are refused.
+  const { fetchMock, reads } = scriptedReferenceFetch(
+    (_init, body) => {
+      posts.push(body)
+      return posts.length === 1
+        ? json(409, { error: 'request_timeout', state: 'uncertain' })
+        : json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {
+      clw_ses_a: detailWithUncertainReferences(
+        REFUSAL_DIGESTS.map((digest) => fileReference('a.txt', digest)),
+      ),
+      clw_ses_b: detailB,
+    },
+    [REFUSAL_DIGESTS[0]!, REFUSAL_DIGESTS[0]!],
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '不确定的提交')
+  await user.click(sendButton())
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+
+  // The user drops the reference and closes the panel: only the one-click
+  // restore can put D1 back now.
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  expect(screen.queryByRole('button', { name: '重试提交' })).toBeNull()
+  expect(screen.getByRole('button', { name: '恢复上次提交文本' })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  expect(screen.queryByRole('complementary', { name: '文件面板' })).toBeNull()
+  for (let index = 1; index <= REFUSAL_DIGESTS.length; index += 1) {
+    await user.click(retryControl(index))
+    await waitFor(() => expect(posts).toHaveLength(index + 1))
+    expect(posts[index]?.references).toEqual([fileReference('a.txt', REFUSAL_DIGESTS[index - 1]!)])
+    await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+  }
+  expect(reads).toEqual([REFUSAL_DIGESTS[0]!])
+
+  // Restoring the submission puts D1 back. Its refusal survived the ninth
+  // refusal, so the restored draft stays stale and the retry is disabled.
+  await user.click(screen.getByRole('button', { name: '恢复上次提交文本' }))
+  expect(textbox).toHaveProperty('value', '不确定的提交')
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(SERVER_CONFLICT_REASON)).toBeTruthy()
+  expect(screen.getByRole('button', { name: '重试提交' })).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1)
+  expect(textbox).toHaveProperty('value', '不确定的提交')
+
+  // A real read is the re-verification; the restored draft is the same
+  // submission, so its retry keeps the original request ID.
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const reopened = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(reopened).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(reopened).findByText('CONTENT_2')).toBeTruthy()
+  expect(reads).toEqual([REFUSAL_DIGESTS[0]!, REFUSAL_DIGESTS[0]!])
+  await waitFor(() => expect(screen.getByRole('button', { name: '重试提交' })).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(screen.getByRole('button', { name: '重试提交' }))
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 2))
+  expect(posts[REFUSAL_DIGESTS.length + 1]?.references).toEqual([
+    fileReference('a.txt', REFUSAL_DIGESTS[0]!),
+  ])
+  expect(posts[REFUSAL_DIGESTS.length + 1]?.request_id).toBe(posts[0]?.request_id)
 })
 
 test('切换会话后旧会话面板的迟到预览响应不会把当前引用标失效，也不会改动其他会话的草稿引用', async () => {
@@ -4975,3 +6547,817 @@ test('Chat 集成：普通发送绝不触发 supplements POST，chatResync 递�
   expect(await within(panel).findByText('resync 后可见队列项')).toBeTruthy()
   expect(supplementPosts).toBe(0)
 })
+
+// ---------------------------------------------------------------------------
+// W-B1-R4a: the ninth refusal and the late read verdict handled in one React
+// batch, in either order. The batch is real: both responses are delivered
+// inside one act scope with no `waitFor` in between, so neither handler can
+// see the other's effect through rendered state.
+// ---------------------------------------------------------------------------
+
+/**
+ * `nineRefusalHeldReadFetch` for the same-batch orderings: the second a.txt
+ * read is held back (`heldRead`) and so is the ninth POST's response
+ * (`heldNinth`), so a test can deliver the refusal and the late verdict in
+ * one React batch, in either order.
+ */
+function nineRefusalBatchFetch(posts: Record<string, unknown>[], digests: string[]) {
+  const heldRead = deferred<Response>()
+  const heldNinth = deferred<Response>()
+  let aReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      // The ninth refusal's response is held back too.
+      if (posts.length === REFUSAL_DIGESTS.length) return heldNinth.promise
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    },
+    {},
+    {
+      clw_ses_a: detailWithUncertainReferences(
+        REFUSAL_DIGESTS.map((digest) => fileReference('a.txt', digest)),
+      ),
+      clw_ses_b: detailB,
+    },
+  )
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/files/read?') && url.includes('path=a.txt')) {
+      aReads += 1
+      if (aReads === 2) return heldRead.promise
+      const digest = digests[Math.min(aReads - 1, digests.length - 1)]!
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${aReads}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  return { fetchMock, heldRead, heldNinth, readCount: () => aReads }
+}
+
+/**
+ * Like `refuseNineDuringRead`, but stops after the eighth refusal: the panel
+ * finished rendering the loading state (its candidate is withdrawn), so
+ * nothing but `arrange`'s draft protects a.txt. `sendNinthRetry` then sends
+ * the ninth retry whose response the fixture holds back. No further read
+ * happens.
+ */
+async function refuseEightDuringRead(
+  user: ReturnType<typeof userEvent.setup>,
+  posts: Record<string, unknown>[],
+  readCount: () => number,
+  arrange: (panel: HTMLElement) => Promise<void>,
+) {
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+  await user.click(screen.getByRole('button', { name: '文件' }))
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await arrange(panel)
+  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('正在读取 a.txt…')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  for (let index = 1; index < REFUSAL_DIGESTS.length; index += 1) {
+    await user.click(retryControl(index))
+    await waitFor(() => expect(posts).toHaveLength(index))
+    expect(posts[index - 1]?.references).toEqual([fileReference('a.txt', REFUSAL_DIGESTS[index - 1]!)])
+    await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+  }
+  expect(readCount()).toBe(2)
+  return panel
+}
+
+/** Sends the ninth retry (D9) and waits until its POST — whose response the fixture holds back — went out. */
+async function sendNinthRetry(
+  user: ReturnType<typeof userEvent.setup>,
+  posts: Record<string, unknown>[],
+  reference: ReturnType<typeof fileReference> | ReturnType<typeof diffReference>,
+) {
+  const ninth = REFUSAL_DIGESTS.length
+  await user.click(retryControl(ninth))
+  await waitFor(() => expect(posts).toHaveLength(ninth))
+  expect(posts[ninth - 1]?.references).toEqual([reference])
+}
+
+const SAME_BATCH_ORDERS = [
+  { label: '先第 9 次拒绝、后旧读取', refusalFirst: true },
+  { label: '先旧读取、后第 9 次拒绝', refusalFirst: false },
+]
+
+const ninthRefusal = () => json(409, { error: 'request_conflict', state: 'failed' })
+const lateA1 = () =>
+  json(
+    200,
+    fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: 'CONTENT_2', digest: REFUSAL_DIGESTS[0]! }),
+  )
+
+/** D1 is stale by a Server reason or by the explicit re-read state, never fresh. */
+function expectD1Stale() {
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(
+    [SERVER_CONFLICT_REASON, OVERTAKEN_READ_REASON].filter((reason) => screen.queryByText(reason) !== null)
+      .length,
+  ).toBeGreaterThan(0)
+  expect(sendButton()).toHaveProperty('disabled', true)
+}
+
+test.each(SAME_BATCH_ORDERS)(
+  '面板读取中草稿不含该目标，第 9 次拒绝与迟到的旧读取在同一批次处理（$label）：放回 D1 仍失效、禁发、Enter 不新增 POST、GET 仍为 2；真正重新读取后恢复并以新请求 ID 发送',
+  async ({ refusalFirst }) => {
+    const user = userEvent.setup()
+    const posts: Record<string, unknown>[] = []
+    const { fetchMock, heldRead, heldNinth, readCount } = nineRefusalBatchFetch(posts, [
+      REFUSAL_DIGESTS[0]!,
+    ])
+    vi.stubGlobal('fetch', fetchMock)
+    render(<Chat {...props} />)
+    const panel = await refuseEightDuringRead(user, posts, readCount, async () => {})
+    expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+    await sendNinthRetry(user, posts, fileReference('a.txt', REFUSAL_DIGESTS[8]!))
+    expect(readCount()).toBe(2)
+
+    // The ninth refusal and the late verdict (D1, refused first) are handled
+    // in one batch, in the given order.
+    await deliverInOneBatch(
+      ...(refusalFirst
+        ? [() => heldNinth.resolve(ninthRefusal()), () => heldRead.resolve(lateA1())]
+        : [() => heldRead.resolve(lateA1()), () => heldNinth.resolve(ninthRefusal())]),
+    )
+    // Both were handled: the ninth retry completed and the panel shows the
+    // late read; no further read happened.
+    await waitFor(() => expect(retryControl(REFUSAL_DIGESTS.length)).toHaveProperty('disabled', false))
+    expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+    expect(within(panel).getByText('CONTENT_2')).toBeTruthy()
+    expect(readCount()).toBe(2)
+
+    // Putting D1 back is still possible, and still stale: the refusal that
+    // would have kept it stale was evicted by the ninth, but the read that
+    // produced this digest was overtaken by exactly that eviction. Enter
+    // sends nothing and no read happens.
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.type(textbox, '同批处理')
+    await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+    expect(screen.getByText('已加入草稿引用：文件 a.txt')).toBeTruthy()
+    expectD1Stale()
+    await user.click(textbox)
+    await user.keyboard('{Enter}')
+    expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+    expect(textbox).toHaveProperty('value', '同批处理')
+    expect(readCount()).toBe(2)
+
+    // A read that starts after the refusals is the re-verification: the same
+    // D1 is fresh again and sent under a new request ID.
+    await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+    expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+    expect(readCount()).toBe(3)
+    await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+    expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+    await user.click(sendButton())
+    await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+    expectFreshRequest(posts, REFUSAL_DIGESTS.length, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+  },
+)
+
+test.each(SAME_BATCH_ORDERS)(
+  '面板读取中草稿是同目标未被拒的另一摘要，第 9 次拒绝与迟到的旧读取在同一批次处理（$label）：草稿按摘要不一致失效、「更新草稿引用」为 D1 后仍失效、禁发、Enter 不新增 POST、GET 仍为 2；真正重新读取后更新为 D1 并以新请求 ID 发送',
+  async ({ refusalFirst }) => {
+    const user = userEvent.setup()
+    const posts: Record<string, unknown>[] = []
+    const { fetchMock, heldRead, heldNinth, readCount } = nineRefusalBatchFetch(posts, [
+      DIGEST_UNREFUSED,
+      REFUSAL_DIGESTS[0]!,
+    ])
+    vi.stubGlobal('fetch', fetchMock)
+    render(<Chat {...props} />)
+    // The draft carries a digest none of the nine refusals is about: the
+    // target is protected (outer bound) but D1 is not (inner bound).
+    const panel = await refuseEightDuringRead(user, posts, readCount, async (panel) => {
+      await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+      await user.type(screen.getByRole('textbox', { name: '消息' }), '另一摘要在草稿')
+    })
+    expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('随消息提交')).toBeTruthy()
+    expect(sendButton()).toHaveProperty('disabled', false)
+    await sendNinthRetry(user, posts, fileReference('a.txt', REFUSAL_DIGESTS[8]!))
+    expect(readCount()).toBe(2)
+
+    await deliverInOneBatch(
+      ...(refusalFirst
+        ? [() => heldNinth.resolve(ninthRefusal()), () => heldRead.resolve(lateA1())]
+        : [() => heldRead.resolve(lateA1()), () => heldNinth.resolve(ninthRefusal())]),
+    )
+    await waitFor(() => expect(retryControl(REFUSAL_DIGESTS.length)).toHaveProperty('disabled', false))
+    expect(within(panel).getByText('CONTENT_2')).toBeTruthy()
+    expect(readCount()).toBe(2)
+    // The draft's own digest was never refused, yet it no longer matches
+    // what the file holds.
+    expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+    expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+    expect(sendButton()).toHaveProperty('disabled', true)
+
+    // Updating the draft to D1 does not restore it: the digest comes from a
+    // read the ninth refusal overtook. Enter sends nothing either.
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.click(within(panel).getByRole('button', { name: '更新草稿引用' }))
+    expect(screen.queryByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeNull()
+    expectD1Stale()
+    await user.click(textbox)
+    await user.keyboard('{Enter}')
+    expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+    expect(textbox).toHaveProperty('value', '另一摘要在草稿')
+    expect(readCount()).toBe(2)
+
+    // A read that starts after the refusals is the re-verification: D1 is
+    // fresh again and sent under a new request ID.
+    await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+    expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+    expect(readCount()).toBe(3)
+    await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+    expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+    await user.click(sendButton())
+    await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+    expectFreshRequest(posts, REFUSAL_DIGESTS.length, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+  },
+)
+
+test.each(SAME_BATCH_ORDERS)(
+  '差异面板：刷新读取中第 9 次拒绝与迟到的旧差异读取在同一批次处理（$label）：放回 D1 仍失效、禁发、Enter 不新增 POST、差异 GET 仍为 2；真正重新读取后恢复并以新请求 ID 发送',
+  async ({ refusalFirst }) => {
+    const user = userEvent.setup()
+    const posts: Record<string, unknown>[] = []
+    const heldDiff = deferred<Response>()
+    const heldNinth = deferred<Response>()
+    let diffReads = 0
+    const base = referenceFetchMock(
+      (_init, body) => {
+        posts.push(body)
+        if (posts.length === REFUSAL_DIGESTS.length) return heldNinth.promise
+        return json(409, { error: 'request_conflict', state: 'failed' })
+      },
+      {},
+      {
+        clw_ses_a: detailWithUncertainReferences(
+          REFUSAL_DIGESTS.map((digest) => diffReference('', digest)),
+        ),
+        clw_ses_b: detailB,
+      },
+    )
+    const diffBody = (digest: string) =>
+      gitDiffRefBody('clw_ses_a', 7, 'unstaged', '', 'diff --git a/a.txt b/a.txt\n+A_DIFF\n', digest)
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/git/diff?')) {
+        diffReads += 1
+        if (diffReads === 2) return heldDiff.promise
+        return json(200, diffBody(REFUSAL_DIGESTS[0]!))
+      }
+      return base(input, init)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<Chat {...props} />)
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+    await user.click(screen.getByRole('button', { name: '差异' }))
+    const panel = await screen.findByRole('complementary', { name: 'Git 差异面板' })
+    expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+    await user.type(screen.getByRole('textbox', { name: '消息' }), '差异同批处理')
+    // The refresh withdraws the candidate; the draft never carries the diff.
+    await user.click(within(panel).getByRole('button', { name: '刷新 Git 差异' }))
+    await waitFor(() => expect(diffReads).toBe(2))
+    expect(within(panel).queryByRole('button', { name: '加入草稿引用' })).toBeNull()
+    for (let index = 1; index < REFUSAL_DIGESTS.length; index += 1) {
+      await user.click(retryControl(index))
+      await waitFor(() => expect(posts).toHaveLength(index))
+      expect(posts[index - 1]?.references).toEqual([diffReference('', REFUSAL_DIGESTS[index - 1]!)])
+      await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+    }
+    await sendNinthRetry(user, posts, diffReference('', REFUSAL_DIGESTS[8]!))
+    expect(diffReads).toBe(2)
+
+    const lateDiff = () => json(200, diffBody(REFUSAL_DIGESTS[0]!))
+    await deliverInOneBatch(
+      ...(refusalFirst
+        ? [() => heldNinth.resolve(ninthRefusal()), () => heldDiff.resolve(lateDiff())]
+        : [() => heldDiff.resolve(lateDiff()), () => heldNinth.resolve(ninthRefusal())]),
+    )
+    await waitFor(() => expect(retryControl(REFUSAL_DIGESTS.length)).toHaveProperty('disabled', false))
+    expect(within(panel).getByText('+A_DIFF')).toBeTruthy()
+    expect(diffReads).toBe(2)
+    const textbox = screen.getByRole('textbox', { name: '消息' })
+    await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+    expectD1Stale()
+    await user.click(textbox)
+    await user.keyboard('{Enter}')
+    expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+    expect(textbox).toHaveProperty('value', '差异同批处理')
+    expect(diffReads).toBe(2)
+
+    // A refresh that starts after the refusals is the re-verification.
+    await user.click(within(panel).getByRole('button', { name: '刷新 Git 差异' }))
+    await waitFor(() => expect(diffReads).toBe(3))
+    expect(await within(panel).findByText('+A_DIFF')).toBeTruthy()
+    await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+    expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+    await user.click(sendButton())
+    await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+    expectFreshRequest(posts, REFUSAL_DIGESTS.length, [diffReference('', REFUSAL_DIGESTS[0]!)])
+  },
+)
+
+// ---------------------------------------------------------------------------
+// W-B1-R4b: the overtaken verdict must survive an observation table whose 64
+// entries are all protected by other sessions' drafts, and a refusal must
+// survive a refusal table in the same state.
+// ---------------------------------------------------------------------------
+
+const FILLER_SESSIONS = Array.from({ length: 8 }, (_, index) => `clw_ses_${index + 1}`)
+const FILLER_FILES = Array.from({ length: 8 }, (_, index) => `f${index + 1}.txt`)
+/** 64 distinct lowercase-hex digests, one per filler session and file. */
+function fillerDigest(sessionId: string, path: string): string {
+  const session = Number(sessionId.slice('clw_ses_'.length))
+  const file = Number(path.slice(1, -'.txt'.length))
+  return (session * 8 + file).toString(16).padStart(64, '0')
+}
+const fillerFirstMessage = (index: number) => `填充会话 ${index + 1}`
+
+/**
+ * Eight filler sessions ("填充会话 N") whose file trees hold eight readable
+ * files each, every file with its own digest, plus session A with the
+ * nine-refusal a.txt history. a.txt reads answer `digests` in order (the last
+ * one repeats) except that the second read is held back (`heldRead`); with
+ * `holdNinth` the ninth POST's response is held back too (`heldNinth`). Every
+ * POST but a held ninth is a `request_conflict`, so the filler drafts can be
+ * refused as well.
+ */
+function protectedTablesFetch(
+  posts: Record<string, unknown>[],
+  options: { holdNinth?: boolean; digests?: string[] } = {},
+) {
+  const heldRead = deferred<Response>()
+  const heldNinth = deferred<Response>()
+  let aReads = 0
+  const details: Record<string, unknown> = Object.fromEntries(
+    FILLER_SESSIONS.map((id, index) => [
+      id,
+      {
+        session: session(id, fillerFirstMessage(index)),
+        requests: [
+          {
+            request_id: `req_${id}_0000001`,
+            session_id: id,
+            text: `${fillerFirstMessage(index)}的消息`,
+            state: 'accepted',
+            error: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        events: [],
+      },
+    ]),
+  )
+  details.clw_ses_a = detailWithUncertainReferences(
+    REFUSAL_DIGESTS.map((digest) => fileReference('a.txt', digest)),
+  )
+  details.clw_ses_b = detailB
+  const sessions = [
+    ...FILLER_SESSIONS.map((id, index) => session(id, fillerFirstMessage(index))),
+    sessionA,
+    sessionB,
+  ]
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://localhost')
+    const method = init?.method ?? 'GET'
+    if (url.pathname === '/api/sessions' && method === 'GET') return json(200, { sessions })
+    if (url.pathname === '/api/sessions' && method === 'POST') {
+      posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      if (options.holdNinth && posts.length === REFUSAL_DIGESTS.length) return heldNinth.promise
+      return json(409, { error: 'request_conflict', state: 'failed' })
+    }
+    const sessionId = url.pathname.split('/')[3] ?? ''
+    if (url.pathname === `/api/sessions/${sessionId}`) return json(200, details[sessionId])
+    const generation = Number(url.searchParams.get('expected_generation'))
+    if (url.pathname.endsWith('/files/tree')) {
+      return json(
+        200,
+        fileEnvelope('tree', '', sessionId, generation, {
+          nodes:
+            sessionId === 'clw_ses_a'
+              ? [refTreeNode('a.txt')]
+              : FILLER_FILES.map((path) => refTreeNode(path)),
+        }),
+      )
+    }
+    if (url.pathname.endsWith('/files/read')) {
+      const path = url.searchParams.get('path') ?? ''
+      if (sessionId === 'clw_ses_a' && path === 'a.txt') {
+        aReads += 1
+        if (aReads === 2) return heldRead.promise
+        const digests = options.digests ?? [REFUSAL_DIGESTS[0]!]
+        const digest = digests[Math.min(aReads - 1, digests.length - 1)]!
+        return json(
+          200,
+          fileEnvelope('read', path, sessionId, generation, { content: `CONTENT_${aReads}`, digest }),
+        )
+      }
+      return json(
+        200,
+        fileEnvelope('read', path, sessionId, generation, {
+          content: `FILLER_${sessionId}_${path}`,
+          size_bytes: 12,
+          digest: fillerDigest(sessionId, path),
+        }),
+      )
+    }
+    throw new Error('unexpected request ' + url.toString())
+  })
+  return { fetchMock, heldRead, heldNinth, readCount: () => aReads }
+}
+
+/**
+ * Fills both tables with 64 protected filler targets through the real UI: in
+ * each filler session every file is read and added to that session's draft
+ * (8 references per draft, kept); with `refuse` each draft is then submitted
+ * once and refused, so its eight targets hold protected refusals too. The
+ * files panel stays open across the session switches.
+ */
+async function fillProtectedTables(
+  user: ReturnType<typeof userEvent.setup>,
+  posts: Record<string, unknown>[],
+  { refuse }: { refuse: boolean },
+) {
+  for (const [index, id] of FILLER_SESSIONS.entries()) {
+    await user.click(await screen.findByRole('button', { name: new RegExp(fillerFirstMessage(index)) }))
+    expect(await screen.findByText(`${fillerFirstMessage(index)}的消息`)).toBeTruthy()
+    const toggle = screen.getByRole('button', { name: '文件' })
+    if (toggle.getAttribute('aria-expanded') !== 'true') await user.click(toggle)
+    const panel = await screen.findByRole('complementary', { name: '文件面板' })
+    const tree = await within(panel).findByRole('tree', { name: '工作区文件树' })
+    for (const path of FILLER_FILES) {
+      fireEvent.click(within(tree).getByRole('treeitem', { name: path }))
+      expect(await within(panel).findByText(`FILLER_${id}_${path}`)).toBeTruthy()
+      fireEvent.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+    }
+    const list = screen.getByRole('list', { name: '草稿引用' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(FILLER_FILES.length)
+    expect(within(list).getAllByText('随消息提交')).toHaveLength(FILLER_FILES.length)
+    if (refuse) {
+      await user.type(screen.getByRole('textbox', { name: '消息' }), '填充提交')
+      await user.click(sendButton())
+      await waitFor(() =>
+        expect(within(list).getAllByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toHaveLength(
+          FILLER_FILES.length,
+        ),
+      )
+    }
+  }
+  expect(posts.length).toBe(refuse ? FILLER_SESSIONS.length : 0)
+  // Back to session A with the nine-refusal history; the panel stays open.
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  expect(await screen.findAllByText('带旧引用的原消息')).toHaveLength(REFUSAL_DIGESTS.length)
+  const panel = await screen.findByRole('complementary', { name: '文件面板' })
+  return within(panel).findByRole('tree', { name: '工作区文件树' })
+}
+
+test('观察表 64 项全部受其他会话草稿保护（仅观察表满载）：读取期间同目标 9 条 Server 拒绝淘汰了 D1，迟到的旧读取放回 D1 的被超越判定不被观察表淘汰——仍失效（提示重新读取）、禁发、Enter 不新增 POST、GET 仍为 2；真正重新读取后恢复并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const { fetchMock, heldRead, readCount } = protectedTablesFetch(posts)
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const tree = await fillProtectedTables(user, posts, { refuse: false })
+
+  // The W-B1-R3 orderings in session A, with the observation table full.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  const panel = screen.getByRole('complementary', { name: '文件面板' })
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '观察表满载')
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('正在读取 a.txt…')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  for (let index = 1; index <= REFUSAL_DIGESTS.length; index += 1) {
+    await user.click(retryControl(index))
+    await waitFor(() => expect(posts).toHaveLength(index))
+    expect(posts[index - 1]?.references).toEqual([fileReference('a.txt', REFUSAL_DIGESTS[index - 1]!)])
+    await waitFor(() => expect(retryControl(index)).toHaveProperty('disabled', false))
+  }
+  expect(readCount()).toBe(2)
+
+  // The overtaken verdict is stored although 64 other targets are protected
+  // and would otherwise evict it at once.
+  await act(async () => {
+    heldRead.resolve(lateA1())
+  })
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  expect(screen.getByText('已加入草稿引用：文件 a.txt')).toBeTruthy()
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText(OVERTAKEN_READ_REASON)).toBeTruthy()
+  expect(screen.queryByText(SERVER_CONFLICT_REASON)).toBeNull()
+  expect(sendButton()).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(REFUSAL_DIGESTS.length)
+  expect(textbox).toHaveProperty('value', '观察表满载')
+  expect(readCount()).toBe(2)
+
+  // A read that starts after the refusals is the re-verification.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(readCount()).toBe(3)
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(REFUSAL_DIGESTS.length + 1))
+  expectFreshRequest(posts, REFUSAL_DIGESTS.length, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+}, 60_000)
+
+test('观察表与拒绝表各 64 项全部受其他会话草稿保护：读取期间一次 Server 拒绝后释放迟到的旧读取，放回 D1 仍失效、禁发、Enter 不新增 POST、GET 仍为 2；真正重新读取后恢复并以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const { fetchMock, heldRead, readCount } = protectedTablesFetch(posts)
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const tree = await fillProtectedTables(user, posts, { refuse: true })
+  const refusedBefore = posts.length
+
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  const panel = screen.getByRole('complementary', { name: '文件面板' })
+  expect(await within(panel).findByText('CONTENT_1')).toBeTruthy()
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '两表满载')
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('正在读取 a.txt…')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  // One refusal while the read is in flight: with 64 protected targets the
+  // refusal table would drop its entry at once.
+  await user.click(retryControl(1))
+  await waitFor(() => expect(posts).toHaveLength(refusedBefore + 1))
+  expect(posts[refusedBefore]?.references).toEqual([fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+  await waitFor(() => expect(retryControl(1)).toHaveProperty('disabled', false))
+  expect(readCount()).toBe(2)
+
+  await act(async () => {
+    heldRead.resolve(lateA1())
+  })
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(readCount()).toBe(2)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.click(within(panel).getByRole('button', { name: '加入草稿引用' }))
+  expect(screen.getByText('已加入草稿引用：文件 a.txt')).toBeTruthy()
+  expectD1Stale()
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(refusedBefore + 1)
+  expect(textbox).toHaveProperty('value', '两表满载')
+  expect(readCount()).toBe(2)
+
+  // A read that starts after the refusal is the re-verification.
+  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+  expect(readCount()).toBe(3)
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  expect(within(screen.getByRole('list', { name: '草稿引用' })).queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(refusedBefore + 2))
+  expectFreshRequest(posts, refusedBefore + 1, [fileReference('a.txt', REFUSAL_DIGESTS[0]!)])
+}, 60_000)
+
+test('被淘汰拒绝回溯超越已送达的判定（纯函数）：读取发起后到达、被淘汰且摘要相同的拒绝把该目标已存储的可用判定标为被超越；读取前到达的、其他摘要的、无令牌的、不可用的、已超越的与其他目标的不受影响，无变化时返回同一对象', () => {
+  function target(path: string): string {
+    return JSON.stringify(['clw_ses_a', 'file', path, ''])
+  }
+  function rejection(path: string, identity: string, readToken: number) {
+    return {
+      sessionId: 'clw_ses_a',
+      kind: 'file' as const,
+      path,
+      diffScope: null,
+      identity,
+      reason: 'request_conflict',
+      readToken,
+    }
+  }
+
+  // D1 (token 0) … D8 (token 1) are refused; the ninth (D9, token 1) evicts
+  // D1 — the evictions are exactly what `overtakenReferenceReads` reports.
+  let previous = applyReferenceRejection({}, rejection('a.txt', 'D1', 0))
+  for (const identity of ['D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8']) {
+    previous = applyReferenceRejection(previous, rejection('a.txt', identity, 1))
+  }
+  const ninth = rejection('a.txt', 'D9', 1)
+  const next = applyReferenceRejection(previous, ninth)
+  const evicted = evictedReferenceRejections(previous, next, ninth)
+  expect([...evicted.keys()]).toEqual([target('a.txt')])
+  expect(evicted.get(target('a.txt'))).toEqual([{ identity: 'D1', readToken: 0 }])
+  expect(overtakenReferenceReads(previous, next, ninth, new Map([[target('a.txt'), { token: 1 }]]))).toEqual(
+    new Set(),
+  )
+  // A write that changes nothing evicts nothing; the outer bound dropping
+  // the whole entry just recorded counts as an eviction of that refusal.
+  expect(evictedReferenceRejections(next, next, ninth).size).toBe(0)
+  let full = applyReferenceRejection({}, rejection('f1.txt', 'X', 0))
+  for (let index = 2; index <= MAX_REFERENCE_OBSERVATIONS; index += 1) {
+    full = applyReferenceRejection(full, rejection(`f${index}.txt`, 'X', 0))
+  }
+  const atOnce = rejection('a.txt', 'D11', 1)
+  const dropped = applyReferenceRejection(full, atOnce, new Set(Object.keys(full)))
+  expect(evictedReferenceRejections(full, dropped, atOnce).get(target('a.txt'))).toEqual([
+    { identity: 'D11', readToken: 1 },
+  ])
+
+  // Stored verdicts are flagged by digest. a.txt's refusals: F1 (token 0,
+  // before read 1) and F2…F8 (token 1, during read 1); the ninth refusal
+  // evicts F1, the tenth F2. A stored verdict of read 1 about F2 is
+  // overtaken by the tenth; one about a digest no evicted refusal is about
+  // is not, nor are read 2's verdict, a verdict without a token, an
+  // unusable one or an already overtaken one.
+  const identityOf = (digest: string) =>
+    JSON.stringify([
+      'file',
+      'a.txt',
+      '',
+      '',
+      digest,
+      'alice',
+      'clw_ses_a',
+      'env_laptop_alice',
+      'opencode-work',
+      'alice',
+      7,
+      '/work/project',
+    ])
+  const refused = (digest: string, readToken: number) => ({
+    sessionId: 'clw_ses_a',
+    kind: 'file' as const,
+    path: 'a.txt',
+    diffScope: null,
+    identity: identityOf(digest),
+    reason: 'request_conflict',
+    readToken,
+  })
+  const [f1, f2, f3, f4, f5, f6, f7, f8, f9] = REFUSAL_DIGESTS as [string, ...string[]]
+  let table = applyReferenceRejection({}, refused(f1!, 0))
+  for (const digest of [f2!, f3!, f4!, f5!, f6!, f7!, f8!]) {
+    table = applyReferenceRejection(table, refused(digest, 1))
+  }
+  const ninthRecord = refused(f9!, 1)
+  const afterNinth = applyReferenceRejection(table, ninthRecord)
+  const evictedNinth = evictedReferenceRejections(table, afterNinth, ninthRecord)
+  expect(evictedNinth.get(target('a.txt'))).toEqual([{ identity: identityOf(f1!), readToken: 0 }])
+  const tenthRecord = refused(DIGEST_UNREFUSED, 1)
+  const afterTenth = applyReferenceRejection(afterNinth, tenthRecord)
+  const evictedTenth = evictedReferenceRejections(afterNinth, afterTenth, tenthRecord)
+  expect(evictedTenth.get(target('a.txt'))).toEqual([{ identity: identityOf(f2!), readToken: 1 }])
+
+  const about = (
+    path: string,
+    digest: string,
+    readToken?: number,
+  ): Extract<ReferenceObservation, { status: 'usable' }> => ({
+    sessionId: 'clw_ses_a',
+    kind: 'file',
+    path,
+    diffScope: null,
+    status: 'usable',
+    digest,
+    ...(readToken === undefined ? {} : { readToken }),
+  })
+  const observations: Record<string, ReferenceObservation> = {
+    // About F3, which no eviction took: untouched.
+    [target('a.txt')]: about('a.txt', f3!, 1),
+    // Another target's verdict about the evicted F2 at the same token.
+    [target('b.txt')]: about('b.txt', f2!, 1),
+    // Without a token, already overtaken (about F2), and unusable.
+    [target('e.txt')]: about('e.txt', f2!),
+    [target('g.txt')]: { ...about('g.txt', f2!, 1), overtaken: true },
+    [target('h.txt')]: {
+      sessionId: 'clw_ses_a',
+      kind: 'file',
+      path: 'h.txt',
+      diffScope: null,
+      status: 'unusable',
+      reason: 'permission_denied',
+    },
+  }
+  // Neither eviction changes this table: the ninth's (token 0) predates
+  // read 1 and the tenth's digest is not what a.txt's verdict is about.
+  expect(overtakeReferenceObservations(observations, evictedNinth)).toBe(observations)
+  expect(overtakeReferenceObservations(observations, evictedTenth)).toBe(observations)
+  // With a.txt's verdict about F2, that one entry is flagged in place.
+  const aboutF2: Record<string, ReferenceObservation> = {
+    ...observations,
+    [target('a.txt')]: about('a.txt', f2!, 1),
+  }
+  const overtaken = overtakeReferenceObservations(aboutF2, evictedTenth)
+  expect(overtaken).not.toBe(aboutF2)
+  expect(overtaken[target('a.txt')]).toEqual({ ...about('a.txt', f2!, 1), overtaken: true })
+  for (const path of ['b.txt', 'e.txt', 'g.txt', 'h.txt']) {
+    expect(overtaken[target(path)]).toBe(aboutF2[target(path)])
+  }
+  // Already overtaken stays as is (same object), as does an empty eviction.
+  expect(overtakeReferenceObservations(overtaken, evictedTenth)).toBe(overtaken)
+  expect(overtakeReferenceObservations(aboutF2, new Map())).toBe(aboutF2)
+})
+
+// ---------------------------------------------------------------------------
+// S8-R4: a restorable submission keeps its protection when another session
+// fills the observation table.
+// ---------------------------------------------------------------------------
+
+test('移除草稿引用后切换到其他会话观察 64 个目标，「恢复上次提交文本」仍可一键放回的引用不丢失失效判定：恢复后仍按面板判定失效、重试禁用且 Enter 不发请求；更新为面板当前摘要后以新请求 ID 发送', async () => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const others = Array.from({ length: MAX_REFERENCE_OBSERVATIONS }, (_, index) => `f${index + 1}.txt`)
+  let aReads = 0
+  const base = referenceFetchMock(
+    (_init, body) => {
+      posts.push(body)
+      // The draft's own submission comes back uncertain.
+      return posts.length === 1
+        ? json(409, { error: 'request_timeout', state: 'uncertain' })
+        : json(202, { session: sessionA, request: {} })
+    },
+    {},
+    { clw_ses_a: detailA, clw_ses_b: detailB },
+  )
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://localhost')
+    const sessionId = url.pathname.split('/')[3] ?? ''
+    if (url.pathname.endsWith('/files/tree')) {
+      return json(
+        200,
+        fileEnvelope('tree', '', sessionId, 7, {
+          nodes:
+            sessionId === 'clw_ses_b'
+              ? others.map((path) => ({ ...refTreeNode(path), readable: false, error: 'permission_denied' }))
+              : [refTreeNode('a.txt'), refTreeNode('b.txt')],
+        }),
+      )
+    }
+    if (url.pathname.endsWith('/files/read') && url.searchParams.get('path') === 'a.txt') {
+      aReads += 1
+      const digest = aReads === 1 ? DIGEST_B : DIGEST_C
+      return json(
+        200,
+        fileEnvelope('read', 'a.txt', 'clw_ses_a', 7, { content: `CONTENT_${aReads}`, digest }),
+      )
+    }
+    return base(input, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panelA = await openSessionAWithFiles(user)
+  await user.click(await within(panelA).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panelA).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '不确定的提交')
+  await user.click(sendButton())
+  expect(await screen.findByRole('button', { name: '重试提交' })).toBeTruthy()
+  expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_B)])
+
+  // The file changes: the panel's D_C makes the draft's D_B stale, and the
+  // user drops the reference; the one-click restore remains.
+  await user.click(within(panelA).getByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panelA).findByText('CONTENT_2')).toBeTruthy()
+  expect(await screen.findByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  expect(screen.getByRole('button', { name: '恢复上次提交文本' })).toBeTruthy()
+
+  // Session B observes 64 other targets: the observation table overflows
+  // while session A's restorable reference is not the active composer's.
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  const panelB = await screen.findByRole('complementary', { name: '文件面板' })
+  const treeB = await within(panelB).findByRole('tree', { name: '工作区文件树' })
+  for (const path of others) {
+    fireEvent.click(treeB.querySelector<HTMLButtonElement>(`button[role="treeitem"][data-path="${path}"]`)!)
+  }
+  await waitFor(() => expect(within(panelB).getByRole('alert').textContent).toContain('没有权限读取该项'))
+
+  // Back in session A, restoring the submission puts D_B back: still stale
+  // by the panel verdict that was kept for it, the retry disabled, Enter
+  // sends nothing.
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  await user.click(screen.getByRole('button', { name: '恢复上次提交文本' }))
+  expect(textbox).toHaveProperty('value', '不确定的提交')
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(screen.queryByText(SERVER_CONFLICT_REASON)).toBeNull()
+  expect(screen.getByRole('button', { name: '重试提交' })).toHaveProperty('disabled', true)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(1)
+
+  // Updating to the panel's D_C is a draft change under a new request ID.
+  const reopened = await screen.findByRole('complementary', { name: '文件面板' })
+  await user.click(await within(reopened).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(reopened).findByText('CONTENT_3')).toBeTruthy()
+  await user.click(within(reopened).getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await waitFor(() => expect(sendButton()).toHaveProperty('disabled', false))
+  await user.click(sendButton())
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expectFreshRequest(posts, 1, [fileReference('a.txt', DIGEST_C)])
+}, 30_000)
