@@ -34,6 +34,29 @@ const FLAGS: [&str; 8] = [
 ];
 const LIST_FLAGS: [&str; 4] = ["profile", "profile-file", "ca-cert", "session"];
 const DECISIONS: [&str; 4] = ["once", "reject", "reply", "cancel"];
+/// Authoritative interaction fields emitted by Server's session detail route.
+/// Unknown sibling fields are dropped instead of passed through.
+const INTERACTION_FIELDS: [&str; 13] = [
+    "interaction_id",
+    "request_id",
+    "environment_id",
+    "connection_generation",
+    "kind",
+    "item_id",
+    "state",
+    "spec",
+    "decision",
+    "answer_summary",
+    "outcome",
+    "created_at",
+    "updated_at",
+];
+const TARGET_CAPABILITY_FIELDS: [&str; 4] = [
+    "interactions",
+    "supports_interrupt",
+    "interrupt_capability",
+    "capabilities",
+];
 
 fn output(value: &Value, token: Option<&str>) {
     query::emit(value, token);
@@ -170,14 +193,26 @@ fn prepare(command: &str, flags: &BTreeMap<String, String>) -> Result<Prepared, 
     })
 }
 
+fn pick_fields(object: &Map<String, Value>, fields: &[&str]) -> Map<String, Value> {
+    let mut projected = Map::new();
+    for field in fields {
+        if let Some(value) = object.get(*field) {
+            projected.insert((*field).to_owned(), value.clone());
+        }
+    }
+    projected
+}
+
 /// Keeps only the authoritative fields from `GET /api/sessions/{id}` needed to
-/// inspect and refresh interactions. Unknown fields are ignored; missing or
-/// mistyped fields fail closed as `invalid_response`.
+/// inspect and refresh interactions. Unknown top-level, per-interaction, and
+/// target-capability fields are ignored; missing or mistyped fields fail closed
+/// as `invalid_response`.
 fn project_list(body: &Value, session: &str) -> Result<Value, &'static str> {
     let object = body.as_object().ok_or("invalid_response")?;
     let Some(Value::Array(interactions)) = object.get("interactions") else {
         return Err("invalid_response");
     };
+    let mut projected_interactions = Vec::with_capacity(interactions.len());
     for interaction in interactions {
         let Some(item) = interaction.as_object() else {
             return Err("invalid_response");
@@ -190,19 +225,20 @@ fn project_list(body: &Value, session: &str) -> Result<Value, &'static str> {
         {
             return Err("invalid_response");
         }
+        projected_interactions.push(Value::Object(pick_fields(item, &INTERACTION_FIELDS)));
     }
     let pending = object
         .get("pending_interaction_count")
         .and_then(Value::as_u64)
         .ok_or("invalid_response")?;
-    let Some(target_capabilities @ Value::Object(_)) = object.get("target_capabilities") else {
+    let Some(Value::Object(capabilities)) = object.get("target_capabilities") else {
         return Err("invalid_response");
     };
     Ok(json!({
         "session_id": session,
         "pending_interaction_count": pending,
-        "interactions": interactions,
-        "target_capabilities": target_capabilities,
+        "interactions": projected_interactions,
+        "target_capabilities": Value::Object(pick_fields(capabilities, &TARGET_CAPABILITY_FIELDS)),
     }))
 }
 
@@ -428,10 +464,13 @@ mod tests {
         let projected = project_list(&body, "ses_demo").unwrap();
         assert_eq!(projected["session_id"], "ses_demo");
         assert_eq!(projected["pending_interaction_count"], 1);
-        assert_eq!(projected["interactions"], body["interactions"]);
+        assert_eq!(
+            projected["interactions"],
+            json!([{"interaction_id": "permission:per_race", "state": "pending", "outcome": null}])
+        );
         assert_eq!(
             projected["target_capabilities"],
-            body["target_capabilities"]
+            json!({"interactions": ["permission"]})
         );
         assert_eq!(projected.as_object().unwrap().len(), 4);
 
@@ -451,5 +490,48 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn list_projection_drops_unknown_nested_interaction_and_capability_fields() {
+        let body = json!({
+            "session": {"id": "ses_demo"},
+            "interactions": [{
+                "interaction_id": "question:frm_race",
+                "request_id": "req_demo",
+                "environment_id": "env_demo",
+                "connection_generation": 7,
+                "kind": "question",
+                "item_id": "frm_race",
+                "state": "pending",
+                "spec": {"kind": "question", "title": "Choose"},
+                "decision": null,
+                "answer_summary": null,
+                "outcome": null,
+                "created_at": 10,
+                "updated_at": 20,
+                "unknown_sibling": "must not leak",
+                "nested_unknown": {"secret": "must not leak"}
+            }],
+            "pending_interaction_count": 1,
+            "target_capabilities": {
+                "interactions": ["question"],
+                "supports_interrupt": false,
+                "interrupt_capability": "unknown",
+                "unknown_capability": "must not leak"
+            }
+        });
+        let projected = project_list(&body, "ses_demo").unwrap();
+        let item = projected["interactions"][0].as_object().unwrap();
+        assert_eq!(item.len(), INTERACTION_FIELDS.len());
+        assert_eq!(item["interaction_id"], "question:frm_race");
+        assert_eq!(item["spec"]["title"], "Choose");
+        assert!(item.get("unknown_sibling").is_none());
+        assert!(item.get("nested_unknown").is_none());
+        let capabilities = projected["target_capabilities"].as_object().unwrap();
+        assert_eq!(capabilities.len(), 3);
+        assert!(capabilities.get("unknown_capability").is_none());
+        let rendered = serde_json::to_string(&projected).unwrap();
+        assert!(!rendered.contains("must not leak"));
     }
 }

@@ -715,23 +715,25 @@ fn query_short_or_unprefixed_token_does_not_corrupt_unauthorized_error_code() {
     let token = "clw_token_server_expected";
     let fixture = start_server(dir.path(), "ok", token, "/workspace/project");
     let server = format!("https://localhost:{}", fixture.port);
-    let short_root = dir.path().join("short");
-    fs::create_dir(&short_root).unwrap();
-    let profile_path = save_profile(&short_root, &server, "e");
-    let output = run_cli(&query_args(
-        profile_path.to_str().unwrap(),
-        fixture.ca_pem.to_str().unwrap(),
-        "environments",
-        &[],
-    ));
-    assert_eq!(output.status.code(), Some(4));
-    assert_eq!(
-        json_line(&output),
-        serde_json::json!({"error": "unauthenticated"})
-    );
-    let raw = String::from_utf8(output.stdout).unwrap();
-    assert!(!raw.contains("REDACTED"));
-    assert!(!raw.contains("clw_token_server_expected"));
+    for profile_token in ["e", "clw_token_12345", "not-a-server-issued-token"] {
+        let root = tempdir().unwrap();
+        let profile_path = save_profile(root.path(), &server, profile_token);
+        let output = run_cli(&query_args(
+            profile_path.to_str().unwrap(),
+            fixture.ca_pem.to_str().unwrap(),
+            "environments",
+            &[],
+        ));
+        assert_eq!(output.status.code(), Some(4), "{profile_token}");
+        assert_eq!(
+            json_line(&output),
+            serde_json::json!({"error": "unauthenticated"}),
+            "{profile_token}"
+        );
+        let raw = String::from_utf8(output.stdout).unwrap();
+        assert!(!raw.contains("REDACTED"), "{profile_token}");
+        assert!(!raw.contains(token), "{profile_token}");
+    }
 }
 
 #[test]
@@ -751,6 +753,35 @@ fn query_known_directory_only_rejects_browsing_and_server_denied_directories() {
         ("browse", vec!["--directory", "/etc"], "unknown_query"),
         ("sessions", vec!["--directory", "/etc"], "invalid_arguments"),
         ("session", vec!["--session", "../escape"], "invalid_session"),
+        ("session", vec!["--session", "."], "invalid_session"),
+        ("session", vec!["--session", ".."], "invalid_session"),
+        ("session-events", vec!["--session", ".."], "invalid_session"),
+        (
+            "schedulability",
+            vec!["--environment", "."],
+            "invalid_environment",
+        ),
+        (
+            "instances",
+            vec!["--environment", ".."],
+            "invalid_environment",
+        ),
+        (
+            "target-check",
+            vec![
+                "--environment",
+                "..",
+                "--instance",
+                "main",
+                "--directory",
+                "/workspace/project",
+                "--generation",
+                "7",
+            ],
+            "invalid_environment",
+        ),
+        ("request-state", vec!["--request", "."], "invalid_request"),
+        ("request-state", vec!["--request", ".."], "invalid_request"),
         (
             "session-events",
             vec![

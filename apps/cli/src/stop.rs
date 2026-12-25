@@ -228,16 +228,8 @@ async fn wait_for_outcome(
         let request = http
             .get(format!("{origin}/api/sessions/{session}"))
             .bearer_auth(token);
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(_) => {
-                return emit_uncertain(session, Some(request_id), "network", EXIT_NETWORK, token);
-            }
-        };
-        let status = response.status();
-        let parsed = match response.bytes().await {
-            Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-            Err(_) => None,
+        let Some((status, parsed)) = query::send_raw(request).await else {
+            return emit_uncertain(session, Some(request_id), "network", EXIT_NETWORK, token);
         };
         if status == StatusCode::UNAUTHORIZED {
             let code = parsed
@@ -375,31 +367,21 @@ pub async fn run(args: &[String]) -> i32 {
         return EXIT_NETWORK;
     };
     let origin = profile.server.trim_end_matches('/');
-    let response = match http
+    let request = http
         .post(format!("{origin}/api/sessions/{}/stop", prepared.session))
         .bearer_auth(&profile.token)
-        .json(&json!({"connection_generation": prepared.generation}))
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(_) => {
-            output(
-                &json!({
-                    "state": "uncertain",
-                    "session_id": prepared.session,
-                    "request_id": null,
-                    "error": "network",
-                }),
-                Some(&profile.token),
-            );
-            return EXIT_NETWORK;
-        }
-    };
-    let status = response.status();
-    let parsed = match response.bytes().await {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-        Err(_) => None,
+        .json(&json!({"connection_generation": prepared.generation}));
+    let Some((status, parsed)) = query::send_raw(request).await else {
+        output(
+            &json!({
+                "state": "uncertain",
+                "session_id": prepared.session,
+                "request_id": null,
+                "error": "network",
+            }),
+            Some(&profile.token),
+        );
+        return EXIT_NETWORK;
     };
     if !status.is_success() {
         let code =

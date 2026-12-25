@@ -41,6 +41,7 @@ token 只从 profile 读取并放在 HTTPS `Authorization: Bearer` 请求头，�
 | `query sessions` | 无 | `GET /api/sessions`：当前账号的会话列表 |
 | `query session` | `--session` | `GET /api/sessions/{id}`：会话详情、请求、交互与最近事件 |
 | `query session-events` | `--session` | `GET /api/sessions/{id}/events`：按游标分页读取事件；可选 `--after-seq`（非负整数）、`--before-seq`（正整数，与 `--after-seq` 互斥）、`--limit`（1–500） |
+| `query request-state` | `--request` | `GET /api/requests/{id}`：只读读取请求的权威状态，用于提交/续聊结果不确定或恢复核对；输出字段与 `recovery` 一致（见「恢复查询」） |
 
 `target-check` 是只读校验入口：它只在 `read_targets` scope 下触发 Daemon 校验允许目录并查询模型，不写数据库、不创建会话。CLI 不提供任意目录浏览或文件列举命令，也不在本地读取或枚举 `--directory`；目录是否已知、是否在实例允许范围内只由 Server 与 Daemon 判定，被拒绝时返回 `invalid_directory`。模型列表随 `target-check` 返回，没有独立的模型或目录浏览命令。
 
@@ -96,7 +97,7 @@ cargo run --locked -p clowder-cli -- interaction reply --profile work --session 
 cargo run --locked -p clowder-cli -- interaction reply --profile work --session SESSION_ID --interaction question:frm_race --decision cancel
 ```
 
-`interaction list` 只投影权威会话详情中的 `session_id`、`pending_interaction_count`（含 `pending`/`claimed`/`uncertain`）、`interactions`（每项保留 `interaction_id`、`state`、`decision`、`answer_summary`、`outcome`、`spec` 等 Server 字段）与 `target_capabilities`，未知字段不输出，响应缺少或类型错误字段返回 `{"error":"invalid_response"}`、退出码 `5`。
+`interaction list` 只投影权威会话详情中的 `session_id`、`pending_interaction_count`（含 `pending`/`claimed`/`uncertain`）、`interactions` 与 `target_capabilities`：`interactions` 每项按白名单保留 `interaction_id`、`request_id`、`environment_id`、`connection_generation`、`kind`、`item_id`、`state`、`spec`、`decision`、`answer_summary`、`outcome`、`created_at`、`updated_at`（`spec` 作为 Server 权威字段整体保留）；`target_capabilities` 只保留 `interactions`、`supports_interrupt`、`interrupt_capability`、`capabilities`。顶层、交互项与 `target_capabilities` 中的未知字段不输出，响应缺少或类型错误字段返回 `{"error":"invalid_response"}`、退出码 `5`。
 
 `interaction reply` 必填 `--session`、`--interaction`、`--decision`（`once`/`reject`/`reply`/`cancel`）；`--answer-json` 为提问回答的 JSON 对象（值只能是字符串或字符串数组），`--message` 只随 `reject`/`cancel` 等允许的 Server 规则传递。缺少 `--profile`、`--session`、`--interaction` 或 `--decision` 分别返回 `missing_profile`/`missing_session`/`missing_interaction`/`missing_decision`；非法标识、未知或重复参数、非法决定、非法 `--answer-json` 或 `--message` 返回对应稳定错误码，均退出码 `2` 且不发请求。权限/提问种类、必填字段、选项、自定义回答与是否可取消仍由 Server 权威校验；Server 的 `409`（竞争输家、已认领、已结算、过期、旧代次或 `environment_offline`/`environment_revoked`/`environment_unavailable` 等环境类原因）和 `422`（`invalid_decision`、`invalid_answer`、`missing_required_answer`、`unsupported`、`not_cancellable` 等）原样输出结构化 JSON 并退出码 `5`，不会自动重发或改写决定。
 
