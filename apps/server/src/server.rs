@@ -7771,6 +7771,7 @@ struct DaemonReaderPending {
     delegation_submit: crate::targets::DelegationSubmitPendingResponses,
     delegation_cancel: crate::targets::DelegationCancelPendingResponses,
     delegation_sync_round: Option<crate::delegation::DelegationSyncRound>,
+    resolve_outbound: crate::delegation::ResolveOutboundSender,
 }
 
 fn raw_delegation_sync_frame_matches(
@@ -7809,6 +7810,7 @@ async fn run_daemon_reader<St>(
         delegation_submit: delegation_submit_pending,
         delegation_cancel: delegation_cancel_pending,
         mut delegation_sync_round,
+        resolve_outbound,
     } = pending;
     let resolve_limiter = crate::delegation::ResolveLimiterConnectionGuard::new();
     loop {
@@ -7925,6 +7927,11 @@ async fn run_daemon_reader<St>(
                             match frame_type {
                                 DELEGATION_CALL_TYPE => {
                                     if let Ok(call) = serde_json::from_str::<DelegationCall>(text.as_str()) {
+                                        if call.action == clowder_protocol::DelegationCallAction::ResolveDelegation
+                                            && resolve_outbound.is_closed()
+                                        {
+                                            continue;
+                                        }
                                         tokio::spawn(crate::delegation::handle_delegation_call_with_limiter(
                                             state.clone(),
                                             environment_id.clone(),
@@ -7932,7 +7939,10 @@ async fn run_daemon_reader<St>(
                                             generation,
                                             call,
                                             control.clone(),
-                                            resolve_limiter.limiter(),
+                                            crate::delegation::ResolveConnectionContext {
+                                                limiter: resolve_limiter.limiter(),
+                                                outbound: resolve_outbound.clone(),
+                                            },
                                         ));
                                     } else {
                                         tracing::warn!(
@@ -8154,6 +8164,8 @@ where
     } = wiring;
     let mut events = state.presence.subscribe();
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (resolve_outbound_tx, mut resolve_outbound_rx) =
+        crate::delegation::resolve_outbound_channel(control_tx.clone());
     let reader_handle = tokio::spawn(run_daemon_reader(
         stream,
         state.clone(),
@@ -8170,6 +8182,7 @@ where
             delegation_submit: delegation_submit_pending,
             delegation_cancel: delegation_cancel_pending,
             delegation_sync_round,
+            resolve_outbound: resolve_outbound_tx,
         },
         control_tx,
     ));
@@ -8189,7 +8202,18 @@ where
     let mut git_outbound_closed = false;
     let mut delegation_submit_outbound_closed = false;
     let mut delegation_cancel_outbound_closed = false;
+    let mut resolve_outbound_closed = false;
     loop {
+        if resolve_outbound_rx.is_overflowed() {
+            close_daemon_socket(
+                &mut sink,
+                crate::delegation::RESOLVE_QUEUE_FULL_CLOSE_CODE,
+                crate::delegation::RESOLVE_QUEUE_FULL_CLOSE_REASON,
+                write_timeout,
+            )
+            .await;
+            break;
+        }
         tokio::select! {
             event = events.recv() => {
                 match event {
@@ -8268,6 +8292,29 @@ where
                         break;
                     }
                     Some(DaemonSocketControl::Disconnected) | None => break,
+                }
+            }
+            resolve_msg = resolve_outbound_rx.recv(), if !resolve_outbound_closed => {
+                if resolve_outbound_rx.is_overflowed() {
+                    close_daemon_socket(
+                        &mut sink,
+                        crate::delegation::RESOLVE_QUEUE_FULL_CLOSE_CODE,
+                        crate::delegation::RESOLVE_QUEUE_FULL_CLOSE_REASON,
+                        write_timeout,
+                    )
+                    .await;
+                    break;
+                }
+                match resolve_msg {
+                    Some(message) => {
+                        if state.presence.current_generation(&environment_id) != Some(generation) {
+                            break;
+                        }
+                        if !send_daemon_message(&mut sink, message, write_timeout).await {
+                            break;
+                        }
+                    }
+                    None => resolve_outbound_closed = true,
                 }
             }
             outgoing = target_outbound.recv(), if !target_outbound_closed => {
@@ -11065,6 +11112,7 @@ mod daemon_connection_tests {
         block_flush: bool,
         pending: Option<String>,
         sent: Vec<String>,
+        close_frames: Vec<(u16, String)>,
         started: Option<tokio::sync::oneshot::Sender<()>>,
         waker: Option<Waker>,
     }
@@ -11084,7 +11132,11 @@ mod daemon_connection_tests {
         }
 
         fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
-            self.state.lock().unwrap().pending = Some(describe_message(&item));
+            let mut st = self.state.lock().unwrap();
+            if let Message::Close(Some(cf)) = &item {
+                st.close_frames.push((cf.code, cf.reason.to_string()));
+            }
+            st.pending = Some(describe_message(&item));
             Ok(())
         }
 
@@ -11640,6 +11692,7 @@ mod daemon_connection_tests {
             block_flush,
             pending: None,
             sent: Vec::new(),
+            close_frames: Vec::new(),
             started: Some(started_tx),
             waker: None,
         }));
@@ -16579,5 +16632,199 @@ mod daemon_connection_tests {
                 capabilities: None,
             },
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_delegation_blocked_writer_enforces_bounded_queue_closes_4429_and_times_out_cleanly()
+     {
+        // Part 1: Writer blocked on the 1st resolve_delegation result while 20 more
+        // resolve_delegation frames arrive -> bounded queue overflows cleanly, does NOT
+        // panic or grow unbounded, and once the blocked write unblocks the connection
+        // immediately closes with 4429 ("resolve_queue_full") without draining the flood.
+        {
+            let fixture = connection_fixture();
+            let environment_id = fixture.environment_id.clone();
+            let generation = fixture.generation;
+            let session_id = fixture.session_id.clone();
+            let (sink, sink_state, started_rx) = controlled_sink(true);
+            let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+            let stream = TestStream { rx: incoming_rx };
+            let connection = fixture.connection;
+            let connection_task = tokio::spawn(run_daemon_connection(
+                sink,
+                stream,
+                DaemonConnectionWiring {
+                    state: fixture.state.clone(),
+                    environment_id: environment_id.clone(),
+                    system_account: "alice".into(),
+                    generation,
+                    target_outbound: connection.outbound,
+                    target_pending: connection.pending,
+                    chat_outbound: connection.chat_outbound,
+                    chat_pending: connection.chat_pending,
+                    interaction_outbound: connection.interaction_outbound,
+                    interaction_pending: connection.interaction_pending,
+                    stop_outbound: connection.stop_outbound,
+                    stop_pending: connection.stop_pending,
+                    file_outbound: connection.file_outbound,
+                    file_pending: connection.file_pending,
+                    git_outbound: connection.git_outbound,
+                    git_pending: connection.git_pending,
+                    delegation_submit_outbound: connection.delegation_submit_outbound,
+                    delegation_submit_pending: connection.delegation_submit_pending,
+                    delegation_cancel_outbound: connection.delegation_cancel_outbound,
+                    delegation_cancel_pending: connection.delegation_cancel_pending,
+                    target_invalidated: connection.invalidated,
+                    write_timeout: Duration::from_secs(2),
+                    delegation_sync_round: None,
+                },
+            ));
+
+            let fp = "a".repeat(64);
+            let make_wire = |idx: usize| {
+                json!({
+                    "type": DELEGATION_CALL_TYPE,
+                    "call_id": format!("call_bw_{idx:016}"),
+                    "environment_id": environment_id,
+                    "connection_generation": generation,
+                    "parent_session_id": session_id,
+                    "expected_system_account": "alice",
+                    "action": "resolve_delegation",
+                    "request_key": format!("rk-bw-{idx}"),
+                    "fingerprint": fp,
+                })
+                .to_string()
+            };
+
+            // 1st call enters sink.send(...) and blocks in poll_flush.
+            incoming_tx
+                .send(Ok(Message::Text(make_wire(0).into())))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), started_rx)
+                .await
+                .expect("first resolve result write must start")
+                .expect("started signal");
+            assert!(sink_state.lock().unwrap().pending.is_some());
+
+            // Flood 20 additional resolve_delegation calls while write side is blocked
+            // (> RESOLVE_RESULT_QUEUE_MAX_MESSAGES = 8).
+            for i in 1..=20 {
+                incoming_tx
+                    .send(Ok(Message::Text(make_wire(i).into())))
+                    .unwrap();
+            }
+            // Give reader & spawned handlers time to fill the bounded queue and trigger overflow.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            // Unblock the sink -> connection must flush the 1 started frame, immediately
+            // send Close(4429, "resolve_queue_full"), exit cleanly, and release generation.
+            {
+                let mut st = sink_state.lock().unwrap();
+                st.block_flush = false;
+                if let Some(waker) = st.waker.take() {
+                    waker.wake();
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), connection_task)
+                .await
+                .expect("connection must exit promptly on bounded queue overflow")
+                .expect("connection task must not panic");
+
+            let st = sink_state.lock().unwrap();
+            assert!(
+                st.close_frames.iter().any(|(code, reason)| *code
+                    == crate::delegation::RESOLVE_QUEUE_FULL_CLOSE_CODE
+                    && reason == crate::delegation::RESOLVE_QUEUE_FULL_CLOSE_REASON),
+                "expected Close(4429, resolve_queue_full), got: {:?}, sent: {:?}",
+                st.close_frames,
+                st.sent
+            );
+            // Only the 1 already-started result frame plus the close frame were sent (not the 20 flooded frames).
+            let sent_text_count = st.sent.iter().filter(|s| s.as_str() != "close").count();
+            assert_eq!(
+                sent_text_count, 1,
+                "must stop draining resolve queue immediately after overflow; sent={:?}",
+                st.sent
+            );
+            assert!(
+                !fixture
+                    .targets
+                    .is_generation_current(&environment_id, generation),
+                "generation must be released on overflow disconnect"
+            );
+        }
+
+        // Part 2: Permanently stalled writer hits write_timeout cleanly while Resolve calls
+        // arrive; no panic and generation is released.
+        {
+            let fixture = connection_fixture();
+            let environment_id = fixture.environment_id.clone();
+            let generation = fixture.generation;
+            let session_id = fixture.session_id.clone();
+            let (sink, _sink_state, started_rx) = controlled_sink(true);
+            let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+            let stream = TestStream { rx: incoming_rx };
+            let connection = fixture.connection;
+            let connection_task = tokio::spawn(run_daemon_connection(
+                sink,
+                stream,
+                DaemonConnectionWiring {
+                    state: fixture.state.clone(),
+                    environment_id: environment_id.clone(),
+                    system_account: "alice".into(),
+                    generation,
+                    target_outbound: connection.outbound,
+                    target_pending: connection.pending,
+                    chat_outbound: connection.chat_outbound,
+                    chat_pending: connection.chat_pending,
+                    interaction_outbound: connection.interaction_outbound,
+                    interaction_pending: connection.interaction_pending,
+                    stop_outbound: connection.stop_outbound,
+                    stop_pending: connection.stop_pending,
+                    file_outbound: connection.file_outbound,
+                    file_pending: connection.file_pending,
+                    git_outbound: connection.git_outbound,
+                    git_pending: connection.git_pending,
+                    delegation_submit_outbound: connection.delegation_submit_outbound,
+                    delegation_submit_pending: connection.delegation_submit_pending,
+                    delegation_cancel_outbound: connection.delegation_cancel_outbound,
+                    delegation_cancel_pending: connection.delegation_cancel_pending,
+                    target_invalidated: connection.invalidated,
+                    write_timeout: Duration::from_millis(200),
+                    delegation_sync_round: None,
+                },
+            ));
+
+            let fp = "b".repeat(64);
+            for i in 0..15 {
+                let wire = json!({
+                    "type": DELEGATION_CALL_TYPE,
+                    "call_id": format!("call_wt_{i:016}"),
+                    "environment_id": environment_id,
+                    "connection_generation": generation,
+                    "parent_session_id": session_id,
+                    "expected_system_account": "alice",
+                    "action": "resolve_delegation",
+                    "request_key": format!("rk-wt-{i}"),
+                    "fingerprint": fp,
+                })
+                .to_string();
+                incoming_tx.send(Ok(Message::Text(wire.into()))).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(2), started_rx)
+                .await
+                .expect("write started")
+                .expect("started signal");
+            tokio::time::timeout(Duration::from_secs(2), connection_task)
+                .await
+                .expect("stalled writer must terminate on write_timeout")
+                .expect("no panic on write_timeout");
+            assert!(
+                !fixture
+                    .targets
+                    .is_generation_current(&environment_id, generation),
+                "generation must be released after write_timeout"
+            );
+        }
     }
 }

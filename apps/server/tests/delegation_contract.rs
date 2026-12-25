@@ -25828,7 +25828,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
     assert_eq!(res_unc.error, None);
 
     // Takeover (controller epoch 1 -> 2) on uncertain dlg_a1 does NOT break read-only Resolve
-    // or mutate controller_epoch.
+    // or mutate controller_epoch/state.
     let takeover_resp = client
         .post(server.url(&format!("/api/delegations/{dlg_a1}/takeover")))
         .header("Cookie", &alice_cookie)
@@ -25839,6 +25839,28 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         .await
         .unwrap();
     assert_eq!(takeover_resp.status(), 200);
+    let snapshot_delegation_state = |db_path: &std::path::Path, id: &str| {
+        let conn = Connection::open(db_path).unwrap();
+        conn.query_row(
+            "SELECT controller_epoch, state, result_delivery_state, controller_kind, controller_id
+             FROM delegations WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before_takeover_resolve = snapshot_delegation_state(&fixture.db, &dlg_a1);
+    let counts_before_takeover_resolve = db_table_counts(&fixture.db);
+    assert_eq!(before_takeover_resolve.0, 2);
+    assert_eq!(before_takeover_resolve.1, "uncertain");
     let after_to_call = json!({
         "type": DELEGATION_CALL_TYPE,
         "call_id": "call_210_iso_ep2_012345678",
@@ -25856,15 +25878,14 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         .unwrap();
     let (_, res_ep2) = recv_next_delegation_result(&mut ws_a1).await;
     assert!(res_ep2.ok);
+    assert_eq!(res_ep2.state, Some(DelegationState::Uncertain));
     assert_eq!(res_ep2.error, None);
+    let after_takeover_resolve = snapshot_delegation_state(&fixture.db, &dlg_a1);
     assert_eq!(
-        db_query_i64(
-            &fixture.db,
-            "SELECT controller_epoch FROM delegations WHERE id = ?1",
-            &dlg_a1
-        ),
-        2
+        after_takeover_resolve, before_takeover_resolve,
+        "read-only Resolve must not mutate controller_epoch, state, delivery state, or controller"
     );
+    assert_eq!(db_table_counts(&fixture.db), counts_before_takeover_resolve);
 
     // Failed terminal row with error_code -> ok=true, state=failed, error=null.
     {
@@ -25920,15 +25941,16 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
                 saw_4403 = true;
                 break;
             }
-            Ok(Some(Ok(WsMessage::Text(_)))) => continue,
-            Ok(None) => {
-                saw_4403 = true;
-                break;
-            }
+            Ok(Some(Ok(WsMessage::Text(_))))
+            | Ok(Some(Ok(WsMessage::Ping(_))))
+            | Ok(Some(Ok(WsMessage::Pong(_)))) => continue,
             _ => break,
         }
     }
-    assert!(saw_4403, "revoking parent env must close WSS with 4403");
+    assert!(
+        saw_4403,
+        "revoking parent env must close WSS with Close(4403)"
+    );
 
     // 9. Server restart across real SQLite v8: env_a2 reconnects on restarted Server and
     //    resolves persisted `dlg_a2` cleanly with 0 submits and 0 DB writes!
@@ -26145,6 +26167,295 @@ async fn resolve_delegation_e2e_wss_rate_limit_30_n1_generation_and_disconnect_r
         .await
         .unwrap();
     assert_no_delegation_result_and_conn_alive(&mut ws2, 200).await;
+
+    target_task.abort();
+}
+
+#[tokio::test]
+async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipelined_burst() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = http_client(&fixture.ca.ca_pem);
+    let (cookie, csrf) =
+        login_browser(&server, &client, &fixture.username, &fixture.password).await;
+
+    let (parent_env, parent_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "race-parent", "owner_os").await;
+    let (target_env, target_cred) =
+        pair_daemon(&server, &client, &cookie, &csrf, "race-target", "dev_os").await;
+
+    let (mut ws, ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let gen1 = ready.connection_generation.unwrap();
+    let (target_ws, _) = connect_daemon(&server, &fixture, &target_cred).await;
+    let secret_summary = "e2e-race-secret-summary-never-leak";
+    let (_submit_count, target_task) = spawn_fake_target_daemon(
+        target_ws,
+        FakeTargetConfig {
+            env_id: target_env.clone(),
+            system_account: "dev_os".into(),
+            instance_id: "opencode-work".into(),
+            canonical_directory: "/work".into(),
+            supports_delegation: true,
+            accept_submit: true,
+            reject_error: None,
+            emit_terminal: true,
+            terminal_summary: Some(DelegationResultSummary {
+                text: secret_summary.into(),
+                truncated: false,
+                error_code: None,
+            }),
+        },
+    );
+
+    let parent_ses = "ses_210_race_parent_0123456";
+    seed_parent_session(
+        &fixture.db,
+        parent_ses,
+        1,
+        &parent_env,
+        "opencode-work",
+        "/work",
+    );
+
+    let fp = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: parent_ses,
+        target_environment_id: &target_env,
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/work",
+        target_canonical_directory: "/work",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "E2E race task",
+        references: &[],
+    })
+    .unwrap();
+
+    let create_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rc_create_0123456",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "delegate_task",
+        "request_key": "rk-race-e2e-1",
+        "target": target_body(&target_env, "dev_os", "/work"),
+        "task_text": "E2E race task",
+        "wait_timeout_secs": 5,
+    });
+    ws.send(WsMessage::Text(create_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, created) = recv_next_delegation_result(&mut ws).await;
+    assert!(created.ok);
+    let dlg_id = created.delegation_id.unwrap();
+
+    let assert_no_leak = |raw: &str| {
+        assert!(!raw.contains(&dlg_id), "leaked delegation_id: {raw}");
+        assert!(!raw.contains(secret_summary), "leaked summary: {raw}");
+        assert!(!raw.contains(&fp), "leaked fingerprint: {raw}");
+    };
+
+    // 1. Healthy pipelined burst of 4 concurrent resolve_delegation calls (within both
+    //    concurrency=4 and bounded queue=8 caps) succeeds cleanly over real WSS.
+    for i in 0..4 {
+        let msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_pipe_{i:012}"),
+            "environment_id": parent_env,
+            "connection_generation": gen1,
+            "parent_session_id": parent_ses,
+            "expected_system_account": "owner_os",
+            "action": "resolve_delegation",
+            "request_key": "rk-race-e2e-1",
+            "fingerprint": fp,
+        });
+        ws.send(WsMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+    }
+    let mut seen_pipe_ids = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let (_, res) = recv_next_delegation_result(&mut ws).await;
+        assert!(res.ok, "pipelined burst call within limits must succeed");
+        assert_eq!(res.delegation_id.as_deref(), Some(dlg_id.as_str()));
+        assert_eq!(res.error, None);
+        seen_pipe_ids.insert(res.call_id);
+    }
+    assert_eq!(seen_pipe_ids.len(), 4);
+
+    // 2. Capability revoke fail-closed with zero leak of delegation_id/summary/fingerprint.
+    set_owner_capabilities(&fixture.db, 1, &["read_targets", "write_sessions"]);
+    let cap_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rc_cap_0123456789",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": parent_ses,
+        "expected_system_account": "owner_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-race-e2e-1",
+        "fingerprint": fp,
+    });
+    ws.send(WsMessage::Text(cap_call.to_string().into()))
+        .await
+        .unwrap();
+    let (raw_cap, res_cap) = recv_next_delegation_result(&mut ws).await;
+    assert!(!res_cap.ok);
+    assert_eq!(res_cap.error.as_deref(), Some("forbidden"));
+    assert_no_leak(&raw_cap);
+
+    // Restore capability.
+    set_owner_capabilities(
+        &fixture.db,
+        1,
+        &["delegation", "read_targets", "write_sessions", "files"],
+    );
+
+    // 3. Parent session deleted (real SQLite FK cascade) -> fail-closed `not_found`
+    //    with zero leak of delegation_id/summary/fingerprint.
+    let del_ses = "ses_210_race_del_0123456789";
+    seed_parent_session(
+        &fixture.db,
+        del_ses,
+        1,
+        &parent_env,
+        "opencode-work",
+        "/work",
+    );
+    let fp_del = compute_delegation_fingerprint(DelegationFingerprintParams {
+        parent_session_id: del_ses,
+        target_environment_id: &target_env,
+        target_instance_id: "opencode-work",
+        target_system_account: "dev_os",
+        target_directory: "/work",
+        target_canonical_directory: "/work",
+        target_provider_id: "anthropic",
+        target_model_id: "claude-sonnet",
+        target_variant: "",
+        task_text: "E2E delete race task",
+        references: &[],
+    })
+    .unwrap();
+    let create_del_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rc_crdel_01234567",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": del_ses,
+        "expected_system_account": "owner_os",
+        "action": "delegate_task",
+        "request_key": "rk-race-e2e-del",
+        "target": target_body(&target_env, "dev_os", "/work"),
+        "task_text": "E2E delete race task",
+        "wait_timeout_secs": 5,
+    });
+    ws.send(WsMessage::Text(create_del_call.to_string().into()))
+        .await
+        .unwrap();
+    let (_, created_del) = recv_next_delegation_result(&mut ws).await;
+    assert!(created_del.ok);
+    let dlg_del_id = created_del.delegation_id.unwrap();
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![del_ses])
+            .unwrap();
+        let remaining_sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                params![del_ses],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_sessions, 0);
+    }
+    let del_call = json!({
+        "type": DELEGATION_CALL_TYPE,
+        "call_id": "call_210_rc_del_0123456789",
+        "environment_id": parent_env,
+        "connection_generation": gen1,
+        "parent_session_id": del_ses,
+        "expected_system_account": "owner_os",
+        "action": "resolve_delegation",
+        "request_key": "rk-race-e2e-del",
+        "fingerprint": fp_del,
+    });
+    ws.send(WsMessage::Text(del_call.to_string().into()))
+        .await
+        .unwrap();
+    let (raw_del, res_del) = recv_next_delegation_result(&mut ws).await;
+    assert!(!res_del.ok);
+    assert_eq!(res_del.error.as_deref(), Some("not_found"));
+    assert!(
+        !raw_del.contains(&dlg_del_id),
+        "leaked dlg_del_id: {raw_del}"
+    );
+    assert!(
+        !raw_del.contains(secret_summary),
+        "leaked summary: {raw_del}"
+    );
+    assert!(!raw_del.contains(&fp_del), "leaked fp_del: {raw_del}");
+
+    // 4. Environment revoke concurrent with resolve_delegation calls on still-active `parent_ses`
+    //    -> WSS MUST close with real Close(4403), and any error frame received before close MUST
+    //    NOT leak sensitive data.
+    let revoke_client = client.clone();
+    let revoke_url = server.url(&format!("/api/environments/{parent_env}/revoke"));
+    let revoke_cookie = cookie.clone();
+    let revoke_csrf = csrf.clone();
+    let revoke_task = tokio::spawn(async move {
+        revoke_client
+            .post(revoke_url)
+            .header("Cookie", revoke_cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", revoke_csrf)
+            .send()
+            .await
+            .unwrap()
+    });
+    for i in 0..4 {
+        let msg = json!({
+            "type": DELEGATION_CALL_TYPE,
+            "call_id": format!("call_210_rev_{i:013}"),
+            "environment_id": parent_env,
+            "connection_generation": gen1,
+            "parent_session_id": parent_ses,
+            "expected_system_account": "owner_os",
+            "action": "resolve_delegation",
+            "request_key": "rk-race-e2e-1",
+            "fingerprint": fp,
+        });
+        let _ = ws.send(WsMessage::Text(msg.to_string().into())).await;
+    }
+    let revoke_resp = revoke_task.await.unwrap();
+    assert_eq!(revoke_resp.status(), 200);
+
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_4403 = false;
+    while tokio::time::Instant::now() < close_deadline {
+        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+            Ok(Some(Ok(WsMessage::Close(Some(cf))))) => {
+                assert_eq!(u16::from(cf.code), 4403);
+                saw_4403 = true;
+                break;
+            }
+            Ok(Some(Ok(WsMessage::Text(txt)))) => {
+                if let Ok(res) = serde_json::from_str::<DelegationResult>(txt.as_str())
+                    && !res.ok
+                {
+                    assert_no_leak(txt.as_str());
+                }
+            }
+            Ok(Some(Ok(WsMessage::Ping(_)))) | Ok(Some(Ok(WsMessage::Pong(_)))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_4403,
+        "concurrent environment revoke must close WSS with real Close(4403)"
+    );
 
     target_task.abort();
 }

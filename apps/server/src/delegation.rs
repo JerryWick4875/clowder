@@ -83,6 +83,213 @@ const MAX_RESOLVE_HTTP_BODY_BYTES: usize = 16_384;
 pub(crate) const RESOLVE_DELEGATION_MAX_CONCURRENT_PER_CONN: usize = 4;
 pub(crate) const RESOLVE_DELEGATION_MAX_PER_SEC_PER_CONN: usize = 30;
 pub(crate) const RESOLVE_DELEGATION_WINDOW: Duration = Duration::from_secs(1);
+/// Per-connection bounded outbound queue caps for `resolve_delegation` results (S5 #210).
+/// Each serialized result frame is bounded by `MAX_DELEGATION_RESULT_FRAME_BYTES` (32 KiB).
+/// Queue allows up to 8 messages and at most 128 KiB (4 max-size frames) buffered per
+/// connection; exceeding either cap triggers a single coalesced `4429` close and drops
+/// subsequent frames without panic or unbounded memory growth.
+pub(crate) const RESOLVE_RESULT_QUEUE_MAX_MESSAGES: usize = 8;
+pub(crate) const RESOLVE_RESULT_QUEUE_MAX_BYTES: usize = 4 * MAX_DELEGATION_RESULT_FRAME_BYTES;
+pub(crate) const RESOLVE_QUEUE_FULL_CLOSE_CODE: u16 = 4429;
+pub(crate) const RESOLVE_QUEUE_FULL_CLOSE_REASON: &str = "resolve_queue_full";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveQueueError {
+    Full,
+    Closed,
+}
+
+#[derive(Debug)]
+struct ResolveOutboundState {
+    queued_messages: usize,
+    queued_bytes: usize,
+    overflow_signaled: bool,
+    closed: bool,
+}
+
+/// Per-connection bounded Resolve context passed to `handle_delegation_call_with_limiter`.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolveConnectionContext {
+    pub(crate) limiter: ResolveConnectionLimiter,
+    pub(crate) outbound: ResolveOutboundSender,
+}
+
+/// Bounded per-connection outbound queue sender for `resolve_delegation` results.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolveOutboundSender {
+    tx: mpsc::Sender<(Message, usize)>,
+    control: mpsc::UnboundedSender<DaemonSocketControl>,
+    state: Arc<Mutex<ResolveOutboundState>>,
+    max_messages: usize,
+    max_bytes: usize,
+}
+
+/// Bounded per-connection outbound queue receiver drained by `run_daemon_connection`.
+pub(crate) struct ResolveOutboundReceiver {
+    rx: mpsc::Receiver<(Message, usize)>,
+    state: Arc<Mutex<ResolveOutboundState>>,
+}
+
+pub(crate) fn resolve_outbound_channel(
+    control: mpsc::UnboundedSender<DaemonSocketControl>,
+) -> (ResolveOutboundSender, ResolveOutboundReceiver) {
+    resolve_outbound_channel_with_limits(
+        control,
+        RESOLVE_RESULT_QUEUE_MAX_MESSAGES,
+        RESOLVE_RESULT_QUEUE_MAX_BYTES,
+    )
+}
+
+fn resolve_outbound_channel_with_limits(
+    control: mpsc::UnboundedSender<DaemonSocketControl>,
+    max_messages: usize,
+    max_bytes: usize,
+) -> (ResolveOutboundSender, ResolveOutboundReceiver) {
+    let (tx, rx) = mpsc::channel(max_messages.max(1));
+    let state = Arc::new(Mutex::new(ResolveOutboundState {
+        queued_messages: 0,
+        queued_bytes: 0,
+        overflow_signaled: false,
+        closed: false,
+    }));
+    (
+        ResolveOutboundSender {
+            tx,
+            control,
+            state: Arc::clone(&state),
+            max_messages,
+            max_bytes,
+        },
+        ResolveOutboundReceiver { rx, state },
+    )
+}
+
+impl ResolveOutboundSender {
+    pub(crate) fn try_send_text(&self, serialized: String) -> Result<(), ResolveQueueError> {
+        let frame_bytes = serialized.len();
+        let mut signal_overflow = false;
+        let result = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.closed || st.overflow_signaled {
+                Err(ResolveQueueError::Closed)
+            } else if st.queued_messages + 1 > self.max_messages
+                || st.queued_bytes.saturating_add(frame_bytes) > self.max_bytes
+            {
+                st.overflow_signaled = true;
+                st.closed = true;
+                signal_overflow = true;
+                Err(ResolveQueueError::Full)
+            } else {
+                match self
+                    .tx
+                    .try_send((Message::Text(serialized.into()), frame_bytes))
+                {
+                    Ok(()) => {
+                        st.queued_messages += 1;
+                        st.queued_bytes += frame_bytes;
+                        Ok(())
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        st.overflow_signaled = true;
+                        st.closed = true;
+                        signal_overflow = true;
+                        Err(ResolveQueueError::Full)
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        st.closed = true;
+                        Err(ResolveQueueError::Closed)
+                    }
+                }
+            }
+        };
+        if signal_overflow {
+            let _ = self.control.send(DaemonSocketControl::Close {
+                code: RESOLVE_QUEUE_FULL_CLOSE_CODE,
+                reason: RESOLVE_QUEUE_FULL_CLOSE_REASON,
+            });
+        }
+        result
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.closed || st.overflow_signaled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_messages(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queued_messages
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queued_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_overflowed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .overflow_signaled
+    }
+}
+
+impl ResolveOutboundReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<Message> {
+        let (msg, bytes) = self.rx.recv().await?;
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.queued_messages = st.queued_messages.saturating_sub(1);
+        st.queued_bytes = st.queued_bytes.saturating_sub(bytes);
+        Some(msg)
+    }
+
+    pub(crate) fn is_overflowed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .overflow_signaled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Result<Message, mpsc::error::TryRecvError> {
+        let (msg, bytes) = self.rx.try_recv()?;
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.queued_messages = st.queued_messages.saturating_sub(1);
+        st.queued_bytes = st.queued_bytes.saturating_sub(bytes);
+        Ok(msg)
+    }
+}
+
+impl Drop for ResolveOutboundReceiver {
+    fn drop(&mut self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.closed = true;
+        st.queued_messages = 0;
+        st.queued_bytes = 0;
+    }
+}
 
 #[derive(Debug)]
 struct ResolveLimiterInner {
@@ -91,6 +298,8 @@ struct ResolveLimiterInner {
     closed: bool,
     #[cfg(test)]
     pause_hook: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    before_send_hook: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 /// Per-WSS-connection concurrency & rate budget for `resolve_delegation`
@@ -158,6 +367,8 @@ impl ResolveConnectionLimiter {
                 closed: false,
                 #[cfg(test)]
                 pause_hook: None,
+                #[cfg(test)]
+                before_send_hook: None,
             })),
             #[cfg(test)]
             clock: None,
@@ -172,6 +383,7 @@ impl ResolveConnectionLimiter {
                 timestamps: VecDeque::new(),
                 closed: false,
                 pause_hook: None,
+                before_send_hook: None,
             })),
             clock: Some(clock),
         }
@@ -253,6 +465,44 @@ impl ResolveConnectionLimiter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.pause_hook.clone()
+        };
+        if let Some((entered, release)) = hook {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_before_send_hook(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.before_send_hook = Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_before_send_hook(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.before_send_hook = None;
+    }
+
+    #[cfg(test)]
+    async fn maybe_pause_before_send_for_test(&self) {
+        let hook = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.before_send_hook.clone()
         };
         if let Some((entered, release)) = hook {
             entered.notify_one();
@@ -4844,18 +5094,19 @@ pub(crate) async fn get_delegation_events_http(
     }
 }
 
-/// Send a `delegation_result` frame back to the parent Daemon, enforcing both
-/// parent generation fencing and strict 32 KiB / 64-target reject semantics
-/// (never trims targets, never truncates summary, never paginates).
-fn send_bounded_delegation_result(
+/// Validate and serialize a `delegation_result` frame with parent generation
+/// fencing and strict 32 KiB / 64-target reject semantics (never trims targets,
+/// never truncates summary, never paginates). Preserves `limit_exceeded` and
+/// `frame_too_large`; downgrades other structural validation errors to
+/// `internal_error` (N2). Returns `None` if generation is stale.
+fn encode_bounded_delegation_result(
     state: &AppState,
-    control: &mpsc::UnboundedSender<DaemonSocketControl>,
     environment_id: &str,
     generation: u64,
     result: DelegationResult,
-) {
+) -> Option<String> {
     if state.presence.current_generation(environment_id) != Some(generation) {
-        return;
+        return None;
     }
     let to_send = match validate_delegation_result(&result) {
         Ok(()) => result,
@@ -4881,23 +5132,64 @@ fn send_bounded_delegation_result(
             "internal_error",
         ),
     };
-    if let Ok(serialized) = serde_json::to_string(&to_send) {
-        if serialized.len() > MAX_DELEGATION_RESULT_FRAME_BYTES {
-            let fallback = compact_delegation_result_error(
-                to_send.call_id,
-                to_send.environment_id,
-                to_send.connection_generation,
-                to_send.parent_session_id,
-                "frame_too_large",
-            );
-            if let Ok(fallback_str) = serde_json::to_string(&fallback) {
-                let _ = control.send(DaemonSocketControl::Send(Message::Text(
-                    fallback_str.into(),
-                )));
-            }
-            return;
-        }
+    let serialized = serde_json::to_string(&to_send).ok()?;
+    if serialized.len() > MAX_DELEGATION_RESULT_FRAME_BYTES {
+        let fallback = compact_delegation_result_error(
+            to_send.call_id,
+            to_send.environment_id,
+            to_send.connection_generation,
+            to_send.parent_session_id,
+            "frame_too_large",
+        );
+        return serde_json::to_string(&fallback).ok();
+    }
+    Some(serialized)
+}
+
+/// Send a `delegation_result` frame back to the parent Daemon, enforcing both
+/// parent generation fencing and strict 32 KiB / 64-target reject semantics
+/// (never trims targets, never truncates summary, never paginates).
+fn send_bounded_delegation_result(
+    state: &AppState,
+    control: &mpsc::UnboundedSender<DaemonSocketControl>,
+    environment_id: &str,
+    generation: u64,
+    result: DelegationResult,
+) {
+    if let Some(serialized) =
+        encode_bounded_delegation_result(state, environment_id, generation, result)
+    {
         let _ = control.send(DaemonSocketControl::Send(Message::Text(serialized.into())));
+    }
+}
+
+/// Enqueue a `resolve_delegation` result into the per-connection bounded
+/// outbound queue, closing the connection cleanly (`4429`) and stopping the
+/// connection limiter if the queue is full (S5 #210 MEDIUM-2).
+fn send_bounded_resolve_result(
+    state: &AppState,
+    resolve_outbound: &ResolveOutboundSender,
+    resolve_limiter: &ResolveConnectionLimiter,
+    environment_id: &str,
+    generation: u64,
+    result: DelegationResult,
+) {
+    let call_id = result.call_id.clone();
+    let parent_session_id = result.parent_session_id.clone();
+    let Some(serialized) =
+        encode_bounded_delegation_result(state, environment_id, generation, result)
+    else {
+        return;
+    };
+    if let Err(ResolveQueueError::Full) = resolve_outbound.try_send_text(serialized) {
+        resolve_limiter.close_and_clear();
+        log_resolve_audit(
+            &call_id,
+            &parent_session_id,
+            generation,
+            "outbound_queue_full",
+            Duration::ZERO,
+        );
     }
 }
 
@@ -5147,6 +5439,7 @@ pub(crate) async fn handle_delegation_call(
     call: DelegationCall,
     control: mpsc::UnboundedSender<DaemonSocketControl>,
 ) {
+    let (resolve_outbound, _resolve_rx) = resolve_outbound_channel(control.clone());
     handle_delegation_call_with_limiter(
         state,
         conn_environment_id,
@@ -5154,13 +5447,16 @@ pub(crate) async fn handle_delegation_call(
         conn_generation,
         call,
         control,
-        ResolveConnectionLimiter::new(),
+        ResolveConnectionContext {
+            limiter: ResolveConnectionLimiter::new(),
+            outbound: resolve_outbound,
+        },
     )
     .await;
 }
 
 /// Branch A: Parent Daemon WSS `delegation_call` handler with per-connection
-/// `resolve_delegation` concurrency/rate limiter (S5 #210).
+/// `resolve_delegation` concurrency/rate limiter and bounded outbound queue (S5 #210).
 pub(crate) async fn handle_delegation_call_with_limiter(
     state: AppState,
     conn_environment_id: String,
@@ -5168,8 +5464,12 @@ pub(crate) async fn handle_delegation_call_with_limiter(
     conn_generation: u64,
     call: DelegationCall,
     control: mpsc::UnboundedSender<DaemonSocketControl>,
-    resolve_limiter: ResolveConnectionLimiter,
+    resolve_ctx: ResolveConnectionContext,
 ) {
+    let ResolveConnectionContext {
+        limiter: resolve_limiter,
+        outbound: resolve_outbound,
+    } = resolve_ctx;
     let started_at = std::time::Instant::now();
     let is_resolve = call.action == DelegationCallAction::ResolveDelegation;
 
@@ -5181,7 +5481,17 @@ pub(crate) async fn handle_delegation_call_with_limiter(
     {
         return;
     }
+    if is_resolve && resolve_outbound.is_closed() {
+        return;
+    }
     let reply_err = |code: &'static str| {
+        let frame = compact_delegation_result_error(
+            call.call_id.clone(),
+            conn_environment_id.clone(),
+            conn_generation,
+            call.parent_session_id.clone(),
+            code,
+        );
         if is_resolve {
             log_resolve_audit(
                 &call.call_id,
@@ -5190,21 +5500,23 @@ pub(crate) async fn handle_delegation_call_with_limiter(
                 code,
                 started_at.elapsed(),
             );
+            send_bounded_resolve_result(
+                &state,
+                &resolve_outbound,
+                &resolve_limiter,
+                &conn_environment_id,
+                conn_generation,
+                frame,
+            );
+        } else {
+            send_bounded_delegation_result(
+                &state,
+                &control,
+                &conn_environment_id,
+                conn_generation,
+                frame,
+            );
         }
-        let frame = compact_delegation_result_error(
-            call.call_id.clone(),
-            conn_environment_id.clone(),
-            conn_generation,
-            call.parent_session_id.clone(),
-            code,
-        );
-        send_bounded_delegation_result(
-            &state,
-            &control,
-            &conn_environment_id,
-            conn_generation,
-            frame,
-        );
     };
 
     // 2. For `resolve_delegation`, acquire connection-scoped budget (max 4
@@ -5245,7 +5557,100 @@ pub(crate) async fn handle_delegation_call_with_limiter(
         return;
     }
 
-    // 3. Owner account & parent_session binding to current parent WSS environment.
+    // 2b. `resolve_delegation` executes owner derivation, active environment
+    //     identity check, `delegation` capability check, parent session
+    //     account/environment check, and delegation lookup + EXISTS +
+    //     constant-time fingerprint comparison atomically in ONE database
+    //     mutex + SQLite read transaction (eliminating TOCTOU; B2), followed
+    //     by a pre-send live generation check.
+    if is_resolve {
+        let (Some(request_key), Some(fingerprint)) =
+            (call.request_key.as_deref(), call.fingerprint.as_deref())
+        else {
+            reply_err("invalid_request");
+            return;
+        };
+        // Lock order: read-only generation check -> Store database mutex -> SQLite read tx.
+        if state.presence.current_generation(&conn_environment_id) != Some(conn_generation) {
+            return;
+        }
+        let outcome = state.store.authorize_and_find_delegation_for_resolve(
+            &conn_environment_id,
+            &call.parent_session_id,
+            request_key,
+            fingerprint,
+        );
+        #[cfg(test)]
+        resolve_limiter.maybe_pause_before_send_for_test().await;
+        // Re-verify live generation right before enqueueing so any revocation
+        // or connection replacement during the query silently drops the result.
+        if state.presence.current_generation(&conn_environment_id) != Some(conn_generation) {
+            return;
+        }
+        match outcome {
+            Ok(DelegationResolveLookup::Match(record)) => {
+                let summary = record
+                    .result_summary_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<DelegationResultSummary>(raw).ok());
+                let next_action = if record.state == DelegationState::Uncertain
+                    || record.result_delivery_state == DelegationResultDeliveryState::Uncertain
+                {
+                    Some("get_delegation".to_owned())
+                } else {
+                    None
+                };
+                let frame = DelegationResult {
+                    message_type: DELEGATION_RESULT_TYPE.to_owned(),
+                    call_id: call.call_id.clone(),
+                    environment_id: conn_environment_id.clone(),
+                    connection_generation: conn_generation,
+                    parent_session_id: call.parent_session_id.clone(),
+                    ok: true,
+                    delegation_id: Some(record.id),
+                    state: Some(record.state),
+                    result_delivery_state: Some(record.result_delivery_state),
+                    summary,
+                    targets: None,
+                    next_action,
+                    error: None,
+                };
+                log_resolve_audit(
+                    &call.call_id,
+                    &call.parent_session_id,
+                    conn_generation,
+                    "match",
+                    started_at.elapsed(),
+                );
+                send_bounded_resolve_result(
+                    &state,
+                    &resolve_outbound,
+                    &resolve_limiter,
+                    &conn_environment_id,
+                    conn_generation,
+                    frame,
+                );
+            }
+            Ok(DelegationResolveLookup::Conflict) => {
+                reply_err("idempotency_conflict");
+            }
+            Ok(DelegationResolveLookup::NoRow) => {
+                reply_err("not_found");
+            }
+            Ok(DelegationResolveLookup::Forbidden) => {
+                reply_err("forbidden");
+            }
+            Ok(DelegationResolveLookup::EnvironmentRevoked) => {
+                reply_err("environment_revoked");
+            }
+            Err(_) => {
+                reply_err("internal_error");
+            }
+        }
+        return;
+    }
+
+    // 3. Owner account & parent_session binding to current parent WSS environment (legacy actions).
     let (account_id, username, parent_env_record) =
         match state.store.find_environment_owner(&conn_environment_id) {
             Ok(Some(owner)) => owner,
@@ -5287,11 +5692,7 @@ pub(crate) async fn handle_delegation_call_with_limiter(
         }
     };
     if parent_session.environment_id != conn_environment_id {
-        if is_resolve {
-            reply_err("not_found");
-        } else {
-            reply_err("binding_mismatch");
-        }
+        reply_err("binding_mismatch");
         return;
     }
 
@@ -5396,75 +5797,7 @@ pub(crate) async fn handle_delegation_call_with_limiter(
             );
         }
         DelegationCallAction::ResolveDelegation => {
-            let (Some(request_key), Some(fingerprint)) =
-                (call.request_key.as_deref(), call.fingerprint.as_deref())
-            else {
-                reply_err("invalid_request");
-                return;
-            };
-            // Lock order: read-only generation check -> Store database mutex -> SQLite read tx.
-            if state.presence.current_generation(&conn_environment_id) != Some(conn_generation) {
-                return;
-            }
-            match state.store.find_delegation_for_resolve(
-                account_id,
-                &call.parent_session_id,
-                &conn_environment_id,
-                request_key,
-                fingerprint,
-            ) {
-                Ok(DelegationResolveLookup::Match(record)) => {
-                    let summary = record
-                        .result_summary_json
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<DelegationResultSummary>(raw).ok());
-                    let next_action = if record.state == DelegationState::Uncertain
-                        || record.result_delivery_state == DelegationResultDeliveryState::Uncertain
-                    {
-                        Some("get_delegation".to_owned())
-                    } else {
-                        None
-                    };
-                    let frame = DelegationResult {
-                        message_type: DELEGATION_RESULT_TYPE.to_owned(),
-                        call_id: call.call_id.clone(),
-                        environment_id: conn_environment_id.clone(),
-                        connection_generation: conn_generation,
-                        parent_session_id: call.parent_session_id.clone(),
-                        ok: true,
-                        delegation_id: Some(record.id),
-                        state: Some(record.state),
-                        result_delivery_state: Some(record.result_delivery_state),
-                        summary,
-                        targets: None,
-                        next_action,
-                        error: None,
-                    };
-                    log_resolve_audit(
-                        &call.call_id,
-                        &call.parent_session_id,
-                        conn_generation,
-                        "match",
-                        started_at.elapsed(),
-                    );
-                    send_bounded_delegation_result(
-                        &state,
-                        &control,
-                        &conn_environment_id,
-                        conn_generation,
-                        frame,
-                    );
-                }
-                Ok(DelegationResolveLookup::Conflict) => {
-                    reply_err("idempotency_conflict");
-                }
-                Ok(DelegationResolveLookup::NoRow) => {
-                    reply_err("not_found");
-                }
-                Err(_) => {
-                    reply_err("internal_error");
-                }
-            }
+            // Handled atomically in step 2b above.
         }
         DelegationCallAction::DelegateTask => {
             let (Some(request_key), Some(task_text)) =
@@ -10527,17 +10860,21 @@ mod target_handle_unit_tests {
         }));
         let (entered, release) = limiter.install_pause_hook();
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (resolve_tx, mut resolve_rx) = resolve_outbound_channel(tx.clone());
         let mut tasks = Vec::new();
         for i in 0..RESOLVE_DELEGATION_MAX_CONCURRENT_PER_CONN {
             let st = h.state.clone();
             let env = h.env_id.clone();
             let g = h.generation;
             let tx_i = tx.clone();
-            let lim = limiter.clone();
+            let ctx = ResolveConnectionContext {
+                limiter: limiter.clone(),
+                outbound: resolve_tx.clone(),
+            };
             let call = make_resolve(&format!("call_conc_{i:014}"), g, rk, &fp);
             tasks.push(tokio::spawn(async move {
-                handle_delegation_call_with_limiter(st, env, "alice".into(), g, call, tx_i, lim)
+                handle_delegation_call_with_limiter(st, env, "alice".into(), g, call, tx_i, ctx)
                     .await;
             }));
             tokio::time::timeout(Duration::from_secs(2), entered.notified())
@@ -10563,7 +10900,8 @@ mod target_handle_unit_tests {
         // and N1 stale call do 0 DB access!
         {
             let (release_db, db_thread) = hold_db_lock(&h.state.store);
-            let (tx5, mut rx5) = mpsc::unbounded_channel();
+            let (tx5, _ctrl5) = mpsc::unbounded_channel();
+            let (out5, mut rx5) = resolve_outbound_channel(tx5.clone());
             handle_delegation_call_with_limiter(
                 h.state.clone(),
                 h.env_id.clone(),
@@ -10571,12 +10909,13 @@ mod target_handle_unit_tests {
                 h.generation,
                 make_resolve("call_conc_5th_0123456789", h.generation, rk, &fp),
                 tx5,
-                limiter.clone(),
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out5,
+                },
             )
             .await;
-            let DaemonSocketControl::Send(Message::Text(txt)) =
-                rx5.try_recv().expect("5th must reply limit_exceeded")
-            else {
+            let Message::Text(txt) = rx5.try_recv().expect("5th must reply limit_exceeded") else {
                 panic!("expected text frame");
             };
             let res5: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
@@ -10584,7 +10923,8 @@ mod target_handle_unit_tests {
             assert_eq!(res5.error.as_deref(), Some("limit_exceeded"));
 
             // N1: stale call.connection_generation while saturated -> silently dropped (0 frames).
-            let (tx_stale, mut rx_stale) = mpsc::unbounded_channel();
+            let (tx_stale, mut ctrl_stale) = mpsc::unbounded_channel();
+            let (out_stale, mut rx_stale) = resolve_outbound_channel(tx_stale.clone());
             handle_delegation_call_with_limiter(
                 h.state.clone(),
                 h.env_id.clone(),
@@ -10592,11 +10932,14 @@ mod target_handle_unit_tests {
                 h.generation,
                 make_resolve("call_conc_stale_01234567", h.generation - 1, rk, &fp),
                 tx_stale,
-                limiter.clone(),
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_stale,
+                },
             )
             .await;
             assert!(
-                rx_stale.try_recv().is_err(),
+                rx_stale.try_recv().is_err() && ctrl_stale.try_recv().is_err(),
                 "N1: stale generation must be silently dropped even when concurrency is saturated"
             );
             let _ = release_db.send(());
@@ -10617,9 +10960,7 @@ mod target_handle_unit_tests {
         }
         assert_eq!(limiter.in_flight(), 0);
         for _ in 0..3 {
-            let DaemonSocketControl::Send(Message::Text(txt)) =
-                rx.try_recv().expect("expected match result")
-            else {
+            let Message::Text(txt) = resolve_rx.try_recv().expect("expected match result") else {
                 panic!("expected text frame");
             };
             let res: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
@@ -10638,7 +10979,8 @@ mod target_handle_unit_tests {
         offset_ms.store(2_000, Ordering::SeqCst);
         let mut expected_ok = 0;
         for i in 0..RESOLVE_DELEGATION_MAX_PER_SEC_PER_CONN {
-            let (tx_i, mut rx_i) = mpsc::unbounded_channel();
+            let (tx_i, _ctrl_i) = mpsc::unbounded_channel();
+            let (out_i, mut rx_i) = resolve_outbound_channel(tx_i.clone());
             let call = match i % 5 {
                 0 => make_resolve(&format!("call_win_{i:015}"), h.generation, rk, &fp),
                 1 => make_resolve(&format!("call_win_{i:015}"), h.generation, "rk-none", &fp),
@@ -10666,10 +11008,13 @@ mod target_handle_unit_tests {
                 h.generation,
                 call,
                 tx_i,
-                limiter.clone(),
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_i,
+                },
             )
             .await;
-            let DaemonSocketControl::Send(Message::Text(txt)) = rx_i.try_recv().unwrap() else {
+            let Message::Text(txt) = rx_i.try_recv().unwrap() else {
                 panic!("expected text frame");
             };
             let res: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
@@ -10692,7 +11037,8 @@ mod target_handle_unit_tests {
         offset_ms.store(2_500, Ordering::SeqCst);
         {
             let (release_db, db_thread) = hold_db_lock(&h.state.store);
-            let (tx31, mut rx31) = mpsc::unbounded_channel();
+            let (tx31, _ctrl31) = mpsc::unbounded_channel();
+            let (out31, mut rx31) = resolve_outbound_channel(tx31.clone());
             handle_delegation_call_with_limiter(
                 h.state.clone(),
                 h.env_id.clone(),
@@ -10700,10 +11046,13 @@ mod target_handle_unit_tests {
                 h.generation,
                 make_resolve("call_win_31_0123456789ab", h.generation, rk, &fp),
                 tx31,
-                limiter.clone(),
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out31,
+                },
             )
             .await;
-            let DaemonSocketControl::Send(Message::Text(txt)) = rx31.try_recv().unwrap() else {
+            let Message::Text(txt) = rx31.try_recv().unwrap() else {
                 panic!("expected text frame");
             };
             let res31: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
@@ -10711,7 +11060,8 @@ mod target_handle_unit_tests {
             assert_eq!(res31.error.as_deref(), Some("limit_exceeded"));
 
             // N1: live generation replaced/disconnected while 30/sec is exhausted -> silent drop!
-            let (tx_old_live, mut rx_old_live) = mpsc::unbounded_channel();
+            let (tx_old_live, mut ctrl_old_live) = mpsc::unbounded_channel();
+            let (out_old_live, mut rx_old_live) = resolve_outbound_channel(tx_old_live.clone());
             let old_gen = h.generation;
             // Temporarily register a newer generation for h.env_id in targets/presence.
             let _new_conn = h.state.targets.connect(&h.env_id).unwrap();
@@ -10724,11 +11074,14 @@ mod target_handle_unit_tests {
                 old_gen,
                 make_resolve("call_win_n1_live_0123456", old_gen, rk, &fp),
                 tx_old_live,
-                limiter.clone(),
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_old_live,
+                },
             )
             .await;
             assert!(
-                rx_old_live.try_recv().is_err(),
+                rx_old_live.try_recv().is_err() && ctrl_old_live.try_recv().is_err(),
                 "N1: replaced live generation must silently drop even when 30/sec is exhausted"
             );
 
@@ -10736,7 +11089,8 @@ mod target_handle_unit_tests {
             offset_ms.store(3_000, Ordering::SeqCst);
             let _ = release_db.send(());
             db_thread.join().unwrap();
-            let (tx_after, mut rx_after) = mpsc::unbounded_channel();
+            let (tx_after, _ctrl_after) = mpsc::unbounded_channel();
+            let (out_after, mut rx_after) = resolve_outbound_channel(tx_after.clone());
             handle_delegation_call_with_limiter(
                 h.state.clone(),
                 h.env_id.clone(),
@@ -10744,10 +11098,13 @@ mod target_handle_unit_tests {
                 new_gen,
                 make_resolve("call_win_after_012345678", new_gen, rk, &fp),
                 tx_after,
-                limiter.clone(),
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_after,
+                },
             )
             .await;
-            let DaemonSocketControl::Send(Message::Text(txt)) = rx_after.try_recv().unwrap() else {
+            let Message::Text(txt) = rx_after.try_recv().unwrap() else {
                 panic!("expected text frame");
             };
             let res_after: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
@@ -10774,7 +11131,8 @@ mod target_handle_unit_tests {
             .unwrap();
         }
         let live_gen = h.state.presence.current_generation(&h.env_id).unwrap();
-        let (tx_fail, mut rx_fail) = mpsc::unbounded_channel();
+        let (tx_fail, _ctrl_fail) = mpsc::unbounded_channel();
+        let (out_fail, mut rx_fail) = resolve_outbound_channel(tx_fail.clone());
         handle_delegation_call_with_limiter(
             h.state.clone(),
             h.env_id.clone(),
@@ -10782,10 +11140,13 @@ mod target_handle_unit_tests {
             live_gen,
             make_resolve("call_failed_proj_0123456", live_gen, rk, &fp),
             tx_fail,
-            limiter.clone(),
+            ResolveConnectionContext {
+                limiter: limiter.clone(),
+                outbound: out_fail,
+            },
         )
         .await;
-        let DaemonSocketControl::Send(Message::Text(txt)) = rx_fail.try_recv().unwrap() else {
+        let Message::Text(txt) = rx_fail.try_recv().unwrap() else {
             panic!("expected text frame");
         };
         let res_fail: DelegationResult = serde_json::from_str(txt.as_str()).unwrap();
@@ -10824,5 +11185,420 @@ mod target_handle_unit_tests {
         assert!(guard_lim.is_closed());
         assert_eq!(guard_lim.window_len(), 0);
         assert!(guard_lim.try_acquire().is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_delegation_b2_atomic_toctou_races_fail_closed_without_leak() {
+        let h = ProductionHarness::new(1_892_000_000);
+        let fp = "c".repeat(64);
+        let rk = "rk-b2-toctou-1";
+        let dlg_id = "dlg_b2_toctou_0123456789abcd";
+        let secret_summary = "sensitive-b2-summary-must-never-leak";
+        let new_dlg = NewDelegation {
+            id: dlg_id,
+            account_id: 1,
+            parent_session_id: &h.parent_ses,
+            caller_kind: DelegationPrincipalKind::ParentSession,
+            caller_id: &h.parent_ses,
+            parent_environment_id: Some(&h.env_id),
+            request_key: rk,
+            fingerprint: &fp,
+            target_environment_id: &h.env_id,
+            target_instance_id: "opencode-work",
+            target_system_account: "alice",
+            target_directory: "/work/link",
+            target_canonical_directory: "/real/c1",
+            target_provider_id: "openai",
+            target_model_id: "gpt-5",
+            target_variant: "default",
+            target_connection_generation: h.generation,
+            task_text: "b2 race task",
+            references_json: "[]",
+            child_request_id: "creq_b2_race_0123456789abcde",
+            reserved_child_session_id: "ses_child_b2_0123456789abcde",
+        };
+        assert!(matches!(
+            h.state.store.create_delegation(new_dlg, None, 10).unwrap(),
+            StartDelegationResult::Created(_)
+        ));
+        {
+            let conn = h.state.store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE delegations SET state = 'succeeded', result_delivery_state = 'delivered',
+                 result_event_id = id || ':result', result_delivered_at = 21, terminal_at = 20,
+                 result_summary_json = ?1 WHERE id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&DelegationResultSummary {
+                        text: secret_summary.into(),
+                        truncated: false,
+                        error_code: None,
+                    })
+                    .unwrap(),
+                    dlg_id
+                ],
+            )
+            .unwrap();
+        }
+
+        let make_resolve = |call_id: &str, gen_val: u64| DelegationCall {
+            message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+            call_id: call_id.to_owned(),
+            environment_id: h.env_id.clone(),
+            connection_generation: gen_val,
+            parent_session_id: h.parent_ses.clone(),
+            expected_system_account: "alice".into(),
+            action: DelegationCallAction::ResolveDelegation,
+            request_key: Some(rk.to_owned()),
+            fingerprint: Some(fp.clone()),
+            delegation_id: None,
+            target: None,
+            target_handle: None,
+            task_text: None,
+            wait_timeout_secs: None,
+            references: None,
+        };
+
+        let assert_no_leak = |raw: &str| {
+            assert!(!raw.contains(dlg_id), "leaked delegation_id: {raw}");
+            assert!(!raw.contains(secret_summary), "leaked summary: {raw}");
+            assert!(!raw.contains(&fp), "leaked fingerprint: {raw}");
+        };
+
+        // --- Race 1: Capability revoke commits BEFORE atomic read tx acquires DB mutex ---
+        // Linearization order: Resolve enters handler & acquires permit -> capability revoke
+        // commits while paused -> Resolve runs single atomic read tx -> fail-closed `forbidden`.
+        {
+            let limiter = ResolveConnectionLimiter::new();
+            let (entered, release) = limiter.install_pause_hook();
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = resolve_outbound_channel(ctrl_tx.clone());
+            let task = tokio::spawn(handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                make_resolve("call_b2_cap_rev_01234567", h.generation),
+                ctrl_tx,
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_tx,
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("entered pause hook");
+            // Commit capability revoke before Resolve enters DB transaction.
+            {
+                let conn = h.state.store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE accounts SET capabilities = '[\"read_targets\"]' WHERE id = 1",
+                    [],
+                )
+                .unwrap();
+            }
+            let changes_before = h.state.store.conn.lock().unwrap().total_changes();
+            limiter.clear_pause_hook();
+            release.notify_one();
+            task.await.unwrap();
+            assert_eq!(
+                h.state.store.conn.lock().unwrap().total_changes(),
+                changes_before,
+                "Resolve must remain strictly read-only"
+            );
+            assert_eq!(limiter.in_flight(), 0);
+            let Message::Text(raw) = out_rx.try_recv().expect("expected forbidden reply") else {
+                panic!("expected text");
+            };
+            assert_no_leak(raw.as_str());
+            let parsed: DelegationResult = serde_json::from_str(raw.as_str()).unwrap();
+            assert!(!parsed.ok);
+            assert_eq!(parsed.error.as_deref(), Some("forbidden"));
+            assert!(parsed.delegation_id.is_none());
+            assert!(parsed.summary.is_none());
+            assert!(ctrl_rx.try_recv().is_err());
+
+            // Restore capability for subsequent races.
+            h.state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE accounts SET capabilities = '[\"read_targets\",\"write_sessions\",\"delegation\",\"files\"]' WHERE id = 1",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // --- Race 2: Environment identity DB revoke commits BEFORE atomic read tx ---
+        {
+            let limiter = ResolveConnectionLimiter::new();
+            let (entered, release) = limiter.install_pause_hook();
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = resolve_outbound_channel(ctrl_tx.clone());
+            let task = tokio::spawn(handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                h.generation,
+                make_resolve("call_b2_env_db_rev_01234", h.generation),
+                ctrl_tx,
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_tx,
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("entered pause hook");
+            h.state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = ?1",
+                    rusqlite::params![&h.env_id],
+                )
+                .unwrap();
+            limiter.clear_pause_hook();
+            release.notify_one();
+            task.await.unwrap();
+            assert_eq!(limiter.in_flight(), 0);
+            let Message::Text(raw) = out_rx
+                .try_recv()
+                .expect("expected environment_revoked reply")
+            else {
+                panic!("expected text");
+            };
+            assert_no_leak(raw.as_str());
+            let parsed: DelegationResult = serde_json::from_str(raw.as_str()).unwrap();
+            assert!(!parsed.ok);
+            assert_eq!(parsed.error.as_deref(), Some("environment_revoked"));
+            assert!(ctrl_rx.try_recv().is_err());
+
+            h.state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE environment_identities SET status = 'active' WHERE environment_id = ?1",
+                    rusqlite::params![&h.env_id],
+                )
+                .unwrap();
+        }
+
+        // --- Race 3: Revocation / generation invalidation DURING query (after read tx, before send) ---
+        // Even though the atomic read tx returned Match, live generation is invalidated before
+        // sending -> pre-send fencing MUST silently drop (0 frames sent, 0 leak).
+        {
+            let limiter = ResolveConnectionLimiter::new();
+            let (entered, release) = limiter.install_before_send_hook();
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = resolve_outbound_channel(ctrl_tx.clone());
+            let old_gen = h.state.presence.current_generation(&h.env_id).unwrap();
+            let task = tokio::spawn(handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                old_gen,
+                make_resolve("call_b2_during_rev_01234", old_gen),
+                ctrl_tx,
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_tx,
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("entered before_send hook after Match");
+            // Replace live generation (simulating disconnect/revoke/takeover during query).
+            let _replacement = h.state.targets.connect(&h.env_id).unwrap();
+            assert_ne!(
+                h.state.presence.current_generation(&h.env_id),
+                Some(old_gen)
+            );
+            limiter.clear_before_send_hook();
+            release.notify_one();
+            task.await.unwrap();
+            assert_eq!(limiter.in_flight(), 0);
+            assert!(
+                out_rx.try_recv().is_err() && ctrl_rx.try_recv().is_err(),
+                "invalidated generation before send MUST silently drop Match without leaking"
+            );
+        }
+
+        // --- Race 4: Parent session deleted BEFORE atomic read tx (delegation row still exists) ---
+        {
+            let live_gen = h.state.presence.current_generation(&h.env_id).unwrap();
+            let limiter = ResolveConnectionLimiter::new();
+            let (entered, release) = limiter.install_pause_hook();
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = resolve_outbound_channel(ctrl_tx.clone());
+            let task = tokio::spawn(handle_delegation_call_with_limiter(
+                h.state.clone(),
+                h.env_id.clone(),
+                "alice".into(),
+                live_gen,
+                make_resolve("call_b2_ses_del_01234567", live_gen),
+                ctrl_tx,
+                ResolveConnectionContext {
+                    limiter: limiter.clone(),
+                    outbound: out_tx,
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("entered pause hook");
+            {
+                let conn = h.state.store.conn.lock().unwrap();
+                conn.execute(
+                    "DELETE FROM chat_sessions WHERE id = ?1",
+                    rusqlite::params![&h.parent_ses],
+                )
+                .unwrap();
+                let remaining_sessions: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                        rusqlite::params![&h.parent_ses],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(remaining_sessions, 0);
+            }
+            let changes_before = h.state.store.conn.lock().unwrap().total_changes();
+            limiter.clear_pause_hook();
+            release.notify_one();
+            task.await.unwrap();
+            assert_eq!(
+                h.state.store.conn.lock().unwrap().total_changes(),
+                changes_before
+            );
+            assert_eq!(limiter.in_flight(), 0);
+            let Message::Text(raw) = out_rx.try_recv().expect("expected not_found reply") else {
+                panic!("expected text");
+            };
+            assert_no_leak(raw.as_str());
+            let parsed: DelegationResult = serde_json::from_str(raw.as_str()).unwrap();
+            assert!(!parsed.ok);
+            assert_eq!(parsed.error.as_deref(), Some("not_found"));
+            assert!(parsed.delegation_id.is_none());
+            assert!(parsed.summary.is_none());
+            assert!(ctrl_rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_outbound_bounded_queue_enforces_message_and_byte_caps_without_panic() {
+        // 1. Message cap (RESOLVE_RESULT_QUEUE_MAX_MESSAGES = 8): 9th overflows, emits exactly
+        //    ONE Close(4429, "resolve_queue_full"), and 100 further sends never grow memory or panic.
+        {
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (tx, rx) = resolve_outbound_channel(ctrl_tx);
+            let small_payload = "{\"ok\":true}".to_owned();
+            for i in 0..RESOLVE_RESULT_QUEUE_MAX_MESSAGES {
+                tx.try_send_text(small_payload.clone())
+                    .unwrap_or_else(|e| panic!("msg {i} within cap must succeed: {e:?}"));
+            }
+            assert_eq!(tx.queued_messages(), RESOLVE_RESULT_QUEUE_MAX_MESSAGES);
+            assert_eq!(
+                tx.queued_bytes(),
+                RESOLVE_RESULT_QUEUE_MAX_MESSAGES * small_payload.len()
+            );
+            assert!(!tx.is_overflowed());
+            assert!(ctrl_rx.try_recv().is_err());
+
+            // 9th overflows -> Err(Full), single Close(4429) on control.
+            assert_eq!(
+                tx.try_send_text(small_payload.clone()),
+                Err(ResolveQueueError::Full)
+            );
+            assert!(tx.is_overflowed());
+            assert!(rx.is_overflowed());
+            assert!(tx.is_closed());
+            match ctrl_rx.try_recv().expect("expected single close signal") {
+                DaemonSocketControl::Close { code, reason } => {
+                    assert_eq!(code, RESOLVE_QUEUE_FULL_CLOSE_CODE);
+                    assert_eq!(reason, RESOLVE_QUEUE_FULL_CLOSE_REASON);
+                }
+                _ => panic!("expected Close control message"),
+            }
+
+            // 100 more sends after overflow -> all Err(Closed), 0 queue growth, 0 extra control msgs.
+            for _ in 0..100 {
+                assert_eq!(
+                    tx.try_send_text(small_payload.clone()),
+                    Err(ResolveQueueError::Closed)
+                );
+            }
+            assert_eq!(tx.queued_messages(), RESOLVE_RESULT_QUEUE_MAX_MESSAGES);
+            assert_eq!(
+                tx.queued_bytes(),
+                RESOLVE_RESULT_QUEUE_MAX_MESSAGES * small_payload.len()
+            );
+            assert!(
+                ctrl_rx.try_recv().is_err(),
+                "overflow must emit at most ONE coalesced Close control message"
+            );
+
+            // Dropping receiver clears counters cleanly.
+            drop(rx);
+            assert_eq!(tx.queued_messages(), 0);
+            assert_eq!(tx.queued_bytes(), 0);
+        }
+
+        // 2. Byte cap (RESOLVE_RESULT_QUEUE_MAX_BYTES = 128 KiB = 4 * 32 KiB):
+        //    4 max-size 32 KiB frames succeed; 5th (even tiny) hits byte cap and closes 4429.
+        {
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = resolve_outbound_channel(ctrl_tx);
+            let max_frame = "x".repeat(MAX_DELEGATION_RESULT_FRAME_BYTES);
+            for i in 0..4 {
+                tx.try_send_text(max_frame.clone())
+                    .unwrap_or_else(|e| panic!("max frame {i} within 128 KiB cap: {e:?}"));
+            }
+            assert_eq!(tx.queued_messages(), 4);
+            assert_eq!(tx.queued_bytes(), RESOLVE_RESULT_QUEUE_MAX_BYTES);
+
+            // 5th frame (1 byte) exceeds byte cap -> Err(Full) + Close(4429).
+            assert_eq!(
+                tx.try_send_text("!".to_owned()),
+                Err(ResolveQueueError::Full)
+            );
+            assert_eq!(tx.queued_messages(), 4);
+            assert_eq!(tx.queued_bytes(), RESOLVE_RESULT_QUEUE_MAX_BYTES);
+            match ctrl_rx.try_recv().expect("expected Close(4429)") {
+                DaemonSocketControl::Close { code, reason } => {
+                    assert_eq!(code, RESOLVE_QUEUE_FULL_CLOSE_CODE);
+                    assert_eq!(reason, RESOLVE_QUEUE_FULL_CLOSE_REASON);
+                }
+                _ => panic!("expected Close"),
+            }
+            assert!(ctrl_rx.try_recv().is_err());
+
+            // Draining updates both counts accurately.
+            let _ = rx.try_recv().unwrap();
+            assert_eq!(tx.queued_messages(), 3);
+            assert_eq!(tx.queued_bytes(), 3 * MAX_DELEGATION_RESULT_FRAME_BYTES);
+        }
+
+        // 3. Normal disconnect (receiver dropped without overflow) -> clean Err(Closed), 0 Close sent.
+        {
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (tx, rx) = resolve_outbound_channel(ctrl_tx);
+            tx.try_send_text("hello".to_owned()).unwrap();
+            assert_eq!(tx.queued_messages(), 1);
+            assert_eq!(tx.queued_bytes(), 5);
+            drop(rx);
+            assert!(tx.is_closed());
+            assert_eq!(tx.queued_messages(), 0);
+            assert_eq!(tx.queued_bytes(), 0);
+            assert_eq!(
+                tx.try_send_text("after-drop".to_owned()),
+                Err(ResolveQueueError::Closed)
+            );
+            assert!(ctrl_rx.try_recv().is_err());
+        }
     }
 }

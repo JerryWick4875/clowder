@@ -16,19 +16,26 @@
      - **Handler validation 层**：仅处理已成功解析的 DTO；JSON `null` 等价缺失。`resolve_delegation` 要求合法 `request_key` 与非 null 合法 `fingerprint`，拒绝非 null `target_handle`/`target`/`delegation_id`/`task_text`/`wait_timeout_secs`/`references`（返回 `invalid_request`）。旧 `list_targets` / `get_delegation` 保留既有的合法 `wait_timeout_secs <= 60` 兼容面，拒绝非 null `fingerprint` 与 `target_handle`（`fingerprint: null` 等价缺失并接受）；`delegate_task` 保持 #195 `target`/`target_handle` 互斥合同并拒绝非 null `fingerprint`。
    - 响应复用 `delegation_result`：命中时 `ok=true`、`error=null`（即使委派处于 `uncertain` 或 `failed`，绝不把 `record.error_code` 写入 `ok=true` 响应），`state` 或 `result_delivery_state` 为 `uncertain` 时设置 `next_action="get_delegation"`。调用方拿到 `delegation_id` 后显式调用既有 `get_delegation`。
 
-2. **无 Schema 变更与专用只读 SQLite Helper**
+2. **无 Schema 变更与单事务原子授权+查询 SQLite Helper**
    - SQLite 保持 schema v8，不新增表、列、索引或迁移。
-   - 新增专用只读 `Store::find_delegation_for_resolve`，不复用无环境条件的 `find_delegation_by_idempotency`，也不沿用 HTTP 读路径的 `parent_environment_id IS NULL` 特例。
-   - 在单个 database mutex 与单个 SQLite read transaction 内完成查询与判定：固定谓词 `account_id = 认证 owner`、`caller_kind = 'parent_session'`、`caller_id = parent_session_id`、`parent_session_id = 请求值`、`request_key = 请求值`、`parent_environment_id IS NOT NULL AND parent_environment_id = 当前认证环境`，并通过 `EXISTS (SELECT 1 FROM chat_sessions ...)` 核对父会话归属与环境，在同一读取边界内用常量时间比较判定 `Match` / `Conflict`（`idempotency_conflict`，不泄漏 ID/摘要/指纹）/ `NoRow`（`not_found`）。查询直接命中既有唯一索引 `idx_delegations_idempotency`。
+   - 新增专用只读 `Store::authorize_and_find_delegation_for_resolve`，不复用无环境条件的 `find_delegation_by_idempotency`，也不沿用 HTTP 读路径的 `parent_environment_id IS NULL` 特例。
+   - 在**单个 database mutex 与单个 SQLite read transaction** 内原子完成全部授权与查询（消除 capability/session 撤销与查询分离的 TOCTOU）：
+     1. 派生当前认证 `environment_id` 的 owner/account 并核对 `environment_identities.status = 'active'`（已撤销返回 `environment_revoked`）；
+     2. 核对 owner 当前 `delegation` capability（缺失返回 `forbidden`）；
+     3. 核对 `parent_session_id` 属于该 owner 且绑定当前认证 `environment_id`（已删除、跨账户或跨环境统一返回 `not_found`）；
+     4. 命中既有唯一索引 `idx_delegations_idempotency`，固定谓词 `account_id = 认证 owner`、`caller_kind = 'parent_session'`、`caller_id = parent_session_id`、`parent_session_id = 请求值`、`request_key = 请求值`、`parent_environment_id IS NOT NULL AND parent_environment_id = 当前认证环境`，并通过 `EXISTS (SELECT 1 FROM chat_sessions ...)` 再次核对父会话归属与环境，在同一读取边界内用常量时间比较判定 `Match` / `Conflict`（`idempotency_conflict`，不泄漏 ID/摘要/指纹）/ `NoRow`（`not_found`）。
+   - 发送前保留 live `connection_generation` 复核：若查询期间连接被替换、断开或环境被撤销导致代次失效，静默丢弃不发送成功结果；先于事务提交的 capability 撤销、环境撤销或父会话删除严格 fail-closed。
    - 纯读零写：不创建委派、不探测目标、不发送 `delegation_submit`、不写事件、不推进状态或 epoch。同 account 跨 environment、未知 parent、未知环境或 HTTP 起源行统一返回 `not_found`（不改变旧 `get_delegation` 的既有 `binding_mismatch` 行为）。
 
-3. **限流、锁序与错误降级边界**
+3. **限流、有界输出队列、锁序与错误降级边界**
    - 固定优先级（实现复评 N1）：先做只读 `connection_generation` 检查（旧 generation 始终静默丢弃，优先于限流），再在任何 owner/session/Store/DB 访问前获取每连接 Resolve 预算（每连接最多 4 并发、每秒最多 30 次滑动窗口）。超限返回 `limit_exceeded`；RAII permit 在所有成功、错误、早退、generation 丢弃、取消和 task panic/drop 路径释放；连接断开时清理窗口状态并关闭限流器，绝不跨 generation 复用。
-   - 锁序固定为 `当前连接 generation 只读检查 → Store database mutex → SQLite read transaction`，database mutex 不跨 await。
-   - `send_bounded_delegation_result` 保留 `limit_exceeded` 与 `frame_too_large` 原错误码，其他结果结构校验错误统一降级为 `internal_error`（复评 N2）。审计日志仅记录脱敏 `call_digest`、`parent_digest`、`generation`、`outcome` 与耗时桶，不记录明文 key、fingerprint、ID 或原始 JSON。
+   - 每连接独立的有界 Resolve 输出队列（`RESOLVE_RESULT_QUEUE_MAX_MESSAGES = 8` 条、`RESOLVE_RESULT_QUEUE_MAX_BYTES = 128 KiB`，与单帧 32 KiB 预算对齐）：阻塞/慢写端场景下内存严格有上限；任一上限触达时确定性关闭限流器、丢弃后续 Resolve 帧，并向连接循环发送单次合并关闭信号（WSS 关闭码 `4429`，reason `resolve_queue_full`），不 panic、不无限增长，并保留写超时、generation fencing 与断连资源清理；不影响旧 action 与正常突发语义。
+   - 锁序固定为 `当前连接 generation 只读检查 → Store database mutex → SQLite read transaction → 发送前 generation 复核 → 有界输出队列`，database mutex 不跨 await。
+   - `send_bounded_delegation_result` / `send_bounded_resolve_result` 共用编码逻辑，保留 `limit_exceeded` 与 `frame_too_large` 原错误码，其他结果结构校验错误统一降级为 `internal_error`（复评 N2）。审计日志仅记录脱敏 `call_digest`、`parent_digest`、`generation`、`outcome` 与耗时桶，不记录明文 key、fingerprint、ID 或原始 JSON。
 
-4. **缩小后的威胁模型与重启边界**
-   - **威胁模型**：Server 只认证 WSS 的 owner/account/environment/system account 与活跃 `connection_generation`。`parent_session_id` 是受信父 Daemon 的断言；Server 校验该会话存在且属于当前认证 account 与 environment，但不引入 Server 级 parent-session 凭据。同一 account、同一 environment 下兄弟父会话之间的隔离由 #107 的受认证本地 IPC bridge、父会话 binding 与工具可见性保证；跨 account 与跨 environment 由 Server 严格 fail-closed。
+4. **缩小后的威胁模型、残余风险裁决（#215）与重启边界**
+   - **缩小后的威胁模型与残余风险（安全裁决已接受，Follow-up #215）**：Server 只认证 WSS 的 owner/account/environment/system account 与活跃 `connection_generation`，**不持有、也不新增 Server 级 parent-session credential**，因此 **Server 不提供同一 account、同一 environment 下兄弟 `parent_session_id` 的凭据级隔离**。`parent_session_id` 是受信父 Daemon 的断言；Server 仅校验该会话存在且属于当前认证 account 与 environment，跨 account 与跨 environment 由 Server 严格 fail-closed。
+   - **#107 / #215 必须承接的边界**：同一 account、同一 environment 下兄弟 parent 的隔离是已知并经安全裁决接受的残余风险，跟踪于 **#215**（归 #107 承接）：#107 受认证本地 IPC bridge 必须强制 parent-session binding 与工具可见性隔离，绝不将 recovery tuple（`request_key` + `fingerprint`）暴露给兄弟 parent 或通用工具调用方，并补齐同环境兄弟 parent 伪造 `parent_session_id` 的拒绝测试。若未来产品要求 Server 级直接隔离同环境兄弟 parent，须另票设计 parent-session capability/token，不在 #210/#107 隐式引入。
    - **Server 重启**：SQLite v8 持久化保存 delegation 行、`request_key` 与 `fingerprint`，Server 重启恢复后即可再次只读 Resolve，不自动重发 child。
    - **Daemon 重启边界（留 #107）**：#210 不实现、不测试 #107 的 durable recovery journal、Resolve sender/result route、MCP 工具注入或 Daemon 重启恢复；Daemon 重启后的 B4 端到端恢复必须等待 #107 另行修订并冻结 journal 原子提交、fsync/崩溃语义、容量淘汰、死信与清理规则。
 
