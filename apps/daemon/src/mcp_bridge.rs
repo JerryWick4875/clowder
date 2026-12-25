@@ -9746,9 +9746,28 @@ mod tests {
     use std::process::{ChildStdin, ChildStdout};
     use std::sync::atomic::AtomicUsize;
 
-    /// Serializes `fork()`-using tests against `flock()`/`/proc/self/fd` tests
-    /// so a concurrent `fork()` without `execve` cannot inherit another test's
-    /// `flock`ed FD during parallel `cargo test`.
+    /// Serializes every test that is sensitive to process-wide state during
+    /// parallel `cargo test`:
+    ///
+    /// - tests that `fork()` (a child inherits every FD of this process, so a
+    ///   concurrent `flock`ed FD stays locked in the child until it exits, and
+    ///   the owning test would never see its lock released);
+    /// - tests that take or re-acquire production `flock`s (`instance.lock`,
+    ///   instance dir) or assert `assert_flocks_reacquirable`;
+    /// - tests that compare the `/proc/self/fd` count before/after (any other
+    ///   test opening or closing an FD in between would skew the count);
+    /// - tests that touch the process-wide `LINGERING_RUNTIME_REAPERS` registry
+    ///   (`retain_lingering*`, `reap_lingering`, `lingering_snapshot`, and the
+    ///   `BridgeRuntimeCleanupGuard` Drop path that feeds it).
+    ///
+    /// Every other test in this module that opens any FD at all (sockets, pipes,
+    /// pinned directories, tokio runtimes, `McpBridgeHost`) MUST also take this
+    /// lock so the FD-count assertions above stay deterministic. Pure in-memory
+    /// tests (scanner, fake syscalls) run outside the lock.
+    ///
+    /// Sync `#[test]`s take it with `blocking_lock()` (never from inside a
+    /// runtime), async tests with `.lock().await`; helpers never re-acquire it
+    /// (tokio's mutex is not reentrant).
     static PROCESS_ISOLATED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn make_secure_tempdir() -> tempfile::TempDir {
@@ -9809,6 +9828,9 @@ mod tests {
 
     #[test]
     fn t02_procfs_only_close_fds_ge_5_closes_real_non_cloexec_fds_and_dir_fd() {
+        // The forked child inherits every FD of this process until it closes
+        // them, so hold the process-isolation lock for its whole lifetime.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         // Test in a forked child so we never touch the test runner's own FDs,
         // and simultaneously prove `close_fds_ge_5_with(&ProcfsOnlySyscalls)` is
         // 100% async-signal-safe after `fork()`.
@@ -10985,6 +11007,9 @@ mod tests {
 
     #[tokio::test]
     async fn t10_bounded_stdio_line_reader_enforces_exact_cap() {
+        // The tokio runtime owned by this test keeps driver FDs open for its
+        // whole lifetime; serialize it against the `/proc/self/fd` count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let exact = format!("{}\n", "a".repeat(MAX_STDIO_LINE_BYTES));
         let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(exact.into_bytes()));
         let mut buf = Vec::new();
@@ -11063,6 +11088,9 @@ mod tests {
 
     #[test]
     fn t11_fake_reaper_covers_d_state_eintr_echild_einval_foreign_inode_and_handoff_fail() {
+        // Holds pinned directory FDs and writes ledgers: serialize against the
+        // fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
         let rt_root = tmp.path().join("rt");
         let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_root).unwrap();
@@ -11399,6 +11427,10 @@ mod tests {
 
     #[test]
     fn t12_fake_sweep_retains_ledger_on_sigkill_poll_timeout_and_cleans_on_pollin() {
+        // Every sweep iteration takes and releases BOTH production flocks of the
+        // stale instance dir; a concurrently forked child inheriting that FD
+        // would keep the lock and turn the next sweep into a "live" skip.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
         let rt_path = tmp.path().join("rt");
         let root = PinnedRuntimeDir::open_or_create_0700(&rt_path).unwrap();
@@ -11543,6 +11575,9 @@ mod tests {
 
     #[tokio::test]
     async fn t04_t05_t06_t10_host_session_handshake_cas_replay_revoke_and_dos_matrix() {
+        // Real SOCK_SEQPACKET pairs + pinned directory FDs: serialize against the
+        // fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
         let rt_dir = tmp.path().join("rt");
         let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
@@ -11787,6 +11822,9 @@ mod tests {
 
     #[test]
     fn t05_proc_stat_parser_and_exact_6_segment_cmdline() {
+        // `read_proc_stat_raw(self)` opens `/proc/self/stat` (transient FD):
+        // keep it out of the FD-count tests' measurement windows.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         // Real `/proc/self/stat` parses cleanly.
         let pid = unsafe { libc::getpid() } as u32;
         let st = read_proc_stat_raw(pid).unwrap().expect("self stat");
@@ -12719,6 +12757,10 @@ mod tests {
     /// panic when those mutexes are poisoned.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b3_drop_strictly_nonblocking_under_mutex_contention_and_poison() {
+        // Multi-thread runtime, pipes, pinned dirs, and a real `McpBridgeHost`
+        // (holds both production flocks until its off-thread cleanup finishes):
+        // serialize against the fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
         let rt_dir = tmp.path().join("rt_b3");
         let pinned_root = PinnedRuntimeDir::open_or_create_0700(&rt_dir).unwrap();
@@ -13085,6 +13127,10 @@ mod tests {
     #[test]
     fn b4_walk_parents_verifies_every_ancestor_uid_mode_and_symlink() {
         use std::os::unix::fs::PermissionsExt;
+
+        // `PinnedRuntimeDir::open_*` opens (and closes) real directory FDs:
+        // keep those out of the FD-count tests' measurement windows.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
 
         // --- Part 1: Real filesystem tree (no root required) ---
         let tmp = make_secure_tempdir();
@@ -13462,6 +13508,11 @@ mod tests {
     /// 3. `WipeVecGuard` explicitly zeroes its raw Hello buffer on drop.
     #[test]
     fn nonblocking_shutdown_cleanup_residual_reaper_eintr_and_hello_wipe() {
+        // Real `BridgeRuntimeInstance` (both flocks) + `McpBridgeHost` + pinned
+        // dirs + a tokio runtime: serialize against the fork / flock / FD-count
+        // tests. Taken here, outside any runtime, so `blocking_lock()` is legal
+        // even though the body later runs `rt_tokio.block_on(..)` under the guard.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
 
         // 1. `BridgeRuntimeInstance::shutdown` error observability on foreign-inode `owner.json`.
@@ -13640,6 +13691,9 @@ mod tests {
     /// is strictly lock-free.
     #[tokio::test]
     async fn b3_1_drop_rollback_guard_and_exited_process_strictly_nonblocking_and_handoff() {
+        // `create_exclusive_lock_file` (real flock) + pinned dirs + reaper
+        // threads: serialize against the fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
         let host_pid = unsafe { libc::getpid() as u32 };
 
@@ -13974,6 +14028,10 @@ mod tests {
     /// retains ledgers on disk, and reconciles stale grants/quotas cleanly.
     #[tokio::test]
     async fn b3_2_handoff_full_and_disconnected_never_silently_dropped() {
+        // Several real `McpBridgeHost`s / `BridgeRuntimeInstance`s hold both
+        // production flocks while their off-thread reapers run: serialize
+        // against the fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
 
         // --- Part 1: `CleanupGrant` Full & Disconnected (contended grants/quotas + residuals) ---
@@ -14364,6 +14422,9 @@ mod tests {
     ///    are strictly fail-closed handshake rejections (never stale-sweep deletions).
     #[test]
     fn nonblocking_write_atomic_ledger_post_stat_failure_and_handshake_flatten_audit() {
+        // Pinned directory + atomic ledger writes (real FDs): keep them out of
+        // the FD-count tests' measurement windows.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
         let dir_path = tmp.path().join("ledger_post_stat");
         let pinned = PinnedRuntimeDir::open_or_create_0700(&dir_path).unwrap();
@@ -14561,6 +14622,9 @@ mod tests {
             }
         }
 
+        // Real `McpBridgeHost`s hold both production flocks until their (gated)
+        // reapers finish: serialize against the fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
 
         // Helper to build a real `McpBridgeHost` whose live reaper uses a small
@@ -14813,6 +14877,11 @@ mod tests {
 
     #[tokio::test]
     async fn b3_1_runtime_cleanup_guard_drop_never_runs_sync_shutdown_and_supports_handoff() {
+        // Real `BridgeRuntimeInstance`s (both flocks) + `McpBridgeHost`, and the
+        // production `BridgeRuntimeCleanupGuard::drop` path feeds the
+        // process-wide lingering registry: serialize against the other fork /
+        // flock / FD-count / registry tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
         let locked_exe = LockedBinary::current_exe().expect("lock current exe");
 
@@ -15013,6 +15082,42 @@ mod tests {
         );
     }
 
+    /// Budget for re-acquiring a production `flock` that must have been released.
+    ///
+    /// Within this module every fork / flock / FD-count test is serialized by
+    /// `PROCESS_ISOLATED_TEST_LOCK`, so a *leaked* lock (an FD still owned by
+    /// this process or one of its threads) never becomes available. What the
+    /// lock cannot cover are child processes spawned by tests of *other*
+    /// modules in the same test binary (`Command` + `pre_exec` => `fork()` +
+    /// `execve`): between `fork()` and `execve()` such a child holds a copy of
+    /// every FD of this process, including an `flock`ed `instance.lock` this
+    /// test has just closed, and the copy disappears when `execve()` closes
+    /// `O_CLOEXEC` FDs a few milliseconds later. A bounded wait keeps the
+    /// assertion strict against real leaks while tolerating that transient.
+    const FLOCK_REACQUIRE_BUDGET: Duration = Duration::from_secs(3);
+
+    /// Tries `flock(LOCK_EX | LOCK_NB)` on `fd` until it succeeds or
+    /// `FLOCK_REACQUIRE_BUDGET` elapses. Returns `Err(errno)`; only
+    /// `EWOULDBLOCK` (= `EAGAIN` on Linux, lock momentarily held elsewhere) is
+    /// retried, any other error is returned at once so a closed/invalid FD
+    /// still fails immediately.
+    fn flock_exclusive_bounded(fd: std::os::fd::RawFd) -> Result<(), i32> {
+        let deadline = Instant::now() + FLOCK_REACQUIRE_BUDGET;
+        loop {
+            // SAFETY: `fd` is an open, owned FD of the caller.
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(());
+            }
+            let errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if errno != libc::EWOULDBLOCK || Instant::now() >= deadline {
+                return Err(errno);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Asserts that BOTH production flocks of an instance directory (`instance.lock`
     /// and the directory fd itself) can be re-acquired, i.e. nothing still holds the
     /// instance (no leaked lock / fd after the lingering owner dropped it).
@@ -15023,9 +15128,9 @@ mod tests {
             .open(inst_path.join("instance.lock"))
             .expect("open instance.lock");
         assert_eq!(
-            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0,
-            "instance.lock flock must have been released"
+            flock_exclusive_bounded(lock_file.as_raw_fd()),
+            Ok(()),
+            "instance.lock flock must have been released (within {FLOCK_REACQUIRE_BUDGET:?})"
         );
         let dir_c = std::ffi::CString::new(inst_path.to_str().unwrap()).unwrap();
         // SAFETY: opening the retained 0700 instance directory owned by this test.
@@ -15037,9 +15142,9 @@ mod tests {
         };
         assert!(dir_fd >= 0, "open inst dir");
         assert_eq!(
-            unsafe { libc::flock(dir_fd, libc::LOCK_EX | libc::LOCK_NB) },
-            0,
-            "inst_dirfd flock must have been released"
+            flock_exclusive_bounded(dir_fd),
+            Ok(()),
+            "inst_dirfd flock must have been released (within {FLOCK_REACQUIRE_BUDGET:?})"
         );
         // SAFETY: `dir_fd` was just opened and verified `>= 0`.
         unsafe {
@@ -15080,6 +15185,12 @@ mod tests {
     /// become re-acquirable) and leaves the ledgers on disk for the next startup sweep.
     #[test]
     fn b1_production_shutdown_now_with_wedged_reaper_is_bounded_retains_ledgers_and_keeps_owner() {
+        // Holds both production flocks, hands the still-alive reaper to the
+        // process-wide lingering registry, and asserts the flocks are
+        // re-acquirable once the registry dropped the instance: a forked child
+        // of another test would inherit the lock FD and keep `flock` held, and
+        // another registry consumer could reap this entry first.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
         let locked_exe = LockedBinary::current_exe().expect("lock current exe");
         let rt_dir = tmp.path().join("b1_shutdown_wedged");
@@ -15215,6 +15326,9 @@ mod tests {
             }
         }
 
+        // Same isolation as the sibling test above: production flocks +
+        // process-wide lingering registry + flock re-acquire assertion.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
         let locked_exe = LockedBinary::current_exe().expect("lock current exe");
         let rt_dir = tmp.path().join("b1_shutdown_syscall");
@@ -15337,6 +15451,11 @@ mod tests {
     /// non-blocking retain used by `Drop` falls back to detach under contention.
     #[test]
     fn b1_lingering_owner_retains_reaps_exports_residuals_and_releases_locks() {
+        // Directly mutates the process-wide registry (`retain_lingering*`,
+        // `reap_lingering`, a held `lingering_registry()` lock) and asserts the
+        // production flocks are re-acquirable: must not overlap any other
+        // registry / fork / FD-count test.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let tmp = make_secure_tempdir();
         let locked_exe = LockedBinary::current_exe().expect("lock current exe");
         let owner_pid = std::process::id();
@@ -15452,6 +15571,10 @@ mod tests {
     /// `ShutdownRuntime` handoff queued behind it.
     #[test]
     fn b1_runtime_cleanup_worker_stop_and_join_is_bounded_when_reaper_wedged() {
+        // Part 2 holds a real `BridgeRuntimeInstance` and ends with a flock
+        // re-acquire assertion: serialize against the fork / flock / FD-count
+        // tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
         let owner_pid = std::process::id();
 
         // --- Part 1: production `spawn_dedicated()`, wedged on `residuals` ---
@@ -15654,15 +15777,16 @@ mod tests {
 
         // Prove the abandoned handoff released BOTH flocks (no leaked lock):
         // after the last handle is gone, a fresh open + non-blocking exclusive
-        // `flock` on `instance.lock` and on the instance dir must succeed.
+        // `flock` on `instance.lock` and on the instance dir must succeed
+        // (bounded wait, see `FLOCK_REACQUIRE_BUDGET`).
         let lock_file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(inst_path.join("instance.lock"))
             .expect("open instance.lock");
         assert_eq!(
-            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0,
+            flock_exclusive_bounded(lock_file.as_raw_fd()),
+            Ok(()),
             "instance.lock flock must have been released by the abandoned handoff"
         );
         let dir_c = std::ffi::CString::new(inst_path.to_str().unwrap()).unwrap();
@@ -15675,8 +15799,8 @@ mod tests {
         };
         assert!(dir_fd >= 0, "open inst dir");
         assert_eq!(
-            unsafe { libc::flock(dir_fd, libc::LOCK_EX | libc::LOCK_NB) },
-            0,
+            flock_exclusive_bounded(dir_fd),
+            Ok(()),
             "inst_dirfd flock must have been released by the abandoned handoff"
         );
         // SAFETY: `dir_fd` was just opened and verified `>= 0`.
@@ -15825,6 +15949,9 @@ mod tests {
     /// `ResidualReason::RuntimeCleanupFailed` observably in host snapshots & shutdown reports.
     #[tokio::test]
     async fn nonblocking_production_ledger_residual_sink_surfaces_runtime_cleanup_failed() {
+        // Real `McpBridgeHost` + `acquire_with` with real production flocks:
+        // serialize against the fork / flock / FD-count tests.
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
         let tmp = make_secure_tempdir();
 
         // 1. Production `McpBridgeHost` residual sink wired through
