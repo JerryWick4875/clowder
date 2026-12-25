@@ -1739,6 +1739,51 @@ struct ActiveRequest {
     cancel_requested: std::sync::Arc<AtomicBool>,
 }
 
+struct ActiveRequestCleanupGuard {
+    active_requests: std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
+    key: ActiveRequestKey,
+    ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
+    armed: bool,
+}
+
+impl ActiveRequestCleanupGuard {
+    fn new(
+        active_requests: std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
+        key: ActiveRequestKey,
+        ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
+    ) -> Self {
+        Self {
+            active_requests,
+            key,
+            ready_tx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveRequestCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ready_tx.send_if_modified(|value| {
+                if value.is_none() {
+                    *value = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.key);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PendingInteractionKey {
     session_id: String,
@@ -2646,42 +2691,11 @@ impl ChatService {
                 (adapter_tx, adapter_rx, cancel_requested)
             }
         };
-        struct ActiveRequestCleanupGuard {
-            active_requests:
-                std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
-            key: ActiveRequestKey,
-            ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
-            armed: bool,
-        }
-        impl ActiveRequestCleanupGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl Drop for ActiveRequestCleanupGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.ready_tx.send_if_modified(|value| {
-                        if value.is_none() {
-                            *value = Some(None);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    self.active_requests
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&self.key);
-                }
-            }
-        }
-        let mut active_guard = ActiveRequestCleanupGuard {
-            active_requests: std::sync::Arc::clone(&self.active_requests),
-            key: active_key.clone(),
-            ready_tx: ready_tx.clone(),
-            armed: true,
-        };
+        let mut active_guard = ActiveRequestCleanupGuard::new(
+            std::sync::Arc::clone(&self.active_requests),
+            active_key.clone(),
+            ready_tx.clone(),
+        );
         if cancel_requested.load(Ordering::SeqCst) || *child.cancel.borrow() {
             let _ = ready_tx.send(Some(None));
             self.clear_active_request(&active_key).await;
@@ -4804,6 +4818,53 @@ impl ChatService {
         self.clear_request_interactions(key).await;
     }
 
+    fn insert_active_request_placeholder(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        key: ActiveRequestKey,
+    ) -> tokio::sync::watch::Sender<AdapterResolution> {
+        let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
+        self.active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                key,
+                ActiveRequest {
+                    environment_id,
+                    instance_id,
+                    native_session_id,
+                    adapter: adapter_rx,
+                    adapter_tx: adapter_tx.clone(),
+                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                    cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
+                },
+            );
+        adapter_tx
+    }
+
+    fn register_active_request_placeholder(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        session_id: String,
+        request_id: String,
+    ) -> ActiveRequestCleanupGuard {
+        let key = ActiveRequestKey {
+            session_id,
+            request_id,
+        };
+        let ready_tx = self.insert_active_request_placeholder(
+            environment_id,
+            instance_id,
+            native_session_id,
+            key.clone(),
+        );
+        ActiveRequestCleanupGuard::new(std::sync::Arc::clone(&self.active_requests), key, ready_tx)
+    }
+
     /// Reserve a child request before its submit ACK is visible. The turn
     /// runner adopts this exact entry, so a cancel racing the ACK cannot see a
     /// missing request and the runner cannot replace a cancellation gate.
@@ -4819,22 +4880,12 @@ impl ChatService {
             session_id,
             request_id,
         };
-        let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
-        self.active_requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                key,
-                ActiveRequest {
-                    environment_id,
-                    instance_id,
-                    native_session_id,
-                    adapter: adapter_rx,
-                    adapter_tx,
-                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                    cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
-                },
-            );
+        let _ = self.insert_active_request_placeholder(
+            environment_id,
+            instance_id,
+            native_session_id,
+            key,
+        );
     }
 
     pub(crate) async fn clear_delegation_child_active_by_request(&self, request_id: &str) {
@@ -5803,6 +5854,16 @@ impl ChatService {
             return;
         }
         drop(session_guard);
+        // Reserve the cancellable request before publishing the accepted ACK
+        // so a chat_stop racing the native_turn_lock wait window never sees
+        // NotActive; run_turn adopts this exact entry after acquiring the lock.
+        let placeholder_guard = self.register_active_request_placeholder(
+            submit.environment_id.clone(),
+            submit.instance_id.clone(),
+            native_session_id.clone(),
+            submit.session_id.clone(),
+            submit.request_id.clone(),
+        );
         self.send_ack(&replies, self.ack_frame(&submit, true, None));
         let completed = self.spawn_turn(
             submit,
@@ -5812,6 +5873,7 @@ impl ChatService {
             model,
             native_session_id,
             ephemeral_adapter,
+            placeholder_guard,
         );
         // Preserve the caller's completion semantics without owning the actual
         // execution future. Aborting this wait during WSS teardown cannot drop
@@ -5829,6 +5891,7 @@ impl ChatService {
         model: ModelSelection,
         native_session_id: String,
         ephemeral_adapter: Option<std::sync::Arc<dyn AgentAdapter>>,
+        placeholder_guard: ActiveRequestCleanupGuard,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let key = ActiveRequestKey {
             session_id: submit.session_id.clone(),
@@ -5840,6 +5903,7 @@ impl ChatService {
         let mut tasks = self.turn_tasks.lock().unwrap_or_else(|p| p.into_inner());
         tasks.retain(|_, task| !task.is_finished());
         if self.shutting_down.load(Ordering::SeqCst) {
+            drop(placeholder_guard);
             if let Some(adapter) = ephemeral_adapter {
                 tokio::spawn(async move {
                     adapter.shutdown().await;
@@ -5857,6 +5921,7 @@ impl ChatService {
                     &model,
                     &native_session_id,
                     ephemeral_adapter,
+                    placeholder_guard,
                 )
                 .await;
             service
@@ -5880,6 +5945,7 @@ impl ChatService {
         model: &ModelSelection,
         native_session_id: &str,
         ephemeral_adapter: Option<std::sync::Arc<dyn AgentAdapter>>,
+        mut active_guard: ActiveRequestCleanupGuard,
     ) {
         // Cross-adapter per-native-session mutual exclusion lives at the
         // service layer so adapter cache eviction can never bypass it.
@@ -5891,26 +5957,34 @@ impl ChatService {
             session_id: submit.session_id.clone(),
             request_id: submit.request_id.clone(),
         };
-        // Register the active turn before resolving/launching the adapter so
-        // chat_stop can never race ahead and observe not_active during a cold
-        // adapter launch; handle_stop waits on this watch channel until the
-        // adapter + opaque turn handle result is published.
-        let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
-        self.active_requests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                active_key.clone(),
-                ActiveRequest {
-                    environment_id: submit.environment_id.clone(),
-                    instance_id: submit.instance_id.clone(),
-                    native_session_id: native_session_id.to_owned(),
-                    adapter: adapter_rx,
-                    adapter_tx: adapter_tx.clone(),
-                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                    cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
-                },
-            );
+        // Adopt the pre-ACK placeholder registered before send_ack(ok=true) so
+        // chat_stop waiting across native_turn_lock observes the same readiness
+        // watch channel; fall back to inserting one if absent.
+        let adapter_tx = {
+            let mut active_requests = self
+                .active_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(active) = active_requests.get(&active_key) {
+                active.adapter_tx.clone()
+            } else {
+                let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
+                active_requests.insert(
+                    active_key.clone(),
+                    ActiveRequest {
+                        environment_id: submit.environment_id.clone(),
+                        instance_id: submit.instance_id.clone(),
+                        native_session_id: native_session_id.to_owned(),
+                        adapter: adapter_rx,
+                        adapter_tx: adapter_tx.clone(),
+                        stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                        cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
+                    },
+                );
+                adapter_tx
+            }
+        };
+        active_guard.ready_tx = adapter_tx.clone();
         let launch_options = AdapterLaunchOptions {
             mcp_injection: options.mcp_injection.clone(),
             config_options: options.config_options.clone(),
@@ -5935,7 +6009,16 @@ impl ChatService {
             startup,
         )
         .await;
+        active_guard.ready_tx.send_if_modified(|value| {
+            if value.is_none() {
+                *value = Some(None);
+                true
+            } else {
+                false
+            }
+        });
         self.clear_active_request(&active_key).await;
+        active_guard.disarm();
     }
 
     async fn run_turn_inner(

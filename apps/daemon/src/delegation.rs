@@ -156,6 +156,7 @@ struct ChildState {
     fingerprint: SubmitFingerprint,
     ack: DelegationSubmitAck,
     terminal: bool,
+    terminal_claimed: bool,
     terminal_state: Option<DelegationTerminalState>,
     next_seq: u64,
     outbox_bytes: usize,
@@ -487,8 +488,16 @@ impl DelegationService {
 
     /// Second-stage validation and full child lifecycle for one valid submit.
     pub async fn handle_submit(self: &Arc<Self>, submit: DelegationSubmit) {
-        let submit_guard = self.submit_lock.lock().await;
-        if !self.is_connected() {
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let submit_guard = tokio::select! {
+            biased;
+            () = wait_for_watch_true(&mut cancel_rx) => return,
+            guard = self.submit_lock.lock() => guard,
+        };
+        if !self.is_connected() || *cancel_rx.borrow() {
             return;
         }
         if submit.environment_id != self.environment_id {
@@ -687,6 +696,7 @@ impl DelegationService {
                     fingerprint,
                     ack: success_ack.clone(),
                     terminal: false,
+                    terminal_claimed: false,
                     terminal_state: None,
                     next_seq: 1,
                     outbox_bytes: 0,
@@ -823,7 +833,9 @@ impl DelegationService {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .children
                     .get(child_request_id)
-                    .is_some_and(|child| child.cancel_requested && !child.terminal);
+                    .is_some_and(|child| {
+                        child.cancel_requested && !child.terminal && !child.terminal_claimed
+                    });
                 if explicitly_cancelled {
                     let _ = self
                         .emit_terminal(
@@ -866,12 +878,14 @@ impl DelegationService {
         event: DelegationEventData,
     ) -> Result<(), ChatError> {
         {
-            let state = self
+            let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match state.children.get(child_request_id) {
-                Some(child) if !child.terminal => {}
+            match state.children.get_mut(child_request_id) {
+                Some(child) if !child.terminal && !child.terminal_claimed => {
+                    child.terminal_claimed = true;
+                }
                 _ => return Ok(()),
             }
         }
@@ -899,6 +913,7 @@ impl DelegationService {
             && !child.terminal
         {
             child.terminal = true;
+            child.terminal_claimed = true;
             child.terminal_state = terminal_state;
             became_terminal = true;
         }
@@ -981,7 +996,11 @@ impl DelegationService {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     match state.children.get_mut(child_request_id) {
-                        Some(child) if !child.terminal && !child.text_progress_sent => {
+                        Some(child)
+                            if !child.terminal
+                                && !child.terminal_claimed
+                                && !child.text_progress_sent =>
+                        {
                             child.text_progress_sent = true;
                             true
                         }
@@ -1034,7 +1053,7 @@ impl DelegationService {
             let Some(child) = state.children.get(child_request_id) else {
                 return Ok(());
             };
-            if child.terminal {
+            if child.terminal || (!is_terminal && child.terminal_claimed) {
                 return Ok(());
             }
             if validate_delegation_event_data(&event).is_err() {
@@ -1319,8 +1338,9 @@ impl DelegationService {
     /// emitting anything to the dead connection. No persistence or replay.
     pub async fn disconnect(&self) {
         self.cancel_tx.send(true).ok();
+        if let Ok(mut out_tx) =
+            tokio::time::timeout(Duration::from_millis(250), self.out_tx.lock()).await
         {
-            let mut out_tx = self.out_tx.lock().await;
             out_tx.take();
         }
         {
@@ -1466,19 +1486,42 @@ impl DelegationService {
     }
 
     async fn send_out(&self, message: Message) -> bool {
-        // Serialize sends with disconnect: once disconnect takes the sender no
-        // in-flight clone can enqueue a later frame.
-        let out_tx = self.out_tx.lock().await;
+        // Serialize sends with disconnect: once disconnect signals cancel_tx or
+        // takes the sender no in-flight clone can enqueue a later frame, and
+        // full-outbox backpressure cannot block disconnect teardown.
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        let out_tx = tokio::select! {
+            biased;
+            () = wait_for_watch_true(&mut cancel_rx) => return false,
+            guard = self.out_tx.lock() => guard,
+        };
+        if *cancel_rx.borrow() {
+            return false;
+        }
         let Some(sender) = out_tx.as_ref() else {
             return false;
         };
-        if sender.send(message).await.is_ok() {
+        let send_result = tokio::select! {
+            biased;
+            () = wait_for_watch_true(&mut cancel_rx) => return false,
+            res = sender.send(message) => res,
+        };
+        if send_result.is_ok() {
             return true;
         }
         drop(out_tx);
-        {
-            let mut out_tx = self.out_tx.lock().await;
-            out_tx.take();
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_watch_true(&mut cancel_rx) => return false,
+            mut out_tx = self.out_tx.lock() => {
+                out_tx.take();
+            }
         }
         let mut state = self
             .state
@@ -1491,6 +1534,14 @@ impl DelegationService {
         state.outbox.clear();
         state.outbox_bytes_total = 0;
         false
+    }
+}
+
+async fn wait_for_watch_true(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -1573,5 +1624,124 @@ fn compact_limit_terminal() -> DelegationEventData {
         state: DelegationTerminalState::Incomplete,
         error_code: Some("limit_exceeded".to_owned()),
         summary: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::targets::current_system_account;
+
+    #[tokio::test]
+    async fn emit_terminal_concurrent_calls_emit_at_most_one_frame() {
+        let work = tempfile::tempdir().unwrap();
+        let account = current_system_account().unwrap();
+        let chat =
+            Arc::new(ChatService::new("env_unit", account, Vec::new(), work.path()).unwrap());
+        // Capacity 1 pre-filled with a sentinel forces the first emit_terminal
+        // call to suspend inside send_out after releasing self.state lock and
+        // before mark_child_terminal runs, exposing any non-atomic claim race.
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Message::Text("sentinel".into())).unwrap();
+
+        let service = DelegationService::new(chat, Some(1), tx);
+        let child_request_id = "creq_unit_0123456789abcdef01";
+        let delegation_id = "dlg_unit_0123456789abcdef012";
+        let child_session_id = "ses_unit_0123456789abcdef012";
+        let ack = DelegationSubmitAck {
+            message_type: DELEGATION_SUBMIT_ACK_TYPE.to_owned(),
+            delegation_id: delegation_id.to_owned(),
+            child_request_id: child_request_id.to_owned(),
+            child_session_id: child_session_id.to_owned(),
+            environment_id: "env_unit".to_owned(),
+            connection_generation: 1,
+            ok: true,
+            error: None,
+            interactions: Vec::new(),
+            supports_interrupt: true,
+            supports_delegation: true,
+        };
+        {
+            let mut state = service.state.lock().unwrap();
+            state.active.insert(child_request_id.to_owned());
+            state.children.insert(
+                child_request_id.to_owned(),
+                ChildState {
+                    fingerprint: SubmitFingerprint {
+                        digest: [0u8; 32],
+                        delegation_id: delegation_id.to_owned(),
+                        child_session_id: child_session_id.to_owned(),
+                    },
+                    ack,
+                    terminal: false,
+                    terminal_claimed: false,
+                    terminal_state: None,
+                    next_seq: 1,
+                    outbox_bytes: 0,
+                    text_progress_sent: false,
+                    cancel_requested: false,
+                },
+            );
+        }
+
+        let terminal_a = DelegationEventData::Terminal {
+            state: DelegationTerminalState::Succeeded,
+            error_code: None,
+            summary: None,
+        };
+        let terminal_b = DelegationEventData::Terminal {
+            state: DelegationTerminalState::Cancelled,
+            error_code: None,
+            summary: None,
+        };
+        let progress = DelegationEventData::Progress {
+            summary: "generating_response".to_owned(),
+        };
+
+        let drain_task = tokio::spawn(async move {
+            // Yield so concurrent emit_terminal calls race while the channel
+            // is full, then drain the sentinel and collect every emitted frame.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let sentinel = rx.recv().await.expect("sentinel frame");
+            assert_eq!(sentinel.into_text().unwrap().as_str(), "sentinel");
+            let mut emitted = Vec::new();
+            while let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                emitted.push(msg.into_text().unwrap().to_string());
+            }
+            emitted
+        });
+
+        let (res_a, res_b, res_progress) = tokio::join!(
+            service.emit_terminal(child_request_id, terminal_a),
+            service.emit_terminal(child_request_id, terminal_b),
+            async {
+                tokio::task::yield_now().await;
+                service.enqueue_event(child_request_id, progress).await
+            },
+        );
+        assert!(res_a.is_ok());
+        assert!(res_b.is_ok());
+        assert!(res_progress.is_ok());
+
+        let emitted = drain_task.await.unwrap();
+        assert_eq!(
+            emitted.len(),
+            1,
+            "concurrent emit_terminal calls must emit exactly one frame, got {emitted:?}"
+        );
+        let frame: DelegationEventFrame = serde_json::from_str(&emitted[0]).unwrap();
+        assert_eq!(frame.message_type, DELEGATION_EVENT_TYPE);
+        assert_eq!(frame.daemon_seq, 1);
+        assert!(matches!(frame.event, DelegationEventData::Terminal { .. }));
+
+        let state = service.state.lock().unwrap();
+        let child = state.children.get(child_request_id).expect("child state");
+        assert!(child.terminal);
+        assert!(child.terminal_claimed);
+        assert_eq!(child.next_seq, 2, "must consume exactly one daemon_seq");
+        assert!(!state.active.contains(child_request_id));
     }
 }
