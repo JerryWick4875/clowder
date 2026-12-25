@@ -4920,10 +4920,11 @@ mod linux_impl {
     ///   call `stop_and_join()` (outside `Drop`) so the idle thread exits cleanly.
     ///   The join is BOUNDED (B1): a reaper wedged in a blocking path never
     ///   blocks daemon exit; see `RuntimeReaperStopOutcome::TimedOut`.
-    /// - Cancellation / `Drop` path: drop `BridgeRuntimeCleanupWorker` without
-    ///   joining (strictly non-blocking); the detached thread finishes the
-    ///   handed-off `ShutdownRuntime` command, observes channel disconnect, and
-    ///   exits on its own.
+    /// - Cancellation / `Drop` path: the guard hands the worker to the
+    ///   process-wide lingering owner without joining (strictly non-blocking,
+    ///   `retain_lingering_nonblocking`); the thread finishes the handed-off
+    ///   `ShutdownRuntime` command, observes channel disconnect, and exits on
+    ///   its own; `reap_lingering()` later joins it and exports its residuals.
     pub struct BridgeRuntimeCleanupWorker {
         pub(super) thread: Option<std::thread::JoinHandle<()>>,
         pub(super) residuals: Arc<Mutex<Vec<ResidualProcess>>>,
@@ -4942,6 +4943,30 @@ mod linux_impl {
             out
         }
 
+        /// Best-effort residual snapshot that never waits on the residuals
+        /// mutex (`try_lock`): whatever the mutex does not yield right now is
+        /// read from the wait-free fallback ring instead. Used on bounded
+        /// exit paths right after a `ReaperHandoffFailed` was recorded via
+        /// `record_residual_nonblocking`, which stores into exactly one of the
+        /// two sinks, so the record is always observable here.
+        pub fn try_residual_snapshot(&self) -> Vec<ResidualProcess> {
+            let mut out = match self.residuals.try_lock() {
+                Ok(guard) => guard.clone(),
+                Err(TryLockError::Poisoned(poison)) => poison.into_inner().clone(),
+                Err(TryLockError::WouldBlock) => Vec::new(),
+            };
+            self.handoff_fallback.snapshot_into(&mut out);
+            out
+        }
+
+        /// `true` once the dedicated reaper thread has exited (or was already
+        /// joined); never blocks.
+        pub(super) fn reaper_finished(&self) -> bool {
+            self.thread
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished())
+        }
+
         /// Explicitly stops and joins the dedicated runtime-cleanup reaper on
         /// normal (non-Drop) exit paths after the paired handoff has been dropped.
         ///
@@ -4950,12 +4975,14 @@ mod linux_impl {
         /// `RUNTIME_REAPER_JOIN_BUDGET` for the thread to finish. `join()` is
         /// only called after `is_finished()` so it returns immediately. On
         /// timeout the reaper may be wedged anywhere (e.g. `safe_unlinkat`,
-        /// `safe_rmdir_child`); the caller is never blocked, a
+        /// `safe_rmdir_child`); the caller is never blocked and a
         /// `ReaperHandoffFailed` residual is recorded lock-free (the reaper may
-        /// itself be blocked on the residuals mutex), ledgers are retained for
-        /// the next startup sweep, and the live `JoinHandle` stays owned here so
-        /// a later call can join it (never a double join) while `Drop` detaches
-        /// it without leaking shared state (all state is `Arc`-held by the thread).
+        /// itself be blocked on the residuals mutex). The live `JoinHandle`
+        /// stays owned by this worker (never reported completed, never a double
+        /// join); the production owner then transfers it to the process-wide
+        /// lingering owner (`retain_lingering`) so it is never lost, and
+        /// `reap_lingering` joins it once it exits and exports its residuals.
+        /// All shared state is `Arc`-held by the thread (no UAF).
         pub fn stop_and_join(&mut self) -> RuntimeReaperStopOutcome {
             self.stop_signal
                 .request_stop(Instant::now() + RUNTIME_REAPER_DRAIN_GRACE);
@@ -9261,6 +9288,22 @@ mod non_linux_impl {
             Ok(())
         }
 
+        pub fn inst_dir_name(&self) -> &str {
+            ""
+        }
+
+        pub fn owner_identity(&self) -> &ProcessIdentity {
+            static STUB_OWNER: std::sync::LazyLock<ProcessIdentity> =
+                std::sync::LazyLock::new(|| ProcessIdentity {
+                    pid: 0,
+                    starttime_ticks: 0,
+                    boot_id: String::new(),
+                    exe_dev: 0,
+                    exe_ino: 0,
+                });
+            &STUB_OWNER
+        }
+
         pub fn release_locks_nonblocking(&self) {}
     }
 
@@ -9269,6 +9312,14 @@ mod non_linux_impl {
     impl BridgeRuntimeCleanupWorker {
         pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
             Vec::new()
+        }
+
+        pub fn try_residual_snapshot(&self) -> Vec<ResidualProcess> {
+            Vec::new()
+        }
+
+        pub(super) fn reaper_finished(&self) -> bool {
+            true
         }
 
         pub fn stop_and_join(&mut self) -> RuntimeReaperStopOutcome {
@@ -9365,6 +9416,321 @@ pub use non_linux_impl::{
     BridgeRuntimeInstance, LockedBinary, McpBridgeHost, PinnedRuntimeDir, run_bridge_cli,
     sweep_stale_bridge_runtimes,
 };
+
+// ---------------------------------------------------------------------------
+// Process-wide lingering owner for still-alive dedicated reapers (B1)
+// ---------------------------------------------------------------------------
+
+/// A dedicated runtime-cleanup reaper that was still alive when its
+/// `BridgeRuntimeCleanupGuard` finished the bounded normal exit, together with
+/// the runtime instance whose ledgers were retained on disk. Owned by the
+/// process-wide registry below so the production side never loses the thread
+/// handle or the residual sinks; `reap_lingering` joins it once it exits.
+struct LingeringRuntimeReaper {
+    worker: BridgeRuntimeCleanupWorker,
+    runtime: Option<Arc<BridgeRuntimeInstance>>,
+    inst_dir_name: Option<String>,
+}
+
+/// Observable snapshot of one lingering reaper (B1 residual exit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LingeringRuntimeReaperInfo {
+    /// Instance directory name of the retained runtime ledger, if any.
+    pub inst_dir_name: Option<String>,
+    /// The reaper thread has not exited yet (it is still owned, never lost).
+    pub reaper_alive: bool,
+    /// Residuals recorded so far (best-effort, never blocks on a live reaper).
+    pub residuals: Vec<ResidualProcess>,
+}
+
+struct LingeringRegistry {
+    entries: Vec<LingeringRuntimeReaper>,
+    /// Cumulative, deduplicated residuals exported so far. `reap_lingering`
+    /// appends everything it observes (reaped now + still-alive snapshots), so a
+    /// residual is never lost when another consumer reaped the entry first.
+    exported: Vec<ResidualProcess>,
+}
+
+static LINGERING_RUNTIME_REAPERS: OnceLock<Mutex<LingeringRegistry>> = OnceLock::new();
+
+fn lingering_registry() -> &'static Mutex<LingeringRegistry> {
+    LINGERING_RUNTIME_REAPERS.get_or_init(|| {
+        Mutex::new(LingeringRegistry {
+            entries: Vec::new(),
+            exported: Vec::new(),
+        })
+    })
+}
+
+fn push_unique_residuals(
+    out: &mut Vec<ResidualProcess>,
+    items: impl IntoIterator<Item = ResidualProcess>,
+) {
+    for item in items {
+        if !out
+            .iter()
+            .any(|r| r.pid == item.pid && r.reason == item.reason)
+        {
+            out.push(item);
+        }
+    }
+}
+
+impl BridgeRuntimeCleanupWorker {
+    /// Transfers a still-alive worker (and the runtime instance whose ledgers
+    /// were retained) to the process-wide lingering owner (B1). The registry's
+    /// critical sections only perform in-memory operations and `join()` on
+    /// threads that already finished, so this never waits on a live reaper.
+    pub fn retain_lingering(worker: Self, runtime: Option<Arc<BridgeRuntimeInstance>>) {
+        let inst_dir_name = runtime.as_ref().map(|rt| rt.inst_dir_name().to_owned());
+        lingering_registry()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .entries
+            .push(LingeringRuntimeReaper {
+                worker,
+                runtime,
+                inst_dir_name,
+            });
+    }
+
+    /// Strictly non-blocking variant for `Drop` paths (B3-1 / B1): `try_lock`
+    /// only. Returns `false` (and detaches the worker exactly like the
+    /// pre-registry behaviour) if the registry is contended at that instant;
+    /// the thread still finishes its handed-off work and exits on its own.
+    pub fn retain_lingering_nonblocking(worker: Self) -> bool {
+        let entry = LingeringRuntimeReaper {
+            worker,
+            runtime: None,
+            inst_dir_name: None,
+        };
+        match lingering_registry().try_lock() {
+            Ok(mut registry) => {
+                registry.entries.push(entry);
+                true
+            }
+            Err(TryLockError::Poisoned(poison)) => {
+                poison.into_inner().entries.push(entry);
+                true
+            }
+            Err(TryLockError::WouldBlock) => false,
+        }
+    }
+
+    /// Joins every lingering reaper that has exited since, drops the runtime
+    /// instance it kept alive, and returns the cumulative, deduplicated set of
+    /// residuals observed across all lingering reapers (reaped now, reaped by
+    /// earlier calls, and best-effort snapshots of still-alive ones), so no
+    /// residual is ever lost regardless of which consumer reaped first. Never
+    /// blocks on a live thread: alive entries are only inspected via
+    /// `try_residual_snapshot`.
+    pub fn reap_lingering() -> Vec<ResidualProcess> {
+        let mut registry = lingering_registry()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut idx = 0;
+        while idx < registry.entries.len() {
+            if registry.entries[idx].worker.reaper_finished() {
+                let mut entry = registry.entries.swap_remove(idx);
+                let _ = entry.worker.stop_and_join();
+                push_unique_residuals(&mut registry.exported, entry.worker.residual_snapshot());
+                drop(entry.runtime);
+            } else {
+                let alive_snapshot = registry.entries[idx].worker.try_residual_snapshot();
+                push_unique_residuals(&mut registry.exported, alive_snapshot);
+                idx += 1;
+            }
+        }
+        registry.exported.clone()
+    }
+
+    /// Observable snapshot of every reaper still owned by the process.
+    pub fn lingering_snapshot() -> Vec<LingeringRuntimeReaperInfo> {
+        lingering_registry()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .entries
+            .iter()
+            .map(|entry| LingeringRuntimeReaperInfo {
+                inst_dir_name: entry.inst_dir_name.clone(),
+                reaper_alive: !entry.worker.reaper_finished(),
+                residuals: entry.worker.try_residual_snapshot(),
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection-level runtime cleanup guard (production owner of the dedicated
+// `bridge-runtime-reaper`), platform-independent (B1 / B3-1)
+// ---------------------------------------------------------------------------
+
+/// Outcome of `BridgeRuntimeCleanupGuard::shutdown_now` (B1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeCleanupExitReport {
+    /// The dedicated reaper was confirmed stopped and joined within the budget.
+    pub reaper_stopped: bool,
+    /// Ledger files and the instance directory were retained on disk for the
+    /// next startup sweep (any residual, or a reaper not confirmed stopped).
+    pub ledger_retained: bool,
+    /// Residuals observed at exit: `ReaperHandoffFailed` (bounded join
+    /// timeout), `RuntimeCleanupFailed` (ledger cleanup error), or anything
+    /// the reaper recorded. Never empty when `!reaper_stopped`.
+    pub residuals: Vec<ResidualProcess>,
+}
+
+/// Owns the connection-level `BridgeRuntimeInstance` plus its dedicated
+/// `"bridge-runtime-reaper"` thread for the lifetime of one `run_connect`.
+///
+/// - Normal exit (`shutdown_now`): strictly ordered and bounded (B1): drop the
+///   handoff sender, bounded-stop the reaper FIRST, only then decide ledger
+///   retention (a reaper not confirmed stopped may still be using the instance
+///   directory, so ledgers are retained), and transfer a still-alive reaper
+///   together with the retained runtime instance to the process-wide lingering
+///   owner. Nothing is ever detached or lost, nothing is reported completed
+///   prematurely, and the caller is never blocked.
+/// - Cancellation / `Drop` (B3-1): strictly O(1) non-blocking; hands off
+///   `ShutdownRuntime` lock-free and moves the worker to the lingering owner
+///   via `try_lock` (falls back to plain detach only under registry contention).
+pub struct BridgeRuntimeCleanupGuard {
+    runtime: Option<Arc<BridgeRuntimeInstance>>,
+    has_residuals: Arc<AtomicBool>,
+    handoff: Option<BridgeRuntimeCleanupHandoff>,
+    worker: Option<BridgeRuntimeCleanupWorker>,
+}
+
+impl BridgeRuntimeCleanupGuard {
+    pub fn new(
+        runtime: Option<Arc<BridgeRuntimeInstance>>,
+        has_residuals: Arc<AtomicBool>,
+    ) -> Self {
+        let (handoff, worker) = if runtime.is_some() {
+            match BridgeRuntimeCleanupHandoff::spawn_dedicated() {
+                Ok((handoff, worker)) => (Some(handoff), Some(worker)),
+                Err(BridgeError::UnsupportedPlatform) => (None, None),
+                Err(error) => {
+                    eprintln!(
+                        "警告：本地 MCP bridge 运行目录后台清理线程启动失败（{}），异常取消时将保守保留账本供下次启动清扫。",
+                        error
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            runtime,
+            has_residuals,
+            handoff,
+            worker,
+        }
+    }
+
+    /// Explicit non-Drop cleanup on normal `run_connect` exit. Bounded and
+    /// ordered (B1):
+    ///
+    /// 1. Drop the handoff sender so the dedicated reaper can finish queued work
+    ///    and observe disconnect.
+    /// 2. Bounded-stop the reaper FIRST (`stop_and_join`, <= 750ms). Ledgers are
+    ///    not touched while the reaper may still be using the instance directory.
+    /// 3. Decide ledger retention only now: any residual flag or a reaper that
+    ///    is not confirmed stopped => `shutdown(true)` keeps `owner.json`,
+    ///    `instance.lock` and the directory for the next startup sweep.
+    /// 4. A still-alive reaper is transferred, together with the retained runtime
+    ///    instance, to the process-wide lingering owner (`retain_lingering`):
+    ///    the thread handle and residual sinks stay owned by the process, the
+    ///    residual is exported in the returned report, and `reap_lingering()`
+    ///    joins the thread once it exits. Idempotent (`BridgeRuntimeInstance::
+    ///    shutdown` is CAS-guarded), so the reaper's own queued `ShutdownRuntime`
+    ///    can never double-clean.
+    pub fn shutdown_now(&mut self) -> RuntimeCleanupExitReport {
+        drop(self.handoff.take());
+        // The worker leaves the guard here: it is either joined (healthy path,
+        // nothing left to own) or transferred to the lingering owner below.
+        let mut worker = self.worker.take();
+        let reaper_stopped = match worker.as_mut() {
+            Some(worker) => worker.stop_and_join() == RuntimeReaperStopOutcome::Joined,
+            None => true,
+        };
+        // Healthy path: export whatever the reaper recorded (e.g. a queued
+        // handoff that completed during the drain grace); any such residual
+        // also forces ledger retention below.
+        let mut residuals = match worker.as_ref() {
+            Some(joined) if reaper_stopped => joined.residual_snapshot(),
+            _ => Vec::new(),
+        };
+        let mut has_residuals =
+            self.has_residuals.load(Ordering::Acquire) || !reaper_stopped || !residuals.is_empty();
+        let runtime = self.runtime.take();
+        if let Some(rt) = runtime.as_ref()
+            && let Err(error) = rt.shutdown(has_residuals)
+        {
+            has_residuals = true;
+            residuals.push(ResidualProcess {
+                pid: rt.owner_identity().pid,
+                reason: ResidualReason::RuntimeCleanupFailed,
+            });
+            eprintln!(
+                "警告：本地 MCP bridge 运行目录清理未完全完成（{}）。",
+                error
+            );
+        }
+        self.has_residuals.store(has_residuals, Ordering::Release);
+        let ledger_retained = runtime.is_some() && has_residuals;
+        if !reaper_stopped {
+            if let Some(worker) = worker.take() {
+                push_unique_residuals(&mut residuals, worker.try_residual_snapshot());
+                BridgeRuntimeCleanupWorker::retain_lingering(worker, runtime);
+            }
+            eprintln!(
+                "警告：本地 MCP bridge 运行目录后台清理线程未在限定时间内退出，已保留账本供下次启动清扫（残留={}）。",
+                residuals.len()
+            );
+        }
+        RuntimeCleanupExitReport {
+            reaper_stopped,
+            ledger_retained,
+            residuals,
+        }
+    }
+}
+
+impl Drop for BridgeRuntimeCleanupGuard {
+    fn drop(&mut self) {
+        // Strictly O(1) non-blocking Drop (B3-1): NEVER call synchronous
+        // `BridgeRuntimeInstance::shutdown`, unlink/rmdir I/O, Mutex::lock(),
+        // thread::join(), or stderr writes inside Drop.
+        if let Some(rt) = self.runtime.take() {
+            let has_residuals = self.has_residuals.load(Ordering::Acquire);
+            if let Some(handoff) = self.handoff.take() {
+                if handoff.try_handoff_shutdown(rt, has_residuals).is_err() {
+                    self.has_residuals.store(true, Ordering::Release);
+                }
+                // Drop `handoff` immediately after enqueueing `ShutdownRuntime`
+                // so the dedicated reaper sees `Disconnected` after completing
+                // cleanup and exits cleanly without leaking a thread.
+                drop(handoff);
+            } else {
+                // Defensive fallback ONLY reachable when OS thread spawn fails
+                // (`EAGAIN`/`ENOMEM`) during `BridgeRuntimeCleanupGuard::new()`
+                // (or on non-Linux platforms where `runtime` is already `None`).
+                // Normal Linux production always attaches a dedicated handoff.
+                self.has_residuals.store(true, Ordering::Release);
+                rt.release_locks_nonblocking();
+            }
+        } else {
+            drop(self.handoff.take());
+        }
+        // Keep the still-owned worker owned by the process (B1) without
+        // joining: `try_lock` only; under registry contention this falls back
+        // to the plain detach, after which the reaper still finishes its
+        // handed-off `ShutdownRuntime` and exits on its own.
+        if let Some(worker) = self.worker.take() {
+            let _ = BridgeRuntimeCleanupWorker::retain_lingering_nonblocking(worker);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Comprehensive #[cfg(test)] unit tests (zero production escape hatches)
@@ -14443,6 +14809,631 @@ mod tests {
                 "bounded join timeout must retain ledgers on disk"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn b3_1_runtime_cleanup_guard_drop_never_runs_sync_shutdown_and_supports_handoff() {
+        let tmp = make_secure_tempdir();
+        let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+
+        // 1. Defensive spawn-failure fallback Drop (unreachable in healthy Linux
+        //    production where `new()` always attaches a dedicated handoff):
+        //    strictly non-blocking, NEVER unlinks files synchronously, sets
+        //    `has_residuals = true`, and releases lock FD for next startup sweep.
+        let rt1 = tmp.path().join("conn_guard_detached");
+        let inst1 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt1), None, "env_conn_1", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst1_dir_name = inst1.inst_dir_name().to_owned();
+        let has_res1 = Arc::new(AtomicBool::new(false));
+        let started1 = std::time::Instant::now();
+        {
+            let guard = BridgeRuntimeCleanupGuard {
+                runtime: Some(inst1),
+                has_residuals: Arc::clone(&has_res1),
+                handoff: None,
+                worker: None,
+            };
+            drop(guard);
+        }
+        assert!(started1.elapsed() < Duration::from_millis(50));
+        assert!(
+            has_res1.load(Ordering::Acquire),
+            "detached Drop must conservatively mark has_residuals"
+        );
+        let env1_entries: Vec<_> = std::fs::read_dir(&rt1)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(env1_entries.len(), 1);
+        let inst1_path = env1_entries[0].join(&inst1_dir_name);
+        assert!(
+            inst1_path.join("owner.json").exists(),
+            "BridgeRuntimeCleanupGuard::drop MUST NOT synchronously unlink owner.json"
+        );
+        assert!(
+            inst1_path.join("instance.lock").exists(),
+            "BridgeRuntimeCleanupGuard::drop MUST NOT synchronously unlink instance.lock"
+        );
+
+        // 2. Guard with live `BridgeRuntimeCleanupHandoff`: Drop hands off `ShutdownRuntime`
+        //    non-blockingly and the reaper cleans up owner.json / instance.lock / dir off-thread!
+        let rt2_host = tmp.path().join("conn_guard_host");
+        let mut host_cfg =
+            BridgeHostConfig::new("env_conn_host", "acct", 1, std::env::current_exe().unwrap());
+        host_cfg.runtime_dir = Some(rt2_host);
+        let host = McpBridgeHost::new(host_cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let handoff_live = host.runtime_cleanup_handoff();
+
+        let rt2 = tmp.path().join("conn_guard_handoff_ok");
+        let inst2 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt2), None, "env_conn_2", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst2_dir_name = inst2.inst_dir_name().to_owned();
+        let has_res2 = Arc::new(AtomicBool::new(false));
+        let started2 = std::time::Instant::now();
+        {
+            let guard = BridgeRuntimeCleanupGuard {
+                runtime: Some(inst2),
+                has_residuals: Arc::clone(&has_res2),
+                handoff: Some(handoff_live),
+                worker: None,
+            };
+            drop(guard);
+        }
+        assert!(started2.elapsed() < Duration::from_millis(50));
+        assert!(!has_res2.load(Ordering::Acquire));
+
+        let host_rep = host.shutdown().await;
+        assert!(host_rep.residual_pids.is_empty());
+        let env2_entries: Vec<_> = std::fs::read_dir(&rt2)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(env2_entries.len(), 1);
+        assert!(
+            !env2_entries[0].join(&inst2_dir_name).exists(),
+            "reaper must clean up handed-off BridgeRuntimeInstance off-thread"
+        );
+
+        // 3. Guard with DISCONNECTED `BridgeRuntimeCleanupHandoff` (host already shut down):
+        //    Drop stays non-blocking, sets `has_residuals = true`, retains files on disk,
+        //    and records `ResidualReason::ReaperHandoffFailed` in host residuals!
+        let handoff_dead = host.runtime_cleanup_handoff();
+        let rt3 = tmp.path().join("conn_guard_handoff_dead");
+        let inst3 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt3), None, "env_conn_3", &locked_exe)
+                .expect("acquire"),
+        );
+        let owner_pid3 = inst3.owner_identity().pid;
+        let inst3_dir_name = inst3.inst_dir_name().to_owned();
+        let has_res3 = Arc::new(AtomicBool::new(false));
+        {
+            let guard = BridgeRuntimeCleanupGuard {
+                runtime: Some(inst3),
+                has_residuals: Arc::clone(&has_res3),
+                handoff: Some(handoff_dead),
+                worker: None,
+            };
+            drop(guard);
+        }
+        assert!(has_res3.load(Ordering::Acquire));
+        assert!(host.residual_snapshot().contains(&ResidualProcess {
+            pid: owner_pid3,
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+        let env3_entries: Vec<_> = std::fs::read_dir(&rt3)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(
+            env3_entries[0]
+                .join(&inst3_dir_name)
+                .join("owner.json")
+                .exists()
+        );
+
+        // 4. Explicit `shutdown_now()` (non-Drop normal exit) cleans up files & dir cleanly.
+        //    B1: the bounded `stop_and_join()` of the real dedicated reaper completes well
+        //    inside its budget on the healthy path, consumes the worker exactly once,
+        //    and a repeated `shutdown_now()` is an idempotent no-op.
+        let rt4 = tmp.path().join("conn_guard_explicit");
+        let inst4 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt4), None, "env_conn_4", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst4_dir_name = inst4.inst_dir_name().to_owned();
+        let has_res4 = Arc::new(AtomicBool::new(false));
+        let mut guard4 = BridgeRuntimeCleanupGuard::new(Some(inst4), Arc::clone(&has_res4));
+        let started4 = std::time::Instant::now();
+        let report4 = guard4.shutdown_now();
+        assert!(
+            started4.elapsed() < RUNTIME_REAPER_JOIN_BUDGET,
+            "healthy dedicated reaper must be joined promptly, took {:?}",
+            started4.elapsed()
+        );
+        assert!(
+            report4.reaper_stopped && !report4.ledger_retained && report4.residuals.is_empty(),
+            "healthy normal exit must stop the reaper, clean ledgers and report no residual: {report4:?}"
+        );
+        assert!(
+            guard4.worker.is_none(),
+            "worker must be consumed exactly once"
+        );
+        assert!(guard4.handoff.is_none());
+        let again = guard4.shutdown_now();
+        assert!(again.reaper_stopped && !again.ledger_retained && again.residuals.is_empty());
+        assert!(!has_res4.load(Ordering::Acquire));
+        drop(guard4);
+        assert!(!has_res4.load(Ordering::Acquire));
+        let env4_entries: Vec<_> = std::fs::read_dir(&rt4)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(!env4_entries[0].join(&inst4_dir_name).exists());
+
+        // 5. Production `BridgeRuntimeCleanupGuard::new(...)` Drop (ZERO test-only
+        //    handoff injection): spawns the real dedicated `"bridge-runtime-reaper"`
+        //    and hands off `ShutdownRuntime` non-blockingly on Drop so the reaper
+        //    removes `owner.json`, `instance.lock`, and the instance dir off-thread.
+        let rt5 = tmp.path().join("conn_guard_prod_new");
+        let inst5 = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt5), None, "env_conn_5", &locked_exe)
+                .expect("acquire"),
+        );
+        let inst5_dir_name = inst5.inst_dir_name().to_owned();
+        let has_res5 = Arc::new(AtomicBool::new(false));
+        let started5 = std::time::Instant::now();
+        {
+            let guard = BridgeRuntimeCleanupGuard::new(Some(inst5), Arc::clone(&has_res5));
+            assert!(
+                guard.handoff.is_some() && guard.worker.is_some(),
+                "production BridgeRuntimeCleanupGuard::new must attach dedicated handoff & worker"
+            );
+            drop(guard);
+        }
+        assert!(started5.elapsed() < Duration::from_millis(50));
+        assert!(!has_res5.load(Ordering::Acquire));
+
+        let env5_entries: Vec<_> = std::fs::read_dir(&rt5)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(env5_entries.len(), 1);
+        let inst5_path = env5_entries[0].join(&inst5_dir_name);
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while inst5_path.exists() && std::time::Instant::now() < poll_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !inst5_path.exists(),
+            "production BridgeRuntimeCleanupGuard::new Drop must hand off ShutdownRuntime to reaper and remove inst dir"
+        );
+    }
+
+    /// Asserts that BOTH production flocks of an instance directory (`instance.lock`
+    /// and the directory fd itself) can be re-acquired, i.e. nothing still holds the
+    /// instance (no leaked lock / fd after the lingering owner dropped it).
+    fn assert_flocks_reacquirable(inst_path: &Path) {
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(inst_path.join("instance.lock"))
+            .expect("open instance.lock");
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "instance.lock flock must have been released"
+        );
+        let dir_c = std::ffi::CString::new(inst_path.to_str().unwrap()).unwrap();
+        // SAFETY: opening the retained 0700 instance directory owned by this test.
+        let dir_fd = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_fd >= 0, "open inst dir");
+        assert_eq!(
+            unsafe { libc::flock(dir_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "inst_dirfd flock must have been released"
+        );
+        // SAFETY: `dir_fd` was just opened and verified `>= 0`.
+        unsafe {
+            libc::flock(dir_fd, libc::LOCK_UN);
+            libc::close(dir_fd);
+        }
+    }
+
+    fn find_lingering(inst_name: &str) -> Option<LingeringRuntimeReaperInfo> {
+        BridgeRuntimeCleanupWorker::lingering_snapshot()
+            .into_iter()
+            .find(|info| info.inst_dir_name.as_deref() == Some(inst_name))
+    }
+
+    /// Waits until the lingering entry `inst_name` is no longer alive (its real
+    /// reaper exited on its own). Returns `false` on timeout.
+    fn wait_lingering_exited(inst_name: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match find_lingering(inst_name) {
+                None => return true,
+                Some(info) if !info.reaper_alive => return true,
+                Some(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        false
+    }
+
+    /// B1 regression (production entry): the REAL `BridgeRuntimeCleanupGuard::shutdown_now()`
+    /// with the REAL production dedicated reaper (`spawn_dedicated()` /
+    /// `LinuxReaperBackend`) wedged on the production `residuals` mutex must:
+    /// return within the bounded budget, decide ledger retention ONLY after the
+    /// bounded wait (ledgers retained, never deleted), export the residual in the
+    /// returned report, and hand the still-alive worker plus the retained runtime
+    /// instance to the process-wide lingering owner (never dropped / detached).
+    /// Once unwedged the real reaper exits on its own, `reap_lingering()` joins it,
+    /// exports `ReaperHandoffFailed`, drops the retained instance (both flocks
+    /// become re-acquirable) and leaves the ledgers on disk for the next startup sweep.
+    #[test]
+    fn b1_production_shutdown_now_with_wedged_reaper_is_bounded_retains_ledgers_and_keeps_owner() {
+        let tmp = make_secure_tempdir();
+        let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+        let rt_dir = tmp.path().join("b1_shutdown_wedged");
+        let env = "env_b1_shutdown_wedged";
+        let inst = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt_dir), None, env, &locked_exe).expect("acquire"),
+        );
+        let inst_name = inst.inst_dir_name().to_owned();
+        let owner_pid = inst.owner_identity().pid;
+        let inst_path = rt_dir
+            .join(&sha256_hex(env.as_bytes())[..12])
+            .join(&inst_name);
+        assert!(inst_path.join("owner.json").exists());
+        assert!(inst_path.join("instance.lock").exists());
+
+        let has_residuals = Arc::new(AtomicBool::new(false));
+        let mut guard = BridgeRuntimeCleanupGuard::new(Some(inst), Arc::clone(&has_residuals));
+        assert!(guard.worker.is_some() && guard.handoff.is_some());
+
+        // Wedge the REAL production reaper: hold the production residuals mutex it
+        // must take at the top of every loop iteration (it can neither progress
+        // nor exit).
+        let residuals_arc = Arc::clone(&guard.worker.as_ref().unwrap().residuals);
+        let wedged = residuals_arc.lock().unwrap();
+
+        let started = Instant::now();
+        let report = guard.shutdown_now();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= RUNTIME_REAPER_JOIN_BUDGET
+                && elapsed < RUNTIME_REAPER_JOIN_BUDGET + Duration::from_secs(1),
+            "shutdown_now must be bounded: {elapsed:?}"
+        );
+        assert!(
+            !report.reaper_stopped,
+            "wedged reaper must not be reported stopped: {report:?}"
+        );
+        assert!(
+            report.ledger_retained,
+            "ledgers must be retained when the reaper is not confirmed stopped: {report:?}"
+        );
+        assert!(
+            report.residuals.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "residual must be exported in the report, not only warned: {report:?}"
+        );
+        // Retention decided AFTER the bounded wait: nothing was deleted.
+        assert!(inst_path.join("owner.json").exists());
+        assert!(inst_path.join("instance.lock").exists());
+        assert!(inst_path.is_dir());
+        assert!(has_residuals.load(Ordering::Acquire));
+        // The guard no longer owns the worker; the process-wide owner does
+        // (the thread is still alive and was NOT detached).
+        assert!(guard.worker.is_none() && guard.handoff.is_none() && guard.runtime.is_none());
+        let entry = find_lingering(&inst_name)
+            .expect("still-alive reaper must be owned by the lingering owner");
+        assert!(entry.reaper_alive, "{entry:?}");
+        assert!(
+            entry.residuals.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "{entry:?}"
+        );
+        // Idempotent: a second call finds nothing left to clean and never blocks.
+        let again = guard.shutdown_now();
+        assert!(again.reaper_stopped && !again.ledger_retained && again.residuals.is_empty());
+
+        // Unwedge: the real reaper exits on its own; the owner joins it, exports
+        // the residual and drops the retained instance.
+        drop(wedged);
+        assert!(
+            wait_lingering_exited(&inst_name),
+            "unwedged production reaper must exit by itself"
+        );
+        let reaped = BridgeRuntimeCleanupWorker::reap_lingering();
+        assert!(
+            reaped.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "reap_lingering must export the residual: {reaped:?}"
+        );
+        assert!(
+            find_lingering(&inst_name).is_none(),
+            "reaped entry must be dropped"
+        );
+        // Ledgers still retained on disk for the next startup sweep.
+        assert!(inst_path.join("owner.json").exists());
+        assert!(inst_path.join("instance.lock").exists());
+        // No leaked lock / fd: the retained instance was dropped.
+        assert_flocks_reacquirable(&inst_path);
+        drop(guard);
+    }
+
+    /// B1 regression (production entry, syscall-path wedge): the REAL production
+    /// `BridgeRuntimeCleanupGuard::shutdown_now()` with the dedicated reaper wedged
+    /// INSIDE a blocking backend call (`waitpid_nohang`) and a real `ShutdownRuntime`
+    /// handoff queued behind the wedge. Same guarantees as above; the abandoned
+    /// queued handoff never double-cleans (CAS-guarded) and the retained instance's
+    /// locks are released once the owner has reaped the thread.
+    #[test]
+    fn b1_production_shutdown_now_with_reaper_wedged_in_syscall_path_retains_ledgers_and_reaps() {
+        struct GatedReaperBackend {
+            entered: Arc<std::sync::Barrier>,
+            release_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            gated_pid: u32,
+            entered_once: AtomicBool,
+        }
+
+        impl ReaperBackend for GatedReaperBackend {
+            fn kill_process_group(&self, _pgid: u32, _signal: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn kill_pid(&self, _pid: u32, _signal: i32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn waitpid_nohang(&self, pid: u32) -> Result<WaitOutcome, i32> {
+                if pid == self.gated_pid && !self.entered_once.swap(true, Ordering::AcqRel) {
+                    self.entered.wait();
+                    let (lock, cvar) = &*self.release_gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                }
+                Ok(WaitOutcome::Exited(0))
+            }
+            fn probe_alive(&self, _pid: u32, _expected_starttime: u64) -> ProbeOutcome {
+                ProbeOutcome::Absent
+            }
+        }
+
+        let tmp = make_secure_tempdir();
+        let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+        let rt_dir = tmp.path().join("b1_shutdown_syscall");
+        let env = "env_b1_shutdown_syscall";
+        let inst = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt_dir), None, env, &locked_exe).expect("acquire"),
+        );
+        let inst_name = inst.inst_dir_name().to_owned();
+        let owner_pid = inst.owner_identity().pid;
+        let inst_path = rt_dir
+            .join(&sha256_hex(env.as_bytes())[..12])
+            .join(&inst_name);
+
+        let has_residuals = Arc::new(AtomicBool::new(false));
+        let mut guard =
+            BridgeRuntimeCleanupGuard::new(Some(Arc::clone(&inst)), Arc::clone(&has_residuals));
+        // Swap in the gated reaper through the identical worker / handoff wiring
+        // (`spawn_with_backend`), stopping the production one cleanly first.
+        let mut production_worker = guard.worker.take().unwrap();
+        drop(guard.handoff.take());
+        assert_eq!(
+            production_worker.stop_and_join(),
+            RuntimeReaperStopOutcome::Joined
+        );
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (handoff, worker) =
+            BridgeRuntimeCleanupHandoff::spawn_with_backend(GatedReaperBackend {
+                entered: Arc::clone(&entered),
+                release_gate: Arc::clone(&release_gate),
+                gated_pid: 95001,
+                entered_once: AtomicBool::new(false),
+            })
+            .expect("spawn gated dedicated reaper");
+        guard.handoff = Some(handoff);
+        guard.worker = Some(worker);
+        let handoff_for_tx = guard.handoff.as_ref().unwrap().clone();
+
+        // Wedge the reaper inside `waitpid_nohang` (blocking syscall path)...
+        handoff_for_tx
+            .reaper_tx
+            .send(SpawnerCommand::Reap(ReapTicket {
+                pid: 95001,
+                expected_starttime_ticks: 1,
+                inst_dir: inst.inst_dir(),
+                ledger_name: String::new(),
+                ledger_dev_ino: (0, 0),
+                reaped_by_host: Arc::new(AtomicBool::new(false)),
+                ledger_claimed: Arc::new(AtomicBool::new(true)),
+                retain_ledger: Arc::new(AtomicBool::new(true)),
+                enqueued_at: Instant::now(),
+                consecutive_wait_errors: 0,
+                slow_notified: false,
+            }))
+            .unwrap();
+        entered.wait();
+        // ...and queue the real runtime cleanup handoff BEHIND the wedge.
+        handoff_for_tx
+            .try_handoff_shutdown(Arc::clone(&inst), false)
+            .expect("handoff must be accepted while the reaper is wedged");
+        drop(handoff_for_tx);
+
+        let started = Instant::now();
+        let report = guard.shutdown_now();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= RUNTIME_REAPER_JOIN_BUDGET
+                && elapsed < RUNTIME_REAPER_JOIN_BUDGET + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        assert!(
+            !report.reaper_stopped && report.ledger_retained,
+            "{report:?}"
+        );
+        assert!(
+            report.residuals.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "{report:?}"
+        );
+        // Retention decided AFTER the bounded wait; the queued handoff has not
+        // run yet, so nothing was deleted.
+        assert!(inst_path.join("owner.json").exists());
+        assert!(inst_path.join("instance.lock").exists());
+        assert!(has_residuals.load(Ordering::Acquire));
+        assert!(guard.worker.is_none() && guard.handoff.is_none() && guard.runtime.is_none());
+        let entry = find_lingering(&inst_name).expect("owned by the lingering owner");
+        assert!(entry.reaper_alive, "{entry:?}");
+
+        // Unwedge: the reaper finishes its blocking call, observes the armed stop
+        // signal and exits (abandoning the queued handoff, which is CAS-guarded
+        // against double-cleaning); the owner joins it and drops the instance.
+        {
+            let (lock, cvar) = &*release_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        assert!(wait_lingering_exited(&inst_name));
+        let reaped = BridgeRuntimeCleanupWorker::reap_lingering();
+        assert!(
+            reaped.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::ReaperHandoffFailed,
+            }),
+            "{reaped:?}"
+        );
+        assert!(find_lingering(&inst_name).is_none());
+        // Ledgers still retained on disk; nobody double-cleaned or deleted them.
+        assert!(inst_path.join("owner.json").exists());
+        assert!(inst_path.join("instance.lock").exists());
+        drop(inst);
+        assert_flocks_reacquirable(&inst_path);
+        drop(guard);
+    }
+
+    /// B1: the process-wide lingering owner keeps still-alive reapers and their
+    /// retained runtime, joins exited ones on `reap_lingering`, exports their
+    /// residuals, drops the retained instance (locks released), and the
+    /// non-blocking retain used by `Drop` falls back to detach under contention.
+    #[test]
+    fn b1_lingering_owner_retains_reaps_exports_residuals_and_releases_locks() {
+        let tmp = make_secure_tempdir();
+        let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+        let owner_pid = std::process::id();
+
+        // Exited reaper: handoff dropped BEFORE retaining => the idle reaper
+        // exits on its own; a residual recorded into its sinks must be exported.
+        let rt_exited = tmp.path().join("b1_lingering_exited");
+        let exited = Arc::new(
+            BridgeRuntimeInstance::acquire(
+                Some(&rt_exited),
+                None,
+                "env_b1_ling_exited",
+                &locked_exe,
+            )
+            .expect("acquire"),
+        );
+        let exited_name = exited.inst_dir_name().to_owned();
+        let exited_path = rt_exited
+            .join(&sha256_hex(b"env_b1_ling_exited")[..12])
+            .join(&exited_name);
+        let (handoff_exited, exited_worker) =
+            BridgeRuntimeCleanupHandoff::spawn_dedicated().expect("spawn");
+        drop(handoff_exited);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !exited_worker.reaper_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            exited_worker.reaper_finished(),
+            "idle reaper must exit on disconnect"
+        );
+        record_residual_nonblocking(
+            &exited_worker.residuals,
+            &exited_worker.handoff_fallback,
+            owner_pid,
+            ResidualReason::RuntimeCleanupFailed,
+        );
+        BridgeRuntimeCleanupWorker::retain_lingering(exited_worker, Some(exited));
+
+        // Alive reaper: handoff kept alive so the thread stays in its idle poll.
+        let rt_alive = tmp.path().join("b1_lingering_alive");
+        let alive = Arc::new(
+            BridgeRuntimeInstance::acquire(Some(&rt_alive), None, "env_b1_ling_alive", &locked_exe)
+                .expect("acquire"),
+        );
+        let alive_name = alive.inst_dir_name().to_owned();
+        let alive_path = rt_alive
+            .join(&sha256_hex(b"env_b1_ling_alive")[..12])
+            .join(&alive_name);
+        let (handoff_alive, alive_worker) =
+            BridgeRuntimeCleanupHandoff::spawn_dedicated().expect("spawn");
+        BridgeRuntimeCleanupWorker::retain_lingering(alive_worker, Some(alive));
+
+        let exited_info = find_lingering(&exited_name).expect("exited entry retained");
+        assert!(!exited_info.reaper_alive, "{exited_info:?}");
+        assert!(
+            exited_info.residuals.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::RuntimeCleanupFailed,
+            }),
+            "{exited_info:?}"
+        );
+        let alive_info = find_lingering(&alive_name).expect("alive entry retained");
+        assert!(alive_info.reaper_alive, "{alive_info:?}");
+
+        // reap: joins + exports the exited one, keeps the alive one owned.
+        let reaped = BridgeRuntimeCleanupWorker::reap_lingering();
+        assert!(
+            reaped.contains(&ResidualProcess {
+                pid: owner_pid,
+                reason: ResidualReason::RuntimeCleanupFailed,
+            }),
+            "{reaped:?}"
+        );
+        assert!(find_lingering(&exited_name).is_none());
+        assert!(find_lingering(&alive_name).is_some_and(|i| i.reaper_alive));
+        // The exited entry's retained instance was dropped: locks re-acquirable.
+        assert_flocks_reacquirable(&exited_path);
+
+        // Let the alive reaper exit: the owner joins it and releases its instance.
+        drop(handoff_alive);
+        assert!(wait_lingering_exited(&alive_name));
+        let _ = BridgeRuntimeCleanupWorker::reap_lingering();
+        assert!(find_lingering(&alive_name).is_none());
+        assert_flocks_reacquirable(&alive_path);
+
+        // Non-blocking retain (Drop path) falls back to detach under registry
+        // contention; the detached idle reaper still exits on its own.
+        let (handoff_detached, detached_worker) =
+            BridgeRuntimeCleanupHandoff::spawn_dedicated().expect("spawn");
+        drop(handoff_detached);
+        let held_registry = lingering_registry().lock().unwrap();
+        assert!(
+            !BridgeRuntimeCleanupWorker::retain_lingering_nonblocking(detached_worker),
+            "contended registry must report the detach fallback"
+        );
+        drop(held_registry);
     }
 
     /// B1 regression: the PRODUCTION `BridgeRuntimeCleanupWorker::stop_and_join()`
