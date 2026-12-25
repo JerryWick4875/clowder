@@ -572,6 +572,7 @@ where
         }
     }
     }.await;
+    drop(delegation_out_rx);
     delegation.disconnect().await;
     if let Some(host) = bridge_host.host.take() {
         let report = host.shutdown().await;

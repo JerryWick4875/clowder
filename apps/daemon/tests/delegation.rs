@@ -2,6 +2,7 @@
 //! seam to prove the state machine, wire mapping, bounds and isolation only;
 //! real dual-process R&P/fixtures are scheduled separately (see report).
 
+use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3891,6 +3892,25 @@ async fn daemon_delegation_cancel_rejects_current_turn_and_stage2_mismatches() {
     h.service.disconnect().await;
 }
 
+#[derive(Clone)]
+enum ControlledInterruptResult {
+    Forwarded,
+    NotActive,
+    UnknownError(String),
+    ProtocolError(String),
+}
+
+impl ControlledInterruptResult {
+    fn into_result(self) -> Result<bool, AdapterError> {
+        match self {
+            Self::Forwarded => Ok(true),
+            Self::NotActive => Ok(false),
+            Self::UnknownError(message) => Err(AdapterError::Unknown(message)),
+            Self::ProtocolError(message) => Err(AdapterError::Protocol(message)),
+        }
+    }
+}
+
 /// Controllable adapter seam for cold-start readiness, gated interrupt, failure,
 /// panic unwinding, and runtime shutdown tests (#15, #26, #27).
 struct ControlledBehavior {
@@ -3906,6 +3926,9 @@ struct ControlledBehavior {
     open_panic: AtomicBool,
     interrupt_gate: Option<Arc<tokio::sync::Notify>>,
     interrupt_entered: Arc<tokio::sync::Notify>,
+    interrupt_entered_seen: AtomicBool,
+    interrupt_completed_seen: AtomicBool,
+    interrupt_results: Mutex<VecDeque<ControlledInterruptResult>>,
 }
 
 impl ControlledBehavior {
@@ -3923,7 +3946,18 @@ impl ControlledBehavior {
             open_panic: AtomicBool::new(false),
             interrupt_gate: None,
             interrupt_entered: Arc::new(tokio::sync::Notify::new()),
+            interrupt_entered_seen: AtomicBool::new(false),
+            interrupt_completed_seen: AtomicBool::new(false),
+            interrupt_results: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn with_interrupt_results(
+        results: impl IntoIterator<Item = ControlledInterruptResult>,
+    ) -> Self {
+        let behavior = Self::new();
+        *behavior.interrupt_results.lock().unwrap() = results.into_iter().collect();
+        behavior
     }
 }
 
@@ -4041,14 +4075,31 @@ impl AgentAdapter for ControlledAdapter {
         let fake = Arc::clone(&self.fake);
         let behavior = Arc::clone(&self.behavior);
         Box::pin(async move {
+            // Record the real call and exact handle BEFORE awaiting the
+            // response barrier so dropped/aborted in-flight interrupts are
+            // still accurately counted (matching upstream HTTP POST semantics).
+            {
+                let mut st = fake.lock().unwrap();
+                st.interrupt_count += 1;
+                st.interrupts.push((native_session_id, handle));
+            }
+            behavior
+                .interrupt_entered_seen
+                .store(true, Ordering::SeqCst);
             behavior.interrupt_entered.notify_waiters();
             if let Some(gate) = behavior.interrupt_gate.as_ref() {
                 gate.notified().await;
             }
-            let mut st = fake.lock().unwrap();
-            st.interrupt_count += 1;
-            st.interrupts.push((native_session_id, handle));
-            Ok(true)
+            behavior
+                .interrupt_completed_seen
+                .store(true, Ordering::SeqCst);
+            let scripted = behavior
+                .interrupt_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ControlledInterruptResult::Forwarded);
+            scripted.into_result()
         })
     }
 
@@ -4232,6 +4283,21 @@ async fn wait_for_controlled_open_entered(behavior: &Arc<ControlledBehavior>) {
     }
 }
 
+async fn wait_for_controlled_interrupt_entered(behavior: &Arc<ControlledBehavior>) {
+    loop {
+        if behavior.interrupt_entered_seen.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = behavior.interrupt_entered.notified();
+        if behavior.interrupt_entered_seen.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("timed out waiting for interrupt entry");
+    }
+}
+
 fn make_ordinary_submit(h: &Harness, request_id: &str, session_id: &str) -> ChatSubmit {
     ChatSubmit {
         message_type: "chat_submit".into(),
@@ -4265,15 +4331,16 @@ async fn send_chat_stop_and_recv(
         connection_generation: SERVER_GEN,
         expected_system_account: acc.to_owned(),
     };
-    chat.handle_stop(stop, tx).await;
-    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("chat_stop_ack timeout")
-        .expect("chat_stop_ack frame");
-    let Message::Text(text) = msg else {
-        panic!("expected text chat_stop_ack");
-    };
-    serde_json::from_str(&text).unwrap()
+    tokio::time::timeout(Duration::from_secs(5), async {
+        chat.handle_stop(stop, tx).await;
+        let msg = rx.recv().await.expect("chat_stop_ack frame");
+        let Message::Text(text) = msg else {
+            panic!("expected text chat_stop_ack");
+        };
+        serde_json::from_str(&text).unwrap()
+    })
+    .await
+    .expect("chat_stop_ack timeout")
 }
 
 #[tokio::test]
@@ -4527,7 +4594,7 @@ async fn daemon_delegation_cancel_same_id_replay_and_different_id_concurrency() 
     h.service.spawn_submit(submit_a);
     let _turn_tx = wait_for_turn_sender(&h.fake, 0).await;
 
-    // 1. Same cancel_id replay + different cancel_id concurrent cancel share stop_forwarded:
+    // 1. Same cancel_id replay + different cancel_id concurrent cancel share TurnInterruptGate:
     //    adapter.interrupt is called at most ONCE, and each caller receives its own cancel_id ACK.
     let entered = behavior.interrupt_entered.notified();
     let c1 = make_cancel_frame(
@@ -4991,4 +5058,2055 @@ async fn delegation_child_consumes_materialized_chat_submit_with_dedup_and_no_st
     );
 
     h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_is_bounded_and_unblocks_under_full_outbox_backpressure() {
+    let mut h = Harness::new_inner(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+        Some(SERVER_GEN),
+        None,
+        1,
+    )
+    .await;
+
+    // Start one running child so active_child_count > 0 and both cancel/event
+    // paths can pile up behind the full bounded outbox.
+    let init_submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "running child", vec![]);
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    assert_eq!(h.service.active_child_count(), 1);
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    // Keep h.delegation_rx alive without consuming it, and completely fill the
+    // 1-slot bounded outbox so every subsequent send_out blocks on backpressure.
+    h.delegation_tx
+        .try_send(Message::Text("backpressure-filler".into()))
+        .expect("channel(1) must accept filler frame");
+    assert!(
+        h.delegation_tx
+            .try_send(Message::Text("overflow-check".into()))
+            .is_err(),
+        "outbox must be completely full"
+    );
+
+    // Pile up a submit, a cancel, and a child progress event behind the full
+    // outbox so tasks hold/await send_out while rx stays alive and unconsumed.
+    h.service.spawn_submit(make_submit(
+        &h,
+        DLG_B,
+        CREQ_B,
+        CSES_B,
+        "blocked submit",
+        vec![],
+    ));
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_bp_0123456789abcdef012345",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        clowder_protocol::DelegationCancelScope::Child,
+    ));
+    turn_tx_a
+        .send(Ok(AdapterEvent::ToolInputStarted {
+            session_id: opened_a.native_session_id.clone(),
+            assistant_message_id: "msg_bp_1".into(),
+            tool_call_id: "call_bp_1".into(),
+            name: "bash".into(),
+        }))
+        .unwrap();
+
+    // Deterministically wait until all three concurrent paths have entered
+    // backpressure: child B admitted and parked on send_ack, child A's progress
+    // event recorded in outbox and parked on send_out, and cancel forwarded to
+    // the adapter and parked on send_cancel_ack.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let child_b_admitted =
+            h.service.active_child_count() == 2 && h.fake.lock().unwrap().create_count == 2;
+        let progress_in_outbox = h
+            .service
+            .pending_outbox_rows()
+            .iter()
+            .any(|row| row.child_request_id == CREQ_A && row.daemon_seq >= 2);
+        let cancel_reached_adapter = h.fake.lock().unwrap().interrupt_count == 1;
+        if child_b_admitted && progress_in_outbox && cancel_reached_adapter {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out establishing backpressure: child_b_admitted={child_b_admitted}, \
+             progress_in_outbox={progress_in_outbox}, cancel_reached_adapter={cancel_reached_adapter}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        Arc::strong_count(&h.service) >= 4,
+        "expected spawned submit/turn/cancel tasks to retain DelegationService references before disconnect"
+    );
+
+    // disconnect() must unblock and finish in well under 500ms even though
+    // h.delegation_rx is still alive and never drained.
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+        .await
+        .expect("disconnect must complete within 500ms under full outbox backpressure");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "disconnect took too long under backpressure: {elapsed:?}"
+    );
+
+    // Prove tasks actually exited before touching the receiver or draining filler.
+    assert!(
+        turn_tx_a.is_closed(),
+        "child A turn receiver must be dropped when disconnect finishes"
+    );
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    assert_eq!(
+        Arc::strong_count(&h.service),
+        1,
+        "all DelegationService background tasks must have exited and dropped their Arc"
+    );
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "disconnect cleanup must not repeat adapter.interrupt after delegation_cancel already forwarded it"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    // Both A and B must have converged to NotActive in ChatService.active_requests.
+    let stop_a = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(stop_a.outcome, clowder_protocol::StopOutcome::NotActive);
+    let stop_b = send_chat_stop_and_recv(&h.chat, CSES_B, CREQ_B, &h.account).await;
+    assert_eq!(stop_b.outcome, clowder_protocol::StopOutcome::NotActive);
+
+    // Confirm receiver was genuinely kept alive across disconnect().
+    let filler = h
+        .delegation_rx
+        .try_recv()
+        .expect("filler must still be sitting in rx");
+    assert_eq!(filler.into_text().unwrap().as_str(), "backpressure-filler");
+    drop(turn_tx_a);
+
+    // Dropping the test's sole strong handle must leave zero Weak upgrades.
+    let service_weak = Arc::downgrade(&h.service);
+    drop(h);
+    assert!(
+        service_weak.upgrade().is_none(),
+        "no background task may retain DelegationService after disconnect"
+    );
+}
+
+#[tokio::test]
+async fn daemon_current_turn_chat_stop_waits_across_native_turn_lock_for_initial_delegation_turn() {
+    let mut h = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+
+    // Hold CSES_A's native_turn_lock with a real active turn so the initial
+    // delegation child turn blocks before open_turn.
+    h.chat.spawn_submit(
+        make_ordinary_submit(&h, "req_init_holder_0123456789abcdef", CSES_A),
+        h.chat_tx.clone(),
+    );
+    let holder_tx = wait_for_turn_sender(&h.fake, 0).await;
+    let holder_native_sid = h.fake.lock().unwrap().opened_turns[0]
+        .native_session_id
+        .clone();
+
+    h.service.spawn_submit(make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "initial turn under native lock",
+        vec![],
+    ));
+    let submit_ack = recv_json_frame(&mut h.delegation_rx, "initial submit ack").await;
+    assert_eq!(submit_ack["ok"], true);
+    assert_eq!(submit_ack["type"], DELEGATION_SUBMIT_ACK_TYPE);
+    let running = recv_type(&mut h.delegation_rx, "delegation_event").await;
+    assert_eq!(running["event"]["kind"], json!("status"));
+    assert_eq!(running["event"]["state"], json!("running"));
+
+    // Fire ADR-0018 chat_stop (current_turn) while the child is still blocked
+    // on native_turn_lock: it must wait and must NOT return NotActive.
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut stop_task)
+            .await
+            .is_err(),
+        "chat_stop must wait across native_turn_lock instead of returning NotActive"
+    );
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+    assert_eq!(h.fake.lock().unwrap().open_count, 1);
+
+    // Release the lock holder so the initial delegation child acquires the
+    // native turn lock, opens its turn, and publishes ActiveTurnHandle.
+    holder_tx
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: holder_native_sid,
+        }))
+        .unwrap();
+
+    let stop_ack = tokio::time::timeout(Duration::from_secs(5), stop_task)
+        .await
+        .expect("chat_stop must resolve after lock release")
+        .unwrap();
+    assert!(stop_ack.ok);
+    assert_eq!(stop_ack.outcome, clowder_protocol::StopOutcome::Accepted);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+    assert_eq!(h.fake.lock().unwrap().open_count, 2);
+
+    // Emit ExecutionInterrupted on the child turn -> exactly one Terminal(Cancelled).
+    let child_tx = wait_for_turn_sender(&h.fake, 1).await;
+    let child_native_sid = h.fake.lock().unwrap().opened_turns[1]
+        .native_session_id
+        .clone();
+    child_tx
+        .send(Ok(AdapterEvent::ExecutionInterrupted {
+            session_id: child_native_sid,
+            reason: "stopped".into(),
+        }))
+        .unwrap();
+    let term = recv_terminal_event(&mut h.delegation_rx, DLG_A).await;
+    assert!(matches!(
+        term.event,
+        DelegationEventData::Terminal {
+            state: DelegationTerminalState::Cancelled,
+            error_code: None,
+            ..
+        }
+    ));
+    let late_frames = collect_frames_for(&mut h.delegation_rx, Duration::from_millis(80)).await;
+    assert_no_failed_terminals(&late_frames, DLG_A, "after initial current_turn stop");
+    assert_eq!(terminal_frames(&late_frames, DLG_A).len(), 0);
+
+    // active_requests must be cleaned to zero after terminal.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+        if after.outcome == clowder_protocol::StopOutcome::NotActive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active_requests must clear after terminal, got {:?}",
+            after.outcome
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn daemon_current_turn_chat_stop_waits_across_native_turn_lock_for_continuation_chat_submit()
+{
+    use clowder_protocol::{
+        CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_SUBMIT_TYPE, ChatAck, ChatEventData, ChatEventFrame,
+    };
+
+    let mut h = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+
+    // 1. Start the initial delegation turn so it creates CSES_A's native
+    //    session and holds native_turn_lock.
+    let init_submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "initial lock holder", vec![]);
+    let turn0_tx = accept_child(&mut h, init_submit).await;
+    assert_eq!(h.fake.lock().unwrap().open_count, 1);
+
+    // 2. Submit a continuation chat_submit on CSES_A while turn 0 still holds
+    //    native_turn_lock; handle_submit must register the placeholder before
+    //    ChatAck(ok=true).
+    let cont_req_id = "req_cont_lock_0123456789abcdef01".to_owned();
+    let cont_submit = ChatSubmit {
+        message_type: CHAT_SUBMIT_TYPE.to_owned(),
+        request_id: cont_req_id.clone(),
+        session_id: CSES_A.to_owned(),
+        environment_id: ENVIRONMENT.to_owned(),
+        instance_id: INSTANCE.to_owned(),
+        directory: h.project.to_string_lossy().into_owned(),
+        expected_system_account: Some(h.account.clone()),
+        allow_create_session: false,
+        provider_id: "fake-provider".to_owned(),
+        model_id: "fake-model-1".to_owned(),
+        variant: "default".to_owned(),
+        text: "continuation turn under native lock".to_owned(),
+        references: Vec::new(),
+    };
+    let cont_handle = {
+        let chat = Arc::clone(&h.chat);
+        let tx = h.chat_tx.clone();
+        tokio::spawn(async move { chat.handle_submit(cont_submit, tx).await })
+    };
+
+    let ack: ChatAck = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), h.chat_rx.recv())
+            .await
+            .expect("continuation chat_ack timeout")
+            .expect("continuation chat_ack frame");
+        let text = raw.into_text().expect("chat_ack text");
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val.get("type").and_then(Value::as_str) == Some(CHAT_ACK_TYPE) {
+            break serde_json::from_value(val).unwrap();
+        }
+    };
+    assert!(ack.ok, "continuation submit must be accepted: {ack:?}");
+    assert_eq!(ack.request_id, cont_req_id);
+
+    // 3. Fire chat_stop immediately after ChatAck(ok=true) while turn 0 STILL
+    //    holds native_turn_lock: must NOT return NotActive.
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let req_clone = cont_req_id.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, &req_clone, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut stop_task)
+            .await
+            .is_err(),
+        "continuation chat_stop must wait across native_turn_lock instead of returning NotActive"
+    );
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+    assert_eq!(h.fake.lock().unwrap().open_count, 1);
+
+    // 4. Finish turn 0 to release native_turn_lock -> continuation run_turn
+    //    adopts the placeholder, opens turn 1, and chat_stop receives Accepted.
+    let term0 = finish_child_success(&mut h, &turn0_tx).await;
+    assert_eq!(term0["event"]["state"], json!("succeeded"));
+
+    let stop_ack = tokio::time::timeout(Duration::from_secs(5), stop_task)
+        .await
+        .expect("continuation chat_stop must resolve after lock release")
+        .unwrap();
+    assert!(stop_ack.ok);
+    assert_eq!(stop_ack.outcome, clowder_protocol::StopOutcome::Accepted);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+    assert_eq!(h.fake.lock().unwrap().open_count, 2);
+
+    // 5. Emit ExecutionInterrupted on turn 1 -> continuation reaches terminal
+    //    interrupted/cancelled state and clears active_requests to zero.
+    let turn1_tx = wait_for_turn_sender(&h.fake, 1).await;
+    let native_sid = h.fake.lock().unwrap().opened_turns[1]
+        .native_session_id
+        .clone();
+    turn1_tx
+        .send(Ok(AdapterEvent::ExecutionInterrupted {
+            session_id: native_sid,
+            reason: "stopped".into(),
+        }))
+        .unwrap();
+
+    let terminal: ChatEventFrame = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), h.chat_rx.recv())
+            .await
+            .expect("continuation terminal timeout")
+            .expect("continuation terminal frame");
+        let text = raw.into_text().expect("chat_event text");
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val.get("type").and_then(Value::as_str) == Some(CHAT_EVENT_TYPE) {
+            let frame: ChatEventFrame = serde_json::from_value(val).unwrap();
+            if frame.request_id == cont_req_id
+                && matches!(frame.event, ChatEventData::Terminal { .. })
+            {
+                break frame;
+            }
+        }
+    };
+    assert!(matches!(
+        terminal.event,
+        ChatEventData::Terminal { ref status, .. } if status == "interrupted"
+    ));
+    cont_handle.await.unwrap();
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, &cont_req_id, &h.account).await;
+    assert_eq!(after.outcome, clowder_protocol::StopOutcome::NotActive);
+
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn daemon_initial_delegation_disconnect_while_waiting_native_turn_lock_cleans_placeholder_and_wakes_stop()
+ {
+    use clowder_protocol::{CHAT_EVENT_TYPE, ChatEventData, ChatEventFrame, StopOutcome};
+
+    let mut h = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+
+    // Keep CSES_A's native_turn_lock held by an ordinary turn without releasing it.
+    let holder_req_id = "req_lock_disc_0123456789abcdef01";
+    h.chat.spawn_submit(
+        make_ordinary_submit(&h, holder_req_id, CSES_A),
+        h.chat_tx.clone(),
+    );
+    let holder_tx = wait_for_turn_sender(&h.fake, 0).await;
+    let holder_native_sid = h.fake.lock().unwrap().opened_turns[0]
+        .native_session_id
+        .clone();
+
+    // Start initial delegation child on CSES_A: ACK and Status(running) succeed,
+    // then the runner blocks waiting on native_turn_lock.
+    h.service.spawn_submit(make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "initial turn disconnected while waiting for native lock",
+        vec![],
+    ));
+    let submit_ack = recv_json_frame(&mut h.delegation_rx, "initial submit ack").await;
+    assert_eq!(submit_ack["ok"], true);
+    assert_eq!(submit_ack["type"], DELEGATION_SUBMIT_ACK_TYPE);
+    let running = recv_type(&mut h.delegation_rx, "delegation_event").await;
+    assert_eq!(running["event"]["kind"], json!("status"));
+    assert_eq!(running["event"]["state"], json!("running"));
+
+    // Fire chat_stop while the child is blocked on native_turn_lock: it must park
+    // waiting on the placeholder's readiness channel.
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut stop_task)
+            .await
+            .is_err(),
+        "chat_stop must wait on placeholder while initial delegation waits for native_turn_lock"
+    );
+    assert_eq!(h.fake.lock().unwrap().open_count, 1);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+
+    // Disconnect while the ordinary turn STILL holds native_turn_lock.
+    let old_service_weak = Arc::downgrade(&h.service);
+    tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+        .await
+        .expect("disconnect while waiting on native_turn_lock must be bounded");
+
+    // The waiting chat_stop must wake in bounded time with Failed (not hang forever).
+    let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+        .await
+        .expect("waiting chat_stop must wake on disconnect")
+        .unwrap();
+    assert!(!stop_ack.ok);
+    assert_eq!(stop_ack.outcome, StopOutcome::Failed);
+
+    // Subsequent stop for the same key must see NotActive (placeholder removed).
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+
+    // Child turn must never have opened and the lock-holding ordinary turn must
+    // not have been interrupted.
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.open_count, 1,
+            "child turn must not open after disconnect"
+        );
+        assert_eq!(
+            st.interrupt_count, 0,
+            "lock-holding ordinary turn must not be interrupted"
+        );
+    }
+
+    // Reconnect with a fresh DelegationService sharing the same ChatService:
+    // the old DelegationService must have zero surviving tasks and no stale
+    // request entry may remain in ChatService.active_requests.
+    let (new_tx, _new_rx) = mpsc::channel(64);
+    let new_service = Arc::new(DelegationService::new(
+        Arc::clone(&h.chat),
+        Some(SERVER_GEN + 1),
+        new_tx,
+    ));
+    let old_service = std::mem::replace(&mut h.service, new_service);
+    drop(old_service);
+    assert!(
+        old_service_weak.upgrade().is_none(),
+        "disconnected DelegationService must have no lingering tasks"
+    );
+    let after_reconnect = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after_reconnect.outcome, StopOutcome::NotActive);
+
+    // Release the ordinary lock-holding turn and confirm it completes cleanly.
+    holder_tx
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: holder_native_sid,
+        }))
+        .unwrap();
+    let holder_terminal: ChatEventFrame = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), h.chat_rx.recv())
+            .await
+            .expect("holder terminal timeout")
+            .expect("holder terminal frame");
+        let text = raw.into_text().expect("chat_event text");
+        let val: Value = serde_json::from_str(&text).unwrap();
+        if val.get("type").and_then(Value::as_str) == Some(CHAT_EVENT_TYPE) {
+            let frame: ChatEventFrame = serde_json::from_value(val).unwrap();
+            if frame.request_id == holder_req_id
+                && matches!(frame.event, ChatEventData::Terminal { .. })
+            {
+                break frame;
+            }
+        }
+    };
+    assert!(matches!(
+        holder_terminal.event,
+        ChatEventData::Terminal { ref status, .. } if status == "succeeded"
+    ));
+
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn daemon_initial_delegation_status_backpressure_failure_cleans_placeholder_and_wakes_stop() {
+    use clowder_protocol::StopOutcome;
+
+    // 1-slot bounded outbox: submit ACK fills the single slot, causing the
+    // immediate Status(running) send_out to block on backpressure while rx is
+    // unconsumed.
+    let mut h = Harness::new_inner(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+        Some(SERVER_GEN),
+        None,
+        1,
+    )
+    .await;
+
+    h.service.spawn_submit(make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "status backpressure failure child",
+        vec![],
+    ));
+
+    // Wait deterministically until submit ACK succeeded into the 1-slot channel
+    // and Status(running) recorded its outbox row and parked on send_out.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status_queued = h
+            .service
+            .pending_outbox_rows()
+            .iter()
+            .any(|row| row.child_request_id == CREQ_A && row.daemon_seq == 1);
+        if status_queued {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out waiting for Status(running) to enter outbox under backpressure"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(h.fake.lock().unwrap().open_count, 0);
+
+    // Fire chat_stop while Status(running) is blocked on outbox backpressure:
+    // placeholder is already registered, so chat_stop parks waiting for readiness.
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut stop_task)
+            .await
+            .is_err(),
+        "chat_stop must wait on placeholder while Status(running) is blocked on backpressure"
+    );
+
+    // Close the receiver so Status(running) send_out fails -> enqueue_event
+    // fails -> fail_accepted_child clears active_requests and publishes Some(None).
+    let (_dummy_tx, dummy_rx) = mpsc::channel(1);
+    let closed_rx = std::mem::replace(&mut h.delegation_rx, dummy_rx);
+    drop(closed_rx);
+
+    let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+        .await
+        .expect("waiting chat_stop must wake when Status(running) send fails")
+        .unwrap();
+    assert!(!stop_ack.ok);
+    assert_eq!(stop_ack.outcome, StopOutcome::Failed);
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if h.service.active_child_count() == 0 && h.service.pending_outbox_len() == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "fail_accepted_child must clear delegation state after Status failure"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.open_count, 0);
+        assert_eq!(st.interrupt_count, 0);
+    }
+
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_after_chat_stop_forwarded_does_not_repeat_interrupt() {
+    use clowder_protocol::StopOutcome;
+
+    let mut h = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+
+    let init_submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child for chat_stop then disconnect",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    let stop_ack = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert!(stop_ack.ok);
+    assert_eq!(stop_ack.outcome, StopOutcome::Accepted);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    // Disconnect before upstream emits ExecutionInterrupted: cleanup must
+    // respect TurnInterruptGate and skip a second adapter.interrupt call.
+    tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+        .await
+        .expect("disconnect after chat_stop must be bounded");
+    assert!(turn_tx_a.is_closed());
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "disconnect cleanup must not call adapter.interrupt twice after chat_stop"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_after_delegation_cancel_forwarded_does_not_repeat_interrupt()
+{
+    use clowder_protocol::{DelegationCancelAckOutcome, DelegationCancelScope, StopOutcome};
+
+    let mut h = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+
+    let init_submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child for delegation_cancel then disconnect",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_disc_0123456789abcdef0123",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        DelegationCancelScope::Child,
+    ));
+    let cancel_ack = recv_cancel_ack(&mut h.delegation_rx, "cancel before disconnect").await;
+    assert!(cancel_ack.ok);
+    assert_eq!(cancel_ack.outcome, DelegationCancelAckOutcome::Cancelling);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    // Disconnect before upstream emits ExecutionInterrupted: cleanup must
+    // respect TurnInterruptGate and skip a second adapter.interrupt call.
+    tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+        .await
+        .expect("disconnect after delegation_cancel must be bounded");
+    assert!(turn_tx_a.is_closed());
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "disconnect cleanup must not call adapter.interrupt twice after delegation_cancel"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_while_cancel_interrupt_in_flight_does_not_repeat_interrupt() {
+    use clowder_protocol::{DelegationCancelScope, StopOutcome};
+
+    let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior = ControlledBehavior::new();
+    behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    let init_submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child with wedged in-flight cancel interrupt",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    // Issue delegation_cancel and wait deterministically until adapter.interrupt
+    // has truly entered and recorded its call BEFORE the response barrier.
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_inflight_0123456789abcde",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        DelegationCancelScope::Child,
+    ));
+    wait_for_controlled_interrupt_entered(&behavior).await;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+    assert!(
+        no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+        "delegation_cancel_ack must not be fabricated before adapter.interrupt responds"
+    );
+
+    // A concurrent chat_stop arriving while the interrupt is in flight must wait
+    // on the shared gate rather than invoking adapter.interrupt a second time or
+    // fabricating Accepted.
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+            .await
+            .is_err(),
+        "concurrent chat_stop must wait on in-flight interrupt gate"
+    );
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    // Keep the response barrier CLOSED (adapter never responds) and disconnect
+    // before any cancel ACK returns. Disconnect must settle within the bounded
+    // cleanup deadline (strictly before the 5s task abort timeout) without
+    // invoking adapter.interrupt a second time.
+    let service_weak = Arc::downgrade(&h.service);
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), h.service.disconnect())
+        .await
+        .expect("disconnect while interrupt is wedged in flight must be bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "disconnect must settle via bounded grace window before 5s abort"
+    );
+
+    assert!(turn_tx_a.is_closed(), "child turn receiver must be dropped");
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    assert_eq!(
+        Arc::strong_count(&h.service),
+        1,
+        "all submit/cancel tasks must have exited with zero lingering Arc clones"
+    );
+
+    // The waiting chat_stop must observe OutcomeUnknown -> Failed (never Accepted).
+    let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+        .await
+        .expect("waiting chat_stop must wake once in-flight interrupt settles")
+        .unwrap();
+    assert!(!stop_ack.ok);
+    assert_eq!(
+        stop_ack.outcome,
+        StopOutcome::Failed,
+        "unknown in-flight interrupt outcome must never fabricate Accepted"
+    );
+    assert!(
+        no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+        "disconnect must not emit a fabricated Cancelling ACK"
+    );
+
+    // Exact once-only adapter.interrupt invariant and handle match.
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "disconnect cleanup must not call adapter.interrupt a second time while first is in flight"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    drop(h);
+    assert!(
+        service_weak.upgrade().is_none(),
+        "no lingering DelegationService tasks may survive disconnect"
+    );
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_in_flight_grace_and_unstarted_cleanup_interrupt_once() {
+    use clowder_protocol::{DelegationCancelScope, StopOutcome};
+
+    // Part A: An in-flight cancel interrupt that responds during the bounded
+    // disconnect grace window settles promptly (without waiting the full 2s)
+    // and never triggers a duplicate adapter.interrupt.
+    let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior = ControlledBehavior::new();
+    behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    let submit_a = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child whose in-flight interrupt responds during grace window",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, submit_a).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_grace_0123456789abcdefgh",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        DelegationCancelScope::Child,
+    ));
+    wait_for_controlled_interrupt_entered(&behavior).await;
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    let gate_release = Arc::clone(&interrupt_gate);
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate_release.notify_waiters();
+    });
+
+    let service_weak = Arc::downgrade(&h.service);
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), h.service.disconnect())
+        .await
+        .expect("disconnect must wake promptly once in-flight interrupt responds");
+    release_task.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "disconnect must not stall for full grace timeout after in-flight interrupt responds"
+    );
+    assert!(
+        behavior.interrupt_completed_seen.load(Ordering::SeqCst),
+        "late response during disconnect grace window must actually be consumed"
+    );
+    assert!(turn_tx_a.is_closed());
+    assert_eq!(Arc::strong_count(&h.service), 1);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+    assert!(
+        no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+        "no cancel ACK may be emitted after disconnect"
+    );
+    let after_a = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after_a.outcome, StopOutcome::NotActive);
+    drop(h);
+    assert!(service_weak.upgrade().is_none());
+
+    // Part B: When NO interrupt was ever initiated before disconnect, bounded
+    // cleanup still issues the unique adapter.interrupt call with exact handle.
+    let mut h2 = Harness::new(
+        ProcessLifecyclePolicy::LongLivedShared,
+        capability(ProcessLifecyclePolicy::LongLivedShared),
+    )
+    .await;
+    let submit_b = make_submit(
+        &h2,
+        DLG_B,
+        CREQ_B,
+        CSES_B,
+        "running child disconnected with no prior cancel/stop",
+        vec![],
+    );
+    let turn_tx_b = accept_child(&mut h2, submit_b).await;
+    let opened_b = h2.fake.lock().unwrap().opened_turns[0].clone();
+    let service_weak_b = Arc::downgrade(&h2.service);
+
+    tokio::time::timeout(Duration::from_millis(500), h2.service.disconnect())
+        .await
+        .expect("unstarted disconnect cleanup must be bounded");
+    assert!(turn_tx_b.is_closed());
+    assert_eq!(Arc::strong_count(&h2.service), 1);
+    {
+        let st = h2.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "disconnect cleanup must still invoke adapter.interrupt once when never initiated"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_b.native_session_id.clone(), opened_b.handle.clone())]
+        );
+    }
+    let after_b = send_chat_stop_and_recv(&h2.chat, CSES_B, CREQ_B, &h2.account).await;
+    assert_eq!(after_b.outcome, StopOutcome::NotActive);
+    drop(h2);
+    assert!(service_weak_b.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_grace_ok_false_does_not_retry_waiting_chat_stop() {
+    use clowder_protocol::{DelegationCancelScope, StopOutcome};
+
+    let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior =
+        ControlledBehavior::with_interrupt_results([ControlledInterruptResult::NotActive]);
+    behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    let init_submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child whose in-flight interrupt returns Ok(false) during disconnect grace",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_grace_false_0123456789ab",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        DelegationCancelScope::Child,
+    ));
+    wait_for_controlled_interrupt_entered(&behavior).await;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    // Queue a concurrent chat_stop while delegation_cancel is in flight.
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+            .await
+            .is_err(),
+        "concurrent chat_stop must wait on in-flight interrupt gate"
+    );
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    // Release Ok(false) during the 2s disconnect grace window.
+    let gate_release = Arc::clone(&interrupt_gate);
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate_release.notify_waiters();
+    });
+
+    let service_weak = Arc::downgrade(&h.service);
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), h.service.disconnect())
+        .await
+        .expect("disconnect must settle promptly when in-flight interrupt returns Ok(false)");
+    release_task.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        behavior.interrupt_completed_seen.load(Ordering::SeqCst),
+        "in-flight Ok(false) response must be consumed during grace window"
+    );
+    assert!(turn_tx_a.is_closed(), "child turn receiver must be dropped");
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    assert_eq!(
+        Arc::strong_count(&h.service),
+        1,
+        "all delegation tasks must exit without lingering Arc clones"
+    );
+
+    // Queued chat_stop must consume Ok(false) -> NotActive (never Accepted, never retry).
+    let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+        .await
+        .expect("waiting chat_stop must wake on Ok(false)")
+        .unwrap();
+    assert!(!stop_ack.ok);
+    assert_eq!(
+        stop_ack.outcome,
+        StopOutcome::NotActive,
+        "waiting chat_stop must map Ok(false) to NotActive without retrying"
+    );
+    assert!(
+        no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+        "no cancel ACK or terminal frame may be emitted after disconnect"
+    );
+
+    // Exact once-only adapter.interrupt count and handle match.
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "waiting chat_stop must not issue a second adapter.interrupt after Ok(false) in grace"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    drop(h);
+    assert!(service_weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_grace_err_does_not_retry_waiting_chat_stop() {
+    use clowder_protocol::{DelegationCancelScope, StopOutcome};
+
+    let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior =
+        ControlledBehavior::with_interrupt_results([ControlledInterruptResult::UnknownError(
+            "injected upstream interrupt error".into(),
+        )]);
+    behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    let init_submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child whose in-flight interrupt returns Err during disconnect grace",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    h.service.spawn_cancel(make_cancel_frame(
+        &h,
+        "can_grace_err_0123456789abcd",
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        DelegationCancelScope::Child,
+    ));
+    wait_for_controlled_interrupt_entered(&behavior).await;
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    let chat_clone = Arc::clone(&h.chat);
+    let acc_clone = h.account.clone();
+    let mut stop_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+            .await
+            .is_err(),
+        "concurrent chat_stop must wait on in-flight interrupt gate"
+    );
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    // Release Err(AdapterError::Unknown) during the 2s disconnect grace window.
+    let gate_release = Arc::clone(&interrupt_gate);
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate_release.notify_waiters();
+    });
+
+    let service_weak = Arc::downgrade(&h.service);
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), h.service.disconnect())
+        .await
+        .expect("disconnect must settle promptly when in-flight interrupt returns Err");
+    release_task.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(behavior.interrupt_completed_seen.load(Ordering::SeqCst));
+    assert!(turn_tx_a.is_closed(), "child turn receiver must be dropped");
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    assert_eq!(Arc::strong_count(&h.service), 1);
+
+    // Queued chat_stop must consume Err -> Failed (never Accepted, never retry).
+    let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+        .await
+        .expect("waiting chat_stop must wake on Err")
+        .unwrap();
+    assert!(!stop_ack.ok);
+    assert_eq!(
+        stop_ack.outcome,
+        StopOutcome::Failed,
+        "waiting chat_stop must map Unknown error to Failed without retrying"
+    );
+    assert!(
+        no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+        "no fabricated cancel ACK or terminal frame may be emitted after disconnect"
+    );
+
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            st.interrupt_count, 1,
+            "waiting chat_stop must not issue a second adapter.interrupt after Err in grace"
+        );
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    drop(h);
+    assert!(service_weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn daemon_delegation_online_mixed_concurrent_interrupt_failure_does_not_retry() {
+    use clowder_protocol::{DelegationCancelAckOutcome, DelegationCancelScope, StopOutcome};
+
+    // Case 1: Online mixed concurrency where first call returns Ok(false).
+    {
+        let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([ControlledInterruptResult::NotActive]);
+        behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "online mixed false", vec![]);
+        let turn_tx_a = accept_child(&mut h, submit_a).await;
+        let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+        h.service.spawn_cancel(make_cancel_frame(
+            &h,
+            "can_online_false_0123456789a",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Child,
+        ));
+        wait_for_controlled_interrupt_entered(&behavior).await;
+
+        let chat_clone = Arc::clone(&h.chat);
+        let acc_clone = h.account.clone();
+        let mut stop_task = tokio::spawn(async move {
+            send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+                .await
+                .is_err()
+        );
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+        interrupt_gate.notify_waiters();
+
+        let cancel_ack = recv_cancel_ack(&mut h.delegation_rx, "online false cancel ack").await;
+        assert!(cancel_ack.ok);
+        assert_eq!(cancel_ack.outcome, DelegationCancelAckOutcome::NotFound);
+
+        let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("waiting chat_stop must finish after Ok(false)")
+            .unwrap();
+        assert!(!stop_ack.ok);
+        assert_eq!(stop_ack.outcome, StopOutcome::NotActive);
+
+        // Even an additional chat_stop while the delegation turn is still
+        // registered must not re-invoke adapter.interrupt on this turn.
+        let follow_up = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+        assert!(!follow_up.ok);
+        assert_eq!(follow_up.outcome, StopOutcome::NotActive);
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(st.interrupt_count, 1);
+            assert_eq!(
+                st.interrupts,
+                vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+            );
+        }
+
+        let service_weak = Arc::downgrade(&h.service);
+        tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+            .await
+            .expect("bounded disconnect");
+        assert!(turn_tx_a.is_closed());
+        assert_eq!(Arc::strong_count(&h.service), 1);
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+        drop(h);
+        assert!(service_weak.upgrade().is_none());
+    }
+
+    // Case 2: Online mixed concurrency where first call returns Err(AdapterError::Unknown).
+    {
+        let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([ControlledInterruptResult::UnknownError(
+                "injected upstream 500".into(),
+            )]);
+        behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "online mixed err", vec![]);
+        let turn_tx_a = accept_child(&mut h, submit_a).await;
+        let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+        h.service.spawn_cancel(make_cancel_frame(
+            &h,
+            "can_online_err_0123456789abc",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Child,
+        ));
+        wait_for_controlled_interrupt_entered(&behavior).await;
+
+        let chat_clone = Arc::clone(&h.chat);
+        let acc_clone = h.account.clone();
+        let mut stop_task = tokio::spawn(async move {
+            send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+                .await
+                .is_err()
+        );
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+        interrupt_gate.notify_waiters();
+
+        let cancel_ack = recv_cancel_ack(&mut h.delegation_rx, "online err cancel ack").await;
+        assert!(!cancel_ack.ok);
+        assert_eq!(cancel_ack.outcome, DelegationCancelAckOutcome::Rejected);
+        assert_eq!(cancel_ack.error.as_deref(), Some("query_failed"));
+
+        let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("waiting chat_stop must finish after Err")
+            .unwrap();
+        assert!(!stop_ack.ok);
+        assert_eq!(stop_ack.outcome, StopOutcome::Failed);
+        assert!(
+            no_more_frames_within(&mut h.delegation_rx, Duration::from_millis(80)).await,
+            "no fabricated terminal frame after failed interrupt"
+        );
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(st.interrupt_count, 1);
+            assert_eq!(
+                st.interrupts,
+                vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+            );
+        }
+
+        let service_weak = Arc::downgrade(&h.service);
+        tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+            .await
+            .expect("bounded disconnect");
+        assert!(turn_tx_a.is_closed());
+        assert_eq!(Arc::strong_count(&h.service), 1);
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+        drop(h);
+        assert!(service_weak.upgrade().is_none());
+    }
+
+    // Case 3: Online mixed concurrency preserves StopOutcome::Conflict for Protocol error.
+    {
+        let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([ControlledInterruptResult::ProtocolError(
+                "malformed interrupt json".into(),
+            )]);
+        behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "online mixed conflict", vec![]);
+        let turn_tx_a = accept_child(&mut h, submit_a).await;
+
+        h.service.spawn_cancel(make_cancel_frame(
+            &h,
+            "can_online_proto_0123456789a",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Child,
+        ));
+        wait_for_controlled_interrupt_entered(&behavior).await;
+
+        let chat_clone = Arc::clone(&h.chat);
+        let acc_clone = h.account.clone();
+        let mut stop_task = tokio::spawn(async move {
+            send_chat_stop_and_recv(&chat_clone, CSES_A, CREQ_A, &acc_clone).await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut stop_task)
+                .await
+                .is_err()
+        );
+
+        interrupt_gate.notify_waiters();
+
+        let cancel_ack = recv_cancel_ack(&mut h.delegation_rx, "online proto cancel ack").await;
+        assert!(!cancel_ack.ok);
+        assert_eq!(cancel_ack.outcome, DelegationCancelAckOutcome::Rejected);
+        assert_eq!(cancel_ack.error.as_deref(), Some("query_failed"));
+
+        let stop_ack = tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("waiting chat_stop must receive Conflict")
+            .unwrap();
+        assert!(!stop_ack.ok);
+        assert_eq!(stop_ack.outcome, StopOutcome::Conflict);
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+        let service_weak = Arc::downgrade(&h.service);
+        tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+            .await
+            .expect("bounded disconnect");
+        assert!(turn_tx_a.is_closed());
+        assert_eq!(Arc::strong_count(&h.service), 1);
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+        drop(h);
+        assert!(service_weak.upgrade().is_none());
+    }
+}
+
+#[tokio::test]
+async fn daemon_delegation_concurrent_same_and_different_cancel_id_failure_calls_interrupt_once() {
+    use clowder_protocol::{DelegationCancelAckOutcome, DelegationCancelScope, StopOutcome};
+
+    // Case 1: Concurrent same + different cancel_id when first call returns Err(Unknown).
+    {
+        let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([ControlledInterruptResult::UnknownError(
+                "injected upstream failure".into(),
+            )]);
+        behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "concurrent cancel err", vec![]);
+        let turn_tx_a = accept_child(&mut h, submit_a).await;
+        let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+        let c_same = make_cancel_frame(
+            &h,
+            "can_fail_same_0123456789abcd",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Child,
+        );
+        let c_diff = make_cancel_frame(
+            &h,
+            "can_fail_diff_0123456789abcd",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Tree,
+        );
+        h.service.spawn_cancel(c_same.clone());
+        wait_for_controlled_interrupt_entered(&behavior).await;
+        h.service.spawn_cancel(c_same);
+        h.service.spawn_cancel(c_diff);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+        interrupt_gate.notify_waiters();
+
+        let mut acks = Vec::new();
+        for i in 0..3 {
+            acks.push(recv_cancel_ack(&mut h.delegation_rx, &format!("err ack {i}")).await);
+        }
+        assert!(acks.iter().all(|a| {
+            !a.ok
+                && a.outcome == DelegationCancelAckOutcome::Rejected
+                && a.error.as_deref() == Some("query_failed")
+        }));
+        assert_eq!(
+            acks.iter()
+                .filter(|a| a.cancel_id == "can_fail_same_0123456789abcd")
+                .count(),
+            2
+        );
+        assert_eq!(
+            acks.iter()
+                .filter(|a| a.cancel_id == "can_fail_diff_0123456789abcd")
+                .count(),
+            1
+        );
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(
+                st.interrupt_count, 1,
+                "same/different cancel_id concurrent failure must invoke adapter.interrupt once"
+            );
+            assert_eq!(
+                st.interrupts,
+                vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+            );
+        }
+
+        let service_weak = Arc::downgrade(&h.service);
+        tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+            .await
+            .expect("bounded disconnect");
+        assert!(turn_tx_a.is_closed());
+        assert_eq!(Arc::strong_count(&h.service), 1);
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+        let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+        assert_eq!(after.outcome, StopOutcome::NotActive);
+        drop(h);
+        assert!(service_weak.upgrade().is_none());
+    }
+
+    // Case 2: Concurrent same + different cancel_id when first call returns Ok(false).
+    {
+        let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([ControlledInterruptResult::NotActive]);
+        behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        let submit_a = make_submit(&h, DLG_A, CREQ_A, CSES_A, "concurrent cancel false", vec![]);
+        let turn_tx_a = accept_child(&mut h, submit_a).await;
+        let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+        let c_same = make_cancel_frame(
+            &h,
+            "can_nact_same_0123456789abcd",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Child,
+        );
+        let c_diff = make_cancel_frame(
+            &h,
+            "can_nact_diff_0123456789abcd",
+            DLG_A,
+            CREQ_A,
+            CSES_A,
+            DelegationCancelScope::Tree,
+        );
+        h.service.spawn_cancel(c_same.clone());
+        wait_for_controlled_interrupt_entered(&behavior).await;
+        h.service.spawn_cancel(c_same);
+        h.service.spawn_cancel(c_diff);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+        interrupt_gate.notify_waiters();
+
+        let mut acks = Vec::new();
+        for i in 0..3 {
+            acks.push(recv_cancel_ack(&mut h.delegation_rx, &format!("false ack {i}")).await);
+        }
+        assert!(
+            acks.iter()
+                .all(|a| a.ok && a.outcome == DelegationCancelAckOutcome::NotFound)
+        );
+        assert_eq!(
+            acks.iter()
+                .filter(|a| a.cancel_id == "can_nact_same_0123456789abcd")
+                .count(),
+            2
+        );
+        assert_eq!(
+            acks.iter()
+                .filter(|a| a.cancel_id == "can_nact_diff_0123456789abcd")
+                .count(),
+            1
+        );
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(st.interrupt_count, 1);
+            assert_eq!(
+                st.interrupts,
+                vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+            );
+        }
+
+        let service_weak = Arc::downgrade(&h.service);
+        tokio::time::timeout(Duration::from_millis(500), h.service.disconnect())
+            .await
+            .expect("bounded disconnect");
+        assert!(turn_tx_a.is_closed());
+        assert_eq!(Arc::strong_count(&h.service), 1);
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+        let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+        assert_eq!(after.outcome, StopOutcome::NotActive);
+        drop(h);
+        assert!(service_weak.upgrade().is_none());
+    }
+}
+
+#[tokio::test]
+async fn daemon_ordinary_chat_stop_queued_waiter_does_not_retry_while_new_explicit_retry_allowed() {
+    use clowder_protocol::StopOutcome;
+
+    let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior = ControlledBehavior::with_interrupt_results([
+        ControlledInterruptResult::UnknownError("injected http 500".into()),
+        ControlledInterruptResult::NotActive,
+    ]);
+    behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    let ord_req = "req_ord_retry_0123456789abcd";
+    let ord_ses = "ses_ord_retry_0123456789abcd";
+    h.chat.spawn_submit(
+        make_ordinary_submit(&h, ord_req, ord_ses),
+        h.chat_tx.clone(),
+    );
+    let turn_tx = wait_for_turn_sender(&h.fake, 0).await;
+    let opened = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    // First ordinary chat_stop enters adapter.interrupt and waits on barrier.
+    let chat_1 = Arc::clone(&h.chat);
+    let acc_1 = h.account.clone();
+    let stop_1 =
+        tokio::spawn(
+            async move { send_chat_stop_and_recv(&chat_1, ord_ses, ord_req, &acc_1).await },
+        );
+    wait_for_controlled_interrupt_entered(&behavior).await;
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    // Concurrent queued chat_stop waits on the same in-flight attempt.
+    let chat_waiter = Arc::clone(&h.chat);
+    let acc_waiter = h.account.clone();
+    let mut stop_waiter = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_waiter, ord_ses, ord_req, &acc_waiter).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut stop_waiter)
+            .await
+            .is_err()
+    );
+
+    // Release attempt #1 -> Err(Unknown). Both caller and queued waiter must
+    // receive Failed with total interrupt_count == 1 (no automatic retry).
+    interrupt_gate.notify_waiters();
+    let ack_1 = tokio::time::timeout(Duration::from_secs(2), stop_1)
+        .await
+        .expect("stop_1 must finish")
+        .unwrap();
+    let ack_waiter = tokio::time::timeout(Duration::from_secs(2), stop_waiter)
+        .await
+        .expect("queued waiter must finish without retrying")
+        .unwrap();
+    assert!(!ack_1.ok);
+    assert_eq!(ack_1.outcome, StopOutcome::Failed);
+    assert!(!ack_waiter.ok);
+    assert_eq!(ack_waiter.outcome, StopOutcome::Failed);
+    assert_eq!(
+        h.fake.lock().unwrap().interrupt_count,
+        1,
+        "queued ordinary chat_stop waiter must not auto-retry failed attempt"
+    );
+
+    // After attempt #1 has completed, a NEW explicit ordinary chat_stop retry
+    // is still permitted (preserving stop_and_status.rs:562-596).
+    let chat_2 = Arc::clone(&h.chat);
+    let acc_2 = h.account.clone();
+    let stop_2 =
+        tokio::spawn(
+            async move { send_chat_stop_and_recv(&chat_2, ord_ses, ord_req, &acc_2).await },
+        );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if h.fake.lock().unwrap().interrupt_count >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "new explicit ordinary chat_stop retry must enter adapter.interrupt"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    interrupt_gate.notify_waiters();
+    let ack_2 = tokio::time::timeout(Duration::from_secs(2), stop_2)
+        .await
+        .expect("explicit retry stop_2 must finish")
+        .unwrap();
+    assert!(!ack_2.ok);
+    assert_eq!(ack_2.outcome, StopOutcome::NotActive);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 2);
+        assert_eq!(
+            st.interrupts,
+            vec![
+                (opened.native_session_id.clone(), opened.handle.clone()),
+                (opened.native_session_id.clone(), opened.handle.clone()),
+            ]
+        );
+    }
+
+    // No fabricated interrupted terminal: natural completion still succeeds.
+    turn_tx
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: opened.native_session_id.clone(),
+        }))
+        .unwrap();
+    let mut saw_succeeded = false;
+    let term_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < term_deadline {
+        if let Ok(Some(Message::Text(text))) =
+            tokio::time::timeout(Duration::from_millis(200), h.chat_rx.recv()).await
+        {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "chat_event" && value["event"]["kind"] == "terminal" {
+                assert_eq!(value["event"]["status"], "succeeded");
+                saw_succeeded = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_succeeded,
+        "ordinary turn must complete naturally as succeeded"
+    );
+    let after = send_chat_stop_and_recv(&h.chat, ord_ses, ord_req, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn daemon_delegation_disconnect_while_chat_stop_holds_interrupt_in_flight_does_not_repeat_interrupt()
+ {
+    use clowder_protocol::StopOutcome;
+
+    let interrupt_gate = Arc::new(tokio::sync::Notify::new());
+    let mut behavior =
+        ControlledBehavior::with_interrupt_results([ControlledInterruptResult::UnknownError(
+            "injected upstream error".into(),
+        )]);
+    behavior.interrupt_gate = Some(Arc::clone(&interrupt_gate));
+    let behavior = Arc::new(behavior);
+    let mut h = make_controlled_harness(
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&behavior),
+    )
+    .await;
+
+    let init_submit = make_submit(
+        &h,
+        DLG_A,
+        CREQ_A,
+        CSES_A,
+        "running child where chat_stop holds in-flight interrupt on disconnect",
+        vec![],
+    );
+    let turn_tx_a = accept_child(&mut h, init_submit).await;
+    let opened_a = h.fake.lock().unwrap().opened_turns[0].clone();
+
+    // Reverse ownership: chat_stop claims the gate first and blocks in adapter.interrupt.
+    let chat_holder = Arc::clone(&h.chat);
+    let acc_holder = h.account.clone();
+    let holder_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_holder, CSES_A, CREQ_A, &acc_holder).await
+    });
+    wait_for_controlled_interrupt_entered(&behavior).await;
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+
+    // Second concurrent chat_stop waits on the in-flight gate.
+    let chat_waiter = Arc::clone(&h.chat);
+    let acc_waiter = h.account.clone();
+    let mut waiter_task = tokio::spawn(async move {
+        send_chat_stop_and_recv(&chat_waiter, CSES_A, CREQ_A, &acc_waiter).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut waiter_task)
+            .await
+            .is_err()
+    );
+
+    // Release Err during disconnect grace window; runner must wait boundedly
+    // and never call adapter.interrupt a second time.
+    let gate_release = Arc::clone(&interrupt_gate);
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        gate_release.notify_waiters();
+    });
+
+    let service_weak = Arc::downgrade(&h.service);
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), h.service.disconnect())
+        .await
+        .expect("disconnect while chat_stop holds in-flight interrupt must be bounded");
+    release_task.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(turn_tx_a.is_closed());
+    assert_eq!(Arc::strong_count(&h.service), 1);
+
+    let holder_ack = tokio::time::timeout(Duration::from_secs(2), holder_task)
+        .await
+        .expect("holder chat_stop must finish")
+        .unwrap();
+    let waiter_ack = tokio::time::timeout(Duration::from_secs(2), waiter_task)
+        .await
+        .expect("waiter chat_stop must finish without retrying")
+        .unwrap();
+    assert!(!holder_ack.ok);
+    assert_eq!(holder_ack.outcome, StopOutcome::Failed);
+    assert!(!waiter_ack.ok);
+    assert_eq!(waiter_ack.outcome, StopOutcome::Failed);
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(st.interrupt_count, 1);
+        assert_eq!(
+            st.interrupts,
+            vec![(opened_a.native_session_id.clone(), opened_a.handle.clone())]
+        );
+    }
+
+    let after = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(after.outcome, StopOutcome::NotActive);
+    assert_eq!(h.fake.lock().unwrap().interrupt_count, 1);
+    drop(h);
+    assert!(service_weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn daemon_ordinary_chat_stop_readiness_waiters_share_immediate_result_without_retry() {
+    use clowder_protocol::StopOutcome;
+
+    let cases = [
+        (
+            "unknown_err",
+            "req_ord_rdy_unk_0123456789ab",
+            "ses_ord_rdy_unk_0123456789ab",
+            ControlledInterruptResult::UnknownError("injected immediate http 500".into()),
+            StopOutcome::Failed,
+            ControlledInterruptResult::NotActive,
+            StopOutcome::NotActive,
+        ),
+        (
+            "ok_false",
+            "req_ord_rdy_off_0123456789ab",
+            "ses_ord_rdy_off_0123456789ab",
+            ControlledInterruptResult::NotActive,
+            StopOutcome::NotActive,
+            ControlledInterruptResult::ProtocolError("injected retry protocol err".into()),
+            StopOutcome::Conflict,
+        ),
+        (
+            "protocol_err",
+            "req_ord_rdy_pro_0123456789ab",
+            "ses_ord_rdy_pro_0123456789ab",
+            ControlledInterruptResult::ProtocolError("injected immediate protocol err".into()),
+            StopOutcome::Conflict,
+            ControlledInterruptResult::UnknownError("injected retry http 502".into()),
+            StopOutcome::Failed,
+        ),
+    ];
+
+    for (label, ord_req, ord_ses, first_result, expected_first, second_result, expected_second) in
+        cases
+    {
+        assert_ne!(
+            expected_first, expected_second,
+            "{label}: second FIFO outcome must differ from first to catch unintended retry"
+        );
+        let open_gate = Arc::new(tokio::sync::Notify::new());
+        // Deliberately leave `interrupt_gate: None` so the first
+        // `adapter.interrupt` resolves on its very first poll right after
+        // `open_gate` is released.
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([first_result, second_result]);
+        behavior.open_gate = Some(Arc::clone(&open_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        h.chat.spawn_submit(
+            make_ordinary_submit(&h, ord_req, ord_ses),
+            h.chat_tx.clone(),
+        );
+        wait_for_controlled_open_entered(&behavior).await;
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+
+        // Queue two ordinary chat_stop requests BEFORE open_turn completes so
+        // both bind to the initial attempt epoch and wait on adapter readiness.
+        let chat_a = Arc::clone(&h.chat);
+        let acc_a = h.account.clone();
+        let req_a = ord_req.to_owned();
+        let ses_a = ord_ses.to_owned();
+        let mut stop_a =
+            tokio::spawn(
+                async move { send_chat_stop_and_recv(&chat_a, &ses_a, &req_a, &acc_a).await },
+            );
+
+        let chat_b = Arc::clone(&h.chat);
+        let acc_b = h.account.clone();
+        let req_b = ord_req.to_owned();
+        let ses_b = ord_ses.to_owned();
+        let mut stop_b =
+            tokio::spawn(
+                async move { send_chat_stop_and_recv(&chat_b, &ses_b, &req_b, &acc_b).await },
+            );
+
+        // Confirm both stops are actively parked on readiness before opening.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut stop_a)
+                .await
+                .is_err(),
+            "{label}: stop_a must still wait on open_gate"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut stop_b)
+                .await
+                .is_err(),
+            "{label}: stop_b must still wait on open_gate"
+        );
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+
+        // Release open_gate. The first waiter claims NotStarted and finishes
+        // adapter.interrupt immediately on its first poll; the second waiter
+        // must consume that exact first outcome without issuing a second call.
+        open_gate.notify_one();
+
+        let ack_a = tokio::time::timeout(Duration::from_secs(2), stop_a)
+            .await
+            .expect("stop_a must complete after open_gate release")
+            .unwrap();
+        let ack_b = tokio::time::timeout(Duration::from_secs(2), stop_b)
+            .await
+            .expect("stop_b must complete after open_gate release")
+            .unwrap();
+        assert!(!ack_a.ok, "{label}: stop_a must not fabricate ok=true");
+        assert!(!ack_b.ok, "{label}: stop_b must not fabricate ok=true");
+        assert_eq!(ack_a.outcome, expected_first, "{label}: stop_a outcome");
+        assert_eq!(ack_b.outcome, expected_first, "{label}: stop_b outcome");
+
+        let turn_tx = wait_for_turn_sender(&h.fake, 0).await;
+        let opened = h.fake.lock().unwrap().opened_turns[0].clone();
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(
+                st.interrupt_count, 1,
+                "{label}: readiness waiters must share the single initial interrupt attempt"
+            );
+            assert_eq!(
+                st.interrupts,
+                vec![(opened.native_session_id.clone(), opened.handle.clone())],
+                "{label}: exact native handle must match"
+            );
+        }
+
+        // After attempt #1 has completed, a NEW explicit ordinary chat_stop
+        // arriving now is eligible to initiate attempt #2 and consume the
+        // second scripted FIFO outcome.
+        let retry_ack = send_chat_stop_and_recv(&h.chat, ord_ses, ord_req, &h.account).await;
+        assert!(!retry_ack.ok, "{label}: retry must not fabricate ok=true");
+        assert_eq!(
+            retry_ack.outcome, expected_second,
+            "{label}: new explicit stop must consume second FIFO result"
+        );
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(
+                st.interrupt_count, 2,
+                "{label}: new explicit stop after completion must invoke adapter.interrupt"
+            );
+            assert_eq!(
+                st.interrupts,
+                vec![
+                    (opened.native_session_id.clone(), opened.handle.clone()),
+                    (opened.native_session_id.clone(), opened.handle.clone()),
+                ],
+                "{label}: both attempts must target the exact native handle"
+            );
+        }
+
+        // Natural turn completion still succeeds with no fabricated interrupted
+        // terminal, and final stops return NotActive (including cross-session
+        // check proving the active_requests entry was removed).
+        turn_tx
+            .send(Ok(AdapterEvent::ExecutionSucceeded {
+                session_id: opened.native_session_id.clone(),
+            }))
+            .unwrap();
+        let mut saw_succeeded = false;
+        let term_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < term_deadline {
+            if let Ok(Some(Message::Text(text))) =
+                tokio::time::timeout(Duration::from_millis(200), h.chat_rx.recv()).await
+            {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "chat_event" && value["event"]["kind"] == "terminal" {
+                    assert_eq!(
+                        value["event"]["status"], "succeeded",
+                        "{label}: natural turn completion must remain succeeded"
+                    );
+                    saw_succeeded = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_succeeded,
+            "{label}: ordinary turn must emit succeeded terminal"
+        );
+
+        let after_same = send_chat_stop_and_recv(&h.chat, ord_ses, ord_req, &h.account).await;
+        assert_eq!(after_same.outcome, StopOutcome::NotActive);
+        let after_other_session =
+            send_chat_stop_and_recv(&h.chat, "ses_other_0123456789abcdef01", ord_req, &h.account)
+                .await;
+        assert_eq!(
+            after_other_session.outcome,
+            StopOutcome::NotActive,
+            "{label}: active_requests key must be deleted after turn completion"
+        );
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 2);
+
+        h.service.disconnect().await;
+    }
 }

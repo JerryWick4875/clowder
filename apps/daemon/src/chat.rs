@@ -1726,6 +1726,263 @@ struct AdapterStartup {
     ready: tokio::sync::watch::Sender<AdapterResolution>,
 }
 
+const DELEGATION_INTERRUPT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptAttemptOutcome {
+    /// Claimer exited before invoking `adapter.interrupt` (e.g. pre-call cancel
+    /// or capability check). No upstream call occurred and the gate reverted.
+    RevertedBeforeCall,
+    /// `adapter.interrupt` completed with `Ok(true)`.
+    Forwarded,
+    /// `adapter.interrupt` completed explicitly with `Ok(false)`.
+    NotActive,
+    /// `adapter.interrupt` completed with `Err(err)`, mapped to its `StopOutcome`.
+    Failed(StopOutcome),
+    /// `adapter.interrupt` was invoked, but timed out in the bounded grace
+    /// window or its caller was dropped/aborted before observing a response.
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleInterruptState {
+    /// No `adapter.interrupt` call has been initiated yet for this turn.
+    NotStarted,
+    /// An `adapter.interrupt` call completed with `Ok(true)`.
+    Forwarded,
+    /// A prior `adapter.interrupt` call completed explicitly with `Ok(false)`.
+    CompletedNotActive,
+    /// A prior `adapter.interrupt` call completed with `Err(err)`.
+    /// Ordinary non-delegation chat permits a new explicit `chat_stop` retry
+    /// after completion; delegation turns conservatively treat `Err` as
+    /// non-retryable because upstream side effects may already have occurred.
+    CompletedFailed(StopOutcome),
+    /// An `adapter.interrupt` call was initiated (so upstream side effects may
+    /// have occurred) and did not return within its bounded grace window or
+    /// its caller was dropped before observing a response. Outcome is unknown:
+    /// never fabricate `Accepted`/`Cancelling`, and never call
+    /// `adapter.interrupt` again.
+    OutcomeUnknown,
+}
+
+enum TurnInterruptGateState {
+    Idle(IdleInterruptState),
+    InFlight {
+        outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+    },
+}
+
+struct TurnInterruptGateInner {
+    state: TurnInterruptGateState,
+    attempt_epoch: u64,
+    epoch_outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+    is_delegation: bool,
+    external_closed: bool,
+}
+
+struct TurnInterruptGate {
+    inner: std::sync::Mutex<TurnInterruptGateInner>,
+}
+
+struct ExternalStopTicket {
+    /// Attempt epoch captured when `handle_stop` entered, before awaiting
+    /// adapter readiness. Only requests captured at the current epoch after a
+    /// prior failure completed may initiate a new ordinary-chat retry.
+    epoch: u64,
+    /// Watch subscribed to the completed outcome of `epoch`. Populated only
+    /// when a real `adapter.interrupt` attempt finishes (never on
+    /// `revert_before_call`).
+    epoch_outcome_rx: tokio::sync::watch::Receiver<Option<InterruptAttemptOutcome>>,
+}
+
+#[derive(Clone, Copy)]
+enum InterruptClaimKind<'a> {
+    ExternalStop(&'a ExternalStopTicket),
+    DelegationCancel,
+    DelegationCleanup,
+}
+
+struct InFlightInterruptGuard<'a> {
+    gate: &'a TurnInterruptGate,
+    previous: IdleInterruptState,
+    outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+    finished: bool,
+}
+
+enum InterruptClaim<'a> {
+    Acquired(InFlightInterruptGuard<'a>),
+    InFlight(tokio::sync::watch::Receiver<Option<InterruptAttemptOutcome>>),
+    /// The external stop ticket's captured attempt epoch already completed
+    /// before this request reached `try_claim` (e.g. while waiting on adapter
+    /// readiness). Consume that exact attempt's outcome without retrying.
+    Completed(InterruptAttemptOutcome),
+    Already(IdleInterruptState),
+}
+
+impl TurnInterruptGate {
+    fn new(is_delegation: bool) -> Self {
+        let (epoch_outcome_tx, _) = tokio::sync::watch::channel(None);
+        Self {
+            inner: std::sync::Mutex::new(TurnInterruptGateInner {
+                state: TurnInterruptGateState::Idle(IdleInterruptState::NotStarted),
+                attempt_epoch: 0,
+                epoch_outcome_tx,
+                is_delegation,
+                external_closed: false,
+            }),
+        }
+    }
+
+    /// Bind an incoming `handle_stop` request to the current attempt epoch
+    /// before awaiting adapter readiness. Concurrent readiness waiters share
+    /// the outcome of that epoch instead of being mistaken for a new explicit
+    /// retry if the first attempt completes immediately.
+    fn capture_external_stop_ticket(&self) -> ExternalStopTicket {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        ExternalStopTicket {
+            epoch: inner.attempt_epoch,
+            epoch_outcome_rx: inner.epoch_outcome_tx.subscribe(),
+        }
+    }
+
+    /// Seal the gate against any new external stop/cancel initiation once
+    /// cleanup or active-request teardown begins. Already-in-flight attempts
+    /// still deliver their real outcome to waiters without re-calling
+    /// `adapter.interrupt`.
+    fn close_external(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.external_closed = true;
+    }
+
+    fn try_claim(&self, kind: InterruptClaimKind<'_>) -> InterruptClaim<'_> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let InterruptClaimKind::ExternalStop(ticket) = kind
+            && ticket.epoch < inner.attempt_epoch
+        {
+            let outcome = ticket
+                .epoch_outcome_rx
+                .borrow()
+                .unwrap_or(InterruptAttemptOutcome::OutcomeUnknown);
+            return InterruptClaim::Completed(outcome);
+        }
+        let previous = match &inner.state {
+            TurnInterruptGateState::InFlight { outcome_tx } => {
+                return InterruptClaim::InFlight(outcome_tx.subscribe());
+            }
+            TurnInterruptGateState::Idle(idle) => *idle,
+        };
+        let can_acquire = match previous {
+            IdleInterruptState::NotStarted => match kind {
+                InterruptClaimKind::DelegationCleanup => true,
+                InterruptClaimKind::ExternalStop(_) | InterruptClaimKind::DelegationCancel => {
+                    !inner.external_closed
+                }
+            },
+            IdleInterruptState::CompletedNotActive | IdleInterruptState::CompletedFailed(_) => {
+                matches!(kind, InterruptClaimKind::ExternalStop(_))
+                    && !inner.is_delegation
+                    && !inner.external_closed
+            }
+            IdleInterruptState::Forwarded | IdleInterruptState::OutcomeUnknown => false,
+        };
+        if !can_acquire {
+            return InterruptClaim::Already(previous);
+        }
+        let (outcome_tx, _) = tokio::sync::watch::channel(None);
+        inner.state = TurnInterruptGateState::InFlight {
+            outcome_tx: outcome_tx.clone(),
+        };
+        InterruptClaim::Acquired(InFlightInterruptGuard {
+            gate: self,
+            previous,
+            outcome_tx,
+            finished: false,
+        })
+    }
+
+    fn complete_attempt(
+        &self,
+        outcome_tx: &tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+        next_idle: IdleInterruptState,
+        outcome: InterruptAttemptOutcome,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.state = TurnInterruptGateState::Idle(next_idle);
+        let _ = outcome_tx.send_replace(Some(outcome));
+        let _ = inner.epoch_outcome_tx.send_replace(Some(outcome));
+        inner.attempt_epoch += 1;
+        let (next_epoch_tx, _) = tokio::sync::watch::channel(None);
+        inner.epoch_outcome_tx = next_epoch_tx;
+    }
+
+    fn revert_attempt(
+        &self,
+        outcome_tx: &tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+        previous: IdleInterruptState,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.state = TurnInterruptGateState::Idle(previous);
+        let _ = outcome_tx.send_replace(Some(InterruptAttemptOutcome::RevertedBeforeCall));
+    }
+}
+
+impl InFlightInterruptGuard<'_> {
+    fn finish_forwarded(mut self) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::Forwarded,
+            InterruptAttemptOutcome::Forwarded,
+        );
+    }
+
+    fn finish_not_active(mut self) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::CompletedNotActive,
+            InterruptAttemptOutcome::NotActive,
+        );
+    }
+
+    fn finish_failed(mut self, stop_outcome: StopOutcome) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::CompletedFailed(stop_outcome),
+            InterruptAttemptOutcome::Failed(stop_outcome),
+        );
+    }
+
+    fn finish_unknown(mut self) {
+        self.finished = true;
+        self.gate.complete_attempt(
+            &self.outcome_tx,
+            IdleInterruptState::OutcomeUnknown,
+            InterruptAttemptOutcome::OutcomeUnknown,
+        );
+    }
+
+    /// Restore the pre-claim state only when exiting before invoking
+    /// `adapter.interrupt` (no upstream side effect could have occurred).
+    fn revert_before_call(mut self) {
+        self.finished = true;
+        self.gate.revert_attempt(&self.outcome_tx, self.previous);
+    }
+}
+
+impl Drop for InFlightInterruptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.gate.complete_attempt(
+                &self.outcome_tx,
+                IdleInterruptState::OutcomeUnknown,
+                InterruptAttemptOutcome::OutcomeUnknown,
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveRequest {
     environment_id: String,
@@ -1733,10 +1990,60 @@ struct ActiveRequest {
     native_session_id: String,
     adapter: tokio::sync::watch::Receiver<AdapterResolution>,
     adapter_tx: tokio::sync::watch::Sender<AdapterResolution>,
-    /// Remembers that an in-flight interrupt was already forwarded so repeated
-    /// stop frames stay idempotent until this turn reaches its terminal state.
-    stop_forwarded: std::sync::Arc<tokio::sync::Mutex<bool>>,
+    /// Tracks the single-flight interrupt lifecycle for this turn so repeated
+    /// stop/cancel frames stay idempotent and disconnect cleanup never fires a
+    /// duplicate `adapter.interrupt` after one has already started.
+    interrupt_gate: std::sync::Arc<TurnInterruptGate>,
     cancel_requested: std::sync::Arc<AtomicBool>,
+}
+
+pub(crate) struct ActiveRequestCleanupGuard {
+    active_requests: std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
+    key: ActiveRequestKey,
+    ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
+    armed: bool,
+}
+
+impl ActiveRequestCleanupGuard {
+    fn new(
+        active_requests: std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
+        key: ActiveRequestKey,
+        ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
+    ) -> Self {
+        Self {
+            active_requests,
+            key,
+            ready_tx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveRequestCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ready_tx.send_if_modified(|value| {
+                if value.is_none() {
+                    *value = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            if let Some(removed) = self
+                .active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.key)
+            {
+                removed.interrupt_gate.close_external();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2567,13 +2874,46 @@ impl ChatService {
         adapter: &std::sync::Arc<dyn AgentAdapter>,
         native_session_id: &str,
         turn_handle: &NativeTurnHandle,
+        interrupt_gate: &std::sync::Arc<TurnInterruptGate>,
     ) {
-        let bounded = tokio::time::timeout(
-            Duration::from_secs(2),
-            adapter.interrupt(native_session_id, turn_handle),
-        )
-        .await;
-        let _ = bounded;
+        interrupt_gate.close_external();
+        let deadline = tokio::time::Instant::now() + DELEGATION_INTERRUPT_CLEANUP_TIMEOUT;
+        loop {
+            match interrupt_gate.try_claim(InterruptClaimKind::DelegationCleanup) {
+                InterruptClaim::Acquired(claim_guard) => {
+                    let outcome = tokio::time::timeout_at(
+                        deadline,
+                        adapter.interrupt(native_session_id, turn_handle),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(Ok(true)) => claim_guard.finish_forwarded(),
+                        Ok(Ok(false)) => claim_guard.finish_not_active(),
+                        Ok(Err(error)) => claim_guard.finish_failed(Self::map_stop_error(&error)),
+                        Err(_) => claim_guard.finish_unknown(),
+                    }
+                    return;
+                }
+                InterruptClaim::InFlight(mut rx) => {
+                    // An interrupt call is already in flight and may have
+                    // produced upstream side effects. Wait boundedly for it to
+                    // settle; only retry if the claimer reverted before calling
+                    // `adapter.interrupt`.
+                    let Ok(Ok(outcome)) =
+                        tokio::time::timeout_at(deadline, rx.wait_for(|outcome| outcome.is_some()))
+                            .await
+                            .map(|res| res.map(|guard| *guard))
+                    else {
+                        return;
+                    };
+                    if outcome == Some(InterruptAttemptOutcome::RevertedBeforeCall) {
+                        continue;
+                    }
+                    return;
+                }
+                InterruptClaim::Completed(_) | InterruptClaim::Already(_) => return,
+            }
+        }
     }
 
     /// Run one child turn through the existing adapter seam, mapping adapter
@@ -2583,12 +2923,33 @@ impl ChatService {
     pub async fn run_delegation_child_turn<F>(
         &self,
         child: DelegationChildTurn,
+        event_sink: F,
+    ) -> Result<TurnResult, ChatError>
+    where
+        F: FnMut(AdapterEvent) -> DelegationEventCallback,
+    {
+        let active_guard = self.register_delegation_child_active(
+            child.environment_id.clone(),
+            child.instance_id.clone(),
+            child.native_session_id.clone(),
+            child.child_session_id.clone(),
+            child.child_request_id.clone(),
+        );
+        self.run_delegation_child_turn_with_guard(child, active_guard, event_sink)
+            .await
+    }
+
+    pub(crate) async fn run_delegation_child_turn_with_guard<F>(
+        &self,
+        child: DelegationChildTurn,
+        mut active_guard: ActiveRequestCleanupGuard,
         mut event_sink: F,
     ) -> Result<TurnResult, ChatError>
     where
         F: FnMut(AdapterEvent) -> DelegationEventCallback,
     {
-        if *child.cancel.borrow() {
+        let mut cancel_rx = child.cancel.clone();
+        if *cancel_rx.borrow() {
             return Err(ChatError::Cancelled);
         }
         let Some(def) = self
@@ -2612,77 +2973,36 @@ impl ChatService {
         let turn_lock = self
             .native_turn_lock(&child.instance_id, &child.native_session_id)
             .await;
-        let _turn_guard = turn_lock.lock().await;
-        let active_key = ActiveRequestKey {
-            session_id: child.child_session_id.clone(),
-            request_id: child.child_request_id.clone(),
+        let _turn_guard = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => {
+                return Err(ChatError::Cancelled);
+            }
+            guard = turn_lock.lock() => guard,
         };
-        let (ready_tx, _ready_rx, cancel_requested) = {
-            let mut active_requests = self
-                .active_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(active) = active_requests.get(&active_key) {
+        let active_key = active_guard.key.clone();
+        let ready_tx = active_guard.ready_tx.clone();
+        let Some((cancel_requested, interrupt_gate)) = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&active_key)
+            .map(|active| {
                 (
-                    active.adapter_tx.clone(),
-                    active.adapter.clone(),
                     active.cancel_requested.clone(),
+                    active.interrupt_gate.clone(),
                 )
+            })
+        else {
+            // The pre-registered placeholder disappeared unexpectedly; drop
+            // active_guard so original readiness waiters receive Some(None).
+            return Err(if *cancel_rx.borrow() {
+                ChatError::Cancelled
             } else {
-                let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
-                let cancel_requested = std::sync::Arc::new(AtomicBool::new(false));
-                active_requests.insert(
-                    active_key.clone(),
-                    ActiveRequest {
-                        environment_id: child.environment_id.clone(),
-                        instance_id: child.instance_id.clone(),
-                        native_session_id: child.native_session_id.clone(),
-                        adapter: adapter_rx.clone(),
-                        adapter_tx: adapter_tx.clone(),
-                        stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                        cancel_requested: cancel_requested.clone(),
-                    },
-                );
-                (adapter_tx, adapter_rx, cancel_requested)
-            }
+                ChatError::QueryFailed
+            });
         };
-        struct ActiveRequestCleanupGuard {
-            active_requests:
-                std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
-            key: ActiveRequestKey,
-            ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
-            armed: bool,
-        }
-        impl ActiveRequestCleanupGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl Drop for ActiveRequestCleanupGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.ready_tx.send_if_modified(|value| {
-                        if value.is_none() {
-                            *value = Some(None);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    self.active_requests
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&self.key);
-                }
-            }
-        }
-        let mut active_guard = ActiveRequestCleanupGuard {
-            active_requests: std::sync::Arc::clone(&self.active_requests),
-            key: active_key.clone(),
-            ready_tx: ready_tx.clone(),
-            armed: true,
-        };
-        if cancel_requested.load(Ordering::SeqCst) || *child.cancel.borrow() {
+        if cancel_requested.load(Ordering::SeqCst) || *cancel_rx.borrow() {
             let _ = ready_tx.send(Some(None));
             self.clear_active_request(&active_key).await;
             active_guard.disarm();
@@ -2771,7 +3091,6 @@ impl ChatService {
         let _ = self
             .store
             .record_request_inbox(&child.child_request_id, turn_handle.as_str());
-        let mut cancel_rx = child.cancel.clone();
         let mut failure: Option<ChatError> = None;
         loop {
             if *cancel_rx.borrow() {
@@ -2831,6 +3150,10 @@ impl ChatService {
             }
         }
         if let Some(error) = failure {
+            // Seal external stop/cancel initiation immediately as soon as
+            // delegation failure/disconnect cleanup begins so stale stop tasks
+            // holding a cloned ActiveRequest can never start a new interrupt.
+            interrupt_gate.close_external();
             let stop_failure = matches!(
                 error,
                 ChatError::QueryFailed | ChatError::LimitExceeded | ChatError::Cancelled
@@ -2841,6 +3164,7 @@ impl ChatService {
                         &adapter,
                         &child.native_session_id,
                         &turn_handle,
+                        &interrupt_gate,
                     )
                     .await;
                 } else if policy == ProcessLifecyclePolicy::PerSession {
@@ -2965,34 +3289,129 @@ impl ChatService {
         else {
             return Ok(active.cancel_requested.load(Ordering::SeqCst));
         };
-        let mut forwarded = tokio::select! {
-            biased;
-            _ = wait_for_cancel(cancel) => return Err(ChatError::Cancelled),
-            guard = active.stop_forwarded.lock() => guard,
+        let claim_guard = loop {
+            match active
+                .interrupt_gate
+                .try_claim(InterruptClaimKind::DelegationCancel)
+            {
+                InterruptClaim::Acquired(guard) => break guard,
+                InterruptClaim::InFlight(mut rx) => {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(cancel) => return Err(ChatError::Cancelled),
+                        res = rx.wait_for(|outcome| outcome.is_some()) => {
+                            match res {
+                                Ok(guard) => guard.unwrap_or(InterruptAttemptOutcome::OutcomeUnknown),
+                                Err(_) => InterruptAttemptOutcome::OutcomeUnknown,
+                            }
+                        }
+                    };
+                    if *cancel.borrow() {
+                        return Err(ChatError::Cancelled);
+                    }
+                    match outcome {
+                        InterruptAttemptOutcome::RevertedBeforeCall => continue,
+                        InterruptAttemptOutcome::Forwarded => return Ok(true),
+                        InterruptAttemptOutcome::NotActive => return Ok(false),
+                        InterruptAttemptOutcome::Failed(_)
+                        | InterruptAttemptOutcome::OutcomeUnknown => {
+                            return Err(ChatError::QueryFailed);
+                        }
+                    }
+                }
+                InterruptClaim::Completed(outcome) => {
+                    if *cancel.borrow() {
+                        return Err(ChatError::Cancelled);
+                    }
+                    match outcome {
+                        InterruptAttemptOutcome::RevertedBeforeCall => continue,
+                        InterruptAttemptOutcome::Forwarded => return Ok(true),
+                        InterruptAttemptOutcome::NotActive => return Ok(false),
+                        InterruptAttemptOutcome::Failed(_)
+                        | InterruptAttemptOutcome::OutcomeUnknown => {
+                            return Err(ChatError::QueryFailed);
+                        }
+                    }
+                }
+                InterruptClaim::Already(idle) => {
+                    if *cancel.borrow() {
+                        return Err(ChatError::Cancelled);
+                    }
+                    match idle {
+                        IdleInterruptState::Forwarded => return Ok(true),
+                        IdleInterruptState::NotStarted | IdleInterruptState::CompletedNotActive => {
+                            return Ok(false);
+                        }
+                        IdleInterruptState::CompletedFailed(_)
+                        | IdleInterruptState::OutcomeUnknown => {
+                            return Err(ChatError::QueryFailed);
+                        }
+                    }
+                }
+            }
         };
-        if *forwarded {
-            return Ok(true);
+        if *cancel.borrow() {
+            claim_guard.revert_before_call();
+            return Err(ChatError::Cancelled);
         }
         if !self
             .instance_capabilities
             .effective_for_session_current(&active.instance_id, session_id)
             .supports_interrupt
         {
+            claim_guard.revert_before_call();
             return Err(ChatError::CapabilityUnsupported);
         }
-        let interrupted = tokio::select! {
-            biased;
-            _ = wait_for_cancel(cancel) => return Err(ChatError::Cancelled),
-            res = adapter.interrupt(&active.native_session_id, &turn_handle) => res,
+        let interrupted = {
+            let interrupt_fut = adapter.interrupt(&active.native_session_id, &turn_handle);
+            tokio::pin!(interrupt_fut);
+            tokio::select! {
+                biased;
+                res = &mut interrupt_fut => Some(res),
+                _ = wait_for_cancel(cancel) => {
+                    // Once `adapter.interrupt` has started, upstream may already
+                    // have received the request. Keep polling for a bounded grace
+                    // window instead of dropping immediately so disconnect cleanup
+                    // never fires a duplicate interrupt.
+                    tokio::time::timeout(
+                        DELEGATION_INTERRUPT_CLEANUP_TIMEOUT,
+                        &mut interrupt_fut,
+                    )
+                    .await
+                    .ok()
+                }
+            }
         };
         match interrupted {
-            Ok(true) => {
-                *forwarded = true;
+            Some(Ok(true)) => {
+                claim_guard.finish_forwarded();
                 self.clear_request_interactions(&key).await;
-                Ok(true)
+                if *cancel.borrow() {
+                    Err(ChatError::Cancelled)
+                } else {
+                    Ok(true)
+                }
             }
-            Ok(false) => Ok(false),
-            Err(_) => Err(ChatError::QueryFailed),
+            Some(Ok(false)) => {
+                claim_guard.finish_not_active();
+                if *cancel.borrow() {
+                    Err(ChatError::Cancelled)
+                } else {
+                    Ok(false)
+                }
+            }
+            Some(Err(error)) => {
+                claim_guard.finish_failed(Self::map_stop_error(&error));
+                if *cancel.borrow() {
+                    Err(ChatError::Cancelled)
+                } else {
+                    Err(ChatError::QueryFailed)
+                }
+            }
+            None => {
+                claim_guard.finish_unknown();
+                Err(ChatError::Cancelled)
+            }
         }
     }
 
@@ -4797,28 +5216,33 @@ impl ChatService {
     }
 
     async fn clear_active_request(&self, key: &ActiveRequestKey) {
-        self.active_requests
+        let removed = self
+            .active_requests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(key);
+        if let Some(active) = removed {
+            active.interrupt_gate.close_external();
+            active.adapter_tx.send_if_modified(|value| {
+                if value.is_none() {
+                    *value = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         self.clear_request_interactions(key).await;
     }
 
-    /// Reserve a child request before its submit ACK is visible. The turn
-    /// runner adopts this exact entry, so a cancel racing the ACK cannot see a
-    /// missing request and the runner cannot replace a cancellation gate.
-    pub(crate) fn register_delegation_child_active(
+    fn insert_active_request_placeholder(
         &self,
         environment_id: String,
         instance_id: String,
         native_session_id: String,
-        session_id: String,
-        request_id: String,
-    ) {
-        let key = ActiveRequestKey {
-            session_id,
-            request_id,
-        };
+        key: ActiveRequestKey,
+        is_delegation: bool,
+    ) -> tokio::sync::watch::Sender<AdapterResolution> {
         let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
         self.active_requests
             .lock()
@@ -4830,11 +5254,74 @@ impl ChatService {
                     instance_id,
                     native_session_id,
                     adapter: adapter_rx,
-                    adapter_tx,
-                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                    adapter_tx: adapter_tx.clone(),
+                    interrupt_gate: std::sync::Arc::new(TurnInterruptGate::new(is_delegation)),
                     cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
                 },
             );
+        adapter_tx
+    }
+
+    fn register_active_request_placeholder_with_kind(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        session_id: String,
+        request_id: String,
+        is_delegation: bool,
+    ) -> ActiveRequestCleanupGuard {
+        let key = ActiveRequestKey {
+            session_id,
+            request_id,
+        };
+        let ready_tx = self.insert_active_request_placeholder(
+            environment_id,
+            instance_id,
+            native_session_id,
+            key.clone(),
+            is_delegation,
+        );
+        ActiveRequestCleanupGuard::new(std::sync::Arc::clone(&self.active_requests), key, ready_tx)
+    }
+
+    fn register_active_request_placeholder(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        session_id: String,
+        request_id: String,
+    ) -> ActiveRequestCleanupGuard {
+        self.register_active_request_placeholder_with_kind(
+            environment_id,
+            instance_id,
+            native_session_id,
+            session_id,
+            request_id,
+            false,
+        )
+    }
+
+    /// Reserve a child request before its submit ACK is visible and return an
+    /// RAII cleanup guard covering ACK, initial Status, lock wait and turn
+    /// execution. The turn runner adopts this exact guard and readiness channel.
+    pub(crate) fn register_delegation_child_active(
+        &self,
+        environment_id: String,
+        instance_id: String,
+        native_session_id: String,
+        session_id: String,
+        request_id: String,
+    ) -> ActiveRequestCleanupGuard {
+        self.register_active_request_placeholder_with_kind(
+            environment_id,
+            instance_id,
+            native_session_id,
+            session_id,
+            request_id,
+            true,
+        )
     }
 
     pub(crate) async fn clear_delegation_child_active_by_request(&self, request_id: &str) {
@@ -5224,6 +5711,16 @@ impl ChatService {
         }
     }
 
+    fn stop_outcome_from_attempt(outcome: InterruptAttemptOutcome) -> Option<StopOutcome> {
+        match outcome {
+            InterruptAttemptOutcome::RevertedBeforeCall => None,
+            InterruptAttemptOutcome::Forwarded => Some(StopOutcome::Accepted),
+            InterruptAttemptOutcome::NotActive => Some(StopOutcome::NotActive),
+            InterruptAttemptOutcome::Failed(stop_outcome) => Some(stop_outcome),
+            InterruptAttemptOutcome::OutcomeUnknown => Some(StopOutcome::Failed),
+        }
+    }
+
     pub async fn handle_stop(
         self: &std::sync::Arc<Self>,
         stop: ChatStop,
@@ -5277,6 +5774,11 @@ impl ChatService {
             self.send_stop_ack(&replies, &stop, StopOutcome::Unauthorized);
             return;
         }
+        // Bind this stop request to the current interrupt attempt epoch BEFORE
+        // waiting on adapter readiness so concurrent readiness waiters share
+        // that attempt's exact outcome instead of re-claiming after an
+        // immediate failure or NotActive response.
+        let stop_ticket = active.interrupt_gate.capture_external_stop_ticket();
         // The active request is registered before adapter resolution so a
         // stop frame racing a cold adapter launch never sees not_active; wait
         // for the launch + open_turn result before deciding whether the
@@ -5310,29 +5812,68 @@ impl ChatService {
             return;
         }
         // Serialize repeated stop frames for the same active turn. The first
-        // caller performs the upstream interrupt; later callers observe the
-        // forwarded flag and converge to the same idempotent acknowledgement.
-        let mut forwarded = active.stop_forwarded.lock().await;
-        if *forwarded {
-            self.send_stop_ack(&replies, &stop, StopOutcome::Accepted);
-            return;
-        }
+        // caller performs the upstream interrupt; concurrent waiters bind to
+        // that attempt's exact outcome without auto-retrying on failure, and
+        // never fabricate Accepted if an in-flight call ended unknown.
+        let claim_guard = loop {
+            match active
+                .interrupt_gate
+                .try_claim(InterruptClaimKind::ExternalStop(&stop_ticket))
+            {
+                InterruptClaim::Acquired(guard) => break guard,
+                InterruptClaim::InFlight(mut rx) => {
+                    let outcome = match rx.wait_for(|outcome| outcome.is_some()).await {
+                        Ok(guard) => guard.unwrap_or(InterruptAttemptOutcome::OutcomeUnknown),
+                        Err(_) => InterruptAttemptOutcome::OutcomeUnknown,
+                    };
+                    if let Some(stop_outcome) = Self::stop_outcome_from_attempt(outcome) {
+                        self.send_stop_ack(&replies, &stop, stop_outcome);
+                        return;
+                    }
+                    continue;
+                }
+                InterruptClaim::Completed(outcome) => {
+                    let stop_outcome =
+                        Self::stop_outcome_from_attempt(outcome).unwrap_or(StopOutcome::Failed);
+                    self.send_stop_ack(&replies, &stop, stop_outcome);
+                    return;
+                }
+                InterruptClaim::Already(idle) => {
+                    let outcome = match idle {
+                        IdleInterruptState::Forwarded => StopOutcome::Accepted,
+                        IdleInterruptState::NotStarted | IdleInterruptState::CompletedNotActive => {
+                            StopOutcome::NotActive
+                        }
+                        IdleInterruptState::CompletedFailed(stop_outcome) => stop_outcome,
+                        IdleInterruptState::OutcomeUnknown => StopOutcome::Failed,
+                    };
+                    self.send_stop_ack(&replies, &stop, outcome);
+                    return;
+                }
+            }
+        };
         let outcome = match adapter
             .interrupt(&active.native_session_id, &turn_handle)
             .await
         {
             Ok(true) => {
-                *forwarded = true;
+                claim_guard.finish_forwarded();
                 // A confirmed interrupt cancels pending permissions/forms
                 // upstream; drop local pending entries so late replies cannot
                 // still target them before terminal(interrupted) arrives.
                 self.clear_request_interactions(&active_key).await;
                 StopOutcome::Accepted
             }
-            Ok(false) => StopOutcome::NotActive,
-            Err(error) => Self::map_stop_error(&error),
+            Ok(false) => {
+                claim_guard.finish_not_active();
+                StopOutcome::NotActive
+            }
+            Err(error) => {
+                let outcome = Self::map_stop_error(&error);
+                claim_guard.finish_failed(outcome);
+                outcome
+            }
         };
-        drop(forwarded);
         self.send_stop_ack(&replies, &stop, outcome);
     }
 
@@ -5778,6 +6319,18 @@ impl ChatService {
                 };
                 (info.id, session, true, ephemeral.then_some(adapter))
             };
+        // Reserve the cancellable request before persisting `accepted` or
+        // publishing the accepted ACK so neither this submit nor a concurrent
+        // duplicate replay seeing the persisted accepted row can emit
+        // ChatAck(ok=true) before active_requests contains the placeholder;
+        // run_turn adopts this exact entry after acquiring the lock.
+        let placeholder_guard = self.register_active_request_placeholder(
+            submit.environment_id.clone(),
+            submit.instance_id.clone(),
+            native_session_id.clone(),
+            submit.session_id.clone(),
+            submit.request_id.clone(),
+        );
         if self
             .store
             .finish_accepted(
@@ -5791,6 +6344,7 @@ impl ChatService {
             )
             .is_err()
         {
+            drop(placeholder_guard);
             if let Some(adapter) = ephemeral_adapter {
                 adapter.shutdown().await;
             }
@@ -5812,6 +6366,7 @@ impl ChatService {
             model,
             native_session_id,
             ephemeral_adapter,
+            placeholder_guard,
         );
         // Preserve the caller's completion semantics without owning the actual
         // execution future. Aborting this wait during WSS teardown cannot drop
@@ -5829,6 +6384,7 @@ impl ChatService {
         model: ModelSelection,
         native_session_id: String,
         ephemeral_adapter: Option<std::sync::Arc<dyn AgentAdapter>>,
+        placeholder_guard: ActiveRequestCleanupGuard,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let key = ActiveRequestKey {
             session_id: submit.session_id.clone(),
@@ -5840,6 +6396,7 @@ impl ChatService {
         let mut tasks = self.turn_tasks.lock().unwrap_or_else(|p| p.into_inner());
         tasks.retain(|_, task| !task.is_finished());
         if self.shutting_down.load(Ordering::SeqCst) {
+            drop(placeholder_guard);
             if let Some(adapter) = ephemeral_adapter {
                 tokio::spawn(async move {
                     adapter.shutdown().await;
@@ -5857,6 +6414,7 @@ impl ChatService {
                     &model,
                     &native_session_id,
                     ephemeral_adapter,
+                    placeholder_guard,
                 )
                 .await;
             service
@@ -5880,6 +6438,7 @@ impl ChatService {
         model: &ModelSelection,
         native_session_id: &str,
         ephemeral_adapter: Option<std::sync::Arc<dyn AgentAdapter>>,
+        mut active_guard: ActiveRequestCleanupGuard,
     ) {
         // Cross-adapter per-native-session mutual exclusion lives at the
         // service layer so adapter cache eviction can never bypass it.
@@ -5887,30 +6446,39 @@ impl ChatService {
             .native_turn_lock(&submit.instance_id, native_session_id)
             .await;
         let _turn_guard = turn_lock.lock().await;
-        let active_key = ActiveRequestKey {
-            session_id: submit.session_id.clone(),
-            request_id: submit.request_id.clone(),
-        };
-        // Register the active turn before resolving/launching the adapter so
-        // chat_stop can never race ahead and observe not_active during a cold
-        // adapter launch; handle_stop waits on this watch channel until the
-        // adapter + opaque turn handle result is published.
-        let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
-        self.active_requests
+        let active_key = active_guard.key.clone();
+        // Reuse the pre-ACK placeholder's key and readiness sender directly.
+        // If the entry disappeared unexpectedly, fail explicitly and notify
+        // original waiters rather than swapping in a fresh watch channel.
+        let entry_present = self
+            .active_requests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                active_key.clone(),
-                ActiveRequest {
-                    environment_id: submit.environment_id.clone(),
-                    instance_id: submit.instance_id.clone(),
-                    native_session_id: native_session_id.to_owned(),
-                    adapter: adapter_rx,
-                    adapter_tx: adapter_tx.clone(),
-                    stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                    cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
+            .contains_key(&active_key);
+        if !entry_present {
+            if let Some(adapter) = ephemeral_adapter {
+                adapter.shutdown().await;
+            }
+            active_guard.ready_tx.send_if_modified(|value| {
+                if value.is_none() {
+                    *value = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.clear_active_request(&active_key).await;
+            active_guard.disarm();
+            self.send_event(
+                submit,
+                ChatEventData::Terminal {
+                    status: "failed".to_owned(),
+                    error: Some("query_failed".to_owned()),
                 },
             );
+            return;
+        }
+        let adapter_tx = active_guard.ready_tx.clone();
         let launch_options = AdapterLaunchOptions {
             mcp_injection: options.mcp_injection.clone(),
             config_options: options.config_options.clone(),
@@ -5935,7 +6503,16 @@ impl ChatService {
             startup,
         )
         .await;
+        active_guard.ready_tx.send_if_modified(|value| {
+            if value.is_none() {
+                *value = Some(None);
+                true
+            } else {
+                false
+            }
+        });
         self.clear_active_request(&active_key).await;
+        active_guard.disarm();
     }
 
     async fn run_turn_inner(
@@ -6675,5 +7252,65 @@ mod wire_fallback_tests {
                 .is_none(),
             "managed teardown must leave the service offline until a new generation attaches"
         );
+    }
+}
+
+#[cfg(test)]
+mod interrupt_gate_tests {
+    use super::*;
+
+    #[test]
+    fn turn_interrupt_gate_ticket_binds_epoch_and_allows_revert_reclaim() {
+        // 1. Ordinary turn: two tickets captured at epoch 0 share epoch 0's
+        //    outcome even if a fresh epoch-1 retry starts or finishes before
+        //    the second epoch-0 ticket reaches try_claim.
+        let ordinary = TurnInterruptGate::new(false);
+        let ticket_a = ordinary.capture_external_stop_ticket();
+        let ticket_b = ordinary.capture_external_stop_ticket();
+
+        // Pre-call revert does NOT advance epoch and allows epoch-0 reclaim.
+        let reverted_guard = match ordinary.try_claim(InterruptClaimKind::DelegationCancel) {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("expected initial claim"),
+        };
+        reverted_guard.revert_before_call();
+
+        let guard_a = match ordinary.try_claim(InterruptClaimKind::ExternalStop(&ticket_a)) {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("epoch-0 ticket must still acquire after pre-call revert"),
+        };
+        guard_a.finish_failed(StopOutcome::Conflict);
+
+        // Fresh ticket captured AFTER epoch 0 completed may claim epoch 1.
+        let ticket_c = ordinary.capture_external_stop_ticket();
+        let guard_c = match ordinary.try_claim(InterruptClaimKind::ExternalStop(&ticket_c)) {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("fresh post-completion ordinary ticket must acquire epoch 1"),
+        };
+        guard_c.finish_forwarded();
+
+        // Late epoch-0 ticket B still receives epoch 0's exact outcome
+        // (Conflict), not epoch 1's Forwarded and never initiates a new call.
+        assert!(matches!(
+            ordinary.try_claim(InterruptClaimKind::ExternalStop(&ticket_b)),
+            InterruptClaim::Completed(InterruptAttemptOutcome::Failed(StopOutcome::Conflict))
+        ));
+
+        // 2. Delegation turn: even a fresh post-completion ticket cannot retry
+        //    after CompletedFailed or CompletedNotActive.
+        let delegation = TurnInterruptGate::new(true);
+        let dlg_ticket_0 = delegation.capture_external_stop_ticket();
+        let dlg_guard = match delegation.try_claim(InterruptClaimKind::ExternalStop(&dlg_ticket_0))
+        {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("expected initial delegation claim"),
+        };
+        dlg_guard.finish_not_active();
+
+        let dlg_ticket_1 = delegation.capture_external_stop_ticket();
+        assert!(matches!(
+            delegation.try_claim(InterruptClaimKind::ExternalStop(&dlg_ticket_1)),
+            InterruptClaim::Already(IdleInterruptState::CompletedNotActive)
+        ));
     }
 }
