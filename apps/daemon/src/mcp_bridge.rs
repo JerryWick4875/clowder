@@ -9769,11 +9769,14 @@ pub(crate) mod tests {
     /// runtime), async tests with `.lock().await`; helpers never re-acquire it
     /// (tokio's mutex is not reentrant).
     ///
-    /// This same lock is also acquired by `git.rs` unit tests that spawn
-    /// `git` via `Command` + `pre_exec` (whose fork->execve child inherits
-    /// every FD of this process, including an `flock`ed instance lock). Sharing
-    /// one crate-wide test lock closes that cross-module window, so the flock
+    /// The same lock is also acquired by `git.rs` unit tests that spawn
+    /// `git` via `Command` + `pre_exec` and by `acp/gateway.rs` tests that
+    /// spawn `/bin/sleep` or `/bin/sh` (whose forked child inherits every FD
+    /// of this process, including an `flock`ed instance lock). Sharing this
+    /// test lock closes those cross-module fork windows, so the flock
     /// assertions below can require immediate re-acquisition without retry.
+    /// It is not a crate-wide guarantee: other modules with process-spawning
+    /// tests are outside this coverage.
     pub(crate) static PROCESS_ISOLATED_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
@@ -15090,9 +15093,12 @@ pub(crate) mod tests {
     }
 
     /// Requires a production `flock` that must have been released to be
-    /// immediately re-acquirable. All fork/pre_exec/FD-sensitive tests in
-    /// this crate share `PROCESS_ISOLATED_TEST_LOCK`, so a failed immediate
-    /// acquisition means a real leak (no transient cross-module fork window).
+    /// immediately re-acquirable. The fork/pre_exec/FD-sensitive tests in this
+    /// module share `PROCESS_ISOLATED_TEST_LOCK` with the process-spawning
+    /// tests in `git.rs` and `acp/gateway.rs`, so a failed immediate
+    /// acquisition inside that locked set means a real leak rather than a
+    /// transient cross-module fork window. Process-spawning tests in other
+    /// modules are not covered.
     fn flock_exclusive(fd: std::os::fd::RawFd) -> Result<(), i32> {
         // SAFETY: `fd` is an open, owned FD of the caller.
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {

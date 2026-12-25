@@ -2365,15 +2365,178 @@ fn is_peer_close_error(error: &std::io::Error) -> bool {
     )
 }
 
-async fn broker_client_request(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrokerResponsePolicy {
+    /// Successful forwarded requests must complete strict writes and reads.
+    Strict,
+    /// Requests expected to be rejected early (401/403/400/404) may observe a
+    /// peer close/reset while the broker rejects them; the parsed response must
+    /// still be complete and correctly framed.
+    ExpectEarlyReject,
+}
+
+struct BrokerResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn parse_broker_response(response: &[u8]) -> Result<BrokerResponse, String> {
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "broker response missing header terminator".to_owned())?;
+    let head = std::str::from_utf8(&response[..split])
+        .map_err(|error| format!("broker response headers are not valid UTF-8: {error}"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "broker response missing status line".to_owned())?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("broker response status line malformed: {status_line}"))?
+        .parse()
+        .map_err(|error| format!("broker response status code invalid: {error}"))?;
+    let mut headers_out = Vec::new();
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_owned();
+            let value = value.trim().to_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower == "transfer-encoding"
+                && value
+                    .to_ascii_lowercase()
+                    .split(',')
+                    .any(|coding| coding.trim() == "chunked")
+            {
+                chunked = true;
+            }
+            if lower == "content-length" {
+                let parsed: usize = value
+                    .parse()
+                    .map_err(|error| format!("broker response Content-Length invalid: {error}"))?;
+                if let Some(previous) = content_length
+                    && previous != parsed
+                {
+                    return Err(format!(
+                        "broker response has conflicting Content-Length headers: {previous} vs {parsed}"
+                    ));
+                }
+                content_length = Some(parsed);
+            }
+            headers_out.push((name, value));
+        }
+    }
+    let raw_body = &response[split + 4..];
+    let body = if chunked {
+        decode_chunked_body(raw_body)?
+    } else if let Some(declared) = content_length {
+        if raw_body.len() != declared {
+            return Err(format!(
+                "broker response body length mismatch: Content-Length declared {declared}, received {}",
+                raw_body.len()
+            ));
+        }
+        raw_body.to_vec()
+    } else {
+        return Err("broker response has neither Content-Length nor chunked framing".to_owned());
+    };
+    Ok(BrokerResponse {
+        status,
+        headers: headers_out,
+        body,
+    })
+}
+
+fn decode_chunked_body(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoded = Vec::new();
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| "chunked response missing chunk size line".to_owned())?;
+        let size_line = std::str::from_utf8(&rest[..line_end])
+            .map_err(|error| format!("chunked response size line invalid UTF-8: {error}"))?;
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() {
+            return Err("chunked response has empty chunk size".to_owned());
+        }
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|error| format!("chunked response chunk size invalid: {error}"))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            loop {
+                if let Some(after) = rest.strip_prefix(b"\r\n") {
+                    if !after.is_empty() {
+                        return Err("chunked response has bytes after terminal chunk".to_owned());
+                    }
+                    return Ok(decoded);
+                }
+                let trailer_end = rest
+                    .windows(2)
+                    .position(|window| window == b"\r\n")
+                    .ok_or_else(|| "chunked response missing terminal CRLF".to_owned())?;
+                rest = &rest[trailer_end + 2..];
+            }
+        }
+        if rest.len() < size + 2 {
+            return Err(format!(
+                "chunked response chunk truncated: declared {size} bytes, only {} available",
+                rest.len()
+            ));
+        }
+        if &rest[size..size + 2] != b"\r\n" {
+            return Err("chunked response missing CRLF after chunk data".to_owned());
+        }
+        decoded.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+async fn read_broker_response(
+    stream: &mut TcpStream,
+    policy: BrokerResponsePolicy,
+) -> Result<BrokerResponse, String> {
+    let mut response = Vec::new();
+    match policy {
+        BrokerResponsePolicy::Strict => {
+            stream
+                .read_to_end(&mut response)
+                .await
+                .map_err(|error| format!("broker response read error: {error}"))?;
+        }
+        BrokerResponsePolicy::ExpectEarlyReject => {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => response.extend_from_slice(&chunk[..read]),
+                    Err(error) if is_peer_close_error(&error) => break,
+                    Err(error) => {
+                        return Err(format!("unexpected broker response read error: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    parse_broker_response(&response)
+}
+
+async fn broker_client_request_inner(
     base_url: &str,
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
     body: &[u8],
-) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    policy: BrokerResponsePolicy,
+) -> Result<BrokerResponse, String> {
     let authority = base_url.trim_start_matches("http://");
-    let mut stream = TcpStream::connect(authority).await.unwrap();
+    let mut stream = TcpStream::connect(authority)
+        .await
+        .map_err(|error| format!("broker connect to {authority} failed: {error}"))?;
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
@@ -2382,90 +2545,86 @@ async fn broker_client_request(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     ));
-    // Write headers and body in ONE syscall so an early-rejecting broker
-    // cannot observe only the headers, respond, and close while the body is
-    // still being sent (closing with unread bytes triggers TCP RST).
+    // Combine headers and body into one buffer passed to `write_all` so an
+    // early-rejecting broker is less likely to respond and close while only
+    // the headers have been queued. `write_all` may still issue multiple
+    // writes/syscalls; only expected early rejects tolerate a peer close error.
     let mut wire = request.into_bytes();
     wire.extend_from_slice(body);
-    if let Err(error) = stream.write_all(&wire).await {
-        assert!(
-            is_peer_close_error(&error),
-            "unexpected broker request write error: {error}"
-        );
-    }
-    if let Err(error) = stream.flush().await {
-        assert!(
-            is_peer_close_error(&error),
-            "unexpected broker request flush error: {error}"
-        );
-    }
-    let mut response = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(read) => response.extend_from_slice(&chunk[..read]),
-            // A broker that rejected a request without draining its body may
-            // close with unread bytes (RST). Once the complete response has
-            // been read, treat that transport reset as normal connection end.
-            Err(error) if is_peer_close_error(&error) && !response.is_empty() => break,
-            Err(error) => panic!("unexpected broker response read error: {error}"),
+    match policy {
+        BrokerResponsePolicy::Strict => {
+            stream
+                .write_all(&wire)
+                .await
+                .map_err(|error| format!("broker request write error: {error}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|error| format!("broker request flush error: {error}"))?;
         }
-    }
-    let split = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .unwrap();
-    let head = String::from_utf8(response[..split].to_vec()).unwrap();
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap();
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let mut headers_out = Vec::new();
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_owned();
-            let value = value.trim().to_owned();
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
+        BrokerResponsePolicy::ExpectEarlyReject => {
+            if let Err(error) = stream.write_all(&wire).await
+                && !is_peer_close_error(&error)
             {
-                chunked = true;
+                return Err(format!("unexpected broker request write error: {error}"));
             }
-            headers_out.push((name, value));
+            if let Err(error) = stream.flush().await
+                && !is_peer_close_error(&error)
+            {
+                return Err(format!("unexpected broker request flush error: {error}"));
+            }
         }
     }
-    let raw_body = &response[split + 4..];
-    let body = if chunked {
-        let mut decoded = Vec::new();
-        let mut rest = raw_body;
-        while let Some(line_end) = rest.windows(2).position(|window| window == b"\r\n") {
-            let size_line = std::str::from_utf8(&rest[..line_end]).unwrap_or("");
-            let Ok(size) =
-                usize::from_str_radix(size_line.split(';').next().unwrap_or("0").trim(), 16)
-            else {
-                break;
-            };
-            rest = &rest[line_end + 2..];
-            if size == 0 {
-                break;
-            }
-            if rest.len() < size + 2 {
-                decoded.extend_from_slice(rest);
-                break;
-            }
-            decoded.extend_from_slice(&rest[..size]);
-            rest = &rest[size + 2..];
-        }
-        decoded
-    } else {
-        raw_body.to_vec()
-    };
-    (status, headers_out, body)
+    read_broker_response(&mut stream, policy).await
+}
+
+fn unwrap_broker_response(
+    result: Result<BrokerResponse, String>,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    match result {
+        Ok(response) => (response.status, response.headers, response.body),
+        Err(error) => panic!("broker client request failed: {error}"),
+    }
+}
+
+async fn broker_client_request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    unwrap_broker_response(
+        broker_client_request_inner(
+            base_url,
+            method,
+            path,
+            headers,
+            body,
+            BrokerResponsePolicy::Strict,
+        )
+        .await,
+    )
+}
+
+async fn broker_client_request_expecting_early_reject(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    unwrap_broker_response(
+        broker_client_request_inner(
+            base_url,
+            method,
+            path,
+            headers,
+            body,
+            BrokerResponsePolicy::ExpectEarlyReject,
+        )
+        .await,
+    )
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -2473,6 +2632,66 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
+}
+
+async fn serve_truncated_broker_response(response: &'static [u8]) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let authority = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buf).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        stream.write_all(response).await.unwrap();
+        stream.flush().await.unwrap();
+        let _ = stream.shutdown().await;
+    });
+    format!("http://{authority}")
+}
+
+#[tokio::test]
+async fn broker_client_request_rejects_truncated_responses() {
+    let mut accepted_truncated = Vec::new();
+    for (label, response) in [
+        (
+            "complete headers with zero Content-Length body",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n"
+                as &[u8],
+        ),
+        (
+            "complete headers with Content-Length body truncated",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"object\":\"list\"",
+        ),
+        (
+            "chunked response truncated mid-chunk",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\nabcd",
+        ),
+        (
+            "chunked response missing terminal chunk",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n",
+        ),
+    ] {
+        let base_url = serve_truncated_broker_response(response).await;
+        let task = tokio::spawn(async move {
+            broker_client_request(&base_url, "GET", "/models", &[], b"").await
+        });
+        if task.await.is_ok() {
+            accepted_truncated.push(label);
+        }
+    }
+    assert!(
+        accepted_truncated.is_empty(),
+        "truncated responses must fail instead of returning partial success: {accepted_truncated:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2538,7 +2757,7 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
     let valid_auth = format!("Bearer {placeholder}");
 
     // Missing/wrong Authorization must return 401 without touching upstream.
-    let (status, _, _) = broker_client_request(
+    let (status, _, _) = broker_client_request_expecting_early_reject(
         &base_url,
         "POST",
         "/chat/completions",
@@ -2547,7 +2766,7 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
     )
     .await;
     assert_eq!(status, 401);
-    let (status, _, _) = broker_client_request(
+    let (status, _, _) = broker_client_request_expecting_early_reject(
         &base_url,
         "POST",
         "/chat/completions",
@@ -2568,7 +2787,7 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
         ("GET", "/models?escape=1"),
         ("GET", "/models/%2e%2e/admin"),
     ] {
-        let (status, _, _) = broker_client_request(
+        let (status, _, _) = broker_client_request_expecting_early_reject(
             &base_url,
             method,
             path,
@@ -2613,7 +2832,7 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
         "/props",
         "/version",
     ] {
-        let (status, _, _) = broker_client_request(
+        let (status, _, _) = broker_client_request_expecting_early_reject(
             &base_url,
             "GET",
             path,
