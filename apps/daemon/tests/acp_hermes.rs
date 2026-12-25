@@ -2369,9 +2369,9 @@ fn is_peer_close_error(error: &std::io::Error) -> bool {
 enum BrokerResponsePolicy {
     /// Successful forwarded requests must complete strict writes and reads.
     Strict,
-    /// Requests expected to be rejected early (401/403/400/404) may observe a
-    /// peer close/reset while the broker rejects them; the parsed response must
-    /// still be complete and correctly framed.
+    /// Requests expected to be rejected early before reaching upstream
+    /// (401/403/400) may observe a peer close/reset while the broker rejects
+    /// them; the parsed response must still be complete and correctly framed.
     ExpectEarlyReject,
 }
 
@@ -2482,17 +2482,22 @@ fn decode_chunked_body(mut rest: &[u8]) -> Result<Vec<u8>, String> {
                 rest = &rest[trailer_end + 2..];
             }
         }
-        if rest.len() < size + 2 {
+        let Some(chunk_len) = size.checked_add(2) else {
+            return Err(format!(
+                "chunked response chunk size overflow: declared {size} bytes"
+            ));
+        };
+        if rest.len() < chunk_len {
             return Err(format!(
                 "chunked response chunk truncated: declared {size} bytes, only {} available",
                 rest.len()
             ));
         }
-        if &rest[size..size + 2] != b"\r\n" {
+        if &rest[size..chunk_len] != b"\r\n" {
             return Err("chunked response missing CRLF after chunk data".to_owned());
         }
         decoded.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[chunk_len..];
     }
 }
 
@@ -2634,15 +2639,30 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
-async fn serve_truncated_broker_response(response: &'static [u8]) -> String {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let authority = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
+struct BrokerResponseFixture {
+    base_url: String,
+    server: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+async fn serve_broker_response(response: &'static [u8]) -> BrokerResponseFixture {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fixture listener");
+    let authority = listener
+        .local_addr()
+        .expect("read fixture listener address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(|error| format!("fixture accept failed: {error}"))?;
         let mut request = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
-            let read = stream.read(&mut buf).await.unwrap();
+            let read = stream
+                .read(&mut buf)
+                .await
+                .map_err(|error| format!("fixture request read failed: {error}"))?;
             if read == 0 {
                 break;
             }
@@ -2651,47 +2671,116 @@ async fn serve_truncated_broker_response(response: &'static [u8]) -> String {
                 break;
             }
         }
-        stream.write_all(response).await.unwrap();
-        stream.flush().await.unwrap();
-        let _ = stream.shutdown().await;
+        stream
+            .write_all(response)
+            .await
+            .map_err(|error| format!("fixture response write failed: {error}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("fixture response flush failed: {error}"))?;
+        stream
+            .shutdown()
+            .await
+            .map_err(|error| format!("fixture stream shutdown failed: {error}"))?;
+        Ok(())
     });
-    format!("http://{authority}")
+    BrokerResponseFixture {
+        base_url: format!("http://{authority}"),
+        server,
+    }
+}
+
+async fn finish_broker_response_fixture(
+    server: tokio::task::JoinHandle<Result<(), String>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(5), server).await {
+        Err(_) => Err("fixture server task timed out".to_owned()),
+        Ok(join_result) => {
+            join_result.map_err(|error| format!("fixture server task failed: {error}"))?
+        }
+    }
+}
+
+async fn run_single_response_fixture(
+    response: &'static [u8],
+) -> (Result<BrokerResponse, String>, Result<(), String>) {
+    let fixture = serve_broker_response(response).await;
+    let client = broker_client_request_inner(
+        &fixture.base_url,
+        "GET",
+        "/models",
+        &[],
+        b"",
+        BrokerResponsePolicy::Strict,
+    )
+    .await;
+    let fixture_result = finish_broker_response_fixture(fixture.server).await;
+    (client, fixture_result)
 }
 
 #[tokio::test]
 async fn broker_client_request_rejects_truncated_responses() {
-    let mut accepted_truncated = Vec::new();
-    for (label, response) in [
+    // Positive controls: the same fixture must successfully transfer complete
+    // 200 responses so the negative assertions below cannot pass because the
+    // fixture or client transport is broken.
+    for (label, response, expected_body) in [
+        (
+            "complete Content-Length 200 response",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"object\":\"list\"}"
+                as &[u8],
+            b"{\"object\":\"list\"}" as &[u8],
+        ),
+        (
+            "complete chunked 200 response",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n"
+                as &[u8],
+            b"abcd" as &[u8],
+        ),
+    ] {
+        let (client, fixture) = run_single_response_fixture(response).await;
+        fixture.unwrap_or_else(|error| panic!("{label}: fixture failed: {error}"));
+        let parsed = client.unwrap_or_else(|error| panic!("{label}: complete response must parse: {error}"));
+        assert_eq!(parsed.status, 200, "{label}: status");
+        assert_eq!(parsed.body, expected_body, "{label}: body");
+    }
+
+    for (label, response, expected_error) in [
         (
             "complete headers with zero Content-Length body",
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n"
                 as &[u8],
+            "broker response body length mismatch: Content-Length declared 16, received 0",
         ),
         (
             "complete headers with Content-Length body truncated",
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"object\":\"list\"",
+            "broker response body length mismatch: Content-Length declared 20, received 16",
         ),
         (
             "chunked response truncated mid-chunk",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\nabcd",
+            "chunked response chunk truncated: declared 16 bytes, only 4 available",
         ),
         (
             "chunked response missing terminal chunk",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n",
+            "chunked response missing chunk size line",
         ),
     ] {
-        let base_url = serve_truncated_broker_response(response).await;
-        let task = tokio::spawn(async move {
-            broker_client_request(&base_url, "GET", "/models", &[], b"").await
-        });
-        if task.await.is_ok() {
-            accepted_truncated.push(label);
+        let (client, fixture) = run_single_response_fixture(response).await;
+        fixture.unwrap_or_else(|error| panic!("{label}: fixture failed: {error}"));
+        match client {
+            Ok(parsed) => panic!(
+                "{label}: truncated response must fail instead of returning partial success: status {} body {:?}",
+                parsed.status, parsed.body
+            ),
+            Err(error) => assert!(
+                error.contains(expected_error),
+                "{label}: expected framing error containing {expected_error:?}, got {error:?}"
+            ),
         }
     }
-    assert!(
-        accepted_truncated.is_empty(),
-        "truncated responses must fail instead of returning partial success: {accepted_truncated:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2832,7 +2921,7 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
         "/props",
         "/version",
     ] {
-        let (status, _, _) = broker_client_request_expecting_early_reject(
+        let (status, _, _) = broker_client_request(
             &base_url,
             "GET",
             path,
