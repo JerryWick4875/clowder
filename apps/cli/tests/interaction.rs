@@ -92,6 +92,8 @@ def interaction_json(kind):
         "outcome": entry["outcome"],
         "created_at": 10,
         "updated_at": 20,
+        "unknown_sibling": "must not leak",
+        "nested_unknown": {"secret": "must not leak"},
     }
 
 def session_detail():
@@ -127,6 +129,7 @@ def session_detail():
             "interactions": ["permission", "question"],
             "supports_interrupt": False,
             "interrupt_capability": "unknown",
+            "unknown_capability": "must not leak",
         },
     }
 
@@ -512,8 +515,27 @@ fn interaction_list_returns_pending_interactions_and_local_errors_make_no_reques
         body["target_capabilities"]["interactions"],
         serde_json::json!(["permission", "question"])
     );
+    assert!(
+        !body["interactions"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("unknown_sibling")
+    );
+    assert!(
+        !body["interactions"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("nested_unknown")
+    );
+    assert!(
+        !body["target_capabilities"]
+            .as_object()
+            .unwrap()
+            .contains_key("unknown_capability")
+    );
     let raw = String::from_utf8(first.stdout.clone()).unwrap();
     assert!(!raw.contains(token));
+    assert!(!raw.contains("must not leak"));
     let repeated = run_cli(&args);
     assert_eq!(repeated.status.code(), Some(0));
     assert_eq!(repeated.stdout, first.stdout);

@@ -59,8 +59,11 @@ fn redact_value(value: &mut Value, token: &str) {
 }
 
 /// Only profiles carrying a server-issued `clw_token_` secret of realistic
-/// length are redacted. Shorter or unprefixed values are skipped so replacing
-/// them cannot corrupt stable error codes in machine-readable output.
+/// length are redacted. Shorter or unprefixed values are deliberately skipped:
+/// a hand-edited or malformed profile token may match substrings of stable
+/// machine-readable error codes, and replacing those would corrupt the CLI
+/// contract. The trade-off is documented in `apps/cli/README.md`; token echo of
+/// a well-formed server-issued secret is still redacted recursively.
 fn redactable_secret(token: &str) -> Option<&str> {
     (token.len() >= MIN_REDACTION_TOKEN_LEN && token.starts_with(REDACTION_TOKEN_PREFIX))
         .then_some(token)
@@ -85,6 +88,8 @@ pub(crate) fn emit(value: &Value, token: Option<&str>) {
 pub(crate) fn strict_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.chars().count() <= MAX_ID_CHARS
+        && value != "."
+        && value != ".."
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
@@ -352,17 +357,29 @@ impl Outcome {
     }
 }
 
+/// Sends one HTTP request and returns `(status, parsed JSON)` so query,
+/// recovery, interaction, and stop callers share transport, body-read, and
+/// JSON-parse handling. `None` means the request failed before a response
+/// arrived (network/TLS); `Some((_, None))` means a response arrived but its
+/// body could not be read or was not JSON.
+pub(crate) async fn send_raw(
+    request: reqwest::RequestBuilder,
+) -> Option<(StatusCode, Option<Value>)> {
+    let response = request.send().await.ok()?;
+    let status = response.status();
+    let parsed = match response.bytes().await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+        Err(_) => None,
+    };
+    Some((status, parsed))
+}
+
 /// Sends one prepared HTTPS request and maps transport, status, and JSON
 /// failures to the shared CLI outcome. Query, recovery, and interaction
 /// callers reuse this single implementation.
 pub(crate) async fn send(request: reqwest::RequestBuilder, token: &str) -> Outcome {
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status();
-            let parsed = match response.bytes().await {
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-                Err(_) => None,
-            };
+    match send_raw(request).await {
+        Some((status, parsed)) => {
             let invalid_response = parsed.is_none();
             let body = parsed.unwrap_or_else(|| json!({"error":"invalid_response"}));
             let exit_code = if status == StatusCode::UNAUTHORIZED {
@@ -378,7 +395,7 @@ pub(crate) async fn send(request: reqwest::RequestBuilder, token: &str) -> Outco
                 token: Some(token.to_owned()),
             }
         }
-        Err(_) => Outcome::error(EXIT_NETWORK, "network", Some(token)),
+        None => Outcome::error(EXIT_NETWORK, "network", Some(token)),
     }
 }
 
@@ -571,6 +588,56 @@ mod tests {
     }
 
     #[test]
+    fn strict_identifier_and_validation_reject_dot_segments() {
+        assert!(strict_identifier("env_demo"));
+        assert!(strict_identifier("req-1"));
+        for invalid in ["", ".", "..", "../escape", "env/escape", "a.b", "ses\n"] {
+            assert!(!strict_identifier(invalid), "{invalid:?}");
+        }
+        assert!(strict_identifier(&"a".repeat(MAX_ID_CHARS)));
+        assert!(!strict_identifier(&"a".repeat(MAX_ID_CHARS + 1)));
+
+        for environment in [".", ".."] {
+            for command in ["schedulability", "instances"] {
+                assert_eq!(
+                    prepare(command, &flags(&[("environment", environment)])).unwrap_err(),
+                    "invalid_environment",
+                    "{command} {environment}"
+                );
+            }
+            assert_eq!(
+                prepare(
+                    "target-check",
+                    &flags(&[
+                        ("environment", environment),
+                        ("instance", "main"),
+                        ("directory", "/workspace/project"),
+                        ("generation", "7"),
+                    ]),
+                )
+                .unwrap_err(),
+                "invalid_environment"
+            );
+        }
+        for session in [".", ".."] {
+            assert_eq!(
+                prepare("session", &flags(&[("session", session)])).unwrap_err(),
+                "invalid_session"
+            );
+            assert_eq!(
+                prepare("session-events", &flags(&[("session", session)])).unwrap_err(),
+                "invalid_session"
+            );
+        }
+        for request in [".", ".."] {
+            assert_eq!(
+                prepare("request-state", &flags(&[("request", request)])).unwrap_err(),
+                "invalid_request"
+            );
+        }
+    }
+
+    #[test]
     fn short_or_unprefixed_tokens_do_not_corrupt_stable_error_codes() {
         let error = json!({"error": "unauthenticated"});
         assert_eq!(render(&error, Some("e")), r#"{"error":"unauthenticated"}"#);
@@ -593,5 +660,31 @@ mod tests {
         assert!(!rendered.contains("clw_token_fixture"));
         assert!(rendered.contains("[REDACTED]"));
         assert!(rendered.contains("visible"));
+    }
+
+    #[test]
+    fn token_redaction_boundary_matches_prefix_and_minimum_length() {
+        let exactly_min = "clw_token_123456";
+        assert_eq!(exactly_min.len(), MIN_REDACTION_TOKEN_LEN);
+        let echoed = json!({"detail": format!("echoed {exactly_min} here")});
+        assert_eq!(
+            render(&echoed, Some(exactly_min)),
+            r#"{"detail":"echoed [REDACTED] here"}"#
+        );
+
+        let below_min = "clw_token_12345";
+        assert_eq!(below_min.len(), MIN_REDACTION_TOKEN_LEN - 1);
+        for skipped in [below_min, "clw_token_", "not_clw_token_123456"] {
+            let body = json!({"detail": format!("echoed {skipped} here")});
+            assert_eq!(
+                render(&body, Some(skipped)),
+                serde_json::to_string(&body).unwrap(),
+                "{skipped}"
+            );
+        }
+        assert_eq!(
+            render(&json!({"error": "invalid_request"}), Some("invalid")),
+            r#"{"error":"invalid_request"}"#
+        );
     }
 }
