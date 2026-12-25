@@ -676,9 +676,9 @@ impl DelegationService {
             return;
         }
         // Reserve the cancellable request before publishing the ACK or the
-        // running status. The child turn adopts this entry instead of
-        // inserting a second one after the submit handshake.
-        self.chat.register_delegation_child_active(
+        // running status and hold its RAII cleanup guard across ACK, Status,
+        // native_turn_lock wait, and turn execution.
+        let active_guard = self.chat.register_delegation_child_active(
             submit.environment_id.clone(),
             submit.instance_id.clone(),
             write.native_session_id.clone(),
@@ -749,7 +749,10 @@ impl DelegationService {
             let child_id = child_id.clone();
             Box::pin(async move { service.handle_adapter_event(&child_id, event).await })
         };
-        let result = self.chat.run_delegation_child_turn(child_turn, sink).await;
+        let result = self
+            .chat
+            .run_delegation_child_turn_with_guard(child_turn, active_guard, sink)
+            .await;
         self.complete_child_turn(&submit.child_request_id, result)
             .await;
     }
@@ -953,6 +956,9 @@ impl DelegationService {
         child_request_id: &str,
         session_row: Option<&crate::chat::DelegationChildSession>,
     ) {
+        self.chat
+            .clear_delegation_child_active_by_request(child_request_id)
+            .await;
         let _ = self
             .chat
             .finish_delegation_child_failed_after_accept(
@@ -960,9 +966,6 @@ impl DelegationService {
                 "query_failed",
                 session_row,
             )
-            .await;
-        self.chat
-            .clear_delegation_child_active_by_request(child_request_id)
             .await;
         let mut state = self
             .state

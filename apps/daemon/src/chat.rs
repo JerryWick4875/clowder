@@ -1739,7 +1739,7 @@ struct ActiveRequest {
     cancel_requested: std::sync::Arc<AtomicBool>,
 }
 
-struct ActiveRequestCleanupGuard {
+pub(crate) struct ActiveRequestCleanupGuard {
     active_requests: std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
     key: ActiveRequestKey,
     ready_tx: tokio::sync::watch::Sender<AdapterResolution>,
@@ -2612,13 +2612,24 @@ impl ChatService {
         adapter: &std::sync::Arc<dyn AgentAdapter>,
         native_session_id: &str,
         turn_handle: &NativeTurnHandle,
+        stop_forwarded: &std::sync::Arc<tokio::sync::Mutex<bool>>,
     ) {
-        let bounded = tokio::time::timeout(
-            Duration::from_secs(2),
-            adapter.interrupt(native_session_id, turn_handle),
-        )
-        .await;
-        let _ = bounded;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let Ok(mut forwarded) = tokio::time::timeout_at(deadline, stop_forwarded.lock()).await
+        else {
+            // Bounded wait on the stop gate so disconnect cleanup can never
+            // stall behind a wedged interrupt call.
+            return;
+        };
+        if *forwarded {
+            return;
+        }
+        if let Ok(Ok(true)) =
+            tokio::time::timeout_at(deadline, adapter.interrupt(native_session_id, turn_handle))
+                .await
+        {
+            *forwarded = true;
+        }
     }
 
     /// Run one child turn through the existing adapter seam, mapping adapter
@@ -2628,12 +2639,33 @@ impl ChatService {
     pub async fn run_delegation_child_turn<F>(
         &self,
         child: DelegationChildTurn,
+        event_sink: F,
+    ) -> Result<TurnResult, ChatError>
+    where
+        F: FnMut(AdapterEvent) -> DelegationEventCallback,
+    {
+        let active_guard = self.register_delegation_child_active(
+            child.environment_id.clone(),
+            child.instance_id.clone(),
+            child.native_session_id.clone(),
+            child.child_session_id.clone(),
+            child.child_request_id.clone(),
+        );
+        self.run_delegation_child_turn_with_guard(child, active_guard, event_sink)
+            .await
+    }
+
+    pub(crate) async fn run_delegation_child_turn_with_guard<F>(
+        &self,
+        child: DelegationChildTurn,
+        mut active_guard: ActiveRequestCleanupGuard,
         mut event_sink: F,
     ) -> Result<TurnResult, ChatError>
     where
         F: FnMut(AdapterEvent) -> DelegationEventCallback,
     {
-        if *child.cancel.borrow() {
+        let mut cancel_rx = child.cancel.clone();
+        if *cancel_rx.borrow() {
             return Err(ChatError::Cancelled);
         }
         let Some(def) = self
@@ -2657,46 +2689,36 @@ impl ChatService {
         let turn_lock = self
             .native_turn_lock(&child.instance_id, &child.native_session_id)
             .await;
-        let _turn_guard = turn_lock.lock().await;
-        let active_key = ActiveRequestKey {
-            session_id: child.child_session_id.clone(),
-            request_id: child.child_request_id.clone(),
-        };
-        let (ready_tx, _ready_rx, cancel_requested) = {
-            let mut active_requests = self
-                .active_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(active) = active_requests.get(&active_key) {
-                (
-                    active.adapter_tx.clone(),
-                    active.adapter.clone(),
-                    active.cancel_requested.clone(),
-                )
-            } else {
-                let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
-                let cancel_requested = std::sync::Arc::new(AtomicBool::new(false));
-                active_requests.insert(
-                    active_key.clone(),
-                    ActiveRequest {
-                        environment_id: child.environment_id.clone(),
-                        instance_id: child.instance_id.clone(),
-                        native_session_id: child.native_session_id.clone(),
-                        adapter: adapter_rx.clone(),
-                        adapter_tx: adapter_tx.clone(),
-                        stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                        cancel_requested: cancel_requested.clone(),
-                    },
-                );
-                (adapter_tx, adapter_rx, cancel_requested)
+        let _turn_guard = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel_rx) => {
+                return Err(ChatError::Cancelled);
             }
+            guard = turn_lock.lock() => guard,
         };
-        let mut active_guard = ActiveRequestCleanupGuard::new(
-            std::sync::Arc::clone(&self.active_requests),
-            active_key.clone(),
-            ready_tx.clone(),
-        );
-        if cancel_requested.load(Ordering::SeqCst) || *child.cancel.borrow() {
+        let active_key = active_guard.key.clone();
+        let ready_tx = active_guard.ready_tx.clone();
+        let Some((cancel_requested, stop_forwarded)) = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&active_key)
+            .map(|active| {
+                (
+                    active.cancel_requested.clone(),
+                    active.stop_forwarded.clone(),
+                )
+            })
+        else {
+            // The pre-registered placeholder disappeared unexpectedly; drop
+            // active_guard so original readiness waiters receive Some(None).
+            return Err(if *cancel_rx.borrow() {
+                ChatError::Cancelled
+            } else {
+                ChatError::QueryFailed
+            });
+        };
+        if cancel_requested.load(Ordering::SeqCst) || *cancel_rx.borrow() {
             let _ = ready_tx.send(Some(None));
             self.clear_active_request(&active_key).await;
             active_guard.disarm();
@@ -2785,7 +2807,6 @@ impl ChatService {
         let _ = self
             .store
             .record_request_inbox(&child.child_request_id, turn_handle.as_str());
-        let mut cancel_rx = child.cancel.clone();
         let mut failure: Option<ChatError> = None;
         loop {
             if *cancel_rx.borrow() {
@@ -2855,6 +2876,7 @@ impl ChatService {
                         &adapter,
                         &child.native_session_id,
                         &turn_handle,
+                        &stop_forwarded,
                     )
                     .await;
                 } else if policy == ProcessLifecyclePolicy::PerSession {
@@ -4811,10 +4833,21 @@ impl ChatService {
     }
 
     async fn clear_active_request(&self, key: &ActiveRequestKey) {
-        self.active_requests
+        let removed = self
+            .active_requests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(key);
+        if let Some(active) = removed {
+            active.adapter_tx.send_if_modified(|value| {
+                if value.is_none() {
+                    *value = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         self.clear_request_interactions(key).await;
     }
 
@@ -4865,9 +4898,9 @@ impl ChatService {
         ActiveRequestCleanupGuard::new(std::sync::Arc::clone(&self.active_requests), key, ready_tx)
     }
 
-    /// Reserve a child request before its submit ACK is visible. The turn
-    /// runner adopts this exact entry, so a cancel racing the ACK cannot see a
-    /// missing request and the runner cannot replace a cancellation gate.
+    /// Reserve a child request before its submit ACK is visible and return an
+    /// RAII cleanup guard covering ACK, initial Status, lock wait and turn
+    /// execution. The turn runner adopts this exact guard and readiness channel.
     pub(crate) fn register_delegation_child_active(
         &self,
         environment_id: String,
@@ -4875,17 +4908,14 @@ impl ChatService {
         native_session_id: String,
         session_id: String,
         request_id: String,
-    ) {
-        let key = ActiveRequestKey {
-            session_id,
-            request_id,
-        };
-        let _ = self.insert_active_request_placeholder(
+    ) -> ActiveRequestCleanupGuard {
+        self.register_active_request_placeholder(
             environment_id,
             instance_id,
             native_session_id,
-            key,
-        );
+            session_id,
+            request_id,
+        )
     }
 
     pub(crate) async fn clear_delegation_child_active_by_request(&self, request_id: &str) {
@@ -5829,6 +5859,18 @@ impl ChatService {
                 };
                 (info.id, session, true, ephemeral.then_some(adapter))
             };
+        // Reserve the cancellable request before persisting `accepted` or
+        // publishing the accepted ACK so neither this submit nor a concurrent
+        // duplicate replay seeing the persisted accepted row can emit
+        // ChatAck(ok=true) before active_requests contains the placeholder;
+        // run_turn adopts this exact entry after acquiring the lock.
+        let placeholder_guard = self.register_active_request_placeholder(
+            submit.environment_id.clone(),
+            submit.instance_id.clone(),
+            native_session_id.clone(),
+            submit.session_id.clone(),
+            submit.request_id.clone(),
+        );
         if self
             .store
             .finish_accepted(
@@ -5842,6 +5884,7 @@ impl ChatService {
             )
             .is_err()
         {
+            drop(placeholder_guard);
             if let Some(adapter) = ephemeral_adapter {
                 adapter.shutdown().await;
             }
@@ -5854,16 +5897,6 @@ impl ChatService {
             return;
         }
         drop(session_guard);
-        // Reserve the cancellable request before publishing the accepted ACK
-        // so a chat_stop racing the native_turn_lock wait window never sees
-        // NotActive; run_turn adopts this exact entry after acquiring the lock.
-        let placeholder_guard = self.register_active_request_placeholder(
-            submit.environment_id.clone(),
-            submit.instance_id.clone(),
-            native_session_id.clone(),
-            submit.session_id.clone(),
-            submit.request_id.clone(),
-        );
         self.send_ack(&replies, self.ack_frame(&submit, true, None));
         let completed = self.spawn_turn(
             submit,
@@ -5953,38 +5986,39 @@ impl ChatService {
             .native_turn_lock(&submit.instance_id, native_session_id)
             .await;
         let _turn_guard = turn_lock.lock().await;
-        let active_key = ActiveRequestKey {
-            session_id: submit.session_id.clone(),
-            request_id: submit.request_id.clone(),
-        };
-        // Adopt the pre-ACK placeholder registered before send_ack(ok=true) so
-        // chat_stop waiting across native_turn_lock observes the same readiness
-        // watch channel; fall back to inserting one if absent.
-        let adapter_tx = {
-            let mut active_requests = self
-                .active_requests
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(active) = active_requests.get(&active_key) {
-                active.adapter_tx.clone()
-            } else {
-                let (adapter_tx, adapter_rx) = tokio::sync::watch::channel(None);
-                active_requests.insert(
-                    active_key.clone(),
-                    ActiveRequest {
-                        environment_id: submit.environment_id.clone(),
-                        instance_id: submit.instance_id.clone(),
-                        native_session_id: native_session_id.to_owned(),
-                        adapter: adapter_rx,
-                        adapter_tx: adapter_tx.clone(),
-                        stop_forwarded: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                        cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
-                    },
-                );
-                adapter_tx
+        let active_key = active_guard.key.clone();
+        // Reuse the pre-ACK placeholder's key and readiness sender directly.
+        // If the entry disappeared unexpectedly, fail explicitly and notify
+        // original waiters rather than swapping in a fresh watch channel.
+        let entry_present = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&active_key);
+        if !entry_present {
+            if let Some(adapter) = ephemeral_adapter {
+                adapter.shutdown().await;
             }
-        };
-        active_guard.ready_tx = adapter_tx.clone();
+            active_guard.ready_tx.send_if_modified(|value| {
+                if value.is_none() {
+                    *value = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.clear_active_request(&active_key).await;
+            active_guard.disarm();
+            self.send_event(
+                submit,
+                ChatEventData::Terminal {
+                    status: "failed".to_owned(),
+                    error: Some("query_failed".to_owned()),
+                },
+            );
+            return;
+        }
+        let adapter_tx = active_guard.ready_tx.clone();
         let launch_options = AdapterLaunchOptions {
             mcp_injection: options.mcp_injection.clone(),
             config_options: options.config_options.clone(),
