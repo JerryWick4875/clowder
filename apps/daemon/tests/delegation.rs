@@ -6909,3 +6909,204 @@ async fn daemon_delegation_disconnect_while_chat_stop_holds_interrupt_in_flight_
     drop(h);
     assert!(service_weak.upgrade().is_none());
 }
+
+#[tokio::test]
+async fn daemon_ordinary_chat_stop_readiness_waiters_share_immediate_result_without_retry() {
+    use clowder_protocol::StopOutcome;
+
+    let cases = [
+        (
+            "unknown_err",
+            "req_ord_rdy_unk_0123456789ab",
+            "ses_ord_rdy_unk_0123456789ab",
+            ControlledInterruptResult::UnknownError("injected immediate http 500".into()),
+            StopOutcome::Failed,
+            ControlledInterruptResult::NotActive,
+            StopOutcome::NotActive,
+        ),
+        (
+            "ok_false",
+            "req_ord_rdy_off_0123456789ab",
+            "ses_ord_rdy_off_0123456789ab",
+            ControlledInterruptResult::NotActive,
+            StopOutcome::NotActive,
+            ControlledInterruptResult::ProtocolError("injected retry protocol err".into()),
+            StopOutcome::Conflict,
+        ),
+        (
+            "protocol_err",
+            "req_ord_rdy_pro_0123456789ab",
+            "ses_ord_rdy_pro_0123456789ab",
+            ControlledInterruptResult::ProtocolError("injected immediate protocol err".into()),
+            StopOutcome::Conflict,
+            ControlledInterruptResult::UnknownError("injected retry http 502".into()),
+            StopOutcome::Failed,
+        ),
+    ];
+
+    for (label, ord_req, ord_ses, first_result, expected_first, second_result, expected_second) in
+        cases
+    {
+        assert_ne!(
+            expected_first, expected_second,
+            "{label}: second FIFO outcome must differ from first to catch unintended retry"
+        );
+        let open_gate = Arc::new(tokio::sync::Notify::new());
+        // Deliberately leave `interrupt_gate: None` so the first
+        // `adapter.interrupt` resolves on its very first poll right after
+        // `open_gate` is released.
+        let mut behavior =
+            ControlledBehavior::with_interrupt_results([first_result, second_result]);
+        behavior.open_gate = Some(Arc::clone(&open_gate));
+        let behavior = Arc::new(behavior);
+        let mut h = make_controlled_harness(
+            ProcessLifecyclePolicy::LongLivedShared,
+            Arc::clone(&behavior),
+        )
+        .await;
+
+        h.chat.spawn_submit(
+            make_ordinary_submit(&h, ord_req, ord_ses),
+            h.chat_tx.clone(),
+        );
+        wait_for_controlled_open_entered(&behavior).await;
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+
+        // Queue two ordinary chat_stop requests BEFORE open_turn completes so
+        // both bind to the initial attempt epoch and wait on adapter readiness.
+        let chat_a = Arc::clone(&h.chat);
+        let acc_a = h.account.clone();
+        let req_a = ord_req.to_owned();
+        let ses_a = ord_ses.to_owned();
+        let mut stop_a =
+            tokio::spawn(
+                async move { send_chat_stop_and_recv(&chat_a, &ses_a, &req_a, &acc_a).await },
+            );
+
+        let chat_b = Arc::clone(&h.chat);
+        let acc_b = h.account.clone();
+        let req_b = ord_req.to_owned();
+        let ses_b = ord_ses.to_owned();
+        let mut stop_b =
+            tokio::spawn(
+                async move { send_chat_stop_and_recv(&chat_b, &ses_b, &req_b, &acc_b).await },
+            );
+
+        // Confirm both stops are actively parked on readiness before opening.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut stop_a)
+                .await
+                .is_err(),
+            "{label}: stop_a must still wait on open_gate"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut stop_b)
+                .await
+                .is_err(),
+            "{label}: stop_b must still wait on open_gate"
+        );
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 0);
+
+        // Release open_gate. The first waiter claims NotStarted and finishes
+        // adapter.interrupt immediately on its first poll; the second waiter
+        // must consume that exact first outcome without issuing a second call.
+        open_gate.notify_one();
+
+        let ack_a = tokio::time::timeout(Duration::from_secs(2), stop_a)
+            .await
+            .expect("stop_a must complete after open_gate release")
+            .unwrap();
+        let ack_b = tokio::time::timeout(Duration::from_secs(2), stop_b)
+            .await
+            .expect("stop_b must complete after open_gate release")
+            .unwrap();
+        assert!(!ack_a.ok, "{label}: stop_a must not fabricate ok=true");
+        assert!(!ack_b.ok, "{label}: stop_b must not fabricate ok=true");
+        assert_eq!(ack_a.outcome, expected_first, "{label}: stop_a outcome");
+        assert_eq!(ack_b.outcome, expected_first, "{label}: stop_b outcome");
+
+        let turn_tx = wait_for_turn_sender(&h.fake, 0).await;
+        let opened = h.fake.lock().unwrap().opened_turns[0].clone();
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(
+                st.interrupt_count, 1,
+                "{label}: readiness waiters must share the single initial interrupt attempt"
+            );
+            assert_eq!(
+                st.interrupts,
+                vec![(opened.native_session_id.clone(), opened.handle.clone())],
+                "{label}: exact native handle must match"
+            );
+        }
+
+        // After attempt #1 has completed, a NEW explicit ordinary chat_stop
+        // arriving now is eligible to initiate attempt #2 and consume the
+        // second scripted FIFO outcome.
+        let retry_ack = send_chat_stop_and_recv(&h.chat, ord_ses, ord_req, &h.account).await;
+        assert!(!retry_ack.ok, "{label}: retry must not fabricate ok=true");
+        assert_eq!(
+            retry_ack.outcome, expected_second,
+            "{label}: new explicit stop must consume second FIFO result"
+        );
+        {
+            let st = h.fake.lock().unwrap();
+            assert_eq!(
+                st.interrupt_count, 2,
+                "{label}: new explicit stop after completion must invoke adapter.interrupt"
+            );
+            assert_eq!(
+                st.interrupts,
+                vec![
+                    (opened.native_session_id.clone(), opened.handle.clone()),
+                    (opened.native_session_id.clone(), opened.handle.clone()),
+                ],
+                "{label}: both attempts must target the exact native handle"
+            );
+        }
+
+        // Natural turn completion still succeeds with no fabricated interrupted
+        // terminal, and final stops return NotActive (including cross-session
+        // check proving the active_requests entry was removed).
+        turn_tx
+            .send(Ok(AdapterEvent::ExecutionSucceeded {
+                session_id: opened.native_session_id.clone(),
+            }))
+            .unwrap();
+        let mut saw_succeeded = false;
+        let term_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < term_deadline {
+            if let Ok(Some(Message::Text(text))) =
+                tokio::time::timeout(Duration::from_millis(200), h.chat_rx.recv()).await
+            {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "chat_event" && value["event"]["kind"] == "terminal" {
+                    assert_eq!(
+                        value["event"]["status"], "succeeded",
+                        "{label}: natural turn completion must remain succeeded"
+                    );
+                    saw_succeeded = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_succeeded,
+            "{label}: ordinary turn must emit succeeded terminal"
+        );
+
+        let after_same = send_chat_stop_and_recv(&h.chat, ord_ses, ord_req, &h.account).await;
+        assert_eq!(after_same.outcome, StopOutcome::NotActive);
+        let after_other_session =
+            send_chat_stop_and_recv(&h.chat, "ses_other_0123456789abcdef01", ord_req, &h.account)
+                .await;
+        assert_eq!(
+            after_other_session.outcome,
+            StopOutcome::NotActive,
+            "{label}: active_requests key must be deleted after turn completion"
+        );
+        assert_eq!(h.fake.lock().unwrap().interrupt_count, 2);
+
+        h.service.disconnect().await;
+    }
+}

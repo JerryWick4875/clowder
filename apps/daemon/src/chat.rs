@@ -1774,6 +1774,8 @@ enum TurnInterruptGateState {
 
 struct TurnInterruptGateInner {
     state: TurnInterruptGateState,
+    attempt_epoch: u64,
+    epoch_outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
     is_delegation: bool,
     external_closed: bool,
 }
@@ -1782,9 +1784,20 @@ struct TurnInterruptGate {
     inner: std::sync::Mutex<TurnInterruptGateInner>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InterruptClaimKind {
-    ExternalStop,
+struct ExternalStopTicket {
+    /// Attempt epoch captured when `handle_stop` entered, before awaiting
+    /// adapter readiness. Only requests captured at the current epoch after a
+    /// prior failure completed may initiate a new ordinary-chat retry.
+    epoch: u64,
+    /// Watch subscribed to the completed outcome of `epoch`. Populated only
+    /// when a real `adapter.interrupt` attempt finishes (never on
+    /// `revert_before_call`).
+    epoch_outcome_rx: tokio::sync::watch::Receiver<Option<InterruptAttemptOutcome>>,
+}
+
+#[derive(Clone, Copy)]
+enum InterruptClaimKind<'a> {
+    ExternalStop(&'a ExternalStopTicket),
     DelegationCancel,
     DelegationCleanup,
 }
@@ -1799,17 +1812,36 @@ struct InFlightInterruptGuard<'a> {
 enum InterruptClaim<'a> {
     Acquired(InFlightInterruptGuard<'a>),
     InFlight(tokio::sync::watch::Receiver<Option<InterruptAttemptOutcome>>),
+    /// The external stop ticket's captured attempt epoch already completed
+    /// before this request reached `try_claim` (e.g. while waiting on adapter
+    /// readiness). Consume that exact attempt's outcome without retrying.
+    Completed(InterruptAttemptOutcome),
     Already(IdleInterruptState),
 }
 
 impl TurnInterruptGate {
     fn new(is_delegation: bool) -> Self {
+        let (epoch_outcome_tx, _) = tokio::sync::watch::channel(None);
         Self {
             inner: std::sync::Mutex::new(TurnInterruptGateInner {
                 state: TurnInterruptGateState::Idle(IdleInterruptState::NotStarted),
+                attempt_epoch: 0,
+                epoch_outcome_tx,
                 is_delegation,
                 external_closed: false,
             }),
+        }
+    }
+
+    /// Bind an incoming `handle_stop` request to the current attempt epoch
+    /// before awaiting adapter readiness. Concurrent readiness waiters share
+    /// the outcome of that epoch instead of being mistaken for a new explicit
+    /// retry if the first attempt completes immediately.
+    fn capture_external_stop_ticket(&self) -> ExternalStopTicket {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        ExternalStopTicket {
+            epoch: inner.attempt_epoch,
+            epoch_outcome_rx: inner.epoch_outcome_tx.subscribe(),
         }
     }
 
@@ -1822,8 +1854,17 @@ impl TurnInterruptGate {
         inner.external_closed = true;
     }
 
-    fn try_claim(&self, kind: InterruptClaimKind) -> InterruptClaim<'_> {
+    fn try_claim(&self, kind: InterruptClaimKind<'_>) -> InterruptClaim<'_> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let InterruptClaimKind::ExternalStop(ticket) = kind
+            && ticket.epoch < inner.attempt_epoch
+        {
+            let outcome = ticket
+                .epoch_outcome_rx
+                .borrow()
+                .unwrap_or(InterruptAttemptOutcome::OutcomeUnknown);
+            return InterruptClaim::Completed(outcome);
+        }
         let previous = match &inner.state {
             TurnInterruptGateState::InFlight { outcome_tx } => {
                 return InterruptClaim::InFlight(outcome_tx.subscribe());
@@ -1833,12 +1874,12 @@ impl TurnInterruptGate {
         let can_acquire = match previous {
             IdleInterruptState::NotStarted => match kind {
                 InterruptClaimKind::DelegationCleanup => true,
-                InterruptClaimKind::ExternalStop | InterruptClaimKind::DelegationCancel => {
+                InterruptClaimKind::ExternalStop(_) | InterruptClaimKind::DelegationCancel => {
                     !inner.external_closed
                 }
             },
             IdleInterruptState::CompletedNotActive | IdleInterruptState::CompletedFailed(_) => {
-                kind == InterruptClaimKind::ExternalStop
+                matches!(kind, InterruptClaimKind::ExternalStop(_))
                     && !inner.is_delegation
                     && !inner.external_closed
             }
@@ -1868,6 +1909,20 @@ impl TurnInterruptGate {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.state = TurnInterruptGateState::Idle(next_idle);
         let _ = outcome_tx.send_replace(Some(outcome));
+        let _ = inner.epoch_outcome_tx.send_replace(Some(outcome));
+        inner.attempt_epoch += 1;
+        let (next_epoch_tx, _) = tokio::sync::watch::channel(None);
+        inner.epoch_outcome_tx = next_epoch_tx;
+    }
+
+    fn revert_attempt(
+        &self,
+        outcome_tx: &tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
+        previous: IdleInterruptState,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.state = TurnInterruptGateState::Idle(previous);
+        let _ = outcome_tx.send_replace(Some(InterruptAttemptOutcome::RevertedBeforeCall));
     }
 }
 
@@ -1912,11 +1967,7 @@ impl InFlightInterruptGuard<'_> {
     /// `adapter.interrupt` (no upstream side effect could have occurred).
     fn revert_before_call(mut self) {
         self.finished = true;
-        self.gate.complete_attempt(
-            &self.outcome_tx,
-            self.previous,
-            InterruptAttemptOutcome::RevertedBeforeCall,
-        );
+        self.gate.revert_attempt(&self.outcome_tx, self.previous);
     }
 }
 
@@ -2860,7 +2911,7 @@ impl ChatService {
                     }
                     return;
                 }
-                InterruptClaim::Already(_) => return,
+                InterruptClaim::Completed(_) | InterruptClaim::Already(_) => return,
             }
         }
     }
@@ -3255,6 +3306,20 @@ impl ChatService {
                             }
                         }
                     };
+                    if *cancel.borrow() {
+                        return Err(ChatError::Cancelled);
+                    }
+                    match outcome {
+                        InterruptAttemptOutcome::RevertedBeforeCall => continue,
+                        InterruptAttemptOutcome::Forwarded => return Ok(true),
+                        InterruptAttemptOutcome::NotActive => return Ok(false),
+                        InterruptAttemptOutcome::Failed(_)
+                        | InterruptAttemptOutcome::OutcomeUnknown => {
+                            return Err(ChatError::QueryFailed);
+                        }
+                    }
+                }
+                InterruptClaim::Completed(outcome) => {
                     if *cancel.borrow() {
                         return Err(ChatError::Cancelled);
                     }
@@ -5646,6 +5711,16 @@ impl ChatService {
         }
     }
 
+    fn stop_outcome_from_attempt(outcome: InterruptAttemptOutcome) -> Option<StopOutcome> {
+        match outcome {
+            InterruptAttemptOutcome::RevertedBeforeCall => None,
+            InterruptAttemptOutcome::Forwarded => Some(StopOutcome::Accepted),
+            InterruptAttemptOutcome::NotActive => Some(StopOutcome::NotActive),
+            InterruptAttemptOutcome::Failed(stop_outcome) => Some(stop_outcome),
+            InterruptAttemptOutcome::OutcomeUnknown => Some(StopOutcome::Failed),
+        }
+    }
+
     pub async fn handle_stop(
         self: &std::sync::Arc<Self>,
         stop: ChatStop,
@@ -5699,6 +5774,11 @@ impl ChatService {
             self.send_stop_ack(&replies, &stop, StopOutcome::Unauthorized);
             return;
         }
+        // Bind this stop request to the current interrupt attempt epoch BEFORE
+        // waiting on adapter readiness so concurrent readiness waiters share
+        // that attempt's exact outcome instead of re-claiming after an
+        // immediate failure or NotActive response.
+        let stop_ticket = active.interrupt_gate.capture_external_stop_ticket();
         // The active request is registered before adapter resolution so a
         // stop frame racing a cold adapter launch never sees not_active; wait
         // for the launch + open_turn result before deciding whether the
@@ -5738,7 +5818,7 @@ impl ChatService {
         let claim_guard = loop {
             match active
                 .interrupt_gate
-                .try_claim(InterruptClaimKind::ExternalStop)
+                .try_claim(InterruptClaimKind::ExternalStop(&stop_ticket))
             {
                 InterruptClaim::Acquired(guard) => break guard,
                 InterruptClaim::InFlight(mut rx) => {
@@ -5746,25 +5826,17 @@ impl ChatService {
                         Ok(guard) => guard.unwrap_or(InterruptAttemptOutcome::OutcomeUnknown),
                         Err(_) => InterruptAttemptOutcome::OutcomeUnknown,
                     };
-                    match outcome {
-                        InterruptAttemptOutcome::RevertedBeforeCall => continue,
-                        InterruptAttemptOutcome::Forwarded => {
-                            self.send_stop_ack(&replies, &stop, StopOutcome::Accepted);
-                            return;
-                        }
-                        InterruptAttemptOutcome::NotActive => {
-                            self.send_stop_ack(&replies, &stop, StopOutcome::NotActive);
-                            return;
-                        }
-                        InterruptAttemptOutcome::Failed(stop_outcome) => {
-                            self.send_stop_ack(&replies, &stop, stop_outcome);
-                            return;
-                        }
-                        InterruptAttemptOutcome::OutcomeUnknown => {
-                            self.send_stop_ack(&replies, &stop, StopOutcome::Failed);
-                            return;
-                        }
+                    if let Some(stop_outcome) = Self::stop_outcome_from_attempt(outcome) {
+                        self.send_stop_ack(&replies, &stop, stop_outcome);
+                        return;
                     }
+                    continue;
+                }
+                InterruptClaim::Completed(outcome) => {
+                    let stop_outcome =
+                        Self::stop_outcome_from_attempt(outcome).unwrap_or(StopOutcome::Failed);
+                    self.send_stop_ack(&replies, &stop, stop_outcome);
+                    return;
                 }
                 InterruptClaim::Already(idle) => {
                     let outcome = match idle {
@@ -7180,5 +7252,65 @@ mod wire_fallback_tests {
                 .is_none(),
             "managed teardown must leave the service offline until a new generation attaches"
         );
+    }
+}
+
+#[cfg(test)]
+mod interrupt_gate_tests {
+    use super::*;
+
+    #[test]
+    fn turn_interrupt_gate_ticket_binds_epoch_and_allows_revert_reclaim() {
+        // 1. Ordinary turn: two tickets captured at epoch 0 share epoch 0's
+        //    outcome even if a fresh epoch-1 retry starts or finishes before
+        //    the second epoch-0 ticket reaches try_claim.
+        let ordinary = TurnInterruptGate::new(false);
+        let ticket_a = ordinary.capture_external_stop_ticket();
+        let ticket_b = ordinary.capture_external_stop_ticket();
+
+        // Pre-call revert does NOT advance epoch and allows epoch-0 reclaim.
+        let reverted_guard = match ordinary.try_claim(InterruptClaimKind::DelegationCancel) {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("expected initial claim"),
+        };
+        reverted_guard.revert_before_call();
+
+        let guard_a = match ordinary.try_claim(InterruptClaimKind::ExternalStop(&ticket_a)) {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("epoch-0 ticket must still acquire after pre-call revert"),
+        };
+        guard_a.finish_failed(StopOutcome::Conflict);
+
+        // Fresh ticket captured AFTER epoch 0 completed may claim epoch 1.
+        let ticket_c = ordinary.capture_external_stop_ticket();
+        let guard_c = match ordinary.try_claim(InterruptClaimKind::ExternalStop(&ticket_c)) {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("fresh post-completion ordinary ticket must acquire epoch 1"),
+        };
+        guard_c.finish_forwarded();
+
+        // Late epoch-0 ticket B still receives epoch 0's exact outcome
+        // (Conflict), not epoch 1's Forwarded and never initiates a new call.
+        assert!(matches!(
+            ordinary.try_claim(InterruptClaimKind::ExternalStop(&ticket_b)),
+            InterruptClaim::Completed(InterruptAttemptOutcome::Failed(StopOutcome::Conflict))
+        ));
+
+        // 2. Delegation turn: even a fresh post-completion ticket cannot retry
+        //    after CompletedFailed or CompletedNotActive.
+        let delegation = TurnInterruptGate::new(true);
+        let dlg_ticket_0 = delegation.capture_external_stop_ticket();
+        let dlg_guard = match delegation.try_claim(InterruptClaimKind::ExternalStop(&dlg_ticket_0))
+        {
+            InterruptClaim::Acquired(guard) => guard,
+            _ => panic!("expected initial delegation claim"),
+        };
+        dlg_guard.finish_not_active();
+
+        let dlg_ticket_1 = delegation.capture_external_stop_ticket();
+        assert!(matches!(
+            delegation.try_claim(InterruptClaimKind::ExternalStop(&dlg_ticket_1)),
+            InterruptClaim::Already(IdleInterruptState::CompletedNotActive)
+        ));
     }
 }
