@@ -114,6 +114,8 @@ pub(crate) enum DirectoryCatalogVerifyError {
     ModelUnavailable,
 }
 
+const MAX_INVALID_DIRECTORY_POINTERS: usize = 4096;
+
 struct DirectoryCatalogStore {
     pointers: HashMap<DirectoryCatalogKey, DirectoryCatalogPointer>,
     total_bytes: usize,
@@ -146,6 +148,28 @@ impl DirectoryCatalogStore {
         }
     }
 
+    fn prune_excess_invalid_pointers(&mut self) {
+        let invalid_count = self
+            .pointers
+            .values()
+            .filter(|pointer| pointer.value.is_none())
+            .count();
+        if invalid_count <= MAX_INVALID_DIRECTORY_POINTERS {
+            return;
+        }
+        let excess = invalid_count - MAX_INVALID_DIRECTORY_POINTERS;
+        let mut invalid_by_rev: Vec<(u64, DirectoryCatalogKey)> = self
+            .pointers
+            .iter()
+            .filter(|(_, pointer)| pointer.value.is_none())
+            .map(|(key, pointer)| (pointer.revision, key.clone()))
+            .collect();
+        invalid_by_rev.sort_unstable_by_key(|(rev, _)| *rev);
+        for (_, key) in invalid_by_rev.into_iter().take(excess) {
+            self.pointers.remove(&key);
+        }
+    }
+
     fn publish_valid(
         &mut self,
         key: DirectoryCatalogKey,
@@ -164,6 +188,7 @@ impl DirectoryCatalogStore {
                     value: None,
                 },
             );
+            self.prune_excess_invalid_pointers();
             return Err(CatalogPublishError::LimitExceeded);
         }
         snapshot.revision = revision;
@@ -191,6 +216,7 @@ impl DirectoryCatalogStore {
                 value: None,
             },
         );
+        self.prune_excess_invalid_pointers();
         revision
     }
 
@@ -1739,6 +1765,62 @@ impl TargetBroker {
             return Err(DirectoryCatalogVerifyError::ModelUnavailable);
         }
         Ok(())
+    }
+
+    /// Fail-closed delegation capability projection driven ONLY by live
+    /// same-generation `check_directory` snapshots (never by `list_instances`).
+    /// Returns `true` only when the generation is current, the instance is
+    /// unblocked with `supports_delegation == Some(true)`, and at least one
+    /// valid directory snapshot exists for `(environment_id, generation, instance_id)`
+    /// with `supports_delegation == true`.
+    pub(crate) fn instance_supports_delegation_from_directory_snapshots(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) -> bool {
+        let _gate = self.lock_gate();
+        if !self.is_generation_current_locked(environment_id, generation) {
+            return false;
+        }
+        let instance_ok = {
+            let connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            connections
+                .get(environment_id)
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| entry.capabilities.get(instance_id))
+                .is_some_and(|record| !record.blocked && record.supports_delegation == Some(true))
+        };
+        if !instance_ok {
+            return false;
+        }
+        let catalog = self
+            .directory_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalog.pointers.iter().any(|(key, pointer)| {
+            key.environment_id == environment_id
+                && key.connection_generation == generation
+                && key.instance_id == instance_id
+                && pointer
+                    .value
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.supports_delegation)
+        })
+    }
+
+    /// Non-blocking probe used by lock-order tests to prove `generation_gate`
+    /// is continuously held while SQLite `IMMEDIATE` executes.
+    #[cfg(test)]
+    pub(crate) fn is_generation_gate_locked(&self) -> bool {
+        match self.generation_gate.try_lock() {
+            Ok(_guard) => false,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     #[cfg(test)]
@@ -5233,5 +5315,166 @@ mod chat_reference_capability_tests {
         assert!(broker.try_acquire_delegation_probe_permit().is_none());
         drop(permits);
         assert!(broker.try_acquire_delegation_probe_permit().is_some());
+    }
+
+    #[test]
+    fn directory_catalog_real_constants_64kib_snapshot_8mib_total_and_invalid_pointer_cap() {
+        use clowder_protocol::{
+            CatalogCapabilitiesPresence, CatalogDigestInput, CatalogModelMember,
+            ResolvedTargetCapabilities, ResolvedTargetToolSource, compute_catalog_digest_bytes,
+            encode_hex_lower,
+        };
+
+        let presence = Arc::new(Presence::new());
+        // Use REAL default constants: MAX_CATALOG_SNAPSHOT_BYTES (64 KiB) and MAX_CATALOG_TOTAL_BYTES (8 MiB).
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+        let conn = broker.connect("env_budget").expect("connect");
+        let generation = conn.generation;
+        broker.set_instance_tool("env_budget", generation, "oc-1", "opencode");
+        broker.set_delegation_capability("env_budget", generation, "oc-1", true);
+
+        let caps = ResolvedTargetCapabilities::all_blocked_catalog_cache();
+        let make_member_snap = |req_dir: &str, members: Vec<CatalogModelMember>| {
+            let key = DirectoryCatalogKey {
+                environment_id: "env_budget".into(),
+                connection_generation: generation,
+                instance_id: "oc-1".into(),
+                requested_directory: req_dir.to_owned(),
+            };
+            let canonical = format!("/real{req_dir}");
+            let digest = compute_catalog_digest_bytes(CatalogDigestInput {
+                environment_id: "env_budget",
+                connection_generation: generation,
+                instance_id: "oc-1",
+                requested_directory: req_dir,
+                canonical_directory: &canonical,
+                tool: "opencode",
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                capabilities: &caps,
+                members: &members,
+            })
+            .unwrap();
+            let est =
+                DirectoryCatalogSnapshot::estimate_bytes(&key, &canonical, "opencode", &members);
+            (
+                key,
+                DirectoryCatalogSnapshot {
+                    canonical_directory: canonical,
+                    revision: 0,
+                    digest,
+                    digest_hex: encode_hex_lower(&digest),
+                    tool: "opencode".into(),
+                    tool_source: ResolvedTargetToolSource::CatalogCache,
+                    supports_delegation: true,
+                    capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                    capabilities: caps,
+                    members,
+                    estimated_bytes: est,
+                },
+            )
+        };
+
+        // 1. Single snapshot > real MAX_CATALOG_SNAPSHOT_BYTES (64 KiB) fails closed with LimitExceeded.
+        let mut oversized_members: Vec<CatalogModelMember> = (0..220)
+            .map(|i| CatalogModelMember {
+                provider_id: format!("prov_{:0>120}", i),
+                model_id: format!("model_{:0>120}", i),
+                variant: format!("var_{:0>60}", i),
+            })
+            .collect();
+        oversized_members.sort_unstable();
+        let (over_key, over_snap) = make_member_snap("/over64k", oversized_members);
+        assert!(over_snap.estimated_bytes > MAX_CATALOG_SNAPSHOT_BYTES);
+        assert_eq!(
+            broker.publish_directory_catalog_valid(over_key.clone(), over_snap),
+            Err(CatalogPublishError::LimitExceeded)
+        );
+        assert_eq!(broker.directory_catalog_total_bytes(), 0);
+        let (_, over_canon, over_valid) = broker
+            .directory_catalog_pointer_state(&over_key)
+            .expect("invalid pointer recorded");
+        assert_eq!(over_canon, None);
+        assert!(!over_valid);
+
+        // 2. Real MAX_CATALOG_TOTAL_BYTES (8 MiB) without altering budget:
+        //    each valid snapshot is ~63 KiB (<= 64 KiB). Publishing distinct requested_directories
+        //    fills right up to 8 MiB and the very next snapshot hits LimitExceeded!
+        let mut big_valid_members: Vec<CatalogModelMember> = (0..200)
+            .map(|i| CatalogModelMember {
+                provider_id: format!("prov_{:0>120}", i),
+                model_id: format!("model_{:0>120}", i),
+                variant: format!("var_{:0>40}", i),
+            })
+            .collect();
+        big_valid_members.sort_unstable();
+        let (_, probe_snap) = make_member_snap("/d/0000", big_valid_members.clone());
+        assert!(
+            probe_snap.estimated_bytes > 60 * 1024
+                && probe_snap.estimated_bytes <= MAX_CATALOG_SNAPSHOT_BYTES,
+            "snapshot size {} must be in (60KiB, 64KiB]",
+            probe_snap.estimated_bytes
+        );
+
+        let mut published_count = 0usize;
+        let mut hit_8mib_limit = false;
+        for idx in 0..200 {
+            let dir = format!("/d/{idx:04}");
+            let (key, snap) = make_member_snap(&dir, big_valid_members.clone());
+            match broker.publish_directory_catalog_valid(key.clone(), snap) {
+                Ok(_) => published_count += 1,
+                Err(CatalogPublishError::LimitExceeded) => {
+                    hit_8mib_limit = true;
+                    assert!(
+                        broker.directory_catalog_total_bytes() + probe_snap.estimated_bytes
+                            > MAX_CATALOG_TOTAL_BYTES
+                    );
+                    assert!(broker.directory_catalog_total_bytes() <= MAX_CATALOG_TOTAL_BYTES);
+                    let (_, canon, valid) = broker.directory_catalog_pointer_state(&key).unwrap();
+                    assert_eq!(canon, None);
+                    assert!(!valid);
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            hit_8mib_limit,
+            "real 8 MiB catalog total budget must reject overflow"
+        );
+        assert!(
+            published_count >= 120,
+            "expected >=120 ~63KiB snapshots in 8MiB, got {published_count}"
+        );
+        assert!(
+            broker.instance_supports_delegation_from_directory_snapshots(
+                "env_budget",
+                generation,
+                "oc-1"
+            )
+        );
+
+        // 3. Invalid-only pointer map stays bounded (<= MAX_INVALID_DIRECTORY_POINTERS).
+        for idx in 0..(MAX_INVALID_DIRECTORY_POINTERS + 64) {
+            let key = DirectoryCatalogKey {
+                environment_id: "env_budget".into(),
+                connection_generation: generation,
+                instance_id: "oc-1".into(),
+                requested_directory: format!("/invalid_probe/{idx}"),
+            };
+            broker.publish_directory_catalog_invalid(&key);
+        }
+        let invalid_count = {
+            let _gate = broker.lock_gate();
+            broker
+                .directory_catalog
+                .lock()
+                .unwrap()
+                .pointers
+                .values()
+                .filter(|p| p.value.is_none())
+                .count()
+        };
+        assert!(invalid_count <= MAX_INVALID_DIRECTORY_POINTERS);
     }
 }

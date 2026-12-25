@@ -5484,27 +5484,34 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
                     .send(WsMessage::Text(resp.to_string().into()))
                     .await;
             } else if req.action == TARGET_ACTION_CHECK_DIRECTORY {
-                let resp = TargetResponse {
-                    message_type: TARGET_RESPONSE_TYPE.into(),
-                    request_id: req.request_id,
-                    environment_id: target_env_clone.clone(),
-                    action: TARGET_ACTION_CHECK_DIRECTORY.into(),
-                    ok: true,
-                    instances: Vec::new(),
-                    instance_id: req.instance_id,
-                    directory: req.directory,
-                    canonical_directory: Some("/workspace".into()),
-                    models: Vec::new(),
-                    interactions: vec!["permission".into()],
-                    supports_interrupt: true,
-                    supports_delegation: current_mode == 0,
-                    capabilities: None,
-                    error: None,
-                };
+                let mut obj = json!({
+                    "type": TARGET_RESPONSE_TYPE,
+                    "request_id": req.request_id,
+                    "environment_id": target_env_clone,
+                    "action": TARGET_ACTION_CHECK_DIRECTORY,
+                    "ok": true,
+                    "instances": [],
+                    "instance_id": req.instance_id,
+                    "directory": req.directory,
+                    "canonical_directory": "/workspace",
+                    "models": [{
+                        "provider_id": "anthropic",
+                        "id": "claude-sonnet",
+                        "name": "Claude Sonnet",
+                        "variants": [],
+                        "tools": true
+                    }],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                });
+                if current_mode == 0 {
+                    obj["supports_delegation"] = json!(true);
+                } else if current_mode == 1 {
+                    obj["supports_delegation"] = json!(false);
+                }
+                // current_mode == 2 intentionally omits supports_delegation (legacy default false).
                 let _ = target_ws
-                    .send(WsMessage::Text(
-                        serde_json::to_string(&resp).unwrap().into(),
-                    ))
+                    .send(WsMessage::Text(obj.to_string().into()))
                     .await;
             }
         }
@@ -5587,7 +5594,49 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
         panic!("timed out waiting for delegation_result for {call_id}");
     }
 
-    // 1. Initial directory on generation G reports supports_delegation: true -> projected true.
+    let resolve_workspace = || {
+        client
+            .post(server.url("/api/delegations/target/resolve"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({
+                "parent_session_id": "ses_parent_capflip_01234567",
+                "target": target_body(&target_env, "dev_os", "/workspace"),
+            }))
+            .send()
+    };
+
+    // 1. Before any `check_directory` snapshot exists on generation G, even when
+    //    `list_instances` declares `supports_delegation: true`, `list_targets` MUST
+    //    fail closed (`supports_delegation: false`). `list_instances` only updates
+    //    the `(env, gen, instance)` tool cache and NEVER grants delegation capability.
+    let res0 = run_list_targets(
+        &mut parent_ws,
+        "call_flip_pre_snap_0123456",
+        &parent_env,
+        parent_gen,
+    )
+    .await;
+    assert!(res0.ok);
+    let t0 = res0
+        .targets
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
+        .expect("target instance present");
+    assert_eq!(t0.status, DelegationTargetStatus::Online);
+    assert!(
+        !t0.supports_delegation,
+        "list_instances alone MUST NOT grant supports_delegation without a check_directory snapshot"
+    );
+
+    // 2. Authoritative `check_directory` via resolve on generation G reports
+    //    `supports_delegation: true` -> publishes valid directory snapshot ->
+    //    `list_targets` now projects `supports_delegation: true`.
+    let r_true1 = resolve_workspace().await.unwrap();
+    assert_eq!(r_true1.status(), 200);
     let res1 = run_list_targets(
         &mut parent_ws,
         "call_flip_true_0123456789a",
@@ -5604,10 +5653,21 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
         .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
         .expect("target instance present");
     assert_eq!(t1.status, DelegationTargetStatus::Online);
-    assert!(t1.supports_delegation);
+    assert!(
+        t1.supports_delegation,
+        "valid same-generation check_directory snapshot drives supports_delegation: true"
+    );
 
-    // 2. Same generation G flips to explicit false -> MUST clear stale true immediately!
+    // 3. Same generation G flips `check_directory` to explicit false -> resolve fails
+    //    422 capability_unsupported AND clears directory snapshot immediately so
+    //    `list_targets` projects false!
     mode.store(1, Ordering::SeqCst);
+    let r_false = resolve_workspace().await.unwrap();
+    assert_eq!(r_false.status(), 422);
+    assert_eq!(
+        r_false.json::<Value>().await.unwrap(),
+        json!({"error": "capability_unsupported"})
+    );
     let res2 = run_list_targets(
         &mut parent_ws,
         "call_flip_false_0123456789",
@@ -5626,11 +5686,13 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
     assert_eq!(t2.status, DelegationTargetStatus::Online);
     assert!(
         !t2.supports_delegation,
-        "same-generation true -> false must overwrite cached true and project false"
+        "same-generation check_directory true -> false must overwrite cached snapshot and project false"
     );
 
-    // 3. Flip back to true, then omit supports_delegation (legacy default false) -> MUST clear true!
+    // 4. Flip back to true via check_directory, then omit supports_delegation
+    //    (legacy default false) -> MUST clear true fail-closed!
     mode.store(0, Ordering::SeqCst);
+    assert_eq!(resolve_workspace().await.unwrap().status(), 200);
     let res3 = run_list_targets(
         &mut parent_ws,
         "call_flip_true2_0123456789",
@@ -5648,6 +5710,12 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
             .supports_delegation
     );
     mode.store(2, Ordering::SeqCst);
+    let r_omit = resolve_workspace().await.unwrap();
+    assert_eq!(r_omit.status(), 422);
+    assert_eq!(
+        r_omit.json::<Value>().await.unwrap(),
+        json!({"error": "capability_unsupported"})
+    );
     let res4 = run_list_targets(
         &mut parent_ws,
         "call_flip_omit_0123456789a",
@@ -5664,7 +5732,7 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
             .find(|t| t.environment_id == target_env && t.instance_id == "opencode-work")
             .unwrap()
             .supports_delegation,
-        "same-generation true -> omitted must clear cached true fail-closed"
+        "same-generation check_directory true -> omitted must clear cached snapshot fail-closed"
     );
 
     // 4. Confirm target generation never changed (still target_gen) and POST /api/delegations fails closed.

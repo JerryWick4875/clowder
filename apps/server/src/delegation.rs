@@ -123,6 +123,8 @@ pub(crate) struct HandleRecord {
     pub(crate) expires_at: i64,
     pub(crate) used_at: Option<i64>,
     pub(crate) redeeming_at: Option<i64>,
+    /// Audit/diagnostic base hash of the bound target fields; create-time
+    /// idempotency always recomputes the full R1 11-input fingerprint.
     pub(crate) fingerprint_base: [u8; 32],
 }
 
@@ -187,10 +189,39 @@ impl HandleRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Live ownership token held exclusively by an in-flight `HandleRedemptionGuard`.
+/// Its `Weak` counterpart stored in `ActiveHandleState::Redeeming` lets poison
+/// recovery distinguish an actively owned redemption (which MUST stay `Redeeming`)
+/// from a genuinely orphaned entry whose owner unwound/dropped without settling.
+#[derive(Debug)]
+pub(crate) struct RedemptionLease {
+    committed: std::sync::atomic::AtomicBool,
+}
+
+impl RedemptionLease {
+    fn new() -> Self {
+        Self {
+            committed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn mark_committed(&self) {
+        self.committed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_committed(&self) -> bool {
+        self.committed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
 enum ActiveHandleState {
     Active,
-    Redeeming { started_at: i64 },
+    Redeeming {
+        token: u64,
+        lease: Weak<RedemptionLease>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +304,10 @@ fn generate_target_handle_plaintext() -> String {
 /// Process-local in-memory handle store and shared rate ledger (v0.5 §4, §6.2).
 /// All methods accept an explicit `now: i64` Unix timestamp so tests remain
 /// deterministic without sleeping.
+///
+/// Threat model for lookup: handles are 256-bit OS CSPRNG secrets hashed with
+/// SHA-256 before `HashMap<[u8; 32], _>` lookup, eliminating byte-by-byte
+/// plaintext prefix timing oracles.
 pub(crate) struct DelegationHandleStore {
     active: HashMap<[u8; 32], ActiveHandleEntry>,
     tombstones: HashMap<[u8; 32], HandleTombstone>,
@@ -280,8 +315,11 @@ pub(crate) struct DelegationHandleStore {
     parent_active: HashMap<(i64, String), usize>,
     total_active_bytes: usize,
     max_total_bytes: usize,
-    /// Minimum valid `controller_epoch` per outer delegation id after takeover.
-    outer_epoch_min: HashMap<String, i64>,
+    next_redeem_token: u64,
+    poison_recoveries: usize,
+    /// Minimum valid `controller_epoch` and update timestamp per outer
+    /// delegation id after takeover (bounded by TTL + tombstone window cleanup).
+    outer_epoch_min: HashMap<String, (i64, i64)>,
     /// Shared rate ledger across HTTP resolve, HTTP target/handle create,
     /// WSS resolve, and WSS target/handle create.
     account_attempts: HashMap<i64, VecDeque<i64>>,
@@ -301,6 +339,8 @@ impl DelegationHandleStore {
             parent_active: HashMap::new(),
             total_active_bytes: 0,
             max_total_bytes,
+            next_redeem_token: 1,
+            poison_recoveries: 0,
             outer_epoch_min: HashMap::new(),
             account_attempts: HashMap::new(),
             parent_attempts: HashMap::new(),
@@ -365,19 +405,43 @@ impl DelegationHandleStore {
             }
             !queue.is_empty()
         });
+
+        // Prune old outer_epoch_min entries once past the full handle + tombstone
+        // retention window and no active handle still references that outer delegation.
+        let epoch_retention =
+            DELEGATION_HANDLE_TTL_SECS.saturating_add(DELEGATION_HANDLE_TOMBSTONE_TTL_SECS);
+        let active_outer_ids: HashSet<&str> = self
+            .active
+            .values()
+            .filter_map(|entry| entry.record.outer_delegation_id.as_deref())
+            .collect();
+        self.outer_epoch_min.retain(|outer_id, (_, updated_at)| {
+            now < updated_at.saturating_add(epoch_retention)
+                || active_outer_ids.contains(outer_id.as_str())
+        });
     }
 
-    /// Recover any stuck `Redeeming` entries after a mutex poison: restore to
-    /// `Active` if still within TTL, or transition to `Expired` tombstone.
+    /// Recover genuinely orphaned `Redeeming` entries after a mutex poison:
+    /// - Entries whose `RedemptionLease` is still alive (`lease.upgrade().is_some()`)
+    ///   belong to an in-flight `HandleRedemptionGuard` and MUST remain `Redeeming`
+    ///   so concurrent callers still receive `409 target_handle_redeeming` and
+    ///   post-commit handles still transition to `Used`.
+    /// - Entries whose `RedemptionLease` has already dropped (`lease.upgrade().is_none()`)
+    ///   are panic orphans and are restored to `Active` (or `Expired` tombstone).
     pub(crate) fn recover_after_poison(&mut self, now: i64) {
-        let redeeming_hashes: Vec<[u8; 32]> = self
+        self.poison_recoveries = self.poison_recoveries.saturating_add(1);
+        let orphaned_redeeming: Vec<([u8; 32], u64)> = self
             .active
             .iter()
-            .filter(|(_, entry)| matches!(entry.state, ActiveHandleState::Redeeming { .. }))
-            .map(|(hash, _)| *hash)
+            .filter_map(|(hash, entry)| match &entry.state {
+                ActiveHandleState::Redeeming { token, lease, .. } if lease.upgrade().is_none() => {
+                    Some((*hash, *token))
+                }
+                _ => None,
+            })
             .collect();
-        for hash in redeeming_hashes {
-            self.abort_redeem_restore(hash, now);
+        for (hash, token) in orphaned_redeeming {
+            self.abort_redeem_restore(hash, token, now);
         }
         self.cleanup(now);
     }
@@ -486,11 +550,19 @@ impl DelegationHandleStore {
         Ok(())
     }
 
-    pub(crate) fn record_outer_epoch(&mut self, outer_delegation_id: &str, new_epoch: i64) {
+    pub(crate) fn record_outer_epoch(
+        &mut self,
+        outer_delegation_id: &str,
+        new_epoch: i64,
+        now: i64,
+    ) {
         self.outer_epoch_min
             .entry(outer_delegation_id.to_owned())
-            .and_modify(|cur| *cur = (*cur).max(new_epoch))
-            .or_insert(new_epoch);
+            .and_modify(|(cur, updated_at)| {
+                *cur = (*cur).max(new_epoch);
+                *updated_at = (*updated_at).max(now);
+            })
+            .or_insert((new_epoch, now));
     }
 
     /// Insert a newly resolved `HandleRecord`, enforcing the 4 KiB single-record
@@ -589,7 +661,7 @@ impl DelegationHandleStore {
             if self
                 .outer_epoch_min
                 .get(outer_id)
-                .is_some_and(|&min_epoch| handle_epoch < min_epoch)
+                .is_some_and(|&(min_epoch, _)| handle_epoch < min_epoch)
             {
                 return Err(HandleStoreError::StaleControllerEpoch);
             }
@@ -630,14 +702,14 @@ impl DelegationHandleStore {
     }
 
     /// Step 1 of §6.3 handle redemption: validate binding/epoch/expiry and
-    /// atomically mark `active` -> `redeeming`. Caller must release the handle
-    /// mutex immediately after this returns.
+    /// atomically mark `active` -> `redeeming` with a live `RedemptionLease`.
+    /// Caller must release the handle mutex immediately after this returns.
     pub(crate) fn begin_redeem(
         &mut self,
         handle: &str,
         caller: &HandleCallerBinding<'_>,
         now: i64,
-    ) -> Result<([u8; 32], HandleRecord), HandleStoreError> {
+    ) -> Result<([u8; 32], u64, HandleRecord, Arc<RedemptionLease>), HandleStoreError> {
         self.cleanup(now);
         let hash = sha256_bytes(handle.as_bytes());
         if let Some(tomb) = self.tombstones.get(&hash) {
@@ -650,17 +722,29 @@ impl DelegationHandleStore {
             return Err(HandleStoreError::NotFound);
         };
         self.validate_entry_for_caller(entry, caller, now)?;
+        let token = self.next_redeem_token;
+        self.next_redeem_token = self.next_redeem_token.saturating_add(1).max(1);
+        let lease = Arc::new(RedemptionLease::new());
         let entry = self.active.get_mut(&hash).expect("checked above");
-        entry.state = ActiveHandleState::Redeeming { started_at: now };
+        entry.state = ActiveHandleState::Redeeming {
+            token,
+            lease: Arc::downgrade(&lease),
+        };
         entry.record.redeeming_at = Some(now);
-        Ok((hash, entry.record.clone()))
+        Ok((hash, token, entry.record.clone(), lease))
     }
 
     /// Step 5 (success branch) of §6.3: after SQLite commits, permanently
     /// transition `redeeming` -> `used` tombstone. Never reverts to `active`.
-    pub(crate) fn commit_redeem_used(&mut self, hash: [u8; 32], now: i64) {
+    pub(crate) fn commit_redeem_used(&mut self, hash: [u8; 32], token: u64, now: i64) {
         self.cleanup(now);
-        if let Some(mut entry) = self.remove_active_entry(&hash) {
+        let matches_token = self.active.get(&hash).is_some_and(|entry| {
+            matches!(
+                entry.state,
+                ActiveHandleState::Redeeming { token: cur, .. } if cur == token
+            )
+        });
+        if matches_token && let Some(mut entry) = self.remove_active_entry(&hash) {
             entry.record.used_at = Some(now);
             let purge_at = now.saturating_add(DELEGATION_HANDLE_TOMBSTONE_TTL_SECS);
             if self.tombstones.len() < DELEGATION_HANDLE_MAX_TOMBSTONE_GLOBAL {
@@ -678,12 +762,17 @@ impl DelegationHandleStore {
     /// Step 5 (failure/cancel/panic before SQLite commit) of §6.3: restore
     /// `redeeming` back to `active`, or transition to `expired` tombstone if
     /// `now >= expires_at`.
-    pub(crate) fn abort_redeem_restore(&mut self, hash: [u8; 32], now: i64) {
+    pub(crate) fn abort_redeem_restore(&mut self, hash: [u8; 32], token: u64, now: i64) {
         self.cleanup(now);
         let expired_at = self
             .active
             .get(&hash)
-            .filter(|entry| matches!(entry.state, ActiveHandleState::Redeeming { .. }))
+            .filter(|entry| {
+                matches!(
+                    entry.state,
+                    ActiveHandleState::Redeeming { token: cur, .. } if cur == token
+                )
+            })
             .and_then(|entry| (now >= entry.record.expires_at).then_some(entry.record.expires_at));
         if let Some(expires_at) = expired_at {
             let purge_at = expires_at.saturating_add(DELEGATION_HANDLE_TOMBSTONE_TTL_SECS);
@@ -698,16 +787,36 @@ impl DelegationHandleStore {
                         purge_at,
                     },
                 );
-            } else if let Some(entry) = self.active.get_mut(&hash) {
+            } else if let Some(entry) = self.active.get_mut(&hash)
+                && matches!(
+                    entry.state,
+                    ActiveHandleState::Redeeming { token: cur, .. } if cur == token
+                )
+            {
                 entry.state = ActiveHandleState::Active;
                 entry.record.redeeming_at = None;
             }
         } else if let Some(entry) = self.active.get_mut(&hash)
-            && matches!(entry.state, ActiveHandleState::Redeeming { .. })
+            && matches!(
+                entry.state,
+                ActiveHandleState::Redeeming { token: cur, .. } if cur == token
+            )
         {
             entry.state = ActiveHandleState::Active;
             entry.record.redeeming_at = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_recoveries(&self) -> usize {
+        self.poison_recoveries
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outer_epoch_min_for_test(&self, outer_delegation_id: &str) -> Option<i64> {
+        self.outer_epoch_min
+            .get(outer_delegation_id)
+            .map(|&(epoch, _)| epoch)
     }
 
     #[cfg(test)]
@@ -772,29 +881,39 @@ impl DelegationHandleManager {
     }
 
     pub(crate) fn now(&self) -> i64 {
-        let clock = self
-            .clock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let clock = match self.clock.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => {
+                let inner = poisoned.into_inner();
+                self.clock.clear_poison();
+                inner.clone()
+            }
+        };
         clock()
     }
 
     pub fn set_clock_for_test(&self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) {
-        *self
-            .clock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = clock;
+        match self.clock.lock() {
+            Ok(mut guard) => *guard = clock,
+            Err(poisoned) => {
+                let mut inner = poisoned.into_inner();
+                self.clock.clear_poison();
+                *inner = clock;
+            }
+        }
     }
 
-    /// Lock the store mutex, automatically running poison recovery if a prior
-    /// holder panicked while holding the lock.
+    /// Lock the store mutex, running poison recovery strictly ONCE per panic
+    /// event and clearing the mutex poison flag immediately while holding the
+    /// lock so subsequent operations never re-run recovery or disturb live
+    /// in-flight `Redeeming` handles.
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut DelegationHandleStore, i64) -> R) -> R {
         let now = self.now();
         let mut guard = match self.store.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
                 let mut inner = poisoned.into_inner();
+                self.store.clear_poison();
                 inner.recover_after_poison(now);
                 inner
             }
@@ -828,7 +947,7 @@ impl DelegationHandleManager {
     }
 
     pub(crate) fn record_outer_epoch(&self, outer_delegation_id: &str, new_epoch: i64) {
-        self.with_store(|store, _| store.record_outer_epoch(outer_delegation_id, new_epoch));
+        self.with_store(|store, now| store.record_outer_epoch(outer_delegation_id, new_epoch, now));
     }
 
     pub(crate) fn insert_record(
@@ -850,16 +969,16 @@ impl DelegationHandleManager {
         &self,
         handle: &str,
         caller: &HandleCallerBinding<'_>,
-    ) -> Result<([u8; 32], HandleRecord), HandleStoreError> {
+    ) -> Result<([u8; 32], u64, HandleRecord, Arc<RedemptionLease>), HandleStoreError> {
         self.with_store(|store, now| store.begin_redeem(handle, caller, now))
     }
 
-    pub(crate) fn commit_redeem_used(&self, hash: [u8; 32]) {
-        self.with_store(|store, now| store.commit_redeem_used(hash, now));
+    pub(crate) fn commit_redeem_used(&self, hash: [u8; 32], token: u64) {
+        self.with_store(|store, now| store.commit_redeem_used(hash, token, now));
     }
 
-    pub(crate) fn abort_redeem_restore(&self, hash: [u8; 32]) {
-        self.with_store(|store, now| store.abort_redeem_restore(hash, now));
+    pub(crate) fn abort_redeem_restore(&self, hash: [u8; 32], token: u64) {
+        self.with_store(|store, now| store.abort_redeem_restore(hash, token, now));
     }
 
     #[cfg(test)]
@@ -870,20 +989,31 @@ impl DelegationHandleManager {
 
 /// RAII guard for handle redemption across the lock-free probe and SQLite
 /// commit point (v0.5 §6.3). Guarantees:
+/// - holds the live `RedemptionLease` until settled so poison recovery never
+///   resets an in-flight handle to `Active`
 /// - before SQLite commit: cancel/failure/panic restores `redeeming` -> `active` (or expired tombstone)
 /// - after SQLite commit: even subsequent cancel/panic transitions `redeeming` -> `used` tombstone
 struct HandleRedemptionGuard {
     handles: Arc<DelegationHandleManager>,
     handle_hash: [u8; 32],
+    token: u64,
+    lease: Arc<RedemptionLease>,
     committed: bool,
     settled: bool,
 }
 
 impl HandleRedemptionGuard {
-    fn new(handles: Arc<DelegationHandleManager>, handle_hash: [u8; 32]) -> Self {
+    fn new(
+        handles: Arc<DelegationHandleManager>,
+        handle_hash: [u8; 32],
+        token: u64,
+        lease: Arc<RedemptionLease>,
+    ) -> Self {
         Self {
             handles,
             handle_hash,
+            token,
+            lease,
             committed: false,
             settled: false,
         }
@@ -891,17 +1021,21 @@ impl HandleRedemptionGuard {
 
     fn mark_committed(&mut self) {
         self.committed = true;
+        self.lease.mark_committed();
     }
 
     fn finish_used(mut self) {
         self.committed = true;
+        self.lease.mark_committed();
         self.settled = true;
-        self.handles.commit_redeem_used(self.handle_hash);
+        self.handles
+            .commit_redeem_used(self.handle_hash, self.token);
     }
 
     fn finish_restore(mut self) {
         self.settled = true;
-        self.handles.abort_redeem_restore(self.handle_hash);
+        self.handles
+            .abort_redeem_restore(self.handle_hash, self.token);
     }
 }
 
@@ -911,10 +1045,12 @@ impl Drop for HandleRedemptionGuard {
             return;
         }
         self.settled = true;
-        if self.committed {
-            self.handles.commit_redeem_used(self.handle_hash);
+        if self.committed || self.lease.is_committed() {
+            self.handles
+                .commit_redeem_used(self.handle_hash, self.token);
         } else {
-            self.handles.abort_redeem_restore(self.handle_hash);
+            self.handles
+                .abort_redeem_restore(self.handle_hash, self.token);
         }
     }
 }
@@ -922,8 +1058,16 @@ impl Drop for HandleRedemptionGuard {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TestRedeemHookPoint {
+    /// Fires strictly AFTER `resolve_authoritative_target` probe completes and
+    /// strictly BEFORE acquiring `generation_gate` (works for both selector and
+    /// handle create so tests can deterministically inject concurrent C1->C2,
+    /// cancelled/failed probes, takeover, revoke, or pre-commit cancellation).
+    BeforeGenerationGate,
     /// Fires inside `generation_gate` strictly BEFORE SQLite `create_delegation_with_controller`.
     BeforeSqliteCommitInGate,
+    /// Fires inside `generation_gate` strictly AFTER SQLite `create_delegation_with_controller`
+    /// returns and strictly BEFORE `generation_gate` is released.
+    AfterSqliteCommitInGate,
     /// Fires strictly AFTER `generation_gate` releases following SQLite commit,
     /// BEFORE `finish_used()` runs (tests post-commit cancel/panic must still mark `used`).
     AfterSqliteCommitBeforeUsed,
@@ -932,7 +1076,10 @@ pub(crate) enum TestRedeemHookPoint {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TestRedeemHookAction {
-    /// Pause until released by the test harness.
+    /// Observe lock states and continue immediately.
+    Observe,
+    /// Pause until released by the test harness (async for async hooks; sync
+    /// barrier channel for in-gate sync hooks).
     Pause,
     /// Immediately panic at the hook point (tests panic recovery on either side of commit).
     Panic,
@@ -943,7 +1090,9 @@ struct TestRedeemHookEntry {
     action: TestRedeemHookAction,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    sync_release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     observed_handle_mutex_free: Arc<std::sync::atomic::AtomicBool>,
+    observed_generation_gate_locked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -960,7 +1109,9 @@ pub(crate) struct TestRedeemHookHandle {
     key: (usize, TestRedeemHookPoint),
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    sync_release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     observed_handle_mutex_free: Arc<std::sync::atomic::AtomicBool>,
+    observed_generation_gate_locked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -973,7 +1124,9 @@ impl TestRedeemHookHandle {
         let key = (Arc::as_ptr(handles) as usize, point);
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let sync_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let observed_handle_mutex_free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_generation_gate_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         test_redeem_hooks()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -983,14 +1136,18 @@ impl TestRedeemHookHandle {
                     action,
                     entered: Arc::clone(&entered),
                     release: Arc::clone(&release),
+                    sync_release: Arc::clone(&sync_release),
                     observed_handle_mutex_free: Arc::clone(&observed_handle_mutex_free),
+                    observed_generation_gate_locked: Arc::clone(&observed_generation_gate_locked),
                 },
             );
         Self {
             key,
             entered,
             release,
+            sync_release,
             observed_handle_mutex_free,
+            observed_generation_gate_locked,
         }
     }
 
@@ -998,8 +1155,21 @@ impl TestRedeemHookHandle {
         self.entered.notified().await;
     }
 
+    pub(crate) fn release(&self) {
+        let (lock, cvar) = &*self.sync_release;
+        let mut ready = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *ready = true;
+        cvar.notify_all();
+        self.release.notify_waiters();
+    }
+
     pub(crate) fn handle_mutex_was_free(&self) -> bool {
         self.observed_handle_mutex_free
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn generation_gate_was_locked(&self) -> bool {
+        self.observed_generation_gate_locked
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -1011,46 +1181,99 @@ impl Drop for TestRedeemHookHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.key);
-        self.release.notify_waiters();
+        self.release();
     }
 }
 
 #[cfg(test)]
-fn run_sync_redeem_hook(handles: &Arc<DelegationHandleManager>, point: TestRedeemHookPoint) {
+fn probe_locks_from_sibling_thread(
+    handles: &Arc<DelegationHandleManager>,
+    targets: &Arc<crate::targets::TargetBroker>,
+) -> (bool, bool) {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            (
+                handles.is_store_lock_free(),
+                targets.is_generation_gate_locked(),
+            )
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+#[cfg(test)]
+fn run_sync_redeem_hook(
+    handles: &Arc<DelegationHandleManager>,
+    targets: &Arc<crate::targets::TargetBroker>,
+    point: TestRedeemHookPoint,
+) {
     let key = (Arc::as_ptr(handles) as usize, point);
     let entry = test_redeem_hooks()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&key);
     if let Some(entry) = entry {
-        entry.observed_handle_mutex_free.store(
-            handles.is_store_lock_free(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        let (handle_free, gate_locked) = probe_locks_from_sibling_thread(handles, targets);
+        entry
+            .observed_handle_mutex_free
+            .store(handle_free, std::sync::atomic::Ordering::SeqCst);
+        entry
+            .observed_generation_gate_locked
+            .store(gate_locked, std::sync::atomic::Ordering::SeqCst);
         entry.entered.notify_one();
-        if entry.action == TestRedeemHookAction::Panic {
-            panic!("injected redeem hook panic at {point:?}");
+        match entry.action {
+            TestRedeemHookAction::Observe => {}
+            TestRedeemHookAction::Pause => {
+                let (lock, cvar) = &*entry.sync_release;
+                let mut ready = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*ready {
+                    ready = cvar
+                        .wait(ready)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            TestRedeemHookAction::Panic => {
+                panic!("injected redeem hook panic at {point:?}");
+            }
         }
     }
 }
 
 #[cfg(test)]
-async fn run_async_redeem_hook(handles: &Arc<DelegationHandleManager>, point: TestRedeemHookPoint) {
+pub(crate) async fn run_async_redeem_hook_for_test(
+    handles: &Arc<DelegationHandleManager>,
+    targets: &Arc<crate::targets::TargetBroker>,
+    point: TestRedeemHookPoint,
+) {
+    run_async_redeem_hook(handles, targets, point).await;
+}
+
+#[cfg(test)]
+async fn run_async_redeem_hook(
+    handles: &Arc<DelegationHandleManager>,
+    targets: &Arc<crate::targets::TargetBroker>,
+    point: TestRedeemHookPoint,
+) {
     let key = (Arc::as_ptr(handles) as usize, point);
     let entry = test_redeem_hooks()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&key);
     if let Some(entry) = entry {
-        entry.observed_handle_mutex_free.store(
-            handles.is_store_lock_free(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        let (handle_free, gate_locked) = probe_locks_from_sibling_thread(handles, targets);
+        entry
+            .observed_handle_mutex_free
+            .store(handle_free, std::sync::atomic::Ordering::SeqCst);
+        entry
+            .observed_generation_gate_locked
+            .store(gate_locked, std::sync::atomic::Ordering::SeqCst);
         let wait_release = entry.release.notified();
         tokio::pin!(wait_release);
         wait_release.as_mut().enable();
         entry.entered.notify_one();
         match entry.action {
+            TestRedeemHookAction::Observe => {}
             TestRedeemHookAction::Pause => wait_release.await,
             TestRedeemHookAction::Panic => panic!("injected async redeem hook panic at {point:?}"),
         }
@@ -2396,20 +2619,24 @@ pub(crate) async fn takeover_delegation_http(
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let (kind, controller_id, token_id) = controller_from_auth_context(&context);
-    // Commit takeover atomically via SQLite `IMMEDIATE` CAS (linearized with
-    // `create_delegation_with_controller` inside the redemption gate), then
-    // update the handle outer-epoch invalidation index immediately.
-    match state.store.takeover_delegation(
-        &delegation_id,
-        context.account_id,
-        ControllerIdentity {
-            kind,
-            id: &controller_id,
-        },
-        payload.expected_controller_epoch,
-        token_id,
-        auth::now_unix_secs(),
-    ) {
+    // Lock order (v0.5 §6.3, ADR-0030): acquire `generation_gate` -> commit
+    // SQLite `IMMEDIATE` takeover CAS -> release `generation_gate` -> update
+    // handle outer-epoch invalidation index ONLY after DB CAS succeeds.
+    // Handle store mutex is never held across `generation_gate`.
+    let takeover_result = state.targets.with_generation_gate(|| {
+        state.store.takeover_delegation(
+            &delegation_id,
+            context.account_id,
+            ControllerIdentity {
+                kind,
+                id: &controller_id,
+            },
+            payload.expected_controller_epoch,
+            token_id,
+            auth::now_unix_secs(),
+        )
+    });
+    match takeover_result {
         Ok(outcome) => {
             state
                 .delegation_handles
@@ -3799,14 +4026,19 @@ pub(crate) async fn create_delegation_http(
     let (mut redemption_guard, redeemed_record, selector_target) = match target_input {
         HttpCreateTargetInput::Selector(target) => (None, None, target),
         HttpCreateTargetInput::Handle(handle) => {
-            let (hash, rec) = match state
+            let (hash, token, rec, lease) = match state
                 .delegation_handles
                 .begin_redeem(&handle, &caller_binding)
             {
                 Ok(res) => res,
                 Err(err) => return err.http_response(),
             };
-            let guard = HandleRedemptionGuard::new(Arc::clone(&state.delegation_handles), hash);
+            let guard = HandleRedemptionGuard::new(
+                Arc::clone(&state.delegation_handles),
+                hash,
+                token,
+                lease,
+            );
             let spec = rec.target_spec();
             (Some(guard), Some(rec), spec)
         }
@@ -3879,6 +4111,14 @@ pub(crate) async fn create_delegation_http(
         .and_then(|rec| rec.outer_controller_epoch)
         .or(expected_controller_epoch);
 
+    #[cfg(test)]
+    run_async_redeem_hook(
+        &state.delegation_handles,
+        &state.targets,
+        TestRedeemHookPoint::BeforeGenerationGate,
+    )
+    .await;
+
     // Steps 3 & 4 of §6.3: acquire `generation_gate` (handle mutex NOT held),
     // re-verify current pointer/revision/canonical/digest/member/tool/capabilities/generation/env,
     // and execute synchronous SQLite `IMMEDIATE` create/idempotency CAS inside the same gate.
@@ -3926,13 +4166,12 @@ pub(crate) async fn create_delegation_http(
             }
         }
         #[cfg(test)]
-        if redeemed_record.is_some() {
-            run_sync_redeem_hook(
-                &state.delegation_handles,
-                TestRedeemHookPoint::BeforeSqliteCommitInGate,
-            );
-        }
-        state.store.create_delegation_with_controller(
+        run_sync_redeem_hook(
+            &state.delegation_handles,
+            &state.targets,
+            TestRedeemHookPoint::BeforeSqliteCommitInGate,
+        );
+        let db_outcome = state.store.create_delegation_with_controller(
             NewDelegation {
                 id: &delegation_id,
                 account_id: context.account_id,
@@ -3959,7 +4198,14 @@ pub(crate) async fn create_delegation_http(
             gate_expected_epoch,
             bearer_token_id,
             create_now,
-        )
+        );
+        #[cfg(test)]
+        run_sync_redeem_hook(
+            &state.delegation_handles,
+            &state.targets,
+            TestRedeemHookPoint::AfterSqliteCommitInGate,
+        );
+        db_outcome
     });
 
     // Step 5 of §6.3: release gate first, then commit `used` (on SQLite commit)
@@ -3973,6 +4219,7 @@ pub(crate) async fn create_delegation_http(
             if redemption_guard.is_some() {
                 run_async_redeem_hook(
                     &state.delegation_handles,
+                    &state.targets,
                     TestRedeemHookPoint::AfterSqliteCommitBeforeUsed,
                 )
                 .await;
@@ -3990,6 +4237,7 @@ pub(crate) async fn create_delegation_http(
             if redemption_guard.is_some() {
                 run_async_redeem_hook(
                     &state.delegation_handles,
+                    &state.targets,
                     TestRedeemHookPoint::AfterSqliteCommitBeforeUsed,
                 )
                 .await;
@@ -4946,7 +5194,7 @@ pub(crate) async fn handle_delegation_call(
             let (mut redemption_guard, redeemed_record, selector_target) = match target_input {
                 WssCreateTargetInput::Selector(target) => (None, None, target.clone()),
                 WssCreateTargetInput::Handle(handle) => {
-                    let (hash, rec) = match state
+                    let (hash, token, rec, lease) = match state
                         .delegation_handles
                         .begin_redeem(handle, &caller_binding)
                     {
@@ -4956,8 +5204,12 @@ pub(crate) async fn handle_delegation_call(
                             return;
                         }
                     };
-                    let guard =
-                        HandleRedemptionGuard::new(Arc::clone(&state.delegation_handles), hash);
+                    let guard = HandleRedemptionGuard::new(
+                        Arc::clone(&state.delegation_handles),
+                        hash,
+                        token,
+                        lease,
+                    );
                     let spec = rec.target_spec();
                     (Some(guard), Some(rec), spec)
                 }
@@ -5032,6 +5284,14 @@ pub(crate) async fn handle_delegation_call(
             let reserved_child_session_id = new_reserved_child_session_id();
             let create_now = state.delegation_handles.now();
 
+            #[cfg(test)]
+            run_async_redeem_hook(
+                &state.delegation_handles,
+                &state.targets,
+                TestRedeemHookPoint::BeforeGenerationGate,
+            )
+            .await;
+
             // Steps 3 & 4 of §6.3: `generation_gate` -> verify catalog/env/epoch -> SQLite IMMEDIATE.
             let created = state.targets.with_generation_gate(|| {
                 verify_target_env_active_in_gate(
@@ -5069,13 +5329,12 @@ pub(crate) async fn handle_delegation_call(
                     }
                 }
                 #[cfg(test)]
-                if redeemed_record.is_some() {
-                    run_sync_redeem_hook(
-                        &state.delegation_handles,
-                        TestRedeemHookPoint::BeforeSqliteCommitInGate,
-                    );
-                }
-                state.store.create_delegation_with_controller(
+                run_sync_redeem_hook(
+                    &state.delegation_handles,
+                    &state.targets,
+                    TestRedeemHookPoint::BeforeSqliteCommitInGate,
+                );
+                let db_outcome = state.store.create_delegation_with_controller(
                     NewDelegation {
                         id: &delegation_id,
                         account_id,
@@ -5102,7 +5361,14 @@ pub(crate) async fn handle_delegation_call(
                     None,
                     None,
                     create_now,
-                )
+                );
+                #[cfg(test)]
+                run_sync_redeem_hook(
+                    &state.delegation_handles,
+                    &state.targets,
+                    TestRedeemHookPoint::AfterSqliteCommitInGate,
+                );
+                db_outcome
             });
 
             // Step 5 of §6.3: release gate first, then commit `used` or restore.
@@ -5115,6 +5381,7 @@ pub(crate) async fn handle_delegation_call(
                     if redemption_guard.is_some() {
                         run_async_redeem_hook(
                             &state.delegation_handles,
+                            &state.targets,
                             TestRedeemHookPoint::AfterSqliteCommitBeforeUsed,
                         )
                         .await;
@@ -5177,6 +5444,7 @@ pub(crate) async fn handle_delegation_call(
                     if redemption_guard.is_some() {
                         run_async_redeem_hook(
                             &state.delegation_handles,
+                            &state.targets,
                             TestRedeemHookPoint::AfterSqliteCommitBeforeUsed,
                         )
                         .await;
@@ -5291,22 +5559,21 @@ async fn build_delegation_target_list(
                         if results.len() >= MAX_DELEGATION_LIST_TARGETS {
                             return Err("limit_exceeded");
                         }
-                        let declared_delegation =
-                            instance.status == "available" && instance.supports_delegation;
-                        state.targets.set_delegation_capability(
-                            &env.id,
-                            generation,
-                            &instance.id,
-                            declared_delegation,
-                        );
+                        // v0.5 §5.2 & ADR-0030: `list_instances` updates ONLY the
+                        // `(environment_id, generation, instance_id)` tool cache and
+                        // NEVER grants `supports_delegation`. Without a live valid
+                        // same-generation `check_directory` snapshot, `list_targets`
+                        // fails closed (`supports_delegation: false`).
                         let (status, supports_delegation) = match instance.status.as_str() {
                             "available" => (
                                 DelegationTargetStatus::Online,
-                                state.targets.supports_delegation(
-                                    &env.id,
-                                    generation,
-                                    &instance.id,
-                                ),
+                                state
+                                    .targets
+                                    .instance_supports_delegation_from_directory_snapshots(
+                                        &env.id,
+                                        generation,
+                                        &instance.id,
+                                    ),
                             ),
                             _ => (DelegationTargetStatus::Unavailable, false),
                         };
@@ -5821,17 +6088,21 @@ mod target_handle_unit_tests {
                 .is_ok()
         );
         assert_eq!(
-            store.begin_redeem(&handle, &caller, t0 + 120),
-            Err(HandleStoreError::Expired)
+            store.begin_redeem(&handle, &caller, t0 + 120).unwrap_err(),
+            HandleStoreError::Expired
         );
         // Tombstone remains until t0 + 120 + 299; purged at t0 + 120 + 300 -> NotFound.
         assert_eq!(
-            store.begin_redeem(&handle, &caller, t0 + 120 + 299),
-            Err(HandleStoreError::Expired)
+            store
+                .begin_redeem(&handle, &caller, t0 + 120 + 299)
+                .unwrap_err(),
+            HandleStoreError::Expired
         );
         assert_eq!(
-            store.begin_redeem(&handle, &caller, t0 + 120 + 300),
-            Err(HandleStoreError::NotFound)
+            store
+                .begin_redeem(&handle, &caller, t0 + 120 + 300)
+                .unwrap_err(),
+            HandleStoreError::NotFound
         );
 
         // Single record > 4 KiB (even though directory & canonical_directory <= 4096 each) -> 429 immediately.
@@ -5873,10 +6144,10 @@ mod target_handle_unit_tests {
             outer_delegation_id: None,
             outer_controller_epoch: None,
         };
-        let (hash0, _) = store
+        let (hash0, tok0, _, _lease0) = store
             .begin_redeem(&parent_handles[0], &caller_q, t0)
             .unwrap();
-        store.commit_redeem_used(hash0, t0);
+        store.commit_redeem_used(hash0, tok0, t0);
         assert!(store.is_handle_used_tombstone(&parent_handles[0]));
         assert!(
             store
@@ -5973,7 +6244,45 @@ mod target_handle_unit_tests {
         );
         assert_eq!(store.tombstone_len(), 0);
 
-        // Total active byte budget cap triggers 429.
+        // Verify real DELEGATION_HANDLE_MAX_TOTAL_BYTES (16 MiB) with 4096 max-bounded records
+        // (~4000B each, <= 4 KiB per record): total approaches 16 MiB and never exceeds it.
+        let mut store_16mib = DelegationHandleStore::new();
+        let dir_1300 = format!("/{}", "a".repeat(1300));
+        let canon_1300 = format!("/{}", "b".repeat(1300));
+        let near_4k =
+            sample_handle_record(1, "ses_parent_16m_0000000001", t0, &dir_1300, &canon_1300);
+        let near_4k_bytes = near_4k.serialized_utf8_bytes().unwrap();
+        assert!(
+            near_4k_bytes > 3500 && near_4k_bytes <= DELEGATION_HANDLE_MAX_RECORD_BYTES,
+            "near_4k record size {near_4k_bytes} must be in (3500, 4096]"
+        );
+        for i in 0..DELEGATION_HANDLE_MAX_ACTIVE_GLOBAL {
+            let account_id = (i / 64) as i64 + 1;
+            let parent_id = format!("ses_parent_16m_{:012}", i / 16);
+            let rec = sample_handle_record(account_id, &parent_id, t0, &dir_1300, &canon_1300);
+            store_16mib.insert_record(rec, t0).unwrap();
+        }
+        assert_eq!(
+            store_16mib.active_len(),
+            DELEGATION_HANDLE_MAX_ACTIVE_GLOBAL
+        );
+        assert!(store_16mib.total_active_bytes() > 14 * 1024 * 1024);
+        assert!(store_16mib.total_active_bytes() <= DELEGATION_HANDLE_MAX_TOTAL_BYTES);
+        assert!(matches!(
+            store_16mib.insert_record(
+                sample_handle_record(
+                    999,
+                    "ses_parent_16m_overflow_01",
+                    t0,
+                    &dir_1300,
+                    &canon_1300
+                ),
+                t0,
+            ),
+            Err(HandleStoreError::LimitExceeded { .. })
+        ));
+
+        // Total active byte budget check when active_len < 4096 also triggers 429.
         let mut small_budget = DelegationHandleStore::with_max_total_bytes(2048);
         let r1 = sample_handle_record(1, "ses_parent_budget_0000001", t0, "/w", "/w");
         let sz = r1.serialized_utf8_bytes().unwrap();
@@ -5996,7 +6305,7 @@ mod target_handle_unit_tests {
     fn handle_rate_ledger_and_poison_redeeming_recovery_with_injected_clock() {
         let clock_val = Arc::new(AtomicI64::new(2_000_000));
         let clock_ref = Arc::clone(&clock_val);
-        let mgr = DelegationHandleManager::new();
+        let mgr = Arc::new(DelegationHandleManager::new());
         mgr.set_clock_for_test(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
 
         // Per-parent limit: 8 per 60s.
@@ -6035,9 +6344,10 @@ mod target_handle_unit_tests {
                 .is_ok()
         );
 
-        // Redeeming conflict + mutex poison recovery.
+        // B1 regression: live HandleRedemptionGuard vs orphaned Redeeming across poison.
+        // 1. Mint H1 (live redeeming), H2 (unexpired orphan redeeming), H3 (expired orphan redeeming).
         let now = mgr.now();
-        let (handle, _) = mgr
+        let (h1, _) = mgr
             .insert_record(sample_handle_record(
                 1,
                 "ses_poison_0000000000001",
@@ -6046,6 +6356,20 @@ mod target_handle_unit_tests {
                 "/work",
             ))
             .unwrap();
+        let (h2_orphan, _) = mgr
+            .insert_record(sample_handle_record(
+                1,
+                "ses_poison_0000000000001",
+                now,
+                "/work",
+                "/work",
+            ))
+            .unwrap();
+        let mut rec_h3 =
+            sample_handle_record(1, "ses_poison_0000000000001", now - 110, "/work", "/work");
+        rec_h3.expires_at = now + 5;
+        let (h3_exp_orphan, _) = mgr.insert_record(rec_h3).unwrap();
+
         let caller = HandleCallerBinding {
             account_id: 1,
             caller_kind: DelegationPrincipalKind::HttpBrowser,
@@ -6055,24 +6379,107 @@ mod target_handle_unit_tests {
             outer_delegation_id: None,
             outer_controller_epoch: None,
         };
-        let (_hash, _) = mgr.begin_redeem(&handle, &caller).unwrap();
-        // Concurrent second redeem while redeeming -> immediate 409 target_handle_redeeming.
+
+        // H1 holds a live HandleRedemptionGuard (in-flight redemption).
+        let (h1_hash, h1_tok, _, h1_lease) = mgr.begin_redeem(&h1, &caller).unwrap();
+        let mut h1_guard = HandleRedemptionGuard::new(Arc::clone(&mgr), h1_hash, h1_tok, h1_lease);
+        // Concurrent second redeem of H1 -> immediate 409 target_handle_redeeming.
         assert_eq!(
-            mgr.begin_redeem(&handle, &caller),
-            Err(HandleStoreError::Redeeming)
+            mgr.begin_redeem(&h1, &caller).unwrap_err(),
+            HandleStoreError::Redeeming
         );
-        // Deliberately poison the store mutex while the entry is in `redeeming`.
+
+        // H2 and H3 enter Redeeming then drop their leases WITHOUT settling (panic orphans).
+        {
+            let (_h2_hash, _h2_tok, _, _h2_lease) = mgr.begin_redeem(&h2_orphan, &caller).unwrap();
+            let (_h3_hash, _h3_tok, _, _h3_lease) =
+                mgr.begin_redeem(&h3_exp_orphan, &caller).unwrap();
+        }
+        // Advance clock past H3's expires_at (still within H1 and H2 TTL).
+        clock_val.store(now + 10, Ordering::SeqCst);
+
+        // Deliberately poison the store mutex while H1 is actively redeeming and H2/H3 are orphans.
         let store_arc = mgr.store_arc();
+        let poison_arc = Arc::clone(&store_arc);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = store_arc.lock().unwrap();
+            let _guard = poison_arc.lock().unwrap();
             panic!("intentional poison test");
         }));
-        // Next manager call recovers poison via into_inner() and restores stuck `redeeming` -> `active`!
-        let (hash2, _) = mgr.begin_redeem(&handle, &caller).expect("poison recovery");
-        mgr.commit_redeem_used(hash2);
+        assert!(store_arc.is_poisoned());
+
+        // Another request runs check_and_record_rate + peek_for_idempotency:
+        // - Poison recovery executes ONCE and clears poison flag!
+        // - H1 (live guard) MUST STAY Redeeming (never revived to Active!).
+        // - H2 (unexpired orphan) recovers to Active; H3 (expired orphan) transitions to Expired tombstone.
+        assert!(
+            mgr.check_and_record_rate(2, "ses_other_000000000000001")
+                .is_ok()
+        );
+        assert!(
+            !store_arc.is_poisoned(),
+            "with_store MUST clear_poison after single recovery"
+        );
+        assert_eq!(mgr.with_store(|s, _| s.poison_recoveries()), 1);
+
+        // Peek/cleanup/rate operations MUST NOT re-trigger poison recovery or revive H1!
         assert_eq!(
-            mgr.begin_redeem(&handle, &caller),
-            Err(HandleStoreError::Used)
+            mgr.peek_for_idempotency(&h1, &caller).unwrap_err(),
+            HandleStoreError::Redeeming
+        );
+        assert_eq!(
+            mgr.begin_redeem(&h1, &caller).unwrap_err(),
+            HandleStoreError::Redeeming
+        );
+        mgr.cleanup_now();
+        assert_eq!(mgr.with_store(|s, _| s.poison_recoveries()), 1);
+        assert!(mgr.with_store(|s, _| s.is_handle_redeeming(&h1)));
+
+        // H2 orphan recovered cleanly to Active; H3 expired orphan is Expired tombstone.
+        assert!(mgr.with_store(|s, _| s.is_handle_active(&h2_orphan)));
+        assert_eq!(
+            mgr.begin_redeem(&h3_exp_orphan, &caller).unwrap_err(),
+            HandleStoreError::Expired
+        );
+        let (h2_hash, h2_tok, _, _h2_lease2) = mgr
+            .begin_redeem(&h2_orphan, &caller)
+            .expect("orphan H2 recovered");
+        mgr.commit_redeem_used(h2_hash, h2_tok);
+        assert_eq!(
+            mgr.begin_redeem(&h2_orphan, &caller).unwrap_err(),
+            HandleStoreError::Used
+        );
+
+        // Even if clock advances past H1's TTL AFTER SQLite commits and BEFORE finish_used,
+        // cleanup MUST NOT expire H1 or lose its Used tombstone!
+        h1_guard.mark_committed();
+        clock_val.store(now + DELEGATION_HANDLE_TTL_SECS + 5, Ordering::SeqCst);
+        mgr.cleanup_now();
+        assert!(
+            mgr.with_store(|s, _| s.is_handle_redeeming(&h1)),
+            "committed in-flight H1 must not be expired by cleanup before finish_used"
+        );
+        h1_guard.finish_used();
+        assert!(mgr.with_store(|s, _| s.is_handle_used_tombstone(&h1)));
+        assert_eq!(
+            mgr.begin_redeem(&h1, &caller).unwrap_err(),
+            HandleStoreError::Used
+        );
+
+        // Verify outer_epoch_min bounded cleanup after TTL + tombstone window.
+        let epoch_t = mgr.now();
+        mgr.record_outer_epoch("dlg_outer_prune_0123456789ab", 5);
+        assert_eq!(
+            mgr.with_store(|s, _| s.outer_epoch_min_for_test("dlg_outer_prune_0123456789ab")),
+            Some(5)
+        );
+        clock_val.store(
+            epoch_t + DELEGATION_HANDLE_TTL_SECS + DELEGATION_HANDLE_TOMBSTONE_TTL_SECS + 1,
+            Ordering::SeqCst,
+        );
+        mgr.cleanup_now();
+        assert_eq!(
+            mgr.with_store(|s, _| s.outer_epoch_min_for_test("dlg_outer_prune_0123456789ab")),
+            None
         );
     }
 
@@ -6373,6 +6780,10 @@ mod target_handle_unit_tests {
             hook_pre.handle_mutex_was_free(),
             "handle mutex MUST NOT be held inside generation_gate / SQLite tx"
         );
+        assert!(
+            hook_pre.generation_gate_was_locked(),
+            "generation_gate MUST be held before SQLite IMMEDIATE tx"
+        );
         let count_after_pre: i64 = store
             .conn
             .lock()
@@ -6506,5 +6917,1928 @@ mod target_handle_unit_tests {
         );
 
         responder.abort();
+    }
+
+    /// Reusable in-process production AppState + real SQLite v8 + real TargetBroker
+    /// harness that executes the REAL production HTTP and WSS handlers while
+    /// offering deterministic hooks, injected clocks, and controllable target replies.
+    struct ProductionHarness {
+        _dir: tempfile::TempDir,
+        state: AppState,
+        env_id: String,
+        generation: u64,
+        parent_ses: String,
+        clock: Arc<AtomicI64>,
+        target_cfg: Arc<Mutex<ProdTargetConfig>>,
+        probe_count: Arc<std::sync::atomic::AtomicUsize>,
+        submit_count: Arc<std::sync::atomic::AtomicUsize>,
+        responder: tokio::task::JoinHandle<()>,
+    }
+
+    enum ProdCheckReplyMode {
+        Valid,
+        Failed(&'static str),
+        MalformedCapsRaw(Value),
+        RawWireJson(String),
+    }
+
+    struct ProdTargetConfig {
+        canonical_directory: String,
+        models: Vec<clowder_protocol::TargetModelView>,
+        supports_delegation: bool,
+        reply_mode: ProdCheckReplyMode,
+        hold_next_check: bool,
+        check_entered: Arc<tokio::sync::Notify>,
+        check_release: Arc<tokio::sync::Notify>,
+    }
+
+    impl ProductionHarness {
+        fn new(initial_clock: i64) -> Self {
+            use crate::presence::Presence;
+            use crate::targets::TargetBroker;
+            use clowder_protocol::{
+                CapabilityEntry, CapabilitySource, InteractionCapabilityEntries,
+                TARGET_RESPONSE_TYPE, TargetCapabilityProjection, TargetModelView,
+                parse_target_response,
+            };
+            use tokio::sync::{Semaphore, broadcast};
+
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("prod_harness.db");
+            let (store, _) = Store::open_for_init(&db_path).unwrap();
+            store.create_initial_account("alice", "hash", 100).unwrap();
+            let store = Arc::new(store);
+            let env_id = "env_prod_0123456789abc".to_owned();
+            let parent_ses = "ses_prod_parent_0123456789ab".to_owned();
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE accounts SET capabilities = ?1 WHERE id = 1",
+                    rusqlite::params![
+                        serde_json::to_string(&[
+                            "delegation",
+                            "write_sessions",
+                            "read_targets",
+                            "control_stop",
+                            "files"
+                        ])
+                        .unwrap(),
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO environments (id, name, created_at) VALUES (?1, 'devbox', 100)",
+                    rusqlite::params![&env_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO environment_identities
+                        (environment_id, device_name, system_account, status, created_at)
+                     VALUES (?1, 'devbox', 'alice', 'active', 100)",
+                    rusqlite::params![&env_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO pairing_invitations
+                        (id, token_hash, created_by_account_id, created_at, expires_at,
+                         status, environment_id)
+                     VALUES ('pair_prod_01', x'00', 1, 100, 999999, 'consumed', ?1)",
+                    rusqlite::params![&env_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO chat_sessions
+                        (id, account_id, environment_id, instance_id, directory, canonical_directory,
+                         provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+                     VALUES (?1, 1, ?2, 'opencode-work', '/work/link', '/real/c1', 'openai', 'gpt-5', 'default', 100, 100, NULL, NULL)",
+                    rusqlite::params![&parent_ses, &env_id],
+                )
+                .unwrap();
+            }
+
+            let presence = Arc::new(Presence::new());
+            let targets = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+            let mut conn = targets.connect(&env_id).unwrap();
+            let generation = conn.generation;
+            let clock = Arc::new(AtomicI64::new(initial_clock));
+            let clock_ref = Arc::clone(&clock);
+            let handles = Arc::new(DelegationHandleManager::new());
+            handles.set_clock_for_test(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+
+            let (revocations, _) = broadcast::channel(8);
+            let (chat_events, _) = broadcast::channel(8);
+            let (delegation_updates, _) = broadcast::channel(8);
+            let state = AppState {
+                web: crate::web::WebState {
+                    web_dir: Arc::new(dir.path().to_path_buf()),
+                },
+                store: Arc::clone(&store),
+                session_ttl_secs: 60,
+                pairing_ttl_secs: 60,
+                limiter: Arc::new(crate::limiter::LoginRateLimiter::new(
+                    5,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                token_create_limiter: Arc::new(crate::limiter::RateLimiter::new(
+                    16,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                token_revoke_limiter: Arc::new(crate::limiter::RateLimiter::new(
+                    32,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                token_validation_limiter: Arc::new(crate::limiter::RateLimiter::new(
+                    120,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                device_create_limiter: Arc::new(crate::limiter::RateLimiter::new(
+                    30,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                device_poll_limiter: Arc::new(crate::limiter::RateLimiter::new(
+                    120,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                device_cancel_limiter: Arc::new(crate::limiter::RateLimiter::new(
+                    30,
+                    Duration::from_secs(60),
+                    16,
+                )),
+                device_secrets: Arc::new(Mutex::new(HashMap::new())),
+                device_flow_gate: Arc::new(Mutex::new(())),
+                dummy_hash: Arc::new("dummy".into()),
+                hash_semaphore: Arc::new(Semaphore::new(1)),
+                revocations,
+                presence: Arc::clone(&presence),
+                targets: Arc::clone(&targets),
+                chat_events,
+                delegation_updates,
+                delegation_handles: handles,
+                chat_attempts: Arc::new(ChatAttemptTracker::default()),
+            };
+
+            let target_cfg = Arc::new(Mutex::new(ProdTargetConfig {
+                canonical_directory: "/real/c1".into(),
+                models: vec![TargetModelView {
+                    provider_id: "openai".into(),
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    variants: vec!["default".into()],
+                    tools: true,
+                }],
+                supports_delegation: true,
+                reply_mode: ProdCheckReplyMode::Valid,
+                hold_next_check: false,
+                check_entered: Arc::new(tokio::sync::Notify::new()),
+                check_release: Arc::new(tokio::sync::Notify::new()),
+            }));
+            let probe_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let submit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let cfg_bg = Arc::clone(&target_cfg);
+            let p_cnt = Arc::clone(&probe_count);
+            let s_cnt = Arc::clone(&submit_count);
+            let targets_bg = Arc::clone(&targets);
+            let pending_bg = Arc::clone(&conn.pending);
+            let submit_pending_bg = Arc::clone(&conn.delegation_submit_pending);
+            let env_bg = env_id.clone();
+
+            let responder = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        Some(req) = conn.outbound.recv() => {
+                            let parsed: Value = serde_json::from_str(&req.payload).unwrap();
+                            let request_id = parsed["request_id"].as_str().unwrap().to_owned();
+                            let action = parsed["action"].as_str().unwrap().to_owned();
+                            let req_dir = parsed["directory"].as_str().unwrap_or("/work/link").to_owned();
+                            let req_inst = parsed["instance_id"].as_str().unwrap_or("opencode-work").to_owned();
+                            p_cnt.fetch_add(1, Ordering::SeqCst);
+
+                            let (hold, entered, release) = {
+                                let mut g = cfg_bg.lock().unwrap();
+                                let hold = g.hold_next_check;
+                                g.hold_next_check = false;
+                                (hold, Arc::clone(&g.check_entered), Arc::clone(&g.check_release))
+                            };
+                            let cfg_reply = Arc::clone(&cfg_bg);
+                            let targets_reply = Arc::clone(&targets_bg);
+                            let pending_reply = Arc::clone(&pending_bg);
+                            let env_reply = env_bg.clone();
+                            tokio::spawn(async move {
+                                if hold {
+                                    let waiter = release.notified();
+                                    tokio::pin!(waiter);
+                                    waiter.as_mut().enable();
+                                    entered.notify_one();
+                                    waiter.await;
+                                }
+
+                                let raw_json = {
+                                    let g = cfg_reply.lock().unwrap();
+                                    match &g.reply_mode {
+                                        ProdCheckReplyMode::Valid => {
+                                            let proj = TargetCapabilityProjection {
+                                                tool: "opencode".into(),
+                                                instance_id: req_inst.clone(),
+                                                connection_generation: generation,
+                                                interactions: InteractionCapabilityEntries {
+                                                    permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                                                    question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+                                                },
+                                                supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                                                supports_history_replay: CapabilityEntry::BLOCKED,
+                                                supports_permission_reject_message: CapabilityEntry::BLOCKED,
+                                                supports_steer: CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection),
+                                                supports_tool_injection: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                                                supports_config_options: CapabilityEntry::BLOCKED,
+                                                config_options: Vec::new(),
+                                            };
+                                            json!({
+                                                "type": TARGET_RESPONSE_TYPE,
+                                                "request_id": request_id,
+                                                "environment_id": env_reply,
+                                                "action": action,
+                                                "ok": true,
+                                                "instances": [],
+                                                "instance_id": req_inst,
+                                                "directory": req_dir,
+                                                "canonical_directory": g.canonical_directory,
+                                                "models": g.models,
+                                                "interactions": ["permission"],
+                                                "supports_interrupt": true,
+                                                "supports_delegation": g.supports_delegation,
+                                                "capabilities": proj,
+                                            }).to_string()
+                                        }
+                                        ProdCheckReplyMode::Failed(err_code) => {
+                                            json!({
+                                                "type": TARGET_RESPONSE_TYPE,
+                                                "request_id": request_id,
+                                                "environment_id": env_reply,
+                                                "action": action,
+                                                "ok": false,
+                                                "instances": [],
+                                                "instance_id": req_inst,
+                                                "directory": req_dir,
+                                                "error": err_code,
+                                            }).to_string()
+                                        }
+                                        ProdCheckReplyMode::MalformedCapsRaw(bad_caps) => {
+                                            json!({
+                                                "type": TARGET_RESPONSE_TYPE,
+                                                "request_id": request_id,
+                                                "environment_id": env_reply,
+                                                "action": action,
+                                                "ok": true,
+                                                "instances": [],
+                                                "instance_id": req_inst,
+                                                "directory": req_dir,
+                                                "canonical_directory": g.canonical_directory,
+                                                "models": g.models,
+                                                "interactions": ["permission"],
+                                                "supports_interrupt": true,
+                                                "supports_delegation": true,
+                                                "capabilities": bad_caps,
+                                            }).to_string()
+                                        }
+                                        ProdCheckReplyMode::RawWireJson(template) => {
+                                            template.replace("__REQ_ID__", &request_id)
+                                        }
+                                    }
+                                };
+                                let wire = parse_target_response(&raw_json).expect("valid wire frame");
+                                targets_reply.complete_wire(&pending_reply, wire);
+                            });
+                        }
+                        Some(sub) = conn.delegation_submit_outbound.recv() => {
+                            s_cnt.fetch_add(1, Ordering::SeqCst);
+                            let parsed: DelegationSubmit = serde_json::from_str(&sub.payload).unwrap();
+                            let ack = clowder_protocol::DelegationSubmitAck {
+                                message_type: clowder_protocol::DELEGATION_SUBMIT_ACK_TYPE.into(),
+                                delegation_id: parsed.delegation_id,
+                                child_request_id: parsed.child_request_id,
+                                child_session_id: parsed.child_session_id,
+                                environment_id: env_bg.clone(),
+                                connection_generation: generation,
+                                ok: true,
+                                error: None,
+                                interactions: vec!["permission".into()],
+                                supports_interrupt: true,
+                                supports_delegation: true,
+                            };
+                            targets_bg.complete_delegation_submit(&submit_pending_bg, ack);
+                        }
+                        else => break,
+                    }
+                }
+            });
+
+            Self {
+                _dir: dir,
+                state,
+                env_id,
+                generation,
+                parent_ses,
+                clock,
+                target_cfg,
+                probe_count,
+                submit_count,
+                responder,
+            }
+        }
+
+        fn add_parent_session(&self, ses_id: &str) {
+            self.state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO chat_sessions
+                        (id, account_id, environment_id, instance_id, directory, canonical_directory,
+                         provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+                     VALUES (?1, 1, ?2, 'opencode-work', '/work/link', '/real/c1', 'openai', 'gpt-5', 'default', 100, 100, NULL, NULL)",
+                    rusqlite::params![ses_id, &self.env_id],
+                )
+                .unwrap();
+        }
+
+        fn browser_ctx(&self) -> AuthContext {
+            AuthContext {
+                account_id: 1,
+                username: "alice".into(),
+                method: AuthMethod::Browser(crate::server::BrowserAuth {
+                    session_id: 1,
+                    csrf_token: "csrf_prod_tok".into(),
+                }),
+            }
+        }
+
+        fn headers(&self, idem: Option<&str>, epoch: Option<i64>) -> HeaderMap {
+            let mut h = HeaderMap::new();
+            h.insert("origin", HeaderValue::from_static("https://test.local"));
+            h.insert("host", HeaderValue::from_static("test.local"));
+            h.insert("x-csrf-token", HeaderValue::from_static("csrf_prod_tok"));
+            if let Some(k) = idem {
+                h.insert("idempotency-key", HeaderValue::from_str(k).unwrap());
+            }
+            if let Some(e) = epoch {
+                h.insert(
+                    "x-controller-epoch",
+                    HeaderValue::from_str(&e.to_string()).unwrap(),
+                );
+            }
+            h
+        }
+
+        fn target_json(&self, dir: &str) -> Value {
+            json!({
+                "environment_id": self.env_id,
+                "instance_id": "opencode-work",
+                "system_account": "alice",
+                "directory": dir,
+                "provider_id": "openai",
+                "model_id": "gpt-5",
+                "variant": "default"
+            })
+        }
+
+        fn target_spec(&self, dir: &str) -> DelegationTargetSpec {
+            DelegationTargetSpec {
+                environment_id: self.env_id.clone(),
+                instance_id: "opencode-work".into(),
+                system_account: "alice".into(),
+                directory: dir.to_owned(),
+                provider_id: "openai".into(),
+                model_id: "gpt-5".into(),
+                variant: "default".into(),
+            }
+        }
+
+        async fn http_resolve(
+            &self,
+            parent_ses: &str,
+            dir: &str,
+            epoch: Option<i64>,
+        ) -> (StatusCode, HeaderMap, Value) {
+            let body = json!({
+                "parent_session_id": parent_ses,
+                "target": self.target_json(dir)
+            })
+            .to_string();
+            let resp = resolve_delegation_target_http(
+                State(self.state.clone()),
+                Extension(self.browser_ctx()),
+                self.headers(None, epoch),
+                "https://test.local/api/delegations/target/resolve"
+                    .parse()
+                    .unwrap(),
+                Body::from(body),
+            )
+            .await;
+            let status = resp.status();
+            let hdrs = resp.headers().clone();
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, hdrs, val)
+        }
+
+        async fn http_create_body(
+            &self,
+            idem: &str,
+            epoch: Option<i64>,
+            body: Value,
+        ) -> (StatusCode, HeaderMap, Value) {
+            let resp = create_delegation_http(
+                State(self.state.clone()),
+                Extension(self.browser_ctx()),
+                self.headers(Some(idem), epoch),
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(body.to_string()),
+            )
+            .await;
+            let status = resp.status();
+            let hdrs = resp.headers().clone();
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, hdrs, val)
+        }
+
+        async fn wss_resolve(&self, parent_ses: &str, dir: &str, call_id: &str) -> Value {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let req = DelegationTargetResolve {
+                message_type: clowder_protocol::DELEGATION_TARGET_RESOLVE_TYPE.into(),
+                call_id: call_id.to_owned(),
+                parent_session_id: parent_ses.to_owned(),
+                target: self.target_spec(dir),
+            };
+            handle_delegation_target_resolve(
+                self.state.clone(),
+                self.env_id.clone(),
+                "alice".into(),
+                self.generation,
+                req,
+                tx,
+            )
+            .await;
+            match rx.recv().await.expect("wss resolved frame") {
+                DaemonSocketControl::Send(Message::Text(txt)) => {
+                    serde_json::from_str(txt.as_str()).unwrap()
+                }
+                _ => panic!("expected text ws frame"),
+            }
+        }
+
+        async fn wss_create_call(&self, call: DelegationCall) -> Value {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            handle_delegation_call(
+                self.state.clone(),
+                self.env_id.clone(),
+                "alice".into(),
+                self.generation,
+                call,
+                tx,
+            )
+            .await;
+            match rx.recv().await.expect("wss result frame") {
+                DaemonSocketControl::Send(Message::Text(txt)) => {
+                    serde_json::from_str(txt.as_str()).unwrap()
+                }
+                _ => panic!("expected text ws frame"),
+            }
+        }
+
+        fn delegation_row_count(&self) -> i64 {
+            self.state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+                .unwrap()
+        }
+    }
+
+    impl Drop for ProductionHarness {
+        fn drop(&mut self) {
+            self.responder.abort();
+        }
+    }
+
+    /// B1 + B5 #9: Real production HTTP & WSS handlers verify:
+    /// 1. API-level `target_handle_expired` (120s) and tombstone purge -> `not_found` (420s)
+    ///    with injected clock on BOTH HTTP and WSS handlers.
+    /// 2. Mutex poison while H1 is actively redeeming via real `create_delegation_http`:
+    ///    another real HTTP request triggers single poison recovery & clears poison,
+    ///    H1 remains `Redeeming`, second concurrent `create_delegation_http(H1)` returns
+    ///    `409 target_handle_redeeming`, then H1 commits to `Used` (1 DB row, 1 submit)
+    ///    and replay returns `409 target_handle_used`.
+    /// 3. Pre-commit cancellation at `BeforeGenerationGate` restores handle to `Active`
+    ///    with 0 DB rows / 0 submit, allowing subsequent redemption to succeed.
+    #[tokio::test]
+    async fn production_handler_b1_poison_preserves_live_redeeming_api_expiry_and_precommit_cancel()
+    {
+        let t0 = 1_800_000_000i64;
+        let h = ProductionHarness::new(t0);
+        let ses_exp = "ses_prod_exp_0123456789abcde";
+        h.add_parent_session(ses_exp);
+
+        // 1. API-level expiry (HTTP + WSS) via injected clock.
+        let (st, _, body_http) = h.http_resolve(ses_exp, "/work/link", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let h_http_exp = body_http["target_handle"].as_str().unwrap().to_owned();
+        let wss_res = h
+            .wss_resolve(ses_exp, "/work/link", "call_exp_wss_0123456789ab")
+            .await;
+        assert_eq!(wss_res["ok"], true);
+        let h_wss_exp = wss_res["target_handle"].as_str().unwrap().to_owned();
+
+        // Advance injected clock to exact 120s expiry boundary.
+        h.clock
+            .store(t0 + DELEGATION_HANDLE_TTL_SECS, Ordering::SeqCst);
+        let (st_exp, _, err_exp) = h
+            .http_create_body(
+                "idem-api-exp-http",
+                None,
+                json!({
+                    "parent_session_id": ses_exp,
+                    "target_handle": h_http_exp,
+                    "task_text": "expired http",
+                    "references": []
+                }),
+            )
+            .await;
+        assert_eq!(st_exp, StatusCode::CONFLICT);
+        assert_eq!(err_exp["error"], "target_handle_expired");
+
+        let wss_exp_reply = h
+            .wss_create_call(DelegationCall {
+                message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+                call_id: "call_exp_create_0123456789".into(),
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                parent_session_id: ses_exp.into(),
+                expected_system_account: "alice".into(),
+                action: DelegationCallAction::DelegateTask,
+                request_key: Some("idem-api-exp-wss".into()),
+                delegation_id: None,
+                target: None,
+                target_handle: Some(h_wss_exp.clone()),
+                task_text: Some("expired wss".into()),
+                wait_timeout_secs: Some(0),
+                references: None,
+            })
+            .await;
+        assert_eq!(wss_exp_reply["ok"], false);
+        assert_eq!(wss_exp_reply["error"], "target_handle_expired");
+
+        // Advance past 300s tombstone retention -> 404 not_found on HTTP and WSS.
+        h.clock.store(
+            t0 + DELEGATION_HANDLE_TTL_SECS + DELEGATION_HANDLE_TOMBSTONE_TTL_SECS,
+            Ordering::SeqCst,
+        );
+        let (st_gone, _, err_gone) = h
+            .http_create_body(
+                "idem-api-gone-http",
+                None,
+                json!({
+                    "parent_session_id": ses_exp,
+                    "target_handle": h_http_exp,
+                    "task_text": "purged http",
+                    "references": []
+                }),
+            )
+            .await;
+        assert_eq!(st_gone, StatusCode::NOT_FOUND);
+        assert_eq!(err_gone["error"], "not_found");
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+
+        // 2. Real handler poison while H1 is actively redeeming inside probe:
+        let (st_h1, _, body_h1) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_h1, StatusCode::OK);
+        let handle_h1 = body_h1["target_handle"].as_str().unwrap().to_owned();
+
+        let (entered, release) = {
+            let mut g = h.target_cfg.lock().unwrap();
+            g.hold_next_check = true;
+            (Arc::clone(&g.check_entered), Arc::clone(&g.check_release))
+        };
+        let st_task = h.state.clone();
+        let ctx_task = h.browser_ctx();
+        let hdrs_task = h.headers(Some("idem-b1-live-1"), None);
+        let ps_task = h.parent_ses.clone();
+        let h1_clone = handle_h1.clone();
+        let in_flight = tokio::spawn(async move {
+            create_delegation_http(
+                State(st_task),
+                Extension(ctx_task),
+                hdrs_task,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ps_task,
+                        "target_handle": h1_clone,
+                        "task_text": "live redeeming across poison",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("H1 entered lock-free probe while Redeeming");
+
+        // Poison the store mutex while H1 is Redeeming!
+        let store_arc = h.state.delegation_handles.store_arc();
+        let poison_arc = Arc::clone(&store_arc);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poison_arc.lock().unwrap();
+            panic!("poison during live redemption");
+        }));
+        assert!(store_arc.is_poisoned());
+
+        // Another real HTTP request triggers check_and_record_rate -> single poison recovery & clear_poison.
+        let (st_other, _, _) = h.http_resolve(ses_exp, "/work/link", None).await;
+        assert_eq!(st_other, StatusCode::OK);
+        assert!(!store_arc.is_poisoned());
+        assert_eq!(
+            h.state
+                .delegation_handles
+                .with_store(|s, _| s.poison_recoveries()),
+            1
+        );
+
+        // Second concurrent HTTP create on H1 with a DIFFERENT Idempotency-Key MUST return 409 target_handle_redeeming!
+        let (st_dup, _, err_dup) = h
+            .http_create_body(
+                "idem-b1-live-2",
+                None,
+                json!({
+                    "parent_session_id": h.parent_ses,
+                    "target_handle": handle_h1,
+                    "task_text": "must fail redeeming",
+                    "wait_timeout_secs": 0,
+                    "references": []
+                }),
+            )
+            .await;
+        assert_eq!(st_dup, StatusCode::CONFLICT);
+        assert_eq!(err_dup["error"], "target_handle_redeeming");
+        assert_eq!(
+            h.state
+                .delegation_handles
+                .with_store(|s, _| s.poison_recoveries()),
+            1,
+            "poison recovery must NOT repeat on subsequent operations"
+        );
+
+        // Release in-flight H1 -> commits cleanly to Used (1 row, 1 submit).
+        release.notify_one();
+        let resp_h1 = in_flight.await.unwrap();
+        assert_eq!(resp_h1.status(), StatusCode::ACCEPTED);
+        assert_eq!(h.delegation_row_count(), 1);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 1);
+
+        // Replay of H1 returns 409 target_handle_used.
+        let (st_rep, _, err_rep) = h
+            .http_create_body(
+                "idem-b1-live-replay",
+                None,
+                json!({
+                    "parent_session_id": h.parent_ses,
+                    "target_handle": handle_h1,
+                    "task_text": "replay after used",
+                    "references": []
+                }),
+            )
+            .await;
+        assert_eq!(st_rep, StatusCode::CONFLICT);
+        assert_eq!(err_rep["error"], "target_handle_used");
+
+        // 3. Pre-commit cancellation (abort right before generation_gate): restores handle to Active!
+        let (st_c, _, body_c) = h.http_resolve(ses_exp, "/work/link", None).await;
+        assert_eq!(st_c, StatusCode::OK);
+        let h_cancel = body_c["target_handle"].as_str().unwrap().to_owned();
+        let pre_hook = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st_c_task = h.state.clone();
+        let ctx_c = h.browser_ctx();
+        let hdrs_c = h.headers(Some("idem-precommit-cancel"), None);
+        let h_cancel_clone = h_cancel.clone();
+        let cancel_handle = tokio::spawn(async move {
+            create_delegation_http(
+                State(st_c_task),
+                Extension(ctx_c),
+                hdrs_c,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ses_exp,
+                        "target_handle": h_cancel_clone,
+                        "task_text": "precommit cancel",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        pre_hook.wait_entered().await;
+        cancel_handle.abort();
+        let _ = cancel_handle.await;
+        drop(pre_hook);
+        assert_eq!(h.delegation_row_count(), 1);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 1);
+        assert!(
+            h.state
+                .delegation_handles
+                .with_store(|s, _| s.is_handle_active(&h_cancel)),
+            "pre-commit cancellation MUST restore handle to Active"
+        );
+        // Redeeming the restored handle now succeeds!
+        let (st_retry, _, _) = h
+            .http_create_body(
+                "idem-precommit-retry-ok",
+                None,
+                json!({
+                    "parent_session_id": ses_exp,
+                    "target_handle": h_cancel,
+                    "task_text": "retry after precommit cancel",
+                    "wait_timeout_secs": 0,
+                    "references": []
+                }),
+            )
+            .await;
+        assert_eq!(st_retry, StatusCode::ACCEPTED);
+        assert_eq!(h.delegation_row_count(), 2);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 2);
+        assert!(h.probe_count.load(Ordering::SeqCst) >= 5);
+    }
+
+    /// B2 + B5 #11: Proves:
+    /// 1. `generation_gate` is continuously LOCKED and handle store mutex is FREE
+    ///    both BEFORE and AFTER SQLite `IMMEDIATE` execution inside the gate.
+    /// 2. `takeover_delegation_http` acquires `generation_gate` before committing SQLite CAS
+    ///    and cannot bypass an active gate; illegal/competing takeover does NOT update `outer_epoch_min`.
+    /// 3. Concurrent `takeover_delegation_http` and `revoke_with` while a handle redemption is
+    ///    paused right before `generation_gate` cause the stale redemption to be rejected INSIDE
+    ///    the gate with 0 new delegation rows and 0 submit.
+    #[tokio::test]
+    async fn production_handler_b2_concurrent_takeover_and_revoke_linearized_in_generation_gate() {
+        let h = ProductionHarness::new(1_810_000_000);
+
+        // 1. Create outer delegation + prove lock-order across full SQLite IMMEDIATE tx!
+        let hook_before = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeSqliteCommitInGate,
+            TestRedeemHookAction::Observe,
+        );
+        let hook_after = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::AfterSqliteCommitInGate,
+            TestRedeemHookAction::Observe,
+        );
+        let (st_outer, _, outer_body) = h
+            .http_create_body(
+                "idem-b2-outer",
+                None,
+                json!({
+                    "parent_session_id": h.parent_ses,
+                    "target": h.target_json("/work/link"),
+                    "task_text": "outer delegation",
+                    "wait_timeout_secs": 0,
+                    "references": []
+                }),
+            )
+            .await;
+        assert_eq!(st_outer, StatusCode::ACCEPTED);
+        assert!(hook_before.handle_mutex_was_free());
+        assert!(hook_before.generation_gate_was_locked());
+        assert!(hook_after.handle_mutex_was_free());
+        assert!(hook_after.generation_gate_was_locked());
+        drop(hook_before);
+        drop(hook_after);
+
+        let outer_id = outer_body["delegation_id"].as_str().unwrap().to_owned();
+        let nested_ses = outer_body["child_session_id"].as_str().unwrap().to_owned();
+        assert_eq!(h.delegation_row_count(), 1);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 1);
+
+        // Takeover outer delegation 1 -> 2 (browser becomes active controller).
+        let take_1_2 = takeover_delegation_http(
+            State(h.state.clone()),
+            Extension(h.browser_ctx()),
+            AxumPath(outer_id.clone()),
+            h.headers(None, None),
+            format!("https://test.local/api/delegations/{outer_id}/takeover")
+                .parse()
+                .unwrap(),
+            Body::from(json!({"expected_controller_epoch": 1}).to_string()),
+        )
+        .await;
+        assert_eq!(take_1_2.status(), StatusCode::OK);
+        assert_eq!(
+            h.state
+                .delegation_handles
+                .with_store(|s, _| s.outer_epoch_min_for_test(&outer_id)),
+            Some(2)
+        );
+
+        // Illegal/competing takeover (stale expected_controller_epoch=1) fails 409 and MUST NOT alter outer_epoch_min!
+        let bad_take = takeover_delegation_http(
+            State(h.state.clone()),
+            Extension(h.browser_ctx()),
+            AxumPath(outer_id.clone()),
+            h.headers(None, None),
+            format!("https://test.local/api/delegations/{outer_id}/takeover")
+                .parse()
+                .unwrap(),
+            Body::from(json!({"expected_controller_epoch": 1}).to_string()),
+        )
+        .await;
+        assert_eq!(bad_take.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            h.state
+                .delegation_handles
+                .with_store(|s, _| s.outer_epoch_min_for_test(&outer_id)),
+            Some(2)
+        );
+
+        // 2. Mint nested handle at epoch 2, start redemption and pause right BEFORE generation_gate.
+        let (st_res, _, res_body) = h.http_resolve(&nested_ses, "/work/link", Some(2)).await;
+        assert_eq!(st_res, StatusCode::OK);
+        let h_epoch2 = res_body["target_handle"].as_str().unwrap().to_owned();
+
+        let gate_hook = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st_r = h.state.clone();
+        let ctx_r = h.browser_ctx();
+        let hdrs_r = h.headers(Some("idem-b2-race-takeover"), Some(2));
+        let ns_r = nested_ses.clone();
+        let h2_r = h_epoch2.clone();
+        let redeem_task = tokio::spawn(async move {
+            create_delegation_http(
+                State(st_r),
+                Extension(ctx_r),
+                hdrs_r,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ns_r,
+                        "target_handle": h2_r,
+                        "task_text": "raced by takeover",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        gate_hook.wait_entered().await;
+
+        // While redemption is paused after begin_redeem & probe (before gate),
+        // another task commits takeover (epoch 2 -> 3) inside generation_gate!
+        let take_2_3 = takeover_delegation_http(
+            State(h.state.clone()),
+            Extension(h.browser_ctx()),
+            AxumPath(outer_id.clone()),
+            h.headers(None, None),
+            format!("https://test.local/api/delegations/{outer_id}/takeover")
+                .parse()
+                .unwrap(),
+            Body::from(json!({"expected_controller_epoch": 2}).to_string()),
+        )
+        .await;
+        assert_eq!(take_2_3.status(), StatusCode::OK);
+        assert_eq!(
+            h.state
+                .delegation_handles
+                .with_store(|s, _| s.outer_epoch_min_for_test(&outer_id)),
+            Some(3)
+        );
+
+        // Release paused redemption -> enters generation_gate -> REJECTED inside gate!
+        gate_hook.release();
+        let race_resp = redeem_task.await.unwrap();
+        assert_eq!(race_resp.status(), StatusCode::CONFLICT);
+        let race_bytes = axum::body::to_bytes(race_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&race_bytes).unwrap()["error"],
+            "stale_controller_epoch"
+        );
+        assert_eq!(h.delegation_row_count(), 1);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 1);
+
+        // 3. Prove takeover_delegation_http blocks while another redemption holds generation_gate!
+        let (st_res3, _, res3_body) = h.http_resolve(&nested_ses, "/work/link", Some(3)).await;
+        assert_eq!(st_res3, StatusCode::OK);
+        let h_epoch3 = res3_body["target_handle"].as_str().unwrap().to_owned();
+        let in_gate_pause = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeSqliteCommitInGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st_hold = h.state.clone();
+        let ctx_hold = h.browser_ctx();
+        let hdrs_hold = h.headers(Some("idem-b2-gate-hold"), Some(3));
+        let ns_hold = nested_ses.clone();
+        let holder_task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(create_delegation_http(
+                State(st_hold),
+                Extension(ctx_hold),
+                hdrs_hold,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ns_hold,
+                        "target_handle": h_epoch3,
+                        "task_text": "holds gate before takeover",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            ))
+        });
+        in_gate_pause.wait_entered().await;
+        assert!(in_gate_pause.generation_gate_was_locked());
+        assert!(in_gate_pause.handle_mutex_was_free());
+
+        // Spawn takeover on a blocking thread: it MUST block on generation_gate until holder releases!
+        let takeover_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let takeover_done_clone = Arc::clone(&takeover_done);
+        let st_t = h.state.clone();
+        let ctx_t = h.browser_ctx();
+        let hdrs_t = h.headers(None, None);
+        let oid_t = outer_id.clone();
+        let takeover_task = tokio::task::spawn_blocking(move || {
+            let resp = tokio::runtime::Handle::current().block_on(takeover_delegation_http(
+                State(st_t),
+                Extension(ctx_t),
+                AxumPath(oid_t.clone()),
+                hdrs_t,
+                format!("https://test.local/api/delegations/{oid_t}/takeover")
+                    .parse()
+                    .unwrap(),
+                Body::from(json!({"expected_controller_epoch": 3}).to_string()),
+            ));
+            takeover_done_clone.store(true, Ordering::SeqCst);
+            resp
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !takeover_done.load(Ordering::SeqCst),
+            "takeover_delegation_http MUST wait for generation_gate to release"
+        );
+        in_gate_pause.release();
+        let holder_resp = holder_task.await.unwrap();
+        assert_eq!(holder_resp.status(), StatusCode::ACCEPTED);
+        let take_3_4 = takeover_task.await.unwrap();
+        assert_eq!(take_3_4.status(), StatusCode::OK);
+        assert_eq!(h.delegation_row_count(), 2);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 2);
+
+        // 4. Concurrent revoke_with while a handle redemption is paused before generation_gate:
+        let (st_rev_res, _, rev_res_body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_rev_res, StatusCode::OK);
+        let h_rev = rev_res_body["target_handle"].as_str().unwrap().to_owned();
+        let rev_hook = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st_rv = h.state.clone();
+        let ctx_rv = h.browser_ctx();
+        let hdrs_rv = h.headers(Some("idem-b2-race-revoke"), None);
+        let ps_rv = h.parent_ses.clone();
+        let rev_redeem_task = tokio::spawn(async move {
+            create_delegation_http(
+                State(st_rv),
+                Extension(ctx_rv),
+                hdrs_rv,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ps_rv,
+                        "target_handle": h_rev,
+                        "task_text": "raced by revoke",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        rev_hook.wait_entered().await;
+
+        // Revoke target environment atomically inside generation_gate via revoke_with!
+        h.state
+            .targets
+            .revoke_with(&h.env_id, || {
+                let conn = h.state.store.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE environment_identities SET status = 'revoked' WHERE environment_id = ?1",
+                    rusqlite::params![&h.env_id],
+                )
+                .map_err(|_| "db err")
+            })
+            .unwrap();
+
+        rev_hook.release();
+        let rev_resp = rev_redeem_task.await.unwrap();
+        assert_eq!(rev_resp.status(), StatusCode::CONFLICT);
+        let rev_bytes = axum::body::to_bytes(rev_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rev_bytes).unwrap()["error"],
+            "environment_revoked"
+        );
+        assert_eq!(h.delegation_row_count(), 2);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// B4 (§8.2 #5): Real production HTTP & WSS entry tests for:
+    /// 1. Same generation + same requested_directory concurrent canonical C1 -> C2:
+    ///    old outcome holding C1 revision is rejected inside `generation_gate` with
+    ///    `generation_mismatch`, 0 new delegation rows, 0 submit (HTTP & WSS).
+    /// 2. Cancelled real probe (HTTP & WSS futures aborted while `check_directory` is held):
+    ///    proves synchronous `DirectoryProbeInvalidationGuard::drop` advances revision,
+    ///    clears canonical/value, and rejects paused old outcome in gate (0 DB / 0 submit).
+    /// 3. Malformed, failed, and over-limit probes through production resolver advance
+    ///    revision + publish invalid pointer, rejecting paused old outcome in gate (0 DB / 0 submit).
+    #[tokio::test]
+    async fn production_handler_b4_concurrent_c1_c2_cancelled_and_failed_probe_reject_old_gate() {
+        let h = ProductionHarness::new(1_820_000_000);
+        let key = DirectoryCatalogKey {
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            instance_id: "opencode-work".into(),
+            requested_directory: "/work/link".into(),
+        };
+
+        // --- 1A. HTTP concurrent canonical C1 -> C2 ---
+        let hook_c1 = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st1 = h.state.clone();
+        let ctx1 = h.browser_ctx();
+        let hdrs1 = h.headers(Some("idem-b4-http-c1"), None);
+        let ps1 = h.parent_ses.clone();
+        let target1 = h.target_json("/work/link");
+        let task_c1 = tokio::spawn(async move {
+            create_delegation_http(
+                State(st1),
+                Extension(ctx1),
+                hdrs1,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ps1,
+                        "target": target1,
+                        "task_text": "c1 stale http",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        hook_c1.wait_entered().await;
+        let (rev_c1, canon_c1, valid_c1) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .expect("C1 pointer published");
+        assert_eq!(canon_c1.as_deref(), Some("/real/c1"));
+        assert!(valid_c1);
+
+        // Concurrent production HTTP resolve on SAME generation & SAME requested_directory publishes C2!
+        h.target_cfg.lock().unwrap().canonical_directory = "/real/c2".into();
+        let (st_c2, _, body_c2) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_c2, StatusCode::OK);
+        assert_eq!(
+            body_c2["resolved_target"]["canonical_directory"],
+            "/real/c2"
+        );
+        let (rev_c2, canon_c2, valid_c2) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+        assert!(rev_c2 > rev_c1);
+        assert_eq!(canon_c2.as_deref(), Some("/real/c2"));
+        assert!(valid_c2);
+
+        // Release paused C1 create -> rejected inside generation_gate as 409 generation_mismatch!
+        hook_c1.release();
+        let resp_c1 = task_c1.await.unwrap();
+        assert_eq!(resp_c1.status(), StatusCode::CONFLICT);
+        let b1 = axum::body::to_bytes(resp_c1.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&b1).unwrap()["error"],
+            "generation_mismatch"
+        );
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+
+        // --- 1B. WSS concurrent canonical C2 -> C3 ---
+        let hook_wss_c2 = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let (tx_w, mut rx_w) = mpsc::unbounded_channel();
+        let call_c2 = DelegationCall {
+            message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+            call_id: "call_b4_wss_c2_0123456789".into(),
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            parent_session_id: h.parent_ses.clone(),
+            expected_system_account: "alice".into(),
+            action: DelegationCallAction::DelegateTask,
+            request_key: Some("idem-b4-wss-c2".into()),
+            delegation_id: None,
+            target: Some(h.target_spec("/work/link")),
+            target_handle: None,
+            task_text: Some("c2 stale wss".into()),
+            wait_timeout_secs: Some(0),
+            references: None,
+        };
+        let st_w = h.state.clone();
+        let env_w = h.env_id.clone();
+        let gen_w = h.generation;
+        let wss_create_task = tokio::spawn(async move {
+            handle_delegation_call(st_w, env_w, "alice".into(), gen_w, call_c2, tx_w).await;
+        });
+        hook_wss_c2.wait_entered().await;
+
+        // Concurrent WSS resolve publishes C3!
+        h.target_cfg.lock().unwrap().canonical_directory = "/real/c3".into();
+        let res_c3 = h
+            .wss_resolve(&h.parent_ses, "/work/link", "call_b4_wss_res_c3_012345")
+            .await;
+        assert_eq!(res_c3["ok"], true);
+        assert_eq!(res_c3["resolved_target"]["canonical_directory"], "/real/c3");
+
+        hook_wss_c2.release();
+        wss_create_task.await.unwrap();
+        let wss_c2_reply: Value = match rx_w.recv().await.unwrap() {
+            DaemonSocketControl::Send(Message::Text(txt)) => {
+                serde_json::from_str(txt.as_str()).unwrap()
+            }
+            _ => panic!("expected ws text"),
+        };
+        assert_eq!(wss_c2_reply["ok"], false);
+        assert_eq!(wss_c2_reply["error"], "generation_mismatch");
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+
+        // --- 2A. Cancelled REAL HTTP probe via future abort triggers synchronous Drop guard ---
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        let hook_cancel_http = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let st_ch = h.state.clone();
+        let ctx_ch = h.browser_ctx();
+        let hdrs_ch = h.headers(Some("idem-b4-cancel-http"), None);
+        let ps_ch = h.parent_ses.clone();
+        let tgt_ch = h.target_json("/work/link");
+        let old_create_http = tokio::spawn(async move {
+            create_delegation_http(
+                State(st_ch),
+                Extension(ctx_ch),
+                hdrs_ch,
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(
+                    json!({
+                        "parent_session_id": ps_ch,
+                        "target": tgt_ch,
+                        "task_text": "invalidated by cancelled http probe",
+                        "wait_timeout_secs": 0,
+                        "references": []
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+        hook_cancel_http.wait_entered().await;
+        let (rev_before_abort, _, valid_before_abort) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+        assert!(valid_before_abort);
+
+        // Hold next check_directory and abort the REAL HTTP resolve future!
+        let (entered_abort, release_abort) = {
+            let mut g = h.target_cfg.lock().unwrap();
+            g.hold_next_check = true;
+            (Arc::clone(&g.check_entered), Arc::clone(&g.check_release))
+        };
+        let st_ab = h.state.clone();
+        let ctx_ab = h.browser_ctx();
+        let hdrs_ab = h.headers(None, None);
+        let ps_ab = h.parent_ses.clone();
+        let tgt_ab = h.target_json("/work/link");
+        let abortable_http_probe = tokio::spawn(async move {
+            resolve_delegation_target_http(
+                State(st_ab),
+                Extension(ctx_ab),
+                hdrs_ab,
+                "https://test.local/api/delegations/target/resolve"
+                    .parse()
+                    .unwrap(),
+                Body::from(json!({"parent_session_id": ps_ab, "target": tgt_ab}).to_string()),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_abort.notified())
+            .await
+            .expect("abortable HTTP probe reached check_directory");
+        abortable_http_probe.abort();
+        let _ = abortable_http_probe.await;
+
+        // Synchronous Drop guard MUST have immediately advanced revision & cleared canonical/value!
+        let (rev_after_abort, canon_after_abort, valid_after_abort) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+        assert!(rev_after_abort > rev_before_abort);
+        assert_eq!(canon_after_abort, None);
+        assert!(!valid_after_abort);
+        assert_eq!(h.state.targets.directory_catalog_total_bytes(), 0);
+        release_abort.notify_one();
+
+        // Release old create -> rejected inside generation_gate as 409 generation_mismatch!
+        hook_cancel_http.release();
+        let resp_ab = old_create_http.await.unwrap();
+        assert_eq!(resp_ab.status(), StatusCode::CONFLICT);
+        let ab_bytes = axum::body::to_bytes(resp_ab.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&ab_bytes).unwrap()["error"],
+            "generation_mismatch"
+        );
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+
+        // --- 2B. Cancelled REAL WSS probe via future abort triggers synchronous Drop guard ---
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        let hook_cancel_wss = TestRedeemHookHandle::install(
+            &h.state.delegation_handles,
+            TestRedeemHookPoint::BeforeGenerationGate,
+            TestRedeemHookAction::Pause,
+        );
+        let (tx_cw, mut rx_cw) = mpsc::unbounded_channel();
+        let call_cw = DelegationCall {
+            message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+            call_id: "call_b4_cancel_wss_0123456".into(),
+            environment_id: h.env_id.clone(),
+            connection_generation: h.generation,
+            parent_session_id: h.parent_ses.clone(),
+            expected_system_account: "alice".into(),
+            action: DelegationCallAction::DelegateTask,
+            request_key: Some("idem-b4-cancel-wss".into()),
+            delegation_id: None,
+            target: Some(h.target_spec("/work/link")),
+            target_handle: None,
+            task_text: Some("invalidated by cancelled wss probe".into()),
+            wait_timeout_secs: Some(0),
+            references: None,
+        };
+        let st_cw = h.state.clone();
+        let env_cw = h.env_id.clone();
+        let gen_cw = h.generation;
+        let old_create_wss = tokio::spawn(async move {
+            handle_delegation_call(st_cw, env_cw, "alice".into(), gen_cw, call_cw, tx_cw).await;
+        });
+        hook_cancel_wss.wait_entered().await;
+        let (rev_wss_before, _, _) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+
+        let (entered_wab, release_wab) = {
+            let mut g = h.target_cfg.lock().unwrap();
+            g.hold_next_check = true;
+            (Arc::clone(&g.check_entered), Arc::clone(&g.check_release))
+        };
+        let (tx_ab_w, _rx_ab_w) = mpsc::unbounded_channel();
+        let st_wab = h.state.clone();
+        let env_wab = h.env_id.clone();
+        let gen_wab = h.generation;
+        let req_wab = DelegationTargetResolve {
+            message_type: clowder_protocol::DELEGATION_TARGET_RESOLVE_TYPE.into(),
+            call_id: "call_b4_abort_wss_res_0123".into(),
+            parent_session_id: h.parent_ses.clone(),
+            target: h.target_spec("/work/link"),
+        };
+        let abortable_wss_probe = tokio::spawn(async move {
+            handle_delegation_target_resolve(
+                st_wab,
+                env_wab,
+                "alice".into(),
+                gen_wab,
+                req_wab,
+                tx_ab_w,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_wab.notified())
+            .await
+            .expect("abortable WSS probe reached check_directory");
+        abortable_wss_probe.abort();
+        let _ = abortable_wss_probe.await;
+
+        let (rev_wss_after, canon_wss_after, valid_wss_after) = h
+            .state
+            .targets
+            .directory_catalog_pointer_state(&key)
+            .unwrap();
+        assert!(rev_wss_after > rev_wss_before);
+        assert_eq!(canon_wss_after, None);
+        assert!(!valid_wss_after);
+        release_wab.notify_one();
+
+        hook_cancel_wss.release();
+        old_create_wss.await.unwrap();
+        let wss_ab_reply: Value = match rx_cw.recv().await.unwrap() {
+            DaemonSocketControl::Send(Message::Text(txt)) => {
+                serde_json::from_str(txt.as_str()).unwrap()
+            }
+            _ => panic!("expected ws text"),
+        };
+        assert_eq!(wss_ab_reply["ok"], false);
+        assert_eq!(wss_ab_reply["error"], "generation_mismatch");
+        assert_eq!(h.delegation_row_count(), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+
+        // --- 3. Failed, over-limit, and malformed probes via production resolver invalidate old gate ---
+        for (idx, mode_kind) in ["failed", "overlimit", "malformed"].iter().enumerate() {
+            h.clock.fetch_add(65, Ordering::SeqCst);
+            {
+                let mut g = h.target_cfg.lock().unwrap();
+                g.reply_mode = ProdCheckReplyMode::Valid;
+                g.models = vec![clowder_protocol::TargetModelView {
+                    provider_id: "openai".into(),
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    variants: vec!["default".into()],
+                    tools: true,
+                }];
+            }
+            let hook_f = TestRedeemHookHandle::install(
+                &h.state.delegation_handles,
+                TestRedeemHookPoint::BeforeGenerationGate,
+                TestRedeemHookAction::Pause,
+            );
+            let st_f = h.state.clone();
+            let ctx_f = h.browser_ctx();
+            let hdrs_f = h.headers(Some(&format!("idem-b4-inv-{idx}")), None);
+            let ps_f = h.parent_ses.clone();
+            let tgt_f = h.target_json("/work/link");
+            let old_task = tokio::spawn(async move {
+                create_delegation_http(
+                    State(st_f),
+                    Extension(ctx_f),
+                    hdrs_f,
+                    "https://test.local/api/delegations".parse().unwrap(),
+                    Body::from(
+                        json!({
+                            "parent_session_id": ps_f,
+                            "target": tgt_f,
+                            "task_text": "invalidated by bad probe",
+                            "wait_timeout_secs": 0,
+                            "references": []
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await
+            });
+            hook_f.wait_entered().await;
+            let (rev_pre, _, valid_pre) = h
+                .state
+                .targets
+                .directory_catalog_pointer_state(&key)
+                .unwrap();
+            assert!(valid_pre);
+
+            match *mode_kind {
+                "failed" => {
+                    h.target_cfg.lock().unwrap().reply_mode =
+                        ProdCheckReplyMode::Failed("invalid_directory");
+                    let (st, _, body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+                    assert_eq!(st, StatusCode::CONFLICT);
+                    assert_eq!(body["error"], "target_unavailable");
+                }
+                "overlimit" => {
+                    {
+                        let mut g = h.target_cfg.lock().unwrap();
+                        g.reply_mode = ProdCheckReplyMode::Valid;
+                        g.models = (0..257)
+                            .map(|i| clowder_protocol::TargetModelView {
+                                provider_id: "openai".into(),
+                                id: format!("m-{i}"),
+                                name: format!("M {i}"),
+                                variants: vec!["default".into()],
+                                tools: true,
+                            })
+                            .collect();
+                    }
+                    let (st, hdrs, body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+                    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+                    assert!(hdrs.contains_key(header::RETRY_AFTER));
+                    assert_eq!(body["error"], "limit_exceeded");
+                }
+                "malformed" => {
+                    h.target_cfg.lock().unwrap().reply_mode =
+                        ProdCheckReplyMode::MalformedCapsRaw(json!({"bad": "shape"}));
+                    let (st, _, body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+                    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+                    assert_eq!(body["error"], "capability_unsupported");
+                }
+                _ => unreachable!(),
+            }
+
+            let (rev_post, canon_post, valid_post) = h
+                .state
+                .targets
+                .directory_catalog_pointer_state(&key)
+                .unwrap();
+            assert!(rev_post > rev_pre, "{mode_kind} must advance revision");
+            assert_eq!(canon_post, None);
+            assert!(!valid_post);
+
+            hook_f.release();
+            let old_resp = old_task.await.unwrap();
+            assert!(
+                old_resp.status() == StatusCode::CONFLICT
+                    || old_resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
+                "{mode_kind} must reject old gate, got {}",
+                old_resp.status()
+            );
+            assert_eq!(h.delegation_row_count(), 0);
+            assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// B5 #10 + B6: Real production HTTP & WSS entry tests with injected clock covering:
+    /// - Real ~3 MiB max legal `TargetResponse` parsed via `parse_target_response` & resolved
+    ///   through `resolve_delegation_target_http` (HandleRecord <= 4 KiB, no models/projection/payload saved)
+    /// - Real 4 KiB single-record cap via HTTP (429+Retry-After) & WSS (`retry_after_secs`)
+    /// - Real 32 variants/model boundary (32 OK, 33 -> 429), real 64 KiB snapshot cap (>64KiB -> 429),
+    ///   and real 8 MiB `MAX_CATALOG_TOTAL_BYTES` budget via HTTP & WSS (without shrinking budget!)
+    /// - Real HTTP/WSS 30/60s account rate limit, per-parent 16 active, per-account 64 active,
+    ///   tombstone 4096 full 429, and cleanup boundaries via injected clock!
+    #[tokio::test]
+    async fn production_handler_b5_b6_injected_clock_quotas_3mib_response_4kib_16mib_32var_64kib_8mib()
+     {
+        use clowder_protocol::{
+            CapabilityEntry, CapabilitySource, ConfigOptionChoiceProjection,
+            ConfigOptionProjection, ConfigOptionSource, DAEMON_WS_MAX_MESSAGE_BYTES,
+            InteractionCapabilityEntries, MAX_CONFIG_OPTION_CHOICES, MAX_CONFIG_OPTIONS,
+            TARGET_RESPONSE_TYPE, TargetCapabilityProjection, TargetModelView,
+        };
+
+        let t0 = 1_830_000_000i64;
+        let h = ProductionHarness::new(t0);
+
+        // 1. Construct a REAL ~3 MiB valid TargetResponse JSON (<= DAEMON_WS_MAX_MESSAGE_BYTES):
+        //    32 config_options * 64 choices * ~1400B descriptions + 256 models with long names!
+        let desc_chunk = "中".repeat(455); // 455 chars <= 512 chars, 1365 UTF-8 bytes!
+        let config_options: Vec<ConfigOptionProjection> = (0..MAX_CONFIG_OPTIONS)
+            .map(|o| ConfigOptionProjection {
+                id: format!("opt_{o:02}"),
+                label: format!("Option {o:02}"),
+                kind: "select".into(),
+                current_value: Some("c_00".into()),
+                choices: (0..MAX_CONFIG_OPTION_CHOICES)
+                    .map(|c| ConfigOptionChoiceProjection {
+                        value: format!("c_{c:02}"),
+                        label: format!("Choice {c:02}"),
+                        description: desc_chunk.clone(),
+                    })
+                    .collect(),
+                source: ConfigOptionSource::Native,
+            })
+            .collect();
+        let proj_3mib = TargetCapabilityProjection {
+            tool: "opencode".into(),
+            instance_id: "opencode-work".into(),
+            connection_generation: h.generation,
+            interactions: InteractionCapabilityEntries {
+                permission: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+                question: CapabilityEntry::confirmed(false, CapabilitySource::Probe),
+            },
+            supports_interrupt: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_history_replay: CapabilityEntry::confirmed(
+                true,
+                CapabilitySource::AdapterProjection,
+            ),
+            supports_permission_reject_message: CapabilityEntry::BLOCKED,
+            supports_steer: CapabilityEntry::confirmed(false, CapabilitySource::AdapterProjection),
+            supports_tool_injection: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            supports_config_options: CapabilityEntry::confirmed(true, CapabilitySource::Probe),
+            config_options,
+        };
+        let mut models_3mib: Vec<TargetModelView> = vec![TargetModelView {
+            provider_id: "openai".into(),
+            id: "gpt-5".into(),
+            name: "N".repeat(250),
+            variants: vec!["default".into()],
+            tools: true,
+        }];
+        for i in 1..MAX_CATALOG_MODELS_PER_SNAPSHOT {
+            models_3mib.push(TargetModelView {
+                provider_id: "openai".into(),
+                id: format!("m-{i:03}"),
+                name: "M".repeat(250),
+                variants: vec!["v1".into()],
+                tools: true,
+            });
+        }
+        let wire_3mib = json!({
+            "type": TARGET_RESPONSE_TYPE,
+            "request_id": "__REQ_ID__",
+            "environment_id": h.env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instances": [],
+            "instance_id": "opencode-work",
+            "directory": "/work/link",
+            "canonical_directory": "/real/c1",
+            "models": models_3mib,
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "supports_delegation": true,
+            "capabilities": proj_3mib,
+        })
+        .to_string();
+        assert!(
+            wire_3mib.len() >= 2_800_000 && wire_3mib.len() <= DAEMON_WS_MAX_MESSAGE_BYTES,
+            "real 3 MiB TargetResponse wire len {} must be in [2.8MiB, DAEMON_WS_MAX_MESSAGE_BYTES={}]",
+            wire_3mib.len(),
+            DAEMON_WS_MAX_MESSAGE_BYTES
+        );
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::RawWireJson(wire_3mib);
+
+        let (st_3m, _, body_3m) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_3m, StatusCode::OK);
+        let h_3m = body_3m["target_handle"].as_str().unwrap().to_owned();
+        assert!(is_valid_delegation_target_handle(&h_3m));
+        // Stored HandleRecord MUST stay <= 4 KiB (actually < 2 KiB) and NOT retain 3 MiB payload/models/config_options!
+        let stored_bytes = h
+            .state
+            .delegation_handles
+            .with_store(|s, _| s.total_active_bytes());
+        assert!(
+            stored_bytes <= DELEGATION_HANDLE_MAX_RECORD_BYTES,
+            "HandleRecord from 3 MiB TargetResponse must not exceed 4 KiB, got {stored_bytes}B"
+        );
+        assert!(
+            stored_bytes < 2048,
+            "HandleRecord from 3 MiB TargetResponse must stay well below 2 KiB, got {stored_bytes}B"
+        );
+        let cat_bytes = h.state.targets.directory_catalog_total_bytes();
+        assert!(
+            cat_bytes > 0 && cat_bytes <= MAX_CATALOG_SNAPSHOT_BYTES,
+            "DirectoryCatalogSnapshot from 3 MiB response must drop config_options/names and stay <=64KiB, got {cat_bytes}B"
+        );
+
+        // Reset to normal Valid mode for boundary checks.
+        h.target_cfg.lock().unwrap().reply_mode = ProdCheckReplyMode::Valid;
+
+        // 2. Real 4 KiB single-record cap via HTTP & WSS production entry!
+        let dir_2k = format!("/{}", "d".repeat(2100));
+        let canon_2k = format!("/{}", "c".repeat(2100));
+        h.target_cfg.lock().unwrap().canonical_directory = canon_2k;
+        let (st_4k, hdrs_4k, body_4k) = h.http_resolve(&h.parent_ses, &dir_2k, None).await;
+        assert_eq!(st_4k, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_4k.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_4k["error"], "limit_exceeded");
+
+        let wss_4k = h
+            .wss_resolve(&h.parent_ses, &dir_2k, "call_b6_4kib_wss_01234567")
+            .await;
+        assert_eq!(wss_4k["type"], DELEGATION_TARGET_RESOLVED_TYPE);
+        assert_eq!(wss_4k["ok"], false);
+        assert_eq!(wss_4k["error"], "limit_exceeded");
+        assert!(wss_4k["retry_after_secs"].as_u64().is_some_and(|s| s >= 1));
+
+        // 3. Real 32 variants/model boundary (32 OK, 33 -> 429) & 64 KiB snapshot boundary via HTTP!
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        h.target_cfg.lock().unwrap().canonical_directory = "/real/c1".into();
+        let vars_32: Vec<String> = (0..MAX_CATALOG_VARIANTS_PER_MODEL)
+            .map(|i| {
+                if i == 0 {
+                    "default".into()
+                } else {
+                    format!("v{i:02}")
+                }
+            })
+            .collect();
+        h.target_cfg.lock().unwrap().models = vec![TargetModelView {
+            provider_id: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            variants: vars_32.clone(),
+            tools: true,
+        }];
+        let (st_32, _, _) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_32, StatusCode::OK);
+
+        let mut vars_33 = vars_32;
+        vars_33.push("v32_overflow".into());
+        h.target_cfg.lock().unwrap().models = vec![TargetModelView {
+            provider_id: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            variants: vars_33,
+            tools: true,
+        }];
+        let (st_33, hdrs_33, body_33) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_33, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_33.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_33["error"], "limit_exceeded");
+
+        // > 64 KiB single snapshot through real HTTP resolve -> 429 + Retry-After.
+        let mut models_over64k: Vec<TargetModelView> = (0..220)
+            .map(|i| TargetModelView {
+                provider_id: format!("prov_{:0>120}", i),
+                id: format!("model_{:0>120}", i),
+                name: "M".into(),
+                variants: vec![format!("var_{:0>60}", i)],
+                tools: true,
+            })
+            .collect();
+        models_over64k[0] = TargetModelView {
+            provider_id: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            variants: vec!["default".into()],
+            tools: true,
+        };
+        h.target_cfg.lock().unwrap().models = models_over64k;
+        let (st_64k, hdrs_64k, body_64k) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(st_64k, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_64k.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_64k["error"], "limit_exceeded");
+
+        // 4. Real 8 MiB MAX_CATALOG_TOTAL_BYTES budget via HTTP & WSS production entry (NO shrunk budget!).
+        let mut big_members: Vec<CatalogModelMember> = (0..200)
+            .map(|i| CatalogModelMember {
+                provider_id: format!("prov_{:0>120}", i),
+                model_id: format!("model_{:0>120}", i),
+                variant: format!("var_{:0>40}", i),
+            })
+            .collect();
+        big_members.sort_unstable();
+        let dummy_caps = ResolvedTargetCapabilities::all_blocked_catalog_cache();
+        for idx in 0..200 {
+            let dir = format!("/fill8m/{idx:04}");
+            let key = DirectoryCatalogKey {
+                environment_id: h.env_id.clone(),
+                connection_generation: h.generation,
+                instance_id: "opencode-work".into(),
+                requested_directory: dir.clone(),
+            };
+            let est =
+                DirectoryCatalogSnapshot::estimate_bytes(&key, &dir, "opencode", &big_members);
+            let snap = DirectoryCatalogSnapshot {
+                canonical_directory: dir,
+                revision: 0,
+                digest: [0x11; 32],
+                digest_hex: "11".repeat(32),
+                tool: "opencode".into(),
+                tool_source: ResolvedTargetToolSource::CatalogCache,
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                capabilities: dummy_caps,
+                members: big_members.clone(),
+                estimated_bytes: est,
+            };
+            if h.state
+                .targets
+                .publish_directory_catalog_valid(key, snap)
+                .is_err()
+            {
+                break;
+            }
+        }
+        // Now catalog is within <64KiB of real 8 MiB! A ~63KiB HTTP & WSS resolve MUST return 429!
+        let mut models_63k: Vec<TargetModelView> = (0..200)
+            .map(|i| TargetModelView {
+                provider_id: format!("prov_{:0>120}", i),
+                id: format!("model_{:0>120}", i),
+                name: "M".into(),
+                variants: vec![format!("var_{:0>40}", i)],
+                tools: true,
+            })
+            .collect();
+        models_63k[0] = TargetModelView {
+            provider_id: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            variants: vec!["default".into()],
+            tools: true,
+        };
+        h.target_cfg.lock().unwrap().models = models_63k;
+        h.clock.fetch_add(65, Ordering::SeqCst);
+        let (st_8m, hdrs_8m, body_8m) = h
+            .http_resolve(&h.parent_ses, "/overflow_8mib_http", None)
+            .await;
+        assert_eq!(st_8m, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_8m.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_8m["error"], "limit_exceeded");
+        let wss_8m = h
+            .wss_resolve(
+                &h.parent_ses,
+                "/overflow_8mib_wss",
+                "call_b6_8mib_wss_01234567",
+            )
+            .await;
+        assert_eq!(wss_8m["type"], DELEGATION_TARGET_RESOLVED_TYPE);
+        assert_eq!(wss_8m["ok"], false);
+        assert_eq!(wss_8m["error"], "limit_exceeded");
+        assert!(wss_8m["retry_after_secs"].as_u64().is_some_and(|s| s >= 1));
+
+        // 5. Real HTTP/WSS 30/60s account rate limit, per-parent 16 active, per-account 64 active,
+        //    tombstone 4096 cap & injected-clock cleanup boundaries!
+        let h2 = ProductionHarness::new(1_840_000_000);
+        let mut parents = Vec::new();
+        for p in 1..=5 {
+            let pid = format!("ses_prod_q_p{p}_0123456789abcd");
+            h2.add_parent_session(&pid);
+            parents.push(pid);
+        }
+        // Account 30/60s rate limit across 4 parents (8 + 8 + 8 + 6 = 30 via HTTP+WSS):
+        for p in &parents[0..3] {
+            for i in 0..4 {
+                let (st, _, _) = h2.http_resolve(p, "/work/link", None).await;
+                assert_eq!(st, StatusCode::OK);
+                let wr = h2
+                    .wss_resolve(p, "/work/link", &format!("call_r30_{p}_{i}"))
+                    .await;
+                assert_eq!(wr["ok"], true);
+            }
+        }
+        for _ in 0..6 {
+            let (st, _, _) = h2.http_resolve(&parents[3], "/work/link", None).await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        // 31st attempt on fresh parent 5 hits account 30/60s cap on BOTH HTTP and WSS!
+        let (st_31, hdrs_31, body_31) = h2.http_resolve(&parents[4], "/work/link", None).await;
+        assert_eq!(st_31, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_31.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_31["error"], "limit_exceeded");
+        let wr_31 = h2
+            .wss_resolve(&parents[4], "/work/link", "call_r31_wss_0123456789ab")
+            .await;
+        assert_eq!(wr_31["ok"], false);
+        assert_eq!(wr_31["error"], "limit_exceeded");
+        assert!(wr_31["retry_after_secs"].as_u64().is_some_and(|s| s >= 1));
+
+        // Advance clock +60s -> rate window resets, handles still active!
+        h2.clock.fetch_add(60, Ordering::SeqCst);
+        let (st_reset, _, _) = h2.http_resolve(&parents[4], "/work/link", None).await;
+        assert_eq!(st_reset, StatusCode::OK);
+
+        // Per-parent active cap = 16 via real HTTP resolve (seed 16 active on fresh parent, 17th -> 429):
+        let p_cap16 = "ses_prod_cap16_0123456789abc";
+        h2.add_parent_session(p_cap16);
+        let now_q = h2.state.delegation_handles.now();
+        let mut p16_handles = Vec::new();
+        for _ in 0..DELEGATION_HANDLE_MAX_ACTIVE_PER_PARENT {
+            let (hd, _) = h2
+                .state
+                .delegation_handles
+                .insert_record(sample_handle_record(
+                    1,
+                    p_cap16,
+                    now_q,
+                    "/work/link",
+                    "/real/c1",
+                ))
+                .unwrap();
+            p16_handles.push(hd);
+        }
+        let (st_p17, hdrs_p17, body_p17) = h2.http_resolve(p_cap16, "/work/link", None).await;
+        assert_eq!(st_p17, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_p17.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_p17["error"], "limit_exceeded");
+
+        // Per-account active cap = 64 via real HTTP resolve:
+        let h3 = ProductionHarness::new(1_850_000_000);
+        let p_acc65 = "ses_prod_acc65_0123456789abc";
+        h3.add_parent_session(p_acc65);
+        let now3 = h3.state.delegation_handles.now();
+        for p in 0..4 {
+            let pid = format!("ses_prod_seed_{p:014}");
+            for _ in 0..16 {
+                h3.state
+                    .delegation_handles
+                    .insert_record(sample_handle_record(
+                        1,
+                        &pid,
+                        now3,
+                        "/work/link",
+                        "/real/c1",
+                    ))
+                    .unwrap();
+            }
+        }
+        let (st_a65, hdrs_a65, body_a65) = h3.http_resolve(p_acc65, "/work/link", None).await;
+        assert_eq!(st_a65, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_a65.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_a65["error"], "limit_exceeded");
+        // Advance clock +120s -> all 64 expire into tombstones -> HTTP resolve succeeds!
+        h3.clock
+            .store(now3 + DELEGATION_HANDLE_TTL_SECS, Ordering::SeqCst);
+        let (st_a_ok, _, _) = h3.http_resolve(p_acc65, "/work/link", None).await;
+        assert_eq!(st_a_ok, StatusCode::OK);
+
+        // Global tombstone 4096 cap + cleanup boundary via real HTTP & WSS resolve:
+        let h4 = ProductionHarness::new(1_860_000_000);
+        let now4 = h4.state.delegation_handles.now();
+        for i in 0..DELEGATION_HANDLE_MAX_ACTIVE_GLOBAL {
+            let acc = (i / 64) as i64 + 10;
+            let pid = format!("ses_prod_tomb_{:012}", i / 16);
+            h4.state
+                .delegation_handles
+                .insert_record(sample_handle_record(acc, &pid, now4, "/w", "/w"))
+                .unwrap();
+        }
+        // Advance clock +120s -> 4096 active handles turn into 4096 unexpired tombstones!
+        h4.clock
+            .store(now4 + DELEGATION_HANDLE_TTL_SECS, Ordering::SeqCst);
+        let (st_tomb_http, hdrs_tomb, body_tomb) =
+            h4.http_resolve(&h4.parent_ses, "/work/link", None).await;
+        assert_eq!(st_tomb_http, StatusCode::TOO_MANY_REQUESTS);
+        assert!(hdrs_tomb.contains_key(header::RETRY_AFTER));
+        assert_eq!(body_tomb["error"], "limit_exceeded");
+        let wr_tomb = h4
+            .wss_resolve(&h4.parent_ses, "/work/link", "call_tomb_4096_012345678")
+            .await;
+        assert_eq!(wr_tomb["ok"], false);
+        assert_eq!(wr_tomb["error"], "limit_exceeded");
+        assert!(wr_tomb["retry_after_secs"].as_u64().is_some_and(|s| s >= 1));
+        assert_eq!(
+            h4.state
+                .delegation_handles
+                .with_store(|s, _| s.tombstone_len()),
+            DELEGATION_HANDLE_MAX_TOMBSTONE_GLOBAL
+        );
+
+        // Advance clock +300s (exact tombstone purge boundary) -> lazy cleanup purges tombstones and resolve succeeds!
+        h4.clock.store(
+            now4 + DELEGATION_HANDLE_TTL_SECS + DELEGATION_HANDLE_TOMBSTONE_TTL_SECS,
+            Ordering::SeqCst,
+        );
+        let (st_purged, _, _) = h4.http_resolve(&h4.parent_ses, "/work/link", None).await;
+        assert_eq!(st_purged, StatusCode::OK);
+        assert_eq!(
+            h4.state
+                .delegation_handles
+                .with_store(|s, _| s.tombstone_len()),
+            0
+        );
     }
 }

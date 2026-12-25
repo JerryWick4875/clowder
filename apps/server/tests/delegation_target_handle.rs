@@ -735,6 +735,54 @@ async fn group1_http_and_wss_resolve_to_create_projection_and_single_submit() {
             assert!(!wire.contains(&wss_handle));
         }
     }
+
+    // Group 1 SQLite row proof: each delegation created at most 1 delegation row,
+    // 1 unique child_session_id, and 1 unique child_request_id!
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let http_dlg_id = create_body["delegation_id"].as_str().unwrap();
+        let wss_dlg_id = result_frame.delegation_id.as_deref().unwrap();
+        assert_ne!(http_dlg_id, wss_dlg_id);
+        let (total_rows, distinct_children, distinct_reqs): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT child_session_id), COUNT(DISTINCT child_request_id)
+                 FROM delegations WHERE parent_session_id = ?1",
+                params![parent_ses],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(total_rows, 2);
+        assert_eq!(distinct_children, 2);
+        assert_eq!(distinct_reqs, 2);
+        for dlg_id in [http_dlg_id, wss_dlg_id] {
+            let per_dlg_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM delegations WHERE id = ?1",
+                    params![dlg_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(per_dlg_rows, 1);
+            let child_ses: String = conn
+                .query_row(
+                    "SELECT child_session_id FROM delegations WHERE id = ?1",
+                    params![dlg_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let chat_session_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_sessions WHERE id = ?1",
+                    params![&child_ses],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                chat_session_rows <= 1,
+                "each delegation must materialize at most 1 child chat_session row"
+            );
+        }
+    }
     target.task.abort();
 }
 
@@ -888,6 +936,58 @@ async fn group2_forged_tampered_unknown_field_label_only_and_dual_target_handle_
         .await
         .unwrap();
     assert_eq!(unknown_field.status(), 400);
+
+    // 8. Malformed WSS `delegation_target_resolve` frame (unknown field `request_key` &
+    //    missing required field): strict schema drop produces 0 ACK/reply, 0 submit, and
+    //    keeps connection alive for subsequent valid frames.
+    let (parent_env, parent_cred) = pair_daemon(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "parent-mal-box",
+        "owner_os",
+    )
+    .await;
+    let mal_parent_ses = "ses_g2_mal_parent_0123456789";
+    seed_parent_session(
+        &fixture.db,
+        mal_parent_ses,
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/parent",
+    );
+    let (mut parent_ws, _parent_ready) = connect_daemon(&server, &fixture, &parent_cred).await;
+    let malformed_resolve = json!({
+        "type": DELEGATION_TARGET_RESOLVE_TYPE,
+        "call_id": "call_g2_malformed_0123456789",
+        "parent_session_id": mal_parent_ses,
+        "target": target_spec_json(&env_id),
+        "request_key": "forbidden_unknown_field"
+    });
+    parent_ws
+        .send(WsMessage::Text(malformed_resolve.to_string().into()))
+        .await
+        .unwrap();
+    // Follow immediately with a valid `delegation_target_resolve`: the first reply
+    // received MUST be for the valid call_id (proving 0 ACK/reply for malformed frame).
+    let valid_resolve = DelegationTargetResolve {
+        message_type: DELEGATION_TARGET_RESOLVE_TYPE.into(),
+        call_id: "call_g2_valid_after_mal_0123".into(),
+        parent_session_id: mal_parent_ses.into(),
+        target: target_spec(&env_id),
+    };
+    parent_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&valid_resolve).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let reply = next_ws_json(&mut parent_ws).await;
+    assert_eq!(reply["type"], DELEGATION_TARGET_RESOLVED_TYPE);
+    assert_eq!(reply["call_id"], "call_g2_valid_after_mal_0123");
+    assert_eq!(reply["ok"], true);
 
     assert_eq!(target.submit_count.load(Ordering::SeqCst), 0);
     target.task.abort();
@@ -1077,7 +1177,320 @@ async fn group3_cross_owner_parent_token_account_model_tool_and_binding_mismatch
         r_unsup.json::<Value>().await.unwrap()["error"],
         "capability_unsupported"
     );
+    target.behavior.lock().unwrap().supports_delegation = true;
 
+    // --- Full Group 3 mismatch matrix (second account owner, env, instance, directory/canonical,
+    //     provider, variant, tool cache mismatch, unknown tool, ValidationFailed projection) ---
+    // Seed a second account `bob` (account_id = 2) with full capabilities.
+    {
+        let conn = Connection::open(&fixture.db).unwrap();
+        let pw_hash: String = conn
+            .query_row("SELECT password_hash FROM accounts WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, username, password_hash, capabilities, created_at)
+             VALUES (2, 'bob', ?1, ?2, 100)",
+            params![
+                pw_hash,
+                serde_json::to_string(&[
+                    "read_targets",
+                    "write_sessions",
+                    "control_stop",
+                    "files",
+                    "delegation"
+                ])
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let (bob_cookie, bob_csrf) = login_ok(&server, &client, "bob", &fixture.password).await;
+    let (bob_env, _bob_cred) = pair_daemon(
+        &server,
+        &client,
+        &bob_cookie,
+        &bob_csrf,
+        "bob-box",
+        "bob_os",
+    )
+    .await;
+    let bob_ses = "ses_g3_bob_parent_0123456789";
+    seed_parent_session(
+        &fixture.db,
+        bob_ses,
+        2,
+        &bob_env,
+        "opencode-work",
+        "/workspace/repo",
+    );
+
+    // 1. Cross-account owner: bob cannot resolve against account 1's parent_session_id or env_id!
+    let bob_cross_parent = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &bob_cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &bob_csrf)
+        .json(&json!({"parent_session_id": ses_a, "target": target_spec_json(&env_id)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_cross_parent.status(), 404);
+    // bob with bob's own parent_session_id trying to resolve account 1's target environment -> 404 not_found!
+    let bob_cross_env = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &bob_cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &bob_csrf)
+        .json(&json!({"parent_session_id": bob_ses, "target": target_spec_json(&env_id)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_cross_env.status(), 404);
+    // bob trying to redeem account 1's handle on bob's parent_session -> 409 binding_mismatch!
+    let bob_redeem_a = client
+        .post(server.url("/api/delegations"))
+        .header("Cookie", &bob_cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &bob_csrf)
+        .header("Idempotency-Key", "g3-bob-redeem-a")
+        .json(&json!({
+            "parent_session_id": bob_ses,
+            "target_handle": handle,
+            "task_text": "cross account redeem",
+            "references": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_redeem_a.status(), 409);
+    assert_eq!(
+        bob_redeem_a.json::<Value>().await.unwrap()["error"],
+        "binding_mismatch"
+    );
+
+    // 2. Wrong environment_id -> 404 not_found.
+    let mut wrong_env = target_spec_json(&env_id);
+    wrong_env["environment_id"] = json!("env_nonexistent_012345");
+    let r_env = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_b, "target": wrong_env}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_env.status(), 404);
+
+    // 3. Wrong instance_id (invalid format -> 400; mismatched projection instance_id -> 422 ValidationFailed!).
+    let mut bad_inst_fmt = target_spec_json(&env_id);
+    bad_inst_fmt["instance_id"] = json!("bad instance with spaces");
+    let r_inst_fmt = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_b, "target": bad_inst_fmt}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inst_fmt.status(), 400);
+
+    // 4. Wrong/relative directory (control char -> 400; non-absolute canonical returned by daemon -> rejected!).
+    let mut ctrl_dir = target_spec_json(&env_id);
+    ctrl_dir["directory"] = json!("/work\n/evil");
+    let r_ctrl_dir = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_b, "target": ctrl_dir}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ctrl_dir.status(), 400);
+
+    target.behavior.lock().unwrap().canonical_directory = "relative/non-abs".into();
+    let mut rel_dir = target_spec_json(&env_id);
+    rel_dir["directory"] = json!("relative/non-abs");
+    let r_rel_canon = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_b, "target": rel_dir}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rel_canon.status(), 409);
+    assert_eq!(
+        r_rel_canon.json::<Value>().await.unwrap()["error"],
+        "target_unavailable"
+    );
+    target.behavior.lock().unwrap().canonical_directory = "/workspace/repo".into();
+
+    // 5. Wrong provider_id & wrong variant -> 422 model_unavailable.
+    {
+        let mut b = target.behavior.lock().unwrap();
+        b.models = vec![TargetModelView {
+            provider_id: "anthropic".into(),
+            id: "claude-sonnet".into(),
+            name: "Claude Sonnet".into(),
+            variants: vec!["low".into(), "high".into()],
+            tools: true,
+        }];
+    }
+    let mut wrong_prov = target_spec_json(&env_id);
+    wrong_prov["provider_id"] = json!("openai");
+    wrong_prov["variant"] = json!("high");
+    let r_prov = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_b, "target": wrong_prov}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_prov.status(), 422);
+    assert_eq!(
+        r_prov.json::<Value>().await.unwrap()["error"],
+        "model_unavailable"
+    );
+
+    let mut wrong_var = target_spec_json(&env_id);
+    wrong_var["variant"] = json!("ultra");
+    let r_var = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_b, "target": wrong_var}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_var.status(), 422);
+    assert_eq!(
+        r_var.json::<Value>().await.unwrap()["error"],
+        "model_unavailable"
+    );
+
+    // Use a fresh parent session ses_c so we don't hit the 8/60s per-parent rate cap.
+    let ses_c = "ses_g3_parent_c_0123456789ab";
+    seed_parent_session(
+        &fixture.db,
+        ses_c,
+        1,
+        &env_id,
+        "opencode-work",
+        "/workspace/repo",
+    );
+
+    // 6. Populate `list_instances` tool cache as `opencode`, then return projection with mismatched
+    //    tool `claude_code` -> 422 capability_unsupported!
+    let list_r = client
+        .get(server.url(&format!("/api/environments/{env_id}/instances")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_r.status(), 200);
+    target.behavior.lock().unwrap().capabilities_mode = CapabilitiesWireMode::PresentValid {
+        tool: "claude_code".into(),
+    };
+    let mut valid_var = target_spec_json(&env_id);
+    valid_var["variant"] = json!("high");
+    let r_tool_mismatch = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_c, "target": valid_var}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tool_mismatch.status(), 422);
+    assert_eq!(
+        r_tool_mismatch.json::<Value>().await.unwrap()["error"],
+        "capability_unsupported"
+    );
+
+    // 7. Unknown tool in projection -> 422 capability_unsupported!
+    target.behavior.lock().unwrap().capabilities_mode = CapabilitiesWireMode::PresentValid {
+        tool: "evil_unknown_tool".into(),
+    };
+    let r_unknown_tool = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_c, "target": valid_var}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unknown_tool.status(), 422);
+    assert_eq!(
+        r_unknown_tool.json::<Value>().await.unwrap()["error"],
+        "capability_unsupported"
+    );
+
+    // 8. Structurally valid `TargetCapabilityProjection` JSON that FAILS
+    //    `validate_target_capability_projection` (`ValidationFailed`: mismatched `connection_generation`
+    //    and mismatched `instance_id` inside projection) -> 422 capability_unsupported!
+    let bad_gen_proj = serde_json::to_value(valid_projection(
+        "opencode",
+        "opencode-work",
+        ready.connection_generation.unwrap() + 99,
+    ))
+    .unwrap();
+    target.behavior.lock().unwrap().capabilities_mode =
+        CapabilitiesWireMode::PresentInvalidRaw(bad_gen_proj);
+    let r_val_fail_gen = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_c, "target": valid_var}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_val_fail_gen.status(), 422);
+    assert_eq!(
+        r_val_fail_gen.json::<Value>().await.unwrap()["error"],
+        "capability_unsupported"
+    );
+
+    let bad_inst_proj = serde_json::to_value(valid_projection(
+        "opencode",
+        "different-instance-id",
+        ready.connection_generation.unwrap(),
+    ))
+    .unwrap();
+    target.behavior.lock().unwrap().capabilities_mode =
+        CapabilitiesWireMode::PresentInvalidRaw(bad_inst_proj);
+    let r_val_fail_inst = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({"parent_session_id": ses_c, "target": valid_var}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_val_fail_inst.status(), 422);
+    assert_eq!(
+        r_val_fail_inst.json::<Value>().await.unwrap()["error"],
+        "capability_unsupported"
+    );
+
+    // Confirm ZERO delegations persisted and ZERO submits sent across entire Group 3 matrix.
+    let db_rows: i64 = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(db_rows, 0);
     assert_eq!(target.submit_count.load(Ordering::SeqCst), 0);
     target.task.abort();
 }
@@ -2329,30 +2742,208 @@ async fn group10_and_group12_shared_rate_ledger_three_way_429_frames_and_secret_
 
     assert_eq!(target.submit_count.load(Ordering::SeqCst), 0);
 
-    // Security redaction scan: Server logs and SQLite DB must contain ZERO handle plaintexts or cookies.
+    // Also create a real delegation using a second parent + Bearer token so we can
+    // scan real SQLite rows, real Web/CLI HTTP projections, error bodies, and logs!
+    let ses_scan = "ses_g12_scan_0123456789abcde";
+    seed_parent_session(
+        &fixture.db,
+        ses_scan,
+        1,
+        &parent_env,
+        "opencode-parent",
+        "/parent",
+    );
+    let (_tok_id, tok_secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "scan-tok",
+        json!(["delegation", "write_sessions", "read_targets"]),
+    )
+    .await;
+    let scan_res = client
+        .post(server.url("/api/delegations/target/resolve"))
+        .header("Authorization", format!("Bearer {tok_secret}"))
+        .json(&json!({
+            "parent_session_id": ses_scan,
+            "target": target_spec_json(&target_env)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scan_res.status(), 200);
+    let scan_handle = scan_res.json::<Value>().await.unwrap()["target_handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scan_create = client
+        .post(server.url("/api/delegations"))
+        .header("Authorization", format!("Bearer {tok_secret}"))
+        .header("Idempotency-Key", "g12-scan-create")
+        .json(&json!({
+            "parent_session_id": ses_scan,
+            "target_handle": scan_handle,
+            "task_text": "scan redaction check",
+            "wait_timeout_secs": 0,
+            "references": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scan_create.status(), 202);
+    let scan_dlg_id = scan_create.json::<Value>().await.unwrap()["delegation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Collect error response bodies (400, 404, 409, 429) and Web/CLI HTTP projections.
+    let err_replay_body = client
+        .post(server.url("/api/delegations"))
+        .header("Authorization", format!("Bearer {tok_secret}"))
+        .header("Idempotency-Key", "g12-scan-replay")
+        .json(&json!({
+            "parent_session_id": ses_scan,
+            "target_handle": scan_handle,
+            "task_text": "replay",
+            "references": []
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let err_404_body = client
+        .post(server.url("/api/delegations"))
+        .header("Authorization", format!("Bearer {tok_secret}"))
+        .header("Idempotency-Key", "g12-scan-404")
+        .json(&json!({
+            "parent_session_id": ses_scan,
+            "target_handle": format!("th_{}", "Z".repeat(43)),
+            "task_text": "unknown",
+            "references": []
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let detail_proj = client
+        .get(server.url(&format!("/api/delegations/{scan_dlg_id}")))
+        .header("Authorization", format!("Bearer {tok_secret}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let list_proj = client
+        .get(server.url(&format!("/api/sessions/{ses_scan}/delegations")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let all_handles: Vec<&str> = http_handles
+        .iter()
+        .chain(wss_handles.iter())
+        .map(String::as_str)
+        .chain(std::iter::once(scan_handle.as_str()))
+        .collect();
+    let secrets_and_sql = [
+        tok_secret.as_str(),
+        cookie.as_str(),
+        csrf.as_str(),
+        "SELECT ",
+        "INSERT INTO",
+        "sqlite_master",
+    ];
+
+    // 1. Scan error bodies and Web/CLI projections.
+    for (label, text) in [
+        ("err_replay", &err_replay_body),
+        ("err_404", &err_404_body),
+        ("detail_projection", &detail_proj),
+        ("list_projection", &list_proj),
+    ] {
+        for h in &all_handles {
+            assert!(!text.contains(h), "{label} leaked plaintext target_handle");
+        }
+        for s in &secrets_and_sql {
+            assert!(!text.contains(s), "{label} leaked secret/SQL marker {s}");
+        }
+        assert!(
+            !text.contains("Password#123456"),
+            "{label} leaked account password"
+        );
+    }
+
+    // 2. Scan Server logs.
     let logs_snapshot = server.logs.lock().unwrap().clone();
-    for h in http_handles.iter().chain(wss_handles.iter()) {
+    for h in &all_handles {
         assert!(
             !logs_snapshot.contains(h),
             "server logs leaked plaintext target_handle"
         );
     }
     assert!(!logs_snapshot.contains(&cookie));
+    assert!(!logs_snapshot.contains(&tok_secret));
+    assert!(!logs_snapshot.contains(&csrf));
+    assert!(!logs_snapshot.contains("Password#123456"));
+
+    // 3. Scan REAL SQLite schema AND row contents across delegations, delegation_events,
+    //    chat_sessions, and chat_events!
     let conn = Connection::open(&fixture.db).unwrap();
-    let db_dump: Vec<String> = conn
-        .prepare("SELECT COALESCE(sql, '') FROM sqlite_master")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    // Confirm schema remains v8 with zero handle tables/columns added.
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, 8);
-    let schema_joined = db_dump.join("\n");
-    assert!(!schema_joined.contains("target_handle"));
+    let schema_dump: String = conn
+        .prepare("SELECT COALESCE(sql, '') FROM sqlite_master")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!schema_dump.contains("target_handle"));
+
+    let mut row_texts: Vec<String> = Vec::new();
+    for query in [
+        "SELECT COALESCE(id,'') || '|' || COALESCE(request_key,'') || '|' || COALESCE(fingerprint,'') || '|' || COALESCE(task_text,'') || '|' || COALESCE(references_json,'') || '|' || COALESCE(result_summary_json,'') || '|' || COALESCE(error_code,'') FROM delegations",
+        "SELECT COALESCE(event_id,'') || '|' || COALESCE(kind,'') || '|' || COALESCE(payload_json,'') FROM delegation_events",
+        "SELECT COALESCE(id,'') || '|' || COALESCE(directory,'') || '|' || COALESCE(canonical_directory,'') || '|' || COALESCE(bot_snapshot,'') FROM chat_sessions",
+        "SELECT COALESCE(kind,'') || '|' || COALESCE(payload,'') FROM chat_events",
+    ] {
+        let mut stmt = conn.prepare(query).unwrap();
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap);
+        row_texts.extend(rows);
+    }
+    assert!(
+        !row_texts.is_empty(),
+        "must have real persisted SQLite rows to scan"
+    );
+    let joined_rows = row_texts.join("\n");
+    for h in &all_handles {
+        assert!(
+            !joined_rows.contains(h),
+            "SQLite rows leaked plaintext target_handle"
+        );
+    }
+    for s in [&tok_secret, &cookie, &csrf] {
+        assert!(
+            !joined_rows.contains(s.as_str()),
+            "SQLite rows leaked secret/cookie/csrf"
+        );
+    }
 
     target.task.abort();
 }

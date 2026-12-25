@@ -4224,6 +4224,13 @@ async fn reply_chat_interaction(
             &interaction.state,
         );
     }
+    #[cfg(test)]
+    crate::delegation::run_async_redeem_hook_for_test(
+        &state.delegation_handles,
+        &state.targets,
+        crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+    )
+    .await;
     let claimed = match state.targets.with_generation_current(
         &interaction.environment_id,
         interaction.connection_generation,
@@ -13691,16 +13698,18 @@ mod daemon_connection_tests {
         }
 
         // 3. reply_chat_interaction handler race (epoch 4 vs takeover 4 -> 5)
+        //    Under ADR-0030/B2, `takeover_delegation_http` commits inside `generation_gate`,
+        //    so pausing strictly before `with_generation_current` linearizes takeover -> reply.
         {
             let pending = seed_permission_for_session(&fixture, child_id, child_req, "per_h8_race");
-            let mut guard =
-                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
-            let gate = guard.gate();
-            let (_sig, mark) = guard.attach_worker();
+            let pre_gate = crate::delegation::TestRedeemHookHandle::install(
+                &fixture.state.delegation_handles,
+                crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+                crate::delegation::TestRedeemHookAction::Pause,
+            );
             let state = fixture.state.clone();
             let interaction_id = pending.interaction_id.clone();
             let handle = spawn_control(async move {
-                let _mark = mark;
                 reply_chat_interaction(
                     State(state),
                     Extension(browser_context()),
@@ -13717,12 +13726,14 @@ mod daemon_connection_tests {
                 )
                 .await
             });
-            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            tokio::time::timeout(HOOK_ENTER_TIMEOUT, pre_gate.wait_entered())
+                .await
+                .expect("reply_chat_interaction must enter pre-gate hook");
             let (ts, tb) =
                 call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 4).await;
             assert_eq!(ts, StatusCode::OK);
             assert_eq!(tb["controller_epoch"], 5);
-            guard.release();
+            pre_gate.release();
             let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
                 .await
                 .expect("reply_chat_interaction must finish")
@@ -13739,9 +13750,6 @@ mod daemon_connection_tests {
                 .unwrap();
             assert_eq!(after.state, "pending");
             assert_eq!(after.decision, None);
-            assert_eq!(gate.enter_count(), 1);
-            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
-            assert_eq!(guard.finish(), (true, true));
         }
 
         let p_wss = "dlg_h8_wss_0123456789abcdef0";
@@ -13773,10 +13781,11 @@ mod daemon_connection_tests {
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
-            let mut guard =
-                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
-            let gate = guard.gate();
-            let (_sig, mark) = guard.attach_worker();
+            let pre_gate = crate::delegation::TestRedeemHookHandle::install(
+                &fixture.state.delegation_handles,
+                crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+                crate::delegation::TestRedeemHookAction::Pause,
+            );
             let state = fixture.state.clone();
             let env_id = fixture.environment_id.clone();
             let mut headers = browser_mutation_headers(Some(5));
@@ -13800,7 +13809,6 @@ mod daemon_connection_tests {
             })
             .to_string();
             let handle = spawn_control(async move {
-                let _mark = mark;
                 crate::delegation::create_delegation_http(
                     State(state),
                     Extension(browser_context()),
@@ -13810,12 +13818,14 @@ mod daemon_connection_tests {
                 )
                 .await
             });
-            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            tokio::time::timeout(HOOK_ENTER_TIMEOUT, pre_gate.wait_entered())
+                .await
+                .expect("create_delegation_http must enter pre-gate hook");
             let (ts, tb) =
                 call_takeover_http(fixture.state.clone(), browser_context(), p1_id, 5).await;
             assert_eq!(ts, StatusCode::OK);
             assert_eq!(tb["controller_epoch"], 6);
-            guard.release();
+            pre_gate.release();
             let resp = tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
                 .await
                 .expect("create_delegation_http must finish")
@@ -13839,9 +13849,6 @@ mod daemon_connection_tests {
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(after_dlgs, before_dlgs);
-            assert_eq!(gate.enter_count(), 1);
-            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
-            assert_eq!(guard.finish(), (true, true));
         }
 
         // 5. handle_delegation_call(DelegateTask) WSS nested handler race (un-taken-over P_wss epoch 1 vs takeover 1 -> 2)
@@ -13854,10 +13861,11 @@ mod daemon_connection_tests {
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
-            let mut guard =
-                ControlHookResetGuard::install(&fixture.state.store, HOOK_RELEASE_TIMEOUT);
-            let gate = guard.gate();
-            let (_sig, mark) = guard.attach_worker();
+            let pre_gate = crate::delegation::TestRedeemHookHandle::install(
+                &fixture.state.delegation_handles,
+                crate::delegation::TestRedeemHookPoint::BeforeGenerationGate,
+                crate::delegation::TestRedeemHookAction::Pause,
+            );
             let (control_tx, mut control_rx) = mpsc::unbounded_channel();
             let call = clowder_protocol::DelegationCall {
                 message_type: clowder_protocol::DELEGATION_CALL_TYPE.to_owned(),
@@ -13888,7 +13896,6 @@ mod daemon_connection_tests {
             let generation = fixture.generation;
             let handle = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
-                    let _mark = mark;
                     crate::delegation::handle_delegation_call(
                         state,
                         env_id,
@@ -13900,12 +13907,14 @@ mod daemon_connection_tests {
                     .await;
                 })
             });
-            assert!(guard.wait_entered_async(HOOK_ENTER_TIMEOUT).await.is_ok());
+            tokio::time::timeout(HOOK_ENTER_TIMEOUT, pre_gate.wait_entered())
+                .await
+                .expect("handle_delegation_call must enter pre-gate hook");
             let (ts, tb) =
                 call_takeover_http(fixture.state.clone(), browser_context(), p_wss, 1).await;
             assert_eq!(ts, StatusCode::OK);
             assert_eq!(tb["controller_epoch"], 2);
-            guard.release();
+            pre_gate.release();
             tokio::time::timeout(WORKER_RECLAIM_TIMEOUT, handle)
                 .await
                 .expect("handle_delegation_call must finish")
@@ -13936,9 +13945,6 @@ mod daemon_connection_tests {
                 .query_row("SELECT COUNT(*) FROM delegations", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(after_dlgs, before_dlgs);
-            assert_eq!(gate.enter_count(), 1);
-            assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Released));
-            assert_eq!(guard.finish(), (true, true));
         }
 
         responder.abort();

@@ -3088,4 +3088,184 @@ mod tests {
         assert_eq!(d_present.len(), 64);
         assert_ne!(d_absent, d_present);
     }
+
+    #[test]
+    fn catalog_digest_covers_all_states_sources_flags_invalid_combos_and_golden_sha256() {
+        let caps_mixed = ResolvedTargetCapabilities {
+            interactions: ResolvedInteractionCapabilities {
+                permission: ResolvedCapabilityEntry {
+                    state: ResolvedCapabilityState::Supported,
+                    source: ResolvedCapabilitySource::Probe,
+                },
+                question: ResolvedCapabilityEntry {
+                    state: ResolvedCapabilityState::Unsupported,
+                    source: ResolvedCapabilitySource::Probe,
+                },
+            },
+            supports_interrupt: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Supported,
+                source: ResolvedCapabilitySource::AdapterProjection,
+            },
+            supports_history_replay: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Unsupported,
+                source: ResolvedCapabilitySource::AdapterProjection,
+            },
+            supports_permission_reject_message: ResolvedCapabilityEntry::BLOCKED,
+            supports_steer: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Supported,
+                source: ResolvedCapabilitySource::Probe,
+            },
+            supports_tool_injection: ResolvedCapabilityEntry {
+                state: ResolvedCapabilityState::Unsupported,
+                source: ResolvedCapabilitySource::AdapterProjection,
+            },
+            supports_config_options: ResolvedCapabilityEntry::BLOCKED,
+            tool_source: ResolvedTargetToolSource::Projection,
+        };
+        let m_openai = CatalogModelMember {
+            provider_id: "openai".into(),
+            model_id: "gpt-5".into(),
+            variant: "high".into(),
+        };
+        let m_anthropic = CatalogModelMember {
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            variant: "".into(),
+        };
+
+        // 1. PresentValid + supports_delegation=true with all state/source byte encodings:
+        //    supported=0x01, unsupported=0x02, blocked=0x03;
+        //    probe=0x01, adapter_projection=0x02, unknown=0x00.
+        let encoded_present = encode_catalog_digest_input(CatalogDigestInput {
+            environment_id: "env_golden_1",
+            connection_generation: 42,
+            instance_id: "oc-golden",
+            requested_directory: "/work/req",
+            canonical_directory: "/real/canon",
+            tool: "opencode",
+            supports_delegation: true,
+            capabilities_presence: CatalogCapabilitiesPresence::PresentValid,
+            capabilities: &caps_mixed,
+            members: &[m_openai.clone(), m_anthropic.clone(), m_openai.clone()],
+        })
+        .unwrap();
+
+        let prefix_and_header_len = b"clowder-catalog-v1".len()
+            + (4 + "env_golden_1".len())
+            + 8
+            + (4 + "oc-golden".len())
+            + (4 + "/work/req".len())
+            + (4 + "/real/canon".len())
+            + (4 + "opencode".len());
+        assert_eq!(encoded_present[prefix_and_header_len], 0x01); // supports_delegation = true
+        assert_eq!(encoded_present[prefix_and_header_len + 1], 0x01); // presence = present-valid
+        assert_eq!(
+            &encoded_present[prefix_and_header_len + 2..prefix_and_header_len + 18],
+            &[
+                0x01, 0x01, // interactions.permission: supported + probe
+                0x02, 0x01, // interactions.question: unsupported + probe
+                0x01, 0x02, // supports_interrupt: supported + adapter_projection
+                0x02, 0x02, // supports_history_replay: unsupported + adapter_projection
+                0x03, 0x00, // supports_permission_reject_message: blocked + unknown
+                0x01, 0x01, // supports_steer: supported + probe
+                0x02, 0x02, // supports_tool_injection: unsupported + adapter_projection
+                0x03, 0x00, // supports_config_options: blocked + unknown
+            ]
+        );
+        let golden_present = compute_catalog_digest_hex(CatalogDigestInput {
+            environment_id: "env_golden_1",
+            connection_generation: 42,
+            instance_id: "oc-golden",
+            requested_directory: "/work/req",
+            canonical_directory: "/real/canon",
+            tool: "opencode",
+            supports_delegation: true,
+            capabilities_presence: CatalogCapabilitiesPresence::PresentValid,
+            capabilities: &caps_mixed,
+            members: &[m_openai.clone(), m_anthropic.clone(), m_openai.clone()],
+        })
+        .unwrap();
+        assert_eq!(
+            golden_present,
+            "f948735b8946708ee25ef06acfbe8f28a6459c55d515f682a1f1c7ccca53664e"
+        );
+
+        // 2. Absent + supports_delegation=false -> 0x00, 0x00, 8x (0x03,0x00), golden SHA-256.
+        let caps_absent = ResolvedTargetCapabilities::all_blocked_catalog_cache();
+        let encoded_absent = encode_catalog_digest_input(CatalogDigestInput {
+            environment_id: "env_golden_1",
+            connection_generation: 42,
+            instance_id: "oc-golden",
+            requested_directory: "/work/req",
+            canonical_directory: "/real/canon",
+            tool: "opencode",
+            supports_delegation: false,
+            capabilities_presence: CatalogCapabilitiesPresence::Absent,
+            capabilities: &caps_absent,
+            members: &[m_anthropic.clone(), m_openai.clone()],
+        })
+        .unwrap();
+        assert_eq!(encoded_absent[prefix_and_header_len], 0x00); // supports_delegation = false
+        assert_eq!(encoded_absent[prefix_and_header_len + 1], 0x00); // presence = absent
+        for i in 0..8 {
+            let off = prefix_and_header_len + 2 + i * 2;
+            assert_eq!(&encoded_absent[off..off + 2], &[0x03, 0x00]);
+        }
+        let golden_absent = compute_catalog_digest_hex(CatalogDigestInput {
+            environment_id: "env_golden_1",
+            connection_generation: 42,
+            instance_id: "oc-golden",
+            requested_directory: "/work/req",
+            canonical_directory: "/real/canon",
+            tool: "opencode",
+            supports_delegation: false,
+            capabilities_presence: CatalogCapabilitiesPresence::Absent,
+            capabilities: &caps_absent,
+            members: &[m_openai.clone(), m_anthropic.clone()],
+        })
+        .unwrap();
+        assert_eq!(
+            golden_absent,
+            "c4de0b2afd6bd02b120e908b941f03888dcbd81ab7d707fb071735d056324d84"
+        );
+
+        // 3. Invalid capability combinations never generate a digest (and PresentInvalid
+        //    is not even a variant of CatalogCapabilitiesPresence).
+        let mut invalid_blocked_source = caps_mixed;
+        invalid_blocked_source.supports_config_options = ResolvedCapabilityEntry {
+            state: ResolvedCapabilityState::Blocked,
+            source: ResolvedCapabilitySource::Probe,
+        };
+        assert!(
+            compute_catalog_digest_hex(CatalogDigestInput {
+                environment_id: "env_golden_1",
+                connection_generation: 42,
+                instance_id: "oc-golden",
+                requested_directory: "/work/req",
+                canonical_directory: "/real/canon",
+                tool: "opencode",
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::PresentValid,
+                capabilities: &invalid_blocked_source,
+                members: std::slice::from_ref(&m_anthropic),
+            })
+            .is_err()
+        );
+        // Absent presence with non-blocked capability entry is rejected.
+        assert!(
+            compute_catalog_digest_hex(CatalogDigestInput {
+                environment_id: "env_golden_1",
+                connection_generation: 42,
+                instance_id: "oc-golden",
+                requested_directory: "/work/req",
+                canonical_directory: "/real/canon",
+                tool: "opencode",
+                supports_delegation: true,
+                capabilities_presence: CatalogCapabilitiesPresence::Absent,
+                capabilities: &caps_mixed,
+                members: &[m_anthropic],
+            })
+            .is_err()
+        );
+    }
 }

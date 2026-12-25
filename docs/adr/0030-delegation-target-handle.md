@@ -14,8 +14,8 @@
 ## 决策
 
 1. **进程内存不透明 `target_handle`**：
-   - Server 签发 256-bit OS CSPRNG 随机值（base64url 无 padding + `th_` 前缀，固定 46 ASCII 字符），仅在当前 Server 进程的 `Arc<Mutex<DelegationHandleStore>>` 中以 `SHA-256(handle)` 为键保存有界记录（单条序列化 UTF-8 ≤ 4 KiB，总计 ≤ 16 MiB），不写 SQLite、不升 schema（保持 v8）、不做迁移。
-   - 固定 TTL 120 秒（`now < expires_at`），成功提交后一次性消费（转 `used` tombstone，保留 300 秒；过期转 `expired` tombstone，保留 300 秒）；Server 重启后内存清空，旧句柄统一返回 `404 not_found`。
+   - Server 签发 256-bit OS CSPRNG 随机值（base64url 无 padding + `th_` 前缀，固定 46 ASCII 字符），仅在当前 Server 进程的 `Arc<Mutex<DelegationHandleStore>>` 中以 `SHA-256(handle)` 为键保存有界记录（单条序列化 UTF-8 ≤ 4 KiB，总计 ≤ 16 MiB；对 256-bit 随机句柄做 SHA-256 哈希查找，消除逐字节明文前缀时序侧信道；`fingerprint_base` 仅作审计诊断字段，创建幂等始终按 R1 11 字段重算完整指纹），不写 SQLite、不升 schema（保持 v8）、不做迁移。
+   - 固定 TTL 120 秒（`now < expires_at`），成功提交后一次性消费（转 `used` tombstone，保留 300 秒；过期转 `expired` tombstone，保留 300 秒）；mutex poison 恢复通过 `clear_poison()` 保证每次异常只执行一次，并借助存活 `RedemptionLease` 区分在途兑换与 panic 孤儿（不复活在途 `redeeming` 句柄，且不丢已提交句柄的 `used` tombstone）；Server 重启后内存清空，旧句柄统一返回 `404 not_found`。
    - 容量与频率硬上限：全局 active ≤ 4096、全局 tombstone ≤ 4096、每账户 active ≤ 64、每父会话 active ≤ 16（tombstone 不计入 per-owner active 配额）；HTTP/WSS 新旧 resolve 与 create 入口共用同一频率账本（每账户 30 次/60s、每父会话 8 次/60s），全局并发探测 ≤ 64。
    - 句柄明文绝不写入日志、错误响应、SQLite、`DelegationSubmit` 或 Web/CLI 投影。
 
@@ -27,8 +27,8 @@
 3. **目录维度当前指针、权威摘要与锁序原子性**：
    - 目录快照按 `(environment_id, connection_generation, instance_id, requested_directory)` 维护唯一 current pointer（`canonical_directory` 存为值而非键）与单调递增 `revision`（单项 ≤ 256 models、≤ 32 variants/model、≤ 64 KiB，总预算 ≤ 8 MiB）。任何成功、malformed、超限、失败或取消探测（取消由同步 `Drop` guard 触发）都会在 `generation_gate` 内推进 `revision` 并在失败类路径清除旧值。
    - `catalog_digest` 为 32 字节 SHA-256（原始 ASCII 前缀 `clowder-catalog-v1` 无长度前缀 + u32 LE 长度前缀字段 + u64 LE generation + 单字节标志与 8 能力条目 + UTF-8 排序去重成员）。
-   - `list_instances` 仅维护 `(environment_id, generation, instance_id)` 级工具缓存；目录 canonical/models/supports_delegation/projection 只来自同目录 `check_directory` 快照，任何换代、实例重注册/移除、缓存驱逐或失败/取消响应均使绑定失效。
-   - 句柄兑换严格固定锁序：handle mutex 置 `redeeming` → 释放 mutex → 无锁网络 probe → 取 `generation_gate` 复核当前指针/`revision`/`canonical`/`digest`/成员/工具/8 能力/代次/环境/外层 epoch → 同一 gate 内同步 SQLite `IMMEDIATE` create/idempotency CAS → 释放 gate → handle mutex 提交 `used` 或恢复。handle mutex 绝不跨网络、gate 或 SQLite；SQLite 提交前取消/失败/panic 恢复 `active`（过期转 tombstone），提交后必转 `used` 不可回退重放。`takeover`/`revoke` 先在 `generation_gate` 内提交 DB CAS，再更新句柄外层 epoch 失效索引。
+   - `list_instances` 仅维护 `(environment_id, generation, instance_id)` 级工具缓存，绝不授予 `supports_delegation`；目录 canonical/models/supports_delegation/projection 只来自同目录 `check_directory` 快照，WSS `list_targets` 在无同代有效目录快照时 fail-closed 返回 `supports_delegation: false`，任何换代、实例重注册/移除、缓存驱逐或失败/取消响应均使绑定失效；WSS `delegation_target_resolve` 严格模式解析失败沿用 `delegation_call` 的零回帧丢弃策略。
+   - 句柄兑换严格固定锁序：handle mutex 置 `redeeming` → 释放 mutex → 无锁网络 probe（已发出的 probe 由同步 `Drop` guard 兜底失效，离线/吊销/并发许可等 probe 前早退由 Presence/代次/gate 兜底）→ 取 `generation_gate` 复核当前指针/`revision`/`canonical`/`digest`/成员/工具/8 能力/代次/环境/外层 epoch → 同一 gate 内同步 SQLite `IMMEDIATE` create/idempotency CAS → 释放 gate → handle mutex 提交 `used` 或恢复。handle mutex 绝不跨网络、gate 或 SQLite；SQLite 提交前取消/失败/panic 恢复 `active`（过期转 tombstone），提交后必转 `used` 不可回退重放。`takeover`/`revoke` 先在 `generation_gate` 内提交 DB CAS，再更新句柄外层 epoch 失效索引（仅在 DB CAS 成功提交后更新）。
    - R4 幂等预查保持先于在线检查与 probe；句柄幂等命中或指纹冲突均不消费未消费句柄。旧 HTTP/WSS `target` 入口与新句柄入口共用同一权威解析器与频率账本；目标 Daemon preflight 继续保留为最后一道防线。
 
 ## 备选方案
