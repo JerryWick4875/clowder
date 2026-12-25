@@ -2475,15 +2475,17 @@ async fn group9_used_tampered_concurrent_double_redeem_and_restart_invalidation(
         "target_handle_used"
     );
 
-    // 3. Server restart invalidation: stop Server, start fresh Server on SAME SQLite DB,
-    // reconnect Daemon on SAME generation = 1 -> H_restart returns 404 not_found!
+    // 3. Server restart invalidation: stop Server, start fresh Server on SAME SQLite DB.
+    // #202: the persisted target generation 1 raises the restarted Server's first
+    // connection generation to 2, so H_restart still returns 404 not_found!
     target.task.abort();
     drop(server);
 
     let server2 = fixture.start();
     let (cookie2, csrf2) = login_ok(&server2, &client, &fixture.username, &fixture.password).await;
     let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
-    assert_eq!(ready2.connection_generation, ready.connection_generation);
+    assert_eq!(ready.connection_generation, Some(1));
+    assert_eq!(ready2.connection_generation, Some(2));
     let target2 = spawn_target_daemon(
         ws2,
         TargetBehavior::new(&env_id, "dev_os", ready2.connection_generation.unwrap()),
