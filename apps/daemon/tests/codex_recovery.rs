@@ -2380,6 +2380,7 @@ async fn run_adapter_turn(
     text: &str,
 ) -> (NativeTurnHandle, TurnStatus, Option<String>) {
     let request = TurnRequest {
+        bot_prompt: None,
         text: text.to_owned(),
         model: ModelSelection::new("codex", MAX_LABEL, "default"),
         effort: None,
@@ -4135,6 +4136,7 @@ async fn run_real_adapter_turn(
     prompt: &str,
 ) -> (NativeTurnHandle, TurnStatus, Option<String>) {
     let request = TurnRequest {
+        bot_prompt: None,
         text: prompt.to_owned(),
         model: ModelSelection::new("codex", model, variant),
         effort: (variant != "default").then(|| variant.to_owned()),

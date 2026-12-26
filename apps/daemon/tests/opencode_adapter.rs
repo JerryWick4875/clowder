@@ -120,6 +120,7 @@ async fn opencode_rejects_unsupported_per_turn_parameters() {
         &adapter,
         "session",
         TurnRequest {
+            bot_prompt: None,
             text: "hello".into(),
             model: ModelSelection::new("other", "model", "default"),
             effort: None,
@@ -136,6 +137,7 @@ async fn opencode_rejects_unsupported_per_turn_parameters() {
         &adapter,
         "session",
         TurnRequest {
+            bot_prompt: None,
             text: "hello".into(),
             model: glm_model(),
             effort: Some("high".into()),
@@ -149,6 +151,7 @@ async fn opencode_rejects_unsupported_per_turn_parameters() {
         &adapter,
         "session",
         TurnRequest {
+            bot_prompt: None,
             text: "hello".into(),
             model: glm_model(),
             effort: None,
@@ -206,6 +209,7 @@ async fn chat_service_opencode_non_default_variant_completes_a_turn() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opencode_variant_0001".into(),
         session_id: "clw_opencode_variant".into(),
@@ -271,6 +275,7 @@ async fn opencode_direct_default_ignores_delegation_like_request_ids() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let mut direct = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "creq_0123456789abcdef01234567".into(),
         session_id: "ses_direct_default_0123456789".into(),
@@ -571,6 +576,7 @@ async fn verify_delegation_and_supplement(variants: Value, variant: &str, native
 
     // A materialized supplement uses the original catalog binding via chat_submit.
     let next = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_qsup_0123456789abcdef0123456".into(),
         session_id: submit.child_session_id,

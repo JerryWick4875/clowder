@@ -331,12 +331,14 @@ fn spawn_fake_target_daemon(
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: cfg.env_id.clone(),
                             action: req.action,
                             ok: true,
                             instances: vec![TargetInstanceView {
+                                supports_bot_prompt: false,
                                 id: cfg.instance_id.clone(),
                                 tool: "opencode".into(),
                                 tool_label: "OpenCode".into(),
@@ -359,6 +361,7 @@ fn spawn_fake_target_daemon(
                             == Some(cfg.system_account.as_str());
                         let env_ok = req.environment_id == cfg.env_id;
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: cfg.env_id.clone(),
@@ -2876,12 +2879,14 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_clone.clone(),
                             action: req.action,
                             ok: true,
                             instances: vec![TargetInstanceView {
+                                supports_bot_prompt: false,
                                 id: "opencode-work".into(),
                                 tool: "opencode".into(),
                                 tool_label: "OpenCode".into(),
@@ -2901,6 +2906,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         }
                     } else {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_clone.clone(),
@@ -5192,12 +5198,14 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                 {
                     env65_queries_clone.fetch_add(1, Ordering::SeqCst);
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: env65_id.clone(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-65".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5268,12 +5276,14 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: parent_env.clone(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-parent".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5347,12 +5357,14 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: parent_env.clone(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-parent".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5455,6 +5467,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                 {
                     let instances = (0..65)
                         .map(|i| TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: format!("opencode-{i:02}"),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5464,6 +5477,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                         })
                         .collect();
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: parent_env.clone(),
@@ -5649,12 +5663,14 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: p_env.to_owned(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-parent".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -10521,12 +10537,14 @@ fn spawn_interactive_daemon(
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_id.clone(),
                             action: req.action,
                             ok: true,
                             instances: vec![TargetInstanceView {
+                                supports_bot_prompt: false,
                                 id: instance_id.clone(),
                                 tool: "opencode".into(),
                                 tool_label: "OpenCode".into(),
@@ -10546,6 +10564,7 @@ fn spawn_interactive_daemon(
                         }
                     } else {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_id.clone(),
@@ -13913,12 +13932,14 @@ impl CancelFakeDaemon {
                                 };
                                 let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id,
                                         action: req.action,
                                         ok: true,
                                         instances: vec![TargetInstanceView {
+                                            supports_bot_prompt: false,
                                             id: inst_id,
                                             tool: "opencode".into(),
                                             tool_label: "OpenCode".into(),
@@ -13938,6 +13959,7 @@ impl CancelFakeDaemon {
                                     }
                                 } else {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id.clone(),
@@ -19721,12 +19743,14 @@ impl QueueFakeDaemon {
                                 };
                                 let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id,
                                         action: req.action,
                                         ok: true,
                                         instances: vec![TargetInstanceView {
+                                            supports_bot_prompt: false,
                                             id: inst_id,
                                             tool: "opencode".into(),
                                             tool_label: "OpenCode".into(),
@@ -19746,6 +19770,7 @@ impl QueueFakeDaemon {
                                     }
                                 } else {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id.clone(),
@@ -25043,6 +25068,7 @@ async fn recv_next_delegation_result(ws: &mut DaemonWs) -> (String, DelegationRe
                         && let Ok(req) = serde_json::from_value::<TargetRequest>(v.clone())
                     {
                         let resp = TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: req.environment_id,

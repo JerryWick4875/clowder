@@ -750,6 +750,7 @@ async fn run_turn(
     text: &str,
 ) -> TurnRun {
     let request = TurnRequest {
+        bot_prompt: None,
         text: text.to_owned(),
         model: ModelSelection::new("codex", model_id, variant),
         effort: effort.map(str::to_owned),
@@ -1034,6 +1035,7 @@ async fn codex_model_effort_projection_declares_config_options_unsupported() {
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "hello".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", CODEX_DEFAULT_VARIANT),
                 effort: Some("ultra".into()),
@@ -1105,6 +1107,7 @@ async fn codex_supports_steer_is_false_and_rejects_active_steer() {
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "first".into(),
                 model: candidate.clone(),
                 effort: None,
@@ -1119,6 +1122,7 @@ async fn codex_supports_steer_is_false_and_rejects_active_steer() {
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "second".into(),
                 model: candidate,
                 effort: None,
@@ -1514,6 +1518,7 @@ async fn codex_native_ids_and_stderr_never_cross_public_event() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_codex_redact_0001".into(),
         session_id: "clw_codex_redact_1".into(),
@@ -1707,6 +1712,7 @@ fn build_prebuilt_chat(
 
 fn codex_submit(request_id: &str, session_id: &str, project: &Path, text: &str) -> ChatSubmit {
     ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: request_id.into(),
         session_id: session_id.into(),
@@ -1784,6 +1790,7 @@ async fn assert_old_adapter_rejects_new_turn(adapter: &CodexAdapter, project: &P
         .open_turn(
             "thr_native_secret_abc",
             TurnRequest {
+                bot_prompt: None,
                 text: "old adapter must reject".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
@@ -2011,6 +2018,7 @@ async fn open_manual_turn(h: &ManualFixture, session_id: &str) -> Box<dyn Adapte
         h.adapter.open_turn(
             session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "manual turn".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
@@ -4438,6 +4446,7 @@ async fn codex_finish_without_terminal_and_chat_timeout_finish_cleanup() {
             .open_turn(
                 &session.info.id,
                 TurnRequest {
+                    bot_prompt: None,
                     text: "finish without terminal".into(),
                     model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                     effort: Some("low".into()),
@@ -4578,6 +4587,7 @@ async fn codex_notification_lag_is_reported_and_cleans_up() {
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "flood".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
@@ -4762,6 +4772,7 @@ async fn codex_simultaneous_timeout_and_mid_cleanup_cancel_reaps_without_stall()
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "cancel during cleanup".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
@@ -4842,6 +4853,7 @@ async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
                 .open_turn(
                     &native_session_id,
                     TurnRequest {
+                        bot_prompt: None,
                         text: "cancelled open_turn".into(),
                         model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                         effort: Some("low".into()),
@@ -4889,6 +4901,7 @@ async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "dropped turn".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
@@ -5581,6 +5594,7 @@ async fn real_approval_scenario(
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: prompt,
                 model: ModelSelection::new("codex", model.id.clone(), variant),
                 effort: (variant != CODEX_DEFAULT_VARIANT).then_some("low".to_owned()),

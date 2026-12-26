@@ -2507,6 +2507,7 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
         };
 
         let submit = ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.to_owned(),
             request_id: claimed.materialized_request_id.clone(),
             session_id: claimed.child_session_id.clone(),
@@ -8144,6 +8145,7 @@ mod target_handle_unit_tests {
                         let request_id = parsed["request_id"].as_str().unwrap().to_owned();
                         let action = parsed["action"].as_str().unwrap().to_owned();
                         let resp = TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.to_owned(),
                             request_id,
                             environment_id: env_bg.clone(),

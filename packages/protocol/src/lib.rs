@@ -24,7 +24,7 @@ pub const DAEMON_WS_PATH: &str = "/api/daemon/ws";
 
 /// Daemon -> Server WebSocket upgrade capability declaration header.
 pub const DAEMON_CAPABILITIES_HEADER: &str = "x-clowder-daemon-capabilities";
-/// Known capability token declaring support for chat reference frames.
+pub const DAEMON_CAPABILITY_BOT_PROMPT: &str = "bot_prompt";
 pub const DAEMON_CAPABILITY_CHAT_REFERENCES: &str = "chat_references";
 
 /// Effective pairing invitation status values returned over HTTPS.
@@ -177,6 +177,10 @@ pub struct TargetInstanceView {
     /// omit this field and fail closed as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_delegation: bool,
+    /// Separate from the eight delegation capabilities. Only a successful
+    /// check_directory can authorize a prompt for this specific target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_bot_prompt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,6 +631,13 @@ pub fn parse_target_response_value(
         let response: TargetResponse = serde_json::from_value(value)?;
         return Ok(TargetResponseWire::from_response(response));
     };
+    // Only literal true can enable prompt delivery, including on mixed versions.
+    if obj
+        .get("supports_bot_prompt")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        obj.remove("supports_bot_prompt");
+    }
     let bounded_request_id = obj
         .get("request_id")
         .and_then(|v| v.as_str())
@@ -726,6 +737,10 @@ pub struct TargetResponse {
     /// Daemons omit this field and therefore remain fail-closed (`false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_delegation: bool,
+    /// Separate from the eight delegation capabilities. Only a successful
+    /// check_directory can authorize a prompt for this specific target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_bot_prompt: bool,
     /// Tri-state capability projection for `check_directory`. Omitted by older
     /// Daemons and by every `!ok` response; consumers project `blocked`.
     #[serde(
@@ -758,8 +773,31 @@ pub const MAX_CHAT_EVENT_TEXT_BYTES: usize = 512 * 1024;
 /// 4 KiB covers the bounded identifiers and JSON envelope.
 pub const DAEMON_WS_MAX_MESSAGE_BYTES: usize = 6 * MAX_CHAT_EVENT_TEXT_BYTES + 4096;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const MAX_BOT_PROMPT_BYTES: usize = 4096;
+
+pub fn valid_bot_prompt(prompt: &str) -> bool {
+    prompt.len() <= MAX_BOT_PROMPT_BYTES && !prompt.contains('\0')
+}
+
+fn deserialize_bot_prompt<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    // A missing field is compatible, an explicit null is not a string.
+    String::deserialize(input).map(Some)
+}
+
+fn empty_prompt(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(str::is_empty)
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSubmit {
+    #[serde(
+        default,
+        skip_serializing_if = "empty_prompt",
+        deserialize_with = "deserialize_bot_prompt"
+    )]
+    pub bot_prompt: Option<String>,
     #[serde(rename = "type")]
     pub message_type: String,
     pub request_id: String,
@@ -782,6 +820,15 @@ pub struct ChatSubmit {
     /// only empty reference arrays from compatible Servers.
     #[serde(default)]
     pub references: Vec<ChatReference>,
+}
+
+impl std::fmt::Debug for ChatSubmit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatSubmit")
+            .field("request_id", &self.request_id)
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Hard limits for chat references (design v0.3 M3).
@@ -4177,6 +4224,7 @@ mod capability_tests {
 
         // TargetResponse: additive optional field, omitted when absent or !ok.
         let mut response = TargetResponse {
+            supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.into(),
             request_id: "tgt_abc".into(),
             environment_id: "env-demo".into(),

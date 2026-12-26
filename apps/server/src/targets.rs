@@ -946,9 +946,15 @@ fn validated_projection(
     })
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct DaemonCapabilities {
+    pub chat_references: bool,
+    pub bot_prompt: bool,
+}
+
 struct ConnectionEntry {
     generation: u64,
-    supports_chat_references: bool,
+    daemon_capabilities: DaemonCapabilities,
     outbound: mpsc::Sender<TargetOutbound>,
     target_cancel_outbound: mpsc::Sender<TargetCancelOutbound>,
     check_in_flight: Arc<Semaphore>,
@@ -1165,7 +1171,7 @@ impl TargetBroker {
         &self,
         environment_id: &str,
         generation: u64,
-        supports_chat_references: bool,
+        daemon_capabilities: DaemonCapabilities,
     ) -> Option<TargetConnection> {
         let mut guard = self
             .connections
@@ -1219,7 +1225,7 @@ impl TargetBroker {
             environment_id.to_owned(),
             ConnectionEntry {
                 generation,
-                supports_chat_references,
+                daemon_capabilities,
                 outbound,
                 target_cancel_outbound,
                 check_in_flight,
@@ -1272,7 +1278,7 @@ impl TargetBroker {
     /// capability bit belongs to this connection entry only and is replaced
     /// atomically with the connection.
     pub fn connect(&self, environment_id: &str) -> Option<TargetConnection> {
-        self.connect_with_capabilities(environment_id, false)
+        self.connect_with_capabilities(environment_id, DaemonCapabilities::default())
     }
 
     /// Atomically register a new connection with its negotiated Upgrade
@@ -1280,11 +1286,11 @@ impl TargetBroker {
     pub fn connect_with_capabilities(
         &self,
         environment_id: &str,
-        supports_chat_references: bool,
+        daemon_capabilities: DaemonCapabilities,
     ) -> Option<TargetConnection> {
         let _gate = self.lock_gate();
         let generation = self.presence.register(environment_id);
-        let connection = self.register_locked(environment_id, generation, supports_chat_references);
+        let connection = self.register_locked(environment_id, generation, daemon_capabilities);
         if connection.is_none() {
             // Strictly increasing generations make this unreachable under the
             // shared gate, but never leave a registered Presence entry behind.
@@ -1294,18 +1300,18 @@ impl TargetBroker {
     }
 
     /// Three-way capability check for the exact connection generation:
-    /// - `Ok(true)` / `Ok(false)`: the current online connection IS this exact
-    ///   generation, and declares / does not declare `chat_references`.
+    /// - `Ok(capabilities)`: the current online connection IS this exact
+    ///   generation, with capabilities from its own handshake.
     /// - `Err(TargetError::GenerationMismatch)`: a newer generation is current.
     /// - `Err(TargetError::Unavailable)`: offline or the broker entry is gone.
     ///
     /// Never conflates "old Daemon on the current generation lacks the
     /// capability" with disconnect/generation replacement.
-    pub fn supports_chat_references(
+    pub fn daemon_capabilities(
         &self,
         environment_id: &str,
         generation: u64,
-    ) -> Result<bool, TargetError> {
+    ) -> Result<DaemonCapabilities, TargetError> {
         self.with_generation_gate(|| {
             let current = self.presence.current_generation(environment_id);
             match current {
@@ -1325,8 +1331,17 @@ impl TargetBroker {
             if entry.generation != generation {
                 return Err(TargetError::GenerationMismatch);
             }
-            Ok(entry.supports_chat_references)
+            Ok(entry.daemon_capabilities)
         })
+    }
+
+    pub fn supports_chat_references(
+        &self,
+        environment_id: &str,
+        generation: u64,
+    ) -> Result<bool, TargetError> {
+        self.daemon_capabilities(environment_id, generation)
+            .map(|caps| caps.chat_references)
     }
 
     /// Atomically remove the matching Broker generation and Presence entry.
@@ -1685,6 +1700,11 @@ impl TargetBroker {
             );
             return Err(TargetError::Mismatch);
         }
+        response.supports_bot_prompt &= response.ok
+            && !capabilities_rejected
+            && self
+                .daemon_capabilities(environment_id, generation)
+                .is_ok_and(|caps| caps.bot_prompt);
         Ok((
             generation,
             response,
@@ -3948,6 +3968,7 @@ impl TargetBroker {
                             | "login_unavailable"
                             | "rate_limited"
                             | "tool_unavailable"
+                            | "capability_unsupported"
                             | "request_conflict"
                             | "request_in_progress"
                             | "request_unverified"
@@ -5008,6 +5029,7 @@ mod chat_waiter_tests {
             ..
         } = connection;
         let submit = ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_duplicate_waiter_01".into(),
             session_id: "clw_ses_waiter".into(),
@@ -5075,6 +5097,7 @@ mod chat_waiter_tests {
             ..
         } = connection;
         let submit = ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_downgrade_waiter_01".into(),
             session_id: "clw_ses_waiter".into(),
@@ -6036,9 +6059,7 @@ mod chat_reference_capability_tests {
             Err(TargetError::Unavailable)
         );
 
-        let first = broker
-            .connect_with_capabilities("env_caps", false)
-            .expect("first connection");
+        let first = broker.connect("env_caps").expect("first connection");
         assert_eq!(
             broker.supports_chat_references("env_caps", first.generation),
             Ok(false)
@@ -6050,7 +6071,13 @@ mod chat_reference_capability_tests {
         );
 
         let second = broker
-            .connect_with_capabilities("env_caps", true)
+            .connect_with_capabilities(
+                "env_caps",
+                DaemonCapabilities {
+                    chat_references: true,
+                    ..Default::default()
+                },
+            )
             .expect("second connection");
         assert_eq!(
             broker.supports_chat_references("env_caps", second.generation),
@@ -6061,9 +6088,7 @@ mod chat_reference_capability_tests {
             Err(TargetError::GenerationMismatch)
         );
 
-        let third = broker
-            .connect_with_capabilities("env_caps", false)
-            .expect("third connection");
+        let third = broker.connect("env_caps").expect("third connection");
         assert_eq!(
             broker.supports_chat_references("env_caps", third.generation),
             Ok(false)
@@ -6616,6 +6641,7 @@ mod target_capacity_tests {
 
     fn list_response(request_id: &str, environment_id: &str) -> TargetResponse {
         TargetResponse {
+            supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request_id.to_owned(),
             environment_id: environment_id.to_owned(),

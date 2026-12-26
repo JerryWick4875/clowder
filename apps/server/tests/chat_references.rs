@@ -254,6 +254,7 @@ async fn answer_bot_probe(daemon: &mut WsStream, target_request: &Value, root: &
                 "tools": true
             }],
             "interactions": [],
+            "supports_bot_prompt":true,
             "supports_interrupt": false
         }),
     )
@@ -1540,7 +1541,7 @@ async fn chat_reference_session_eligibility_new_bot_ghost_and_valid_continuation
         &server,
         &fixture.ca.ca_der,
         &credential,
-        Some("chat_references"),
+        Some("chat_references, bot_prompt"),
     )
     .await;
     let content = "eligible content\n";
@@ -1981,7 +1982,7 @@ async fn chat_reference_idempotency_hit_rechecks_files_and_bot_scope_before_conf
         &server,
         &fixture.ca.ca_der,
         &credential,
-        Some("chat_references"),
+        Some("chat_references, bot_prompt"),
     )
     .await;
     let bot_id = "bot_refs_idem_race01";

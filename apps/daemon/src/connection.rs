@@ -165,8 +165,12 @@ fn daemon_upgrade_request(
         tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
         authorization,
     );
-    let capabilities =
-        HeaderValue::from_static(clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES);
+    let capabilities = HeaderValue::from_str(&format!(
+        "{}, {}",
+        clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES,
+        clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT
+    ))
+    .map_err(|_| ConnectFailure::Protocol)?;
     request.headers_mut().insert(
         tokio_tungstenite::tungstenite::http::HeaderName::from_static(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
@@ -899,7 +903,7 @@ mod chat_reference_tests {
                 .headers()
                 .get(clowder_protocol::DAEMON_CAPABILITIES_HEADER)
                 .and_then(|value| value.to_str().ok()),
-            Some(clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES)
+            Some("chat_references, bot_prompt")
         );
         assert!(request.headers().contains_key("authorization"));
     }

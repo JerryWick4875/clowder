@@ -8459,10 +8459,12 @@ mod tests {
             let join = thread::spawn(move || {
                 let _mark = mark;
                 ws.claim_chat_retry_with_controller(
-                    s1_id,
-                    "req_race_base_0123456789abc",
+                    &ws.find_chat_session_for_account(s1_id, 1).unwrap().unwrap(),
+                    &ws.find_chat_request_for_account("req_race_base_0123456789abc", 1)
+                        .unwrap()
+                        .unwrap(),
                     1,
-                    "att_retry_stale",
+                    Some("att_retry_stale"),
                     None,
                     19,
                     browser_exp(5),

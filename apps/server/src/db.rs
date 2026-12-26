@@ -692,7 +692,15 @@ pub struct CompletedInvitation {
     pub system_account: String,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for ChatSessionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatSessionRecord")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct ChatSessionRecord {
     pub id: String,
     pub account_id: i64,
@@ -715,7 +723,15 @@ pub struct ChatSessionRecord {
     pub bot_snapshot: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for BotRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotRecord")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct BotRecord {
     pub id: String,
     pub account_id: i64,
@@ -1083,10 +1099,10 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_chat_retry_with_controller(
         &self,
-        session_id: &str,
-        request_id: &str,
+        session: &ChatSessionRecord,
+        expected: &ChatRequestRecord,
         account_id: i64,
-        attempt_id: &str,
+        attempt_id: Option<&str>,
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
         expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
@@ -1098,13 +1114,38 @@ impl Store {
         let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
-            session_id,
+            &session.id,
             account_id,
             expectation,
             now,
         )?;
-        let result =
-            Self::claim_chat_retry_tx(&tx, request_id, account_id, attempt_id, authorization, now)?;
+        let result = Self::claim_chat_retry_tx(
+            &tx,
+            &expected.request_id,
+            account_id,
+            Some(expected),
+            attempt_id,
+            authorization,
+            now,
+        )?;
+        if let Some((true, request)) = &result
+            && session.bot_id.is_some()
+        {
+            // The row claimed after the probe supplies the actual dispatch target.
+            // Roll back the claim if it differs from the session we checked.
+            if request.session_id != session.id
+                || request.environment_id != session.environment_id
+                || request.instance_id != session.instance_id
+                || request.directory != session.directory
+                || request.canonical_directory != session.canonical_directory
+                || request.provider_id != session.provider_id
+                || request.model_id != session.model_id
+                || request.variant != session.variant
+            {
+                return Err(StoreError::BotSessionInvalid.into());
+            }
+            Self::validate_bot_session_tx(&tx, session, false)?;
+        }
         tx.commit()?;
         Ok(result)
     }
@@ -4393,6 +4434,80 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn find_concurrent_chat(
+        &self,
+        account_id: i64,
+        request_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        idempotency: Option<(&str, &str)>,
+        controller: crate::delegation_db::ControllerExpectation<'_>,
+    ) -> Result<Option<StartChatRequestResult>, ControlWriteError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let result = Self::find_concurrent_chat_tx(
+            &tx,
+            account_id,
+            request_id,
+            authorization,
+            idempotency,
+            Some(Some(controller)),
+            crate::auth::now_unix_secs(),
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn find_concurrent_chat_tx(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: i64,
+        request_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        idempotency: Option<(&str, &str)>,
+        enforce_controller: Option<Option<crate::delegation_db::ControllerExpectation<'_>>>,
+        now: i64,
+    ) -> Result<Option<StartChatRequestResult>, ControlWriteError> {
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
+        let mapped = if let Some((client_key, _)) = idempotency {
+            tx.query_row(
+                "SELECT fingerprint, request_id FROM chat_idempotency
+                 WHERE account_id = ?1 AND client_key = ?2",
+                params![account_id, client_key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let id = mapped.as_ref().map_or(request_id, |(_, id)| id.as_str());
+        let Some(existing) = Self::read_chat_request(tx, id, None)? else {
+            if mapped.is_some() {
+                return Err(StoreError::RequestConflict.into());
+            }
+            return Ok(None);
+        };
+        if existing.account_id != account_id {
+            return Err(StoreError::RequestConflict.into());
+        }
+        Self::authorize_existing_chat_scope_tx(tx, account_id, token_id, &existing, now)?;
+        if let Some(expectation) = enforce_controller {
+            crate::delegation_db::ensure_session_controller_tx(
+                tx,
+                &existing.session_id,
+                account_id,
+                expectation,
+                now,
+            )?;
+        }
+        if let (Some((stored, _)), Some((_, fingerprint))) = (mapped, idempotency) {
+            if stored != fingerprint {
+                return Err(StoreError::IdempotencyConflict.into());
+            }
+            return Ok(Some(StartChatRequestResult::IdempotencyHit(existing)));
+        }
+        Ok(Some(StartChatRequestResult::RequestIdHit(existing)))
+    }
+
     fn start_chat_request_tx(
         tx: &rusqlite::Transaction<'_>,
         session: &ChatSessionRecord,
@@ -4419,66 +4534,19 @@ impl Store {
                 now,
             )?;
         }
-        let token_id = authorization.as_ref().map(|auth| auth.token_id);
-        Self::authorize_bearer_control_tx(tx, request.account_id, authorization, now)?;
+        if let Some(hit) = Self::find_concurrent_chat_tx(
+            tx,
+            request.account_id,
+            &request.request_id,
+            authorization,
+            idempotency,
+            enforce_controller,
+            now,
+        )? {
+            return Ok(hit);
+        }
+        // The current Bot version and lifecycle govern new writes only.
         Self::validate_bot_session_tx(tx, session, create_session)?;
-        if let Some((client_key, fingerprint)) = idempotency {
-            let mapped = tx
-                .query_row(
-                    "SELECT fingerprint, request_id FROM chat_idempotency
-                     WHERE account_id = ?1 AND client_key = ?2",
-                    params![request.account_id, client_key],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            if let Some((stored_fingerprint, mapped_request_id)) = mapped {
-                let existing =
-                    Self::read_chat_request(tx, &mapped_request_id, Some(request.account_id))?
-                        .ok_or(StoreError::RequestConflict)?;
-                Self::authorize_existing_chat_scope_tx(
-                    tx,
-                    request.account_id,
-                    token_id,
-                    &existing,
-                    now,
-                )?;
-                if let Some(expectation) = enforce_controller {
-                    crate::delegation_db::ensure_session_controller_tx(
-                        tx,
-                        &existing.session_id,
-                        request.account_id,
-                        expectation,
-                        now,
-                    )?;
-                }
-                if stored_fingerprint != fingerprint {
-                    return Err(StoreError::IdempotencyConflict.into());
-                }
-                return Ok(StartChatRequestResult::IdempotencyHit(existing));
-            }
-        }
-        if let Some(existing) = Self::read_chat_request(tx, &request.request_id, None)? {
-            if existing.account_id != request.account_id {
-                return Err(StoreError::RequestConflict.into());
-            }
-            Self::authorize_existing_chat_scope_tx(
-                tx,
-                request.account_id,
-                token_id,
-                &existing,
-                now,
-            )?;
-            if let Some(expectation) = enforce_controller {
-                crate::delegation_db::ensure_session_controller_tx(
-                    tx,
-                    &existing.session_id,
-                    request.account_id,
-                    expectation,
-                    now,
-                )?;
-            }
-            return Ok(StartChatRequestResult::RequestIdHit(existing));
-        }
         if create_session {
             tx.execute(
                 "INSERT INTO chat_sessions
@@ -4729,23 +4797,42 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         request_id: &str,
         account_id: i64,
-        attempt_id: &str,
+        expected: Option<&ChatRequestRecord>,
+        attempt_id: Option<&str>,
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<Option<(bool, ChatRequestRecord)>, StoreError> {
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
-        Self::validate_request_bot_lifecycle_tx(tx, request_id, account_id)?;
         let Some(mut existing) = Self::read_chat_request(tx, request_id, Some(account_id))? else {
             return Ok(None);
         };
-        if existing.state != "uncertain" {
+        Self::authorize_existing_chat_scope_tx(tx, account_id, token_id, &existing, now)?;
+        // HTTP already matched the original text and canonical reference bytes.
+        // A retry cannot adopt a different payload while waiting on a probe.
+        if expected.is_some_and(|prior| {
+            prior.session_id != existing.session_id
+                || prior.text != existing.text
+                || prior.references_json != existing.references_json
+        }) {
+            return Err(StoreError::RequestConflict);
+        }
+        if existing.state != "uncertain"
+            || expected.is_some_and(|prior| prior.attempt_id != existing.attempt_id)
+        {
             return Ok(Some((false, existing)));
         }
+        // A failed probe still requires an authorized, current result, but it
+        // never grants the right to create an attempt.
+        let Some(attempt_id) = attempt_id else {
+            return Ok(Some((false, existing)));
+        };
+        Self::validate_request_bot_lifecycle_tx(tx, request_id, account_id)?;
         let changed = tx.execute(
             "UPDATE chat_requests
              SET state = 'submitting', error = NULL, attempt_id = ?1, updated_at = ?2
-             WHERE request_id = ?3 AND account_id = ?4 AND state = 'uncertain'",
-            params![attempt_id, now, request_id, account_id],
+             WHERE request_id = ?3 AND account_id = ?4 AND state = 'uncertain' AND attempt_id = ?5",
+            params![attempt_id, now, request_id, account_id, existing.attempt_id],
         )?;
         if changed == 1 {
             existing.state = "submitting".to_owned();
@@ -4771,8 +4858,15 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result =
-            Self::claim_chat_retry_tx(&tx, request_id, account_id, attempt_id, authorization, now)?;
+        let result = Self::claim_chat_retry_tx(
+            &tx,
+            request_id,
+            account_id,
+            None,
+            Some(attempt_id),
+            authorization,
+            now,
+        )?;
         tx.commit()?;
         Ok(result)
     }
