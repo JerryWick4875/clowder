@@ -3381,14 +3381,14 @@ mod linux_impl {
         }
 
         /// The ONLY exact-CAS clear primitive: clears a non-zero expected
-        /// complete packed value to zero with `SeqCst` success/failure. All
-        /// real CAS clears must go through here (no non-zero overwrite).
+        /// complete packed value to zero with `SeqCst` success/failure.
+        /// Returns the observed value on failure so reclamation can retain
+        /// an empty-slot candidate. All CAS clears go through here.
         #[inline(always)]
-        fn clear_slot_cas(&self, index: usize, expected: u64) -> bool {
+        fn clear_slot_cas(&self, index: usize, expected: u64) -> Result<u64, u64> {
             debug_assert!(expected != 0);
             self.slot(index)
                 .compare_exchange(expected, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
         }
 
         /// The ONLY drain clear primitive: an ascending-order per-slot
@@ -3446,7 +3446,7 @@ mod linux_impl {
                     continue;
                 }
                 if other < index {
-                    if self.clear_slot_cas(index, packed) {
+                    if self.clear_slot_cas(index, packed).is_ok() {
                         self.release_credit();
                     }
                     return;
@@ -3457,7 +3457,7 @@ mod linux_impl {
                 if self.slot(index).load(Ordering::SeqCst) != packed {
                     return;
                 }
-                if self.clear_slot_cas(other, observed) {
+                if self.clear_slot_cas(other, observed).is_ok() {
                     self.release_credit();
                 }
             }
@@ -3521,16 +3521,20 @@ mod linux_impl {
                         // unverified cached lower-slot key/token.
                         let earlier_now = self.slot(earlier).load(Ordering::SeqCst);
                         if earlier_now != packed_vals[earlier] {
-                            return HandoffFullScan::RetryNeedCredit { empty_slot: None };
+                            return HandoffFullScan::RetryNeedCredit {
+                                empty_slot: (earlier_now == 0).then_some(earlier),
+                            };
                         }
                         self.maybe_pause_record_for_test(
                             HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR,
                             attempt as u64,
                         );
-                        if self.clear_slot_cas(index, observed) {
-                            return HandoffFullScan::ClearedWithCredit(index);
-                        }
-                        return HandoffFullScan::RetryNeedCredit { empty_slot: None };
+                        return match self.clear_slot_cas(index, observed) {
+                            Ok(_) => HandoffFullScan::ClearedWithCredit(index),
+                            Err(actual) => HandoffFullScan::RetryNeedCredit {
+                                empty_slot: (actual == 0).then_some(index),
+                            },
+                        };
                     }
                     bucket = (bucket + 1) & (HANDOFF_DUP_HASH_SLOTS - 1);
                 }
@@ -20039,6 +20043,188 @@ pub(crate) mod tests {
         assert_eq!(final_drain, vec![z]);
         assert!(!fb.has_any_nonblocking());
         assert_eq!(fb.metrics().current_occupied, 0);
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_reuses_empty_slot_seen_in_low_verify() {
+        check_eighth_round_reclaim_empty_slot(HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT);
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_reuses_empty_slot_seen_in_clear_cas() {
+        check_eighth_round_reclaim_empty_slot(HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR);
+    }
+
+    fn check_eighth_round_reclaim_empty_slot(reclaim_stage: u8) {
+        const PID_BASE: u32 = 17_160_000;
+        const TAG_Z: u32 = 261;
+        const TAG_A: u32 = 262;
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        for table in [
+            LockFreeHandoffResiduals::new(),
+            LockFreeHandoffResiduals::with_overflow_capacity(1),
+        ] {
+            let fb = Arc::new(table);
+            let overflow_capacity = fb.metrics().overflow_capacity;
+            let capacity = HANDOFF_FALLBACK_SLOTS + overflow_capacity;
+            let fill = |base| {
+                for i in 0..capacity as u32 {
+                    fb.record(base + i, ResidualReason::EchildStillAlive);
+                }
+            };
+            fill(PID_BASE);
+            let z = handoff_test_item(PID_BASE + 1_000_000, ResidualReason::WaitpidError);
+            let k = handoff_test_item(z.pid + 1, ResidualReason::SignalFailed);
+            let temp = handoff_test_item(z.pid + 2, ResidualReason::AcquireRollbackFailed);
+
+            let passes: Vec<_> = (1..=7)
+                .map(|round| {
+                    fb.arm_record_pause_for_test(
+                        HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                        Some(round),
+                        Some(TAG_Z),
+                    )
+                })
+                .collect();
+            let before_rescan = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(8),
+                Some(TAG_Z),
+            );
+            let reclaim = fb.arm_record_pause_for_test(reclaim_stage, Some(8), Some(TAG_Z));
+            let writer = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_Z);
+            for (round, pass) in passes.iter().enumerate() {
+                assert!(pass.wait_reached(TIMEOUT));
+                fb.drain_into(&mut Vec::new());
+                fill(PID_BASE + (round as u32 + 1) * 10_000);
+                pass.release();
+            }
+            assert!(before_rescan.wait_reached(TIMEOUT));
+
+            // A skips occupied slot 0. Refill it with K before A publishes
+            // the higher K at the first overflow slot and pauses for confirmation.
+            fb.drain_into(&mut Vec::new());
+            fb.record(temp.pid, temp.reason);
+            let fillers: Vec<_> = (1..capacity as u32)
+                .filter(|&i| i != HANDOFF_FALLBACK_SLOTS as u32)
+                .map(|i| {
+                    handoff_test_item(PID_BASE + 200_000 + i, ResidualReason::UnreapedAfterSigkill)
+                })
+                .collect();
+            for item in &fillers[..HANDOFF_FALLBACK_SLOTS - 1] {
+                fb.record(item.pid, item.reason);
+            }
+            let skip = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT,
+                Some(1),
+                Some(TAG_A),
+            );
+            let confirm =
+                fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+            let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+            assert!(skip.wait_reached(TIMEOUT));
+            let temp_pause = fb.arm_drain_pause_for_test(1);
+            let temp_drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+            assert!(temp_pause.wait_reached(TIMEOUT));
+            fb.record(k.pid, k.reason);
+            skip.release();
+            assert!(confirm.wait_reached(TIMEOUT));
+            for item in &fillers[HANDOFF_FALLBACK_SLOTS - 1..] {
+                fb.record(item.pid, item.reason);
+            }
+            let before_z = fb.metrics();
+            // Z still holds its probe credit at the pre-rescan pause.
+            assert_eq!(before_z.current_occupied, capacity + 1, "{before_z:?}");
+            assert_eq!(
+                before_z.overflow_entries_recorded,
+                9 * overflow_capacity as u64
+            );
+            before_rescan.release();
+            assert!(reclaim.wait_reached(TIMEOUT));
+
+            let (previous_drain, final_item) =
+                if reclaim_stage == HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT {
+                    // Z cached low K. The second drain removes it and stops
+                    // before reaching high K, so Z's exact low recheck reads zero.
+                    let low_pause = fb.arm_drain_pause_for_test(1);
+                    let low_drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+                    assert!(low_pause.wait_reached(TIMEOUT));
+                    reclaim.release();
+                    writer.join();
+                    assert_eighth_round_reclaim_admitted(
+                        &fb,
+                        &z,
+                        capacity,
+                        before_z.overflow_entries_recorded,
+                    );
+                    confirm.release();
+                    a.join();
+                    low_pause.release();
+                    (low_drain.join(), &z)
+                } else {
+                    // Z verified low K. A sees that copy and rolls back high
+                    // K before Z's exact high-slot CAS, so that CAS returns zero.
+                    confirm.release();
+                    a.join();
+                    reclaim.release();
+                    writer.join();
+                    assert_eighth_round_reclaim_admitted(
+                        &fb,
+                        &z,
+                        capacity,
+                        before_z.overflow_entries_recorded + 1,
+                    );
+                    (Vec::new(), &k)
+                };
+            temp_pause.release();
+            let mut delivered = previous_drain;
+            delivered.extend(temp_drain.join());
+            let mut final_drain = Vec::new();
+            fb.drain_into(&mut final_drain);
+            assert_eq!(final_drain, std::slice::from_ref(final_item));
+            delivered.extend(final_drain);
+
+            // In the low-slot schedule, one drain sees both copies of K
+            // and delivers K once. Check exact keys across all drain outputs.
+            assert_eq!(delivered.len(), capacity + 1);
+            for item in fillers.iter().chain([&k, &z, &temp]) {
+                assert_eq!(
+                    delivered
+                        .iter()
+                        .filter(|delivered| *delivered == item)
+                        .count(),
+                    1,
+                    "{item:?}"
+                );
+            }
+            assert!(!fb.has_any_nonblocking());
+            assert_eq!(fb.metrics().current_occupied, 0);
+        }
+    }
+
+    fn assert_eighth_round_reclaim_admitted(
+        fb: &LockFreeHandoffResiduals,
+        z: &ResidualProcess,
+        capacity: usize,
+        expected_overflow_records: u64,
+    ) {
+        let metrics = fb.metrics();
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert!(
+            snapshot.contains(z),
+            "Z must occupy the freed slot: {metrics:?}"
+        );
+        assert_eq!(metrics.current_occupied, capacity, "{metrics:?}");
+        assert_eq!(
+            metrics.overflow_entries_recorded, expected_overflow_records,
+            "{metrics:?}"
+        );
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
     }
 
     #[test]
