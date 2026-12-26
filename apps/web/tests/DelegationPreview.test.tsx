@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import { DelegationPreview } from '../src/DelegationPreview'
@@ -34,7 +34,7 @@ function result() {
     target_handle: 'th_' + 'a'.repeat(43) }
 }
 
-async function setup(resolve = async () => Response.json(result())) {
+async function setup(resolve = async () => Response.json(result()), dispatch?: (url: string) => Promise<Response>) {
   const user = userEvent.setup()
   const onPreviewChange = vi.fn()
   const props = {
@@ -51,10 +51,29 @@ async function setup(resolve = async () => Response.json(result())) {
       { provider_id: 'lab', id: 'explicit', name: 'Explicit', variants: ['default', 'high'], tools: true },
     ] })
     if (url === '/api/delegations/target/resolve') return resolve()
+    if (dispatch) {
+      const sessions = ['root', 'other'].map(id => ({
+        id, ...checked, ...spec, first_message: id, device_name: 'Lab', created_at: 1, updated_at: 1,
+      }))
+      if (url === '/api/sessions') return Response.json({ sessions })
+      const session = sessions.find(s => url === '/api/sessions/' + s.id)
+      if (session) return Response.json({
+        session, requests: [], events: [], interactions: [], latest_seq: 0, last_seq: 0, is_delegation_child: false,
+      })
+      if (url === create || url === create + '/lookup') return dispatch(url)
+      if (url === '/api/session-activity') return Response.json({ items: [] })
+    }
     throw new Error('Unexpected request')
   })
   vi.stubGlobal('fetch', fetchMock)
-  const view = render(<DelegationPreview {...props} />)
+  const view = render(dispatch
+    ? <Chat {...props} target={null} chatEvents={[]} chatResync={0} />
+    : <DelegationPreview {...props} />)
+  if (dispatch) {
+    await user.click(await screen.findByRole('button', { name: /root/ }))
+    await screen.findByRole('button', { name: '委派' })
+    fireEvent.change(screen.getByLabelText('消息'), { target: { value: '父草稿' } })
+  }
   const choose = async (name: string, option: RegExp) => {
     await user.click(await screen.findByRole('combobox', { name }))
     await user.click(await screen.findByRole('option', { name: option }))
@@ -226,3 +245,169 @@ test.each(['parent', 'generation', 'offline', 'reconnecting', 'close'] as const)
     expect(onPreviewChange).toHaveBeenLastCalledWith(null)
   },
 )
+
+const create = '/api/delegations'
+const lookupReceipt = { delegation_id: 'dlg_confirmed_123456', state: 'running' }
+const receipt = {
+  ...lookupReceipt, root_delegation_id: lookupReceipt.delegation_id, depth: 1,
+  parent_session_id: 'root', parent_delegation_id: null, caller_kind: 'http_browser',
+}
+
+async function prepare(dispatch: (url: string) => Promise<Response>) {
+  const { user, preview, fetchMock } = await setup(undefined, dispatch)
+  await preview()
+  const input = await screen.findByLabelText('委派任务')
+  const edit = (value: string) => fireEvent.change(input, { target: { value } })
+  const confirm = screen.getByRole('button', { name: '确认派发' })
+  const requests = () => fetchMock.mock.calls.filter(([url]) => url === create || url === create + '/lookup')
+  return { user, edit, input, confirm, requests }
+}
+
+test('double_click_one_child', async () => {
+  const { user, edit, input, confirm, requests } = await prepare(async () =>
+    Response.json(receipt, { status: 202 }))
+  expect((input as HTMLTextAreaElement).value).toBe('')
+  for (const invalid of ['   ', '委'.repeat(2000) + 'x']) {
+    edit(invalid)
+    fireEvent.click(confirm)
+    expect(requests()).toHaveLength(0)
+  }
+  const task = '委'.repeat(2000)
+  edit(task)
+  await user.dblClick(confirm)
+  await screen.findByText(/派发时.*运行中/)
+  expect(requests()).toHaveLength(1)
+  const [url, init] = requests()[0]!
+  expect(url).toBe(create)
+  expect(init?.method).toBe('POST')
+  expect(init?.headers).toEqual({
+    'Content-Type': 'application/json', 'X-CSRF-Token': 'test', 'Idempotency-Key': expect.stringMatching(/^[a-z0-9-]{32,36}$/i),
+  })
+  expect(JSON.parse(String(init?.body))).toEqual({
+    parent_session_id: 'root', target_handle: result().target_handle, task_text: task, wait_timeout_secs: 0,
+  })
+  expect(screen.getByDisplayValue('父草稿')).toBeTruthy()
+})
+
+test('lost_response_lookup_only', async () => {
+  const { user, edit, confirm, requests } = await prepare(async url => {
+    if (url === create) throw new TypeError('response lost')
+    return Response.json(lookupReceipt)
+  })
+  edit('review')
+  await user.click(confirm)
+  await user.click(await screen.findByRole('button', { name: '核对派发结果' }))
+  await screen.findByRole('button', { name: '定位本次委派' })
+  expect(requests().map(([url]) => url)).toEqual([create, create + '/lookup'])
+  const lookup = requests()[1]![1]
+  expect(lookup).toMatchObject({
+    method: 'POST', cache: 'no-store', credentials: 'same-origin',
+    body: JSON.stringify({ parent_session_id: 'root' }),
+  })
+  expect(lookup?.headers).toEqual(requests()[0]![1]?.headers)
+})
+
+test.each([
+  { depth: 2 }, { parent_delegation_id: 'dlg_another_123456' },
+  { root_delegation_id: 'dlg_another_123456' }, { root_delegation_id: undefined },
+])('inconsistent root receipt %o only allows lookup by original key', async extra => {
+  const { user, edit, confirm, requests } = await prepare(async url => url === create
+    ? Response.json({ ...receipt, ...extra }, { status: 202 }) : Response.json(lookupReceipt))
+  edit('check root')
+  await user.click(confirm)
+  expect(screen.queryByRole('button', { name: '定位本次委派' })).toBeNull()
+  await user.click(await screen.findByRole('button', { name: '核对派发结果' }))
+  await screen.findByRole('button', { name: '定位本次委派' })
+  expect(requests().map(([url]) => url)).toEqual([create, create + '/lookup'])
+  expect(requests()[1]![1]?.headers).toEqual(requests()[0]![1]?.headers)
+})
+
+test('missing_lookup_stays_uncertain', async () => {
+  const { user, edit, confirm, requests } = await prepare(async url => url === create
+    ? Response.json({ error: 'internal_error' }, { status: 500 })
+    : Response.json({ error: 'not_found' }, { status: 404 }))
+  edit('check')
+  await user.click(confirm)
+  for (let count = 1; count <= 2; count++) {
+    await user.click(await screen.findByRole('button', { name: '核对派发结果' }))
+    await screen.findByText(/暂未查到.*待核对/)
+    expect(screen.queryByRole('button', { name: '委派' })).toBeNull()
+    expect(requests().filter(([url]) => url === create)).toHaveLength(1)
+    expect(requests()).toHaveLength(count + 1)
+    expect(requests()[count]![1]?.headers).toEqual(requests()[0]![1]?.headers)
+  }
+})
+
+test('switch_parent_before_ack', async () => {
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(finish => { resolve = finish })
+  const { user, edit, confirm, requests } = await prepare(async () => pending)
+  edit('original')
+  await user.click(confirm)
+  const select = async (name: RegExp) => user.click(await screen.findByRole('button', { name }))
+  await select(/other/)
+  await screen.findByRole('button', { name: '委派' })
+  await select(/root/)
+  await screen.findByText('正在派发…')
+  expect(screen.queryByRole('button', { name: '委派' })).toBeNull()
+  await select(/other/)
+  await act(async () => resolve(Response.json({ ...receipt, state: 'failed' })))
+  expect(screen.queryByText(/派发时/)).toBeNull()
+  await select(/root/)
+  await screen.findByText(/派发时.*失败/)
+  expect(requests()).toHaveLength(1)
+  expect(JSON.parse(String(requests()[0]![1]?.body))).toMatchObject({ parent_session_id: 'root', task_text: 'original' })
+})
+
+test.each([{}, receipt])('key_conflict_never_adopts_other_delegation %o', async extra => {
+  const { user, edit, confirm, requests } = await prepare(async url => url === create
+    ? Response.json({ ...extra, error: 'idempotency_conflict' }, { status: 409 }) : Response.json(lookupReceipt))
+  edit('new intent')
+  await user.click(confirm)
+  await screen.findByText(/幂等键冲突/)
+  expect(screen.queryByRole('button', { name: '核对派发结果' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '定位本次委派' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '委派' }))
+  expect(screen.queryByRole('button', { name: '确认派发' })).toBeNull()
+  expect(requests()).toHaveLength(1)
+})
+
+test.each([
+  [200, receipt], [202, { ...receipt, state: 'failed' }],
+  [202, { state: 'running' }], [202, { ...receipt, parent_session_id: 'other' }],
+  [409, { error: 'target_handle_used' }], [409, { error: 'target_handle_redeeming' }],
+  [500, { error: 'target_handle_expired' }],
+  [409, { error: 'unexpected' }], [202, { ...receipt, delegation_id: '..' }],
+] as const)('ambiguous create %s %o allows only lookup', async (status, body) => {
+  const { user, edit, confirm, requests } = await prepare(async () => Response.json(body, { status }))
+  edit('check')
+  await user.click(confirm)
+  await screen.findByRole('button', { name: '核对派发结果' })
+  expect(screen.queryByRole('button', { name: '委派' })).toBeNull()
+  expect(requests()).toHaveLength(1)
+})
+
+test.each([
+  [409, 'target_handle_expired', /预览已过期/],
+  [409, 'generation_mismatch', /环境.*连接代次.*重新核对/],
+  [422, 'capability_unsupported', /不支持委派/],
+  [429, 'limit_exceeded', /37 秒/],
+] as const)('recheck target after %s %s', async (status, error, message) => {
+  const { user, edit, confirm, requests } = await prepare(async () =>
+    Response.json({ error }, { status, headers: { 'Retry-After': '37' } }))
+  edit('check')
+  await user.click(confirm)
+  await screen.findByText(message)
+  expect(screen.getByRole('button', { name: '委派' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '确认派发' })).toBeNull()
+  expect(requests()).toHaveLength(1)
+})
+
+test('check expiry again when confirming without a timer tick', async () => {
+  const { edit, confirm, requests } = await prepare(async () => Response.json(receipt, { status: 202 }))
+  edit('check')
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000)
+  fireEvent.click(confirm)
+  expect(requests()).toHaveLength(0)
+  expect(screen.getByText(/预览已过期/)).toBeTruthy()
+})

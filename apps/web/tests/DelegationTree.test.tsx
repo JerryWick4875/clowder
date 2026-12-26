@@ -2530,3 +2530,46 @@ test('树级队列补充：分页第 2 页提交后重置回第 1 页安全回�
   await screen.findByRole('tree', { name: '调用树' })
   expect(page1Gets).toBe(3)
 })
+
+test('定位的委派不在首页时只读核对该根节点，保留按需翻页', async () => {
+  const id = 'dlg_later'
+  const expected = node(id, 1, { root_delegation_id: id })
+  const fetchMock = vi.fn(async (url: string) => url === '/api/delegations/dlg_later/tree'
+    ? json(200, { root_delegation_id: id, tree: expected })
+    : json(200, page([completeRoot()], { has_more: true, next_cursor: 'next' })))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<DelegationTree {...baseProps} locate={{ id }} onSessionExpired={vi.fn()} />)
+  const selected = await screen.findByRole('treeitem', { selected: true })
+  expect(selected.getAttribute('data-delegation-id')).toBe(id)
+  expect(screen.getByRole('button', { name: '加载更多' })).toBeTruthy()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test('定位时补查返回 403，清空旧节点并使已知控制权快照失效', async () => {
+  const root = node(ROOT_ID, 1, { child_session_id: 'previous-child' })
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/tree')
+    ? json(403, { error: 'forbidden' })
+    : json(200, page([root], { has_more: true, next_cursor: 'next' }))))
+  const onSnapshotUpdate = vi.fn()
+  const onSessionExpired = vi.fn()
+  const props = { ...baseProps, onSnapshotUpdate, onSessionExpired }
+  const view = render(<DelegationTree {...props} />)
+  await screen.findByRole('treeitem')
+  expect(onSnapshotUpdate).toHaveBeenCalledTimes(1)
+  view.rerender(<DelegationTree {...props} locate={{ id: 'dlg_later' }} />)
+  expect((await screen.findByRole('alert')).textContent).toContain('无权查看调用树')
+  expect(screen.queryByRole('treeitem')).toBeNull()
+  expect(onSnapshotUpdate).toHaveBeenCalledTimes(2)
+  expect(onSnapshotUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
+    snapshots: [], invalidateChildSessionIds: ['previous-child'], reason: 'forbidden',
+  }))
+  expect(onSessionExpired).not.toHaveBeenCalled()
+})
+
+test('刷新后已有其他委派时不猜测关联，提示本次派发结果仍未知', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json(200, page([node(ROOT_ID, 1)]))))
+  render(<DelegationTree {...baseProps} onSessionExpired={vi.fn()} />)
+  await screen.findByRole('treeitem')
+  expect(screen.queryByRole('treeitem', { selected: true })).toBeNull()
+  expect(screen.getByText(/未找到本次委派.*结果仍未知.*重复派发/)).toBeTruthy()
+})

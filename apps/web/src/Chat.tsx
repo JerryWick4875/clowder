@@ -35,7 +35,7 @@ import {
 import { groups, useSessionActivity, type Pending } from './useSessionActivity'
 import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree, readPendingChild } from './DelegationTree'
-import { DelegationPreview } from './DelegationPreview'
+import { DelegationDispatch } from './DelegationDispatch'
 import { SessionDiff } from './SessionDiff'
 import { AgentReply } from './AgentReply'
 import { SessionFiles } from './SessionFiles'
@@ -3852,6 +3852,7 @@ export function Chat({
   const [stopUi, setStopUi] = useState<Record<string, StopUiState>>({})
   const [showFiles, setShowFiles] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
+  const [locate, setLocate] = useState<{ parent: string; id: string }>()
   const [showDelegations, setShowDelegations] = useState(false)
   const [delegationRefreshNonce, setDelegationRefreshNonce] = useState(0)
   const epochStore = useRef<ControllerEpochStore>({
@@ -6244,15 +6245,20 @@ export function Chat({
               )}
             </>
           )}
-          {visibleDetail?.isRootSession && connection === 'connected' && (
-            <DelegationPreview
-              parentSessionId={visibleDetail.session.id}
-              csrfToken={csrfToken}
-              environments={environments}
-              connection={connection}
-              onSessionExpired={expireSession}
-            />
-          )}
+          <DelegationDispatch
+            parentSessionId={visibleDetail?.isRootSession && !checking && connection === 'connected' ? visibleDetail.session.id : null}
+            csrfToken={csrfToken}
+            environments={environments}
+            connection={connection}
+            onSessionExpired={expireSession}
+            onLocate={(id) => {
+              if (!activeSessionId) return
+              setLocate({ parent: activeSessionId, id })
+              setShowFiles(false)
+              setShowDiff(false)
+              setShowDelegations(true)
+            }}
+          />
           {activeEnvironment && (
             <span className={styles.presence} data-state={activeEnvironment.status}>
               {ENVIRONMENT_STATUS_LABEL[activeEnvironment.status]}
@@ -6927,6 +6933,7 @@ export function Chat({
       {delegationsPanelOpen && activeSessionId && (
         <DelegationTree
           key={activeSessionId}
+          locate={locate?.parent === activeSessionId ? locate : undefined}
           parentResults={delegationResults}
           sessionId={activeSessionId}
           connection={connection}
