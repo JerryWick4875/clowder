@@ -454,6 +454,88 @@ impl Drop for SessionLaunchGuard {
     }
 }
 
+/// Test-only deterministic barrier for paused/real-time race regressions.
+/// Production never installs one; checks stay immediate no-ops.
+#[doc(hidden)]
+pub struct ProgressTestBarrier {
+    state: Mutex<ProgressTestBarrierState>,
+    arrived: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+struct ProgressTestBarrierState {
+    armed: bool,
+    arrived: bool,
+    released: bool,
+}
+
+impl ProgressTestBarrier {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ProgressTestBarrierState {
+                armed: true,
+                arrived: false,
+                released: false,
+            }),
+            arrived: tokio::sync::Notify::new(),
+            released: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProgressTestBarrierState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub async fn wait_arrived(&self) {
+        loop {
+            if self.lock_state().arrived {
+                return;
+            }
+            let notified = self.arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock_state().arrived {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn release(&self) {
+        self.lock_state().released = true;
+        self.released.notify_waiters();
+    }
+
+    async fn arrive_and_wait(&self) {
+        {
+            let mut state = self.lock_state();
+            if !state.armed {
+                return;
+            }
+            state.armed = false;
+            state.arrived = true;
+        }
+        self.arrived.notify_waiters();
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock_state().released {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Default for ProgressTestBarrier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 struct FailClosedScope {
     client: Arc<CodexClient>,
     state: Arc<Mutex<AdapterState>>,
@@ -461,6 +543,15 @@ struct FailClosedScope {
     interactions: Arc<InteractionRegistry>,
     interrupts: Arc<InterruptCoordinator>,
     lock: tokio::sync::Mutex<()>,
+    // Serializes cleanup start/retirement markers with queued progress
+    // commits. Cleanup transitions and progress delivery take this short
+    // non-blocking gate, so a progress event is either committed before
+    // cleanup starts or suppressed and replaced by the coordinator outcome.
+    progress_gate: Mutex<()>,
+    progress_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
+    approval_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
+    cleanup_start_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
+    retire_test_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FailClosedScope {
@@ -470,9 +561,61 @@ impl FailClosedScope {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn lock_progress_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.progress_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn await_progress_test_barrier(&self) {
+        let barrier = self
+            .progress_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.arrive_and_wait().await;
+        }
+    }
+
+    async fn await_approval_test_barrier(&self) {
+        let barrier = self
+            .approval_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.arrive_and_wait().await;
+        }
+    }
+
+    async fn await_cleanup_start_test_barrier(&self) {
+        let barrier = self
+            .cleanup_start_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.arrive_and_wait().await;
+        }
+    }
+
+    fn run_retire_test_hook(&self) {
+        let hook = self
+            .retire_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn mark_retired(&self) {
+        let _progress = self.lock_progress_gate();
         self.interrupts.mark_retired();
         self.interactions.clear_all();
+        self.run_retire_test_hook();
         let mut state = self.state_lock();
         state.retired = true;
         state.models = None;
@@ -676,6 +819,11 @@ impl CodexAdapter {
             interactions: Arc::clone(&interactions),
             interrupts: Arc::clone(&interrupts),
             lock: tokio::sync::Mutex::new(()),
+            progress_gate: Mutex::new(()),
+            progress_test_barrier: Mutex::new(None),
+            approval_test_barrier: Mutex::new(None),
+            cleanup_start_test_barrier: Mutex::new(None),
+            retire_test_hook: Mutex::new(None),
         });
         guard.disarm();
         Ok(Arc::new(Self {
@@ -732,6 +880,54 @@ impl CodexAdapter {
             rescan_ms,
             skipped_pids,
         );
+    }
+
+    /// Test-only seam: pause the next queued-progress commit checkpoint so a
+    /// regression can start shared cleanup in between the health read and the
+    /// commit. Production never calls this method.
+    #[doc(hidden)]
+    pub fn install_progress_test_barrier(&self, barrier: Arc<ProgressTestBarrier>) {
+        *self
+            .cleanup
+            .progress_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only seam: pause approval admission after pending candidates were
+    /// fetched and shared-state checks completed, before the admission clock
+    /// sample. Production never calls this method.
+    #[doc(hidden)]
+    pub fn install_approval_test_barrier(&self, barrier: Arc<ProgressTestBarrier>) {
+        *self
+            .cleanup
+            .approval_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only seam: pause a stop-request cleanup after Cleaning was claimed
+    /// and before its bounded cleanup runs or settles. Production never calls
+    /// this method.
+    #[doc(hidden)]
+    pub fn install_cleanup_start_test_barrier(&self, barrier: Arc<ProgressTestBarrier>) {
+        *self
+            .cleanup
+            .cleanup_start_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only seam: pause retirement between the coordinator retirement
+    /// marker and the shared AdapterState flag. Production never calls this
+    /// method.
+    #[doc(hidden)]
+    pub fn set_retire_test_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .cleanup
+            .retire_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
     }
 
     fn state_lock(&self) -> std::sync::MutexGuard<'_, AdapterState> {
@@ -1040,12 +1236,19 @@ impl CodexAdapter {
                 diagnostic.code()
             ))),
         };
-        match self.interrupts.begin_ack_failure_cleanup(
-            generation,
-            native_session_id,
-            turn_handle,
-            trigger,
-        ) {
+        let decision = {
+            let _gate = self.cleanup.lock_progress_gate();
+            self.interrupts.begin_ack_failure_cleanup(
+                generation,
+                native_session_id,
+                turn_handle,
+                trigger,
+            )
+        };
+        if matches!(decision, AckFailureDecision::RunCleanup) {
+            self.cleanup.await_cleanup_start_test_barrier().await;
+        }
+        match decision {
             AckFailureDecision::NaturalSettled => Ok(true),
             AckFailureDecision::RunCleanup => {
                 let outcome = self
@@ -1883,6 +2086,27 @@ fn idle_expired_at(
     now.saturating_duration_since(last_progress) >= idle_timeout
 }
 
+fn admit_pending_permissions_at(
+    pending: Vec<PermissionRequest>,
+    last_progress: tokio::time::Instant,
+    idle_timeout: Duration,
+    now: tokio::time::Instant,
+    emitted_permissions: &mut HashSet<String>,
+    pending_events: &mut VecDeque<AdapterEvent>,
+) -> bool {
+    if idle_expired_at(last_progress, idle_timeout, now) {
+        return false;
+    }
+    let mut emitted = false;
+    for request in pending {
+        if emitted_permissions.insert(request.id.clone()) {
+            pending_events.push_back(AdapterEvent::PermissionAsked(request));
+            emitted = true;
+        }
+    }
+    emitted
+}
+
 fn event_renews_idle(event: &AdapterEvent) -> bool {
     matches!(
         event,
@@ -1999,6 +2223,8 @@ impl CodexTurn {
     }
 
     fn deliver_pending_event(&mut self) -> Option<AdapterEvent> {
+        // Caller holds the shared progress gate; this check is ordered with
+        // cleanup start/retirement markers.
         if self.cleaned_up || self.cleanup.is_retired() {
             // Once cleanup completed or retired the shared scope no stale
             // progress may be delivered; only a confirmed terminal event stays.
@@ -2013,11 +2239,15 @@ impl CodexTurn {
     }
 
     async fn timeout_idle_turn(&mut self) -> Result<(), AdapterError> {
-        match self.interrupt_coordinator.begin_turn_timeout_cleanup(
-            self.interrupt_generation,
-            &self.native_session_id,
-            &self.native_turn_id,
-        ) {
+        let decision = {
+            let _gate = self.cleanup.lock_progress_gate();
+            self.interrupt_coordinator.begin_turn_timeout_cleanup(
+                self.interrupt_generation,
+                &self.native_session_id,
+                &self.native_turn_id,
+            )
+        };
+        match decision {
             TransportFailureDecision::RunCleanup => {
                 let outcome = self
                     .interrupt_coordinator
@@ -2347,32 +2577,75 @@ impl CodexTurn {
         }
     }
 
-    fn emit_pending_permissions(&mut self) -> bool {
+    async fn emit_pending_permissions(&mut self) -> bool {
         let pending = self
             .interactions
             .pending_for_turn(&self.native_session_id, &self.native_turn_id);
         if pending.is_empty() {
             return false;
         }
-        // Copying the pending approvals may cross the idle boundary while the
-        // shared registry lock is held; re-check once after the candidates are
-        // fetched and before admitting any new approval to the delivery queue.
-        let now = tokio::time::Instant::now();
-        if self.cleaned_up
-            || self.cleanup.is_retired()
-            || idle_expired_at(self.last_progress, self.idle_timeout, now)
-        {
+        // Finish every potentially blocking shared-state check before sampling
+        // the monotonic clock at the enqueue decision point. One clock sample
+        // decides expiry and admission together; waiting for a shared lock that
+        // crosses the deadline may not admit a late approval with an older
+        // pre-lock timestamp.
+        if self.cleaned_up || self.cleanup.is_retired() {
             return false;
         }
-        let mut emitted = false;
-        for request in pending {
-            if self.emitted_permissions.insert(request.id.clone()) {
-                self.pending_events
-                    .push_back(AdapterEvent::PermissionAsked(request));
-                emitted = true;
+        self.cleanup.await_approval_test_barrier().await;
+        let now = tokio::time::Instant::now();
+        admit_pending_permissions_at(
+            pending,
+            self.last_progress,
+            self.idle_timeout,
+            now,
+            &mut self.emitted_permissions,
+            &mut self.pending_events,
+        )
+    }
+
+    async fn process_turn_directive(
+        &mut self,
+        directive: TurnDirective,
+    ) -> Result<DirectiveStep, AdapterError> {
+        match directive {
+            TurnDirective::RunCleanup => {
+                let outcome = self
+                    .interrupt_coordinator
+                    .run_claimed_cleanup(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                        self.cleanup.as_ref(),
+                    )
+                    .await;
+                self.apply_interrupt_outcome(outcome);
+                Ok(DirectiveStep::Restarted)
             }
+            TurnDirective::Settled(outcome) => {
+                self.apply_interrupt_outcome(outcome);
+                Ok(DirectiveStep::Restarted)
+            }
+            TurnDirective::WaitCleanup => {
+                match self
+                    .interrupt_coordinator
+                    .wait_for_cleanup_outcome(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    )
+                    .await
+                {
+                    Some(outcome) => {
+                        self.apply_interrupt_outcome(outcome);
+                        Ok(DirectiveStep::Restarted)
+                    }
+                    None => Err(self.cleanup_fail_closed("codex turn timed out").await),
+                }
+            }
+            TurnDirective::Wait(deadline) => Ok(DirectiveStep::Proceed(deadline)),
+            TurnDirective::Continue => Ok(DirectiveStep::Proceed(None)),
         }
-        emitted
     }
 
     fn apply_interrupt_outcome(&mut self, outcome: InterruptOutcome) {
@@ -2489,6 +2762,11 @@ impl Drop for CodexTurn {
     }
 }
 
+enum DirectiveStep {
+    Restarted,
+    Proceed(Option<Instant>),
+}
+
 impl AdapterTurn for CodexTurn {
     fn native_session_id(&self) -> &str {
         &self.native_session_id
@@ -2505,59 +2783,70 @@ impl AdapterTurn for CodexTurn {
                 // another task may have started or settled cleanup without
                 // updating this turn's local cleanup flag yet. Confirmed
                 // terminal or cleanup states still win before progress.
-                let directive = self.interrupt_coordinator.turn_directive(
-                    self.interrupt_generation,
-                    &self.native_session_id,
-                    &self.native_turn_id,
-                );
-                let wait_at = match directive {
-                    TurnDirective::RunCleanup => {
-                        let outcome = self
-                            .interrupt_coordinator
-                            .run_claimed_cleanup(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                                self.cleanup.as_ref(),
-                            )
-                            .await;
-                        self.apply_interrupt_outcome(outcome);
-                        continue;
-                    }
-                    TurnDirective::Settled(outcome) => {
-                        self.apply_interrupt_outcome(outcome);
-                        continue;
-                    }
-                    TurnDirective::WaitCleanup => {
-                        match self
-                            .interrupt_coordinator
-                            .wait_for_cleanup_outcome(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                            )
-                            .await
-                        {
-                            Some(outcome) => {
-                                self.apply_interrupt_outcome(outcome);
-                                continue;
-                            }
-                            None => {
-                                return Err(self.cleanup_fail_closed("codex turn timed out").await);
-                            }
-                        }
-                    }
-                    TurnDirective::Wait(deadline) => deadline,
-                    TurnDirective::Continue => None,
+                let initial_directive = {
+                    let cleanup = Arc::clone(&self.cleanup);
+                    let _gate = cleanup.lock_progress_gate();
+                    self.interrupt_coordinator.turn_directive(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    )
                 };
+                if matches!(
+                    self.process_turn_directive(initial_directive).await?,
+                    DirectiveStep::Restarted
+                ) {
+                    continue;
+                }
+                // Test-only seam: allow another route to start shared cleanup
+                // after this poll observed a healthy/wait directive but before
+                // its queued-progress commit. Production returns immediately.
+                if !self.pending_events.is_empty() {
+                    let cleanup = Arc::clone(&self.cleanup);
+                    cleanup.await_progress_test_barrier().await;
+                }
+                // Re-read the coordinator directive and commit any queued event
+                // under the same shared gate that cleanup-start/retirement
+                // markers take. Progress is therefore either committed before
+                // cleanup starts or suppressed so the coordinator result wins.
                 // Already queued events keep FIFO for a healthy turn even if
                 // the caller polls after expiry; delivering them does not
                 // restart the window. After cleanup only a confirmed terminal
                 // event is still delivered exactly once; stale progress is
                 // pruned inside delivery using the shared retired state.
-                if let Some(event) = self.deliver_pending_event() {
+                let mut gated_event = None;
+                let mut gated_directive = None;
+                let mut wait_at = None;
+                {
+                    let cleanup = Arc::clone(&self.cleanup);
+                    let _gate = cleanup.lock_progress_gate();
+                    let directive = self.interrupt_coordinator.turn_directive(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    );
+                    match directive {
+                        TurnDirective::Wait(deadline) => {
+                            gated_event = self.deliver_pending_event();
+                            wait_at = deadline;
+                        }
+                        TurnDirective::Continue => {
+                            gated_event = self.deliver_pending_event();
+                        }
+                        other => gated_directive = Some(other),
+                    }
+                }
+                if let Some(event) = gated_event {
                     return Ok(Some(event));
                 }
+                let wait_at = if let Some(directive) = gated_directive {
+                    match self.process_turn_directive(directive).await? {
+                        DirectiveStep::Restarted => continue,
+                        DirectiveStep::Proceed(deadline) => deadline,
+                    }
+                } else {
+                    wait_at
+                };
                 if self.terminal.is_some() || self.cleaned_up {
                     return Ok(None);
                 }
@@ -2567,9 +2856,10 @@ impl AdapterTurn for CodexTurn {
                     self.timeout_idle_turn().await?;
                     continue;
                 }
-                self.emit_pending_permissions();
-                if let Some(event) = self.deliver_pending_event() {
-                    return Ok(Some(event));
+                if self.emit_pending_permissions().await {
+                    // Newly admitted approvals go through the same gated
+                    // progress commit on the next loop iteration.
+                    continue;
                 }
                 let remaining_idle = self.idle_remaining();
                 if remaining_idle.is_zero() {
@@ -2589,9 +2879,11 @@ impl AdapterTurn for CodexTurn {
                 };
                 let notifications_open = !self.notifications_closed;
                 tokio::select! {
-                    _ = tokio::time::sleep(remaining) => {
-                        // Re-evaluate idle/post-ACK deadlines on the next loop.
-                    }
+                    biased;
+                    // Ready frames win over an equally ready timer so a frame
+                    // arriving at the exact deadline deterministically runs
+                    // the post-receive expiry check instead of the timeout
+                    // branch masking a missing check.
                     frame = self.notifications.recv(), if notifications_open => match frame {
                         Ok(frame) => {
                             // A late ready frame must not revive an expired
@@ -2602,11 +2894,15 @@ impl AdapterTurn for CodexTurn {
                             self.process_notification(frame);
                         }
                         Err(broadcast::error::RecvError::Closed) => {
-                            match self.interrupt_coordinator.begin_transport_failure_cleanup(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                            ) {
+                            let decision = {
+                                let _gate = self.cleanup.lock_progress_gate();
+                                self.interrupt_coordinator.begin_transport_failure_cleanup(
+                                    self.interrupt_generation,
+                                    &self.native_session_id,
+                                    &self.native_turn_id,
+                                )
+                            };
+                            match decision {
                                 TransportFailureDecision::RunCleanup => {
                                     self.notifications_closed = true;
                                     let outcome = self
@@ -2643,11 +2939,15 @@ impl AdapterTurn for CodexTurn {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            match self.interrupt_coordinator.begin_transport_failure_cleanup(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                            ) {
+                            let decision = {
+                                let _gate = self.cleanup.lock_progress_gate();
+                                self.interrupt_coordinator.begin_transport_failure_cleanup(
+                                    self.interrupt_generation,
+                                    &self.native_session_id,
+                                    &self.native_turn_id,
+                                )
+                            };
+                            match decision {
                                 TransportFailureDecision::RunCleanup => {
                                     self.notifications_closed = true;
                                     let outcome = self
@@ -2683,6 +2983,9 @@ impl AdapterTurn for CodexTurn {
                                 }
                             }
                         }
+                    },
+                    _ = tokio::time::sleep(remaining) => {
+                        // Re-evaluate idle/post-ACK deadlines on the next loop.
                     },
                     signal = self.coordinator_signals.recv() => {
                         let _ = signal;
@@ -2795,7 +3098,7 @@ mod idle_delivery_tests {
 
         // Exactly at expiry the same sample rejects renewal while preserving
         // FIFO delivery of an already admitted event.
-        let mut last_progress = zero + timeout;
+        let mut last_progress = zero;
         let mut pending = VecDeque::from([renewing_event()]);
         let mut calls = 0;
         let delivered =
@@ -2808,8 +3111,7 @@ mod idle_delivery_tests {
         assert!(pending.is_empty());
         assert_eq!(calls, 1);
         assert_eq!(
-            last_progress,
-            zero + timeout,
+            last_progress, zero,
             "an expired window must not be restarted"
         );
 
@@ -2825,5 +3127,50 @@ mod idle_delivery_tests {
             .expect("terminal event");
         assert!(event_is_terminal(&delivered));
         assert_eq!(last_progress, zero);
+    }
+
+    #[test]
+    fn approval_admission_rejects_exact_expiry_without_registering() {
+        let timeout = Duration::from_secs(180);
+        let zero = tokio::time::Instant::now();
+        let request = PermissionRequest {
+            id: "approval-1".into(),
+            session_id: "codex-session-test".into(),
+            action: "commandExecution".into(),
+            resources: Vec::new(),
+            save: Vec::new(),
+            metadata: None,
+            source: None,
+            message: None,
+        };
+
+        let mut emitted = HashSet::new();
+        let mut pending = VecDeque::new();
+        assert!(admit_pending_permissions_at(
+            vec![request.clone()],
+            zero,
+            timeout,
+            zero + timeout - Duration::from_nanos(1),
+            &mut emitted,
+            &mut pending,
+        ));
+        assert!(emitted.contains("approval-1"));
+        assert_eq!(pending.len(), 1);
+
+        let mut emitted = HashSet::new();
+        let mut pending = VecDeque::new();
+        assert!(!admit_pending_permissions_at(
+            vec![request],
+            zero,
+            timeout,
+            zero + timeout,
+            &mut emitted,
+            &mut pending,
+        ));
+        assert!(
+            emitted.is_empty(),
+            "expired approval must not be registered"
+        );
+        assert!(pending.is_empty(), "expired approval must not be queued");
     }
 }

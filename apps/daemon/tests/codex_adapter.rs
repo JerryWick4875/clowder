@@ -22,8 +22,8 @@ use clowder_daemon::codex::recovery::{FileRecoveryExpectationStore, RecoveryExpe
 use clowder_daemon::codex::{
     ApprovalFailClosedPolicy, CODEX_APPROVAL_POLICY_DEFAULT, CODEX_DEFAULT_VARIANT,
     CODEX_SANDBOX_READ_ONLY, CodexAdapter, CodexClient, CodexClientError, CodexInstanceConfig,
-    CodexTransport, EXPECTED_CODEX_VERSION, ThreadTurnsListParams, ThreadTurnsSort,
-    codex_capabilities,
+    CodexTransport, EXPECTED_CODEX_VERSION, ProgressTestBarrier, ThreadTurnsListParams,
+    ThreadTurnsSort, codex_capabilities,
 };
 use clowder_daemon::opencode::{
     AdapterError, AdapterEvent, ModelSelection, PermissionDecision, SafeErrorCategory, ToolState,
@@ -3524,6 +3524,81 @@ async fn codex_approval_resets_idle_once_then_expires() {
         .await;
     }
 
+    // The initial expiry check passes and the non-empty approval candidates are
+    // already fetched. A shared-state check that completes only after the
+    // exact deadline must lead to one post-fetch admission clock sample that
+    // rejects the approval: no registration, no PermissionAsked, no auto reply,
+    // and the existing timeout cleanup path settles the turn.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+        let sent_before = h.handle.sent_frames().len();
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "barrier approval baseline started")
+            .await
+            .unwrap()
+            .unwrap();
+
+        advance_to(zero, Duration::from_millis(9_999)).await;
+        let barrier = Arc::new(ProgressTestBarrier::new());
+        h.adapter
+            .install_approval_test_barrier(Arc::clone(&barrier));
+        h.handle.push_inbound(frame_approval(
+            704,
+            &thread,
+            &turn_id,
+            "item_native_secret_approval_barrier",
+            "echo approval-barrier",
+        ));
+        h.handle.push_inbound(frame_marker(
+            &thread,
+            &turn_id,
+            "clouder/test/idle-marker-approval-barrier",
+        ));
+        let _ =
+            wait_bypass_method(&mut h.bypass, "clouder/test/idle-marker-approval-barrier").await;
+
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "approval admission barrier at 9.999").await;
+        with_real_watchdog("approval admission barrier arrival", barrier.wait_arrived()).await;
+        advance_to(zero, Duration::from_secs(10)).await;
+        barrier.release();
+        let error = with_real_watchdog("barrier approval expiry at 10", wait.as_mut())
+            .await
+            .expect_err("approval whose admission sample crosses deadline must time out");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex turn timed out"),
+            "unexpected barrier approval timeout error: {error:?}"
+        );
+        drop(wait);
+        assert!(turn.terminal().is_none());
+        assert_eq!(
+            h.handle.sent_frames().len(),
+            sent_before,
+            "rejected approval must not write an automatic reply upstream"
+        );
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert_timeout_cleanup(
+            &h.adapter,
+            &h.transport,
+            &mut h.bypass,
+            &h.project,
+            &h.session_root,
+        )
+        .await;
+    }
+
     guard.finish().await;
 }
 
@@ -3680,6 +3755,241 @@ async fn codex_cleanup_from_other_route_suppresses_stale_backlog_progress() {
     }
 
     guard.finish().await;
+}
+
+// Race barrier regression: a poll observes a healthy/wait directive with the
+// second tool event still queued, another route enters Cleaning and pauses
+// before retirement or settlement, then the delivery path is released.
+// Progress must not commit or renew; the coordinated cleanup outcome must
+// settle exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_progress_commit_barrier_waits_for_cleanup_start() {
+    // Stop request ACK failure claims Cleaning; pause before its bounded
+    // cleanup runs/retires/settles.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(30)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let turn_handle = turn.turn_handle().clone();
+        let (thread, turn_id) = current_turn_binding(&h);
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "barrier cleanup baseline started")
+            .await
+            .unwrap()
+            .unwrap();
+        push_and_wait(
+            &mut h,
+            frame_tool_started(&thread, &turn_id, "item_native_secret_barrier_tool"),
+            "item/started",
+        )
+        .await;
+        let first = await_turn_event(&mut turn, "barrier first tool event")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, AdapterEvent::ToolInputStarted { .. }));
+        let sent_before = h.handle.sent_frames().len();
+
+        let barrier = Arc::new(ProgressTestBarrier::new());
+        h.adapter
+            .install_progress_test_barrier(Arc::clone(&barrier));
+        let mut poll_task = tokio::spawn(async move {
+            let result = turn.next_event().await;
+            (turn, result)
+        });
+        with_real_watchdog("progress commit barrier arrival", barrier.wait_arrived()).await;
+
+        let cleanup_barrier = Arc::new(ProgressTestBarrier::new());
+        h.adapter
+            .install_cleanup_start_test_barrier(Arc::clone(&cleanup_barrier));
+        let adapter = Arc::clone(&h.adapter);
+        let stop_session = thread_id.clone();
+        let stop_handle = turn_handle.clone();
+        let stop_task =
+            tokio::spawn(async move { adapter.interrupt(&stop_session, &stop_handle).await });
+        with_real_watchdog(
+            "cleanup start barrier arrival",
+            cleanup_barrier.wait_arrived(),
+        )
+        .await;
+
+        barrier.release();
+        if let Ok(joined) = tokio::time::timeout(Duration::from_millis(150), &mut poll_task).await {
+            cleanup_barrier.release();
+            let (_, result) = joined.expect("poll task join");
+            panic!("cleanup start must block stale progress commit, got {result:?}");
+        }
+        assert!(
+            !h.adapter.process_exited(),
+            "cleanup must still be in Cleaning before retirement when delivery is released"
+        );
+        cleanup_barrier.release();
+
+        let stop_result = with_real_watchdog("stop cleanup settlement", stop_task)
+            .await
+            .expect("stop task join");
+        assert!(
+            stop_result.is_err(),
+            "ACK failure must fail closed after coordinated cleanup"
+        );
+        let (mut turn, poll_result) = with_real_watchdog("post-cleanup barrier poll", poll_task)
+            .await
+            .expect("poll task join");
+        assert_eq!(
+            poll_result.unwrap(),
+            None,
+            "cleanup in progress must suppress the queued ToolCalled"
+        );
+        assert!(
+            matches!(
+                turn.terminal(),
+                Some(TurnStatus::Incomplete { reason }) if reason == "snapshot_unavailable"
+            ),
+            "coordinated cleanup outcome must settle the turn once"
+        );
+        assert_eq!(
+            await_turn_event(&mut turn, "post-barrier cleanup drained")
+                .await
+                .unwrap(),
+            None
+        );
+        let result = turn.finish(None);
+        assert!(
+            matches!(result.status, TurnStatus::Incomplete { reason } if reason == "snapshot_unavailable")
+        );
+        assert!(
+            result.final_texts.is_empty(),
+            "no stale backlog progress may reach the turn result"
+        );
+        let new_frames = h.handle.sent_frames()[sent_before..].to_vec();
+        assert_eq!(
+            new_frames.len(),
+            1,
+            "coordinated cleanup writes only its single turn/interrupt request"
+        );
+        assert_eq!(
+            new_frames[0].get("method").and_then(Value::as_str),
+            Some("turn/interrupt")
+        );
+        assert!(h.adapter.process_exited());
+        assert!(h.transport.is_exited());
+        assert!(!h.session_root.exists());
+        drain_bypass_closed(&mut h.bypass).await;
+        shutdown_twice(&h.adapter).await;
+    }
+}
+
+// Explicit concurrent shutdown pauses between coordinator retirement and
+// AdapterState.retired; releasing delivery during that gap must still fail
+// closed without delivering or renewing stale progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_explicit_shutdown_barrier_blocks_stale_progress() {
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(30)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "barrier shutdown baseline started")
+            .await
+            .unwrap()
+            .unwrap();
+        push_and_wait(
+            &mut h,
+            frame_tool_started(
+                &thread,
+                &turn_id,
+                "item_native_secret_barrier_shutdown_tool",
+            ),
+            "item/started",
+        )
+        .await;
+        let first = await_turn_event(&mut turn, "barrier shutdown first tool event")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, AdapterEvent::ToolInputStarted { .. }));
+        let sent_before = h.handle.sent_frames().len();
+
+        let barrier = Arc::new(ProgressTestBarrier::new());
+        h.adapter
+            .install_progress_test_barrier(Arc::clone(&barrier));
+        let mut poll_task = tokio::spawn(async move {
+            let result = turn.next_event().await;
+            (turn, result)
+        });
+        with_real_watchdog("shutdown progress barrier arrival", barrier.wait_arrived()).await;
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        h.adapter.set_retire_test_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let adapter = Arc::clone(&h.adapter);
+        let shutdown_task = tokio::spawn(async move {
+            adapter.shutdown().await;
+        });
+        let entered =
+            tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+                .await
+                .expect("shutdown retirement barrier wait");
+        assert!(
+            entered.is_ok(),
+            "explicit shutdown must reach the retirement barrier"
+        );
+
+        barrier.release();
+        if let Ok(joined) = tokio::time::timeout(Duration::from_millis(150), &mut poll_task).await {
+            let _ = release_tx.send(());
+            let (_, result) = joined.expect("poll task join");
+            panic!("explicit shutdown must block stale progress delivery, got {result:?}");
+        }
+        release_tx
+            .send(())
+            .expect("release shutdown retirement barrier");
+        drop(release_tx);
+
+        with_real_watchdog("explicit shutdown settle", shutdown_task)
+            .await
+            .expect("shutdown task join");
+        let (turn, poll_result) = with_real_watchdog("post-shutdown barrier poll", poll_task)
+            .await
+            .expect("poll task join");
+        let error = poll_result
+            .expect_err("retired running turn must fail closed, not deliver stale progress");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex notification stream closed"),
+            "unexpected post-shutdown barrier error: {error:?}"
+        );
+        assert!(turn.terminal().is_none());
+        assert_eq!(
+            h.handle.sent_frames().len(),
+            sent_before,
+            "explicit shutdown must not write an automatic reply or progress frame"
+        );
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert!(h.adapter.process_exited());
+        assert!(h.transport.is_exited());
+        assert!(!h.session_root.exists());
+        drain_bypass_closed(&mut h.bypass).await;
+        shutdown_twice(&h.adapter).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
