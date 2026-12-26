@@ -16165,6 +16165,143 @@ mod daemon_connection_tests {
     }
 
     #[tokio::test]
+    async fn late_chat_stop_ack_rejects_settlement_after_earlier_ordinary_stop_failed() {
+        use crate::db::BeginChatStopResult;
+        use crate::delegation_db::{CancelOperationStatus, CancelTargetOutcome};
+
+        let fixture = connection_fixture();
+        let delegation_id = "dlg_h199b_r1_0123456789abcd";
+        let parent_id = "ses_h199b_pr1_0123456789abc";
+        let child_id = "ses_h199b_cr1_0123456789abc";
+        let child_req = "creq_h199b_r1_0123456789abcd";
+        let cancel_b = "can_h199b_r1_0123456789abcde";
+        seed_epoch2_current_turn_delegation(
+            &fixture,
+            delegation_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-h199b-r1",
+        );
+
+        // Ordinary POST /api/sessions/{child}/stop production marker writes:
+        // stop_requested(event_id IS NULL) followed by stop_failed(event_id IS NULL).
+        assert!(matches!(
+            fixture
+                .state
+                .store
+                .begin_chat_stop(child_id, child_req, 1, None, 30)
+                .unwrap(),
+            BeginChatStopResult::Created(_)
+        ));
+        assert!(
+            fixture
+                .state
+                .store
+                .fail_chat_stop(child_id, child_req, 1, "stop_failed", 31)
+                .unwrap()
+                .is_some()
+        );
+
+        // After the ordinary stop failed, a #114 current_turn cancel on the same
+        // (child_session_id, request_id) is accepted and times out to unconfirmed.
+        let begin_b =
+            begin_current_turn_cancel(&fixture, delegation_id, cancel_b, "rk-h199b-r1-b", 32);
+        assert!(matches!(
+            begin_b,
+            crate::delegation_db::BeginCancelResult::Created { .. }
+        ));
+        let settled_b = fixture
+            .state
+            .store
+            .settle_cancel_operation_target(
+                cancel_b,
+                delegation_id,
+                crate::delegation_db::CancelTargetSettlementInput::ChatStopTransportError(
+                    crate::delegation_db::CancelTransportFailure::Timeout,
+                ),
+                33,
+            )
+            .unwrap();
+        assert!(settled_b.updated);
+        let detail_b = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_b.targets[0].outcome,
+            CancelTargetOutcome::Unconfirmed
+        );
+        assert_eq!(
+            detail_b.targets[0].error_code.as_deref(),
+            Some("cancel_unconfirmed")
+        );
+        assert_eq!(detail_b.status, CancelOperationStatus::Unconfirmed);
+
+        let chat_events_before_ack = session_chat_event_count(&fixture, child_id);
+        let delegation_events_before_ack = delegation_event_count(&fixture, delegation_id);
+        let delegation_before_ack = fixture
+            .state
+            .store
+            .find_delegation_for_account(delegation_id, 1)
+            .unwrap()
+            .unwrap();
+        let mut reader =
+            spawn_daemon_reader_harness(&fixture, &fixture.connection, fixture.generation);
+        let mut updates = fixture.state.delegation_updates.subscribe();
+        let mut chats = fixture.state.chat_events.subscribe();
+        // A late Failed ACK from the earlier ordinary stop attempt has the exact
+        // same wire binding as B; attribution is ambiguous and must be refused.
+        let late_failed =
+            late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+        send_reader_frame_and_wait_pong(&mut reader, serde_json::to_value(&late_failed).unwrap())
+            .await;
+
+        let detail_b_after = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_b_after.targets[0].outcome,
+            CancelTargetOutcome::Unconfirmed,
+            "late ACK after an earlier ordinary stop must not settle the current_turn retry"
+        );
+        assert_eq!(
+            detail_b_after.targets[0].error_code.as_deref(),
+            Some("cancel_unconfirmed")
+        );
+        assert_eq!(
+            detail_b_after.targets[0].updated_at,
+            detail_b.targets[0].updated_at
+        );
+        assert_eq!(detail_b_after.status, CancelOperationStatus::Unconfirmed);
+        assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_b), 0);
+        assert_eq!(
+            session_chat_event_count(&fixture, child_id),
+            chat_events_before_ack
+        );
+        assert_eq!(
+            delegation_event_count(&fixture, delegation_id),
+            delegation_events_before_ack
+        );
+        let delegation_after_ack = fixture
+            .state
+            .store
+            .find_delegation_for_account(delegation_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(delegation_after_ack.state, delegation_before_ack.state);
+        assert!(updates.try_recv().is_err());
+        assert!(chats.try_recv().is_err());
+        reader.task.abort();
+        let _ = reader.task.await;
+    }
+
+    #[tokio::test]
     async fn daemon_reader_late_ack_after_real_chat_stop_timeout_converges_same_generation() {
         use crate::delegation_db::CancelTargetOutcome;
 

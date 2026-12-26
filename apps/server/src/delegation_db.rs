@@ -6758,24 +6758,25 @@ impl Store {
             return Ok(None);
         }
         // ABA guard: the chat_stop_ack wire has no cancel_id / attempt sequence.
-        // If an earlier current_turn cancel attempt bound this same (session,
-        // request), a late ACK cannot be attributed to the remaining candidate;
-        // refuse conservatively instead of guessing.
+        // `chat_events(kind = 'stop_requested')` rows are only written by
+        // `begin_cancel_operation` and the ordinary ADR-0018 stop_chat path, and
+        // are never deleted. If any other `stop_requested` row exists on this
+        // same (session, request), an earlier stop attempt existed (either an
+        // earlier `#114` `current_turn` cancel or an ordinary
+        // `POST /api/sessions/{id}/stop`); a late ACK cannot be attributed to
+        // the remaining candidate, so refuse conservatively instead of guessing.
+        // A normal single cancellation has exactly one `stop_requested` row (this
+        // cancel's exclusive marker) and is unaffected.
         let ambiguous_same_turn_retry: i64 = tx.query_row(
             "SELECT EXISTS(
                  SELECT 1
-                 FROM cancel_operation_targets prior
-                 JOIN cancel_operations prior_op ON prior_op.cancel_id = prior.cancel_id
-                 JOIN chat_events marker
-                   ON marker.session_id = ?1
-                  AND marker.request_id = ?2
-                  AND marker.kind = 'stop_requested'
-                  AND marker.event_id = 'cancel:' || prior.cancel_id || ':stop_requested'
-                 WHERE prior.delegation_id = ?3
-                   AND prior_op.scope = 'current_turn'
-                   AND prior.cancel_id <> ?4
+                 FROM chat_events
+                 WHERE session_id = ?1
+                   AND request_id = ?2
+                   AND kind = 'stop_requested'
+                   AND seq <> ?3
              )",
-            params![child_session_id, ack.request_id, delegation.id, cancel_id],
+            params![child_session_id, ack.request_id, binding.stop_requested_seq],
             |row| row.get(0),
         )?;
         if ambiguous_same_turn_retry != 0 {
