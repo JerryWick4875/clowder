@@ -2311,7 +2311,18 @@ async fn bridge_shutdown_report_exposes_handoff_metrics_without_sensitive_paths(
     assert_eq!(default_report.handoff_metrics.peak_occupied, 0);
     assert_eq!(default_report.handoff_metrics.overflow_entries_recorded, 0);
     assert_eq!(default_report.handoff_metrics.overflow_saturated_events, 0);
+    assert_eq!(
+        default_report.handoff_metrics.overflow_contention_bailouts,
+        0
+    );
+    assert_eq!(
+        default_report
+            .handoff_metrics
+            .overflow_token_exhausted_events,
+        0
+    );
     assert!(!default_report.handoff_metrics.overflow_active);
+    assert!(!default_report.handoff_metrics.overflow_observed());
     let default_dbg = format!("{default_report:?}");
     assert!(!default_dbg.contains('/'), "{default_dbg}");
     assert!(default_dbg.contains("handoff_metrics"));
