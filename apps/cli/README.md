@@ -77,6 +77,20 @@ token 只从 profile 读取并放在 HTTPS `Authorization: Bearer` 请求头，�
 
 过期或已撤销 token 的查询返回 `{"error":"unauthenticated"}`、退出码 `4`，不会自动刷新 token、重试写操作或修改 profile。
 
+## 用 chat start 发起任务
+
+使用已获 `read_targets` 和 `write_sessions` 权限的 profile，从 `query environments` 和 `query instances` 取得环境与实例 ID。指定目标机器上的工作目录和消息即可启动任务。
+
+```bash
+cargo run --locked -p clowder-cli -- chat start --profile work --environment ENV_ID --instance INSTANCE_ID --directory /workspace/project --text '检查本周的提交'
+```
+
+CLI 用同一份 profile 核对环境是否在线、实例是否可用，再用实例列表的连接代次做只读 `target-check`。它只采用本次检查返回的规范目录和模型，最后最多提交一次消息。可用 `--profile-file` 和 `--ca-cert` 指定 profile 文件和 CA。无需也不能传 `--generation`、`--canonical-directory`、`--session` 或 `--request-id`。
+
+- 只有一个模型时可省略 `--provider` 和 `--model`。指定时二者必须一起传。多个模型时按 `query target-check` 返回的 `provider_id` 和 `id` 选择。
+- `variants` 为空时只能用 `default`，只有一项时可省略 `--variant`，多项时必须明确指定。选择有歧义时退出码为 `2`。模型或变体不可用、目录不符、代次变化时退出码为 `5`。预检失败不会提交消息。
+- `--key` 沿用下文的幂等规则。发送消息时若未收到响应，CLI 返回 `network` 和 `uncertain`，退出码为 `3`。收到响应头后读体失败或响应非 JSON 时返回 `invalid_response`，退出码为 `5`。两种情况都保留本次 `request_id`，请用 `query request-state --profile work --request REQUEST_ID` 只读核对。CLI 不自动重试或切换账号。
+
 ## chat submit、续聊与恢复
 
 `chat submit` 和 `chat continue` 每次只发送一个 HTTPS POST。`--key` 是 owner-scoped client idempotency key，重复 key 和相同参数返回原 request，参数 fingerprint 改变返回 `idempotency_conflict`。Server 的作用域是 owner，profile 不会自动形成服务端命名空间。不同 profile 使用手写 key 时请自行加入 profile 前缀。网络断线不会自动重发。使用 `query request-state` 读取权威状态（恢复场景见下节「恢复查询」），使用 `query session-events --after-seq CURSOR` 按游标恢复事件，不会重复已经确认的事件。
