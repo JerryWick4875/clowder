@@ -1,4 +1,4 @@
-import { Badge, Button, Dialog } from '@clowder/ui'
+import { Badge, Button, Dialog, Textarea } from '@clowder/ui'
 import { Workflow } from 'lucide-react'
 import { useLayoutEffect, useRef, useState, type ComponentProps } from 'react'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
@@ -73,6 +73,7 @@ interface PreviewProps {
   parentSessionId: string
   csrfToken: string
   onSessionExpired: () => void
+  onConfirm?: (preview: DelegationPreviewSnapshot, task: string) => void
   onPreviewChange?: (preview: DelegationPreviewSnapshot | null) => void
 }
 
@@ -81,7 +82,7 @@ export function DelegationPreview({
 }: PreviewProps & Pick<ComponentProps<typeof TargetSelection>, 'connection' | 'environments'>) {
   return (
     <Dialog key={parentSessionId} trigger={<><Workflow aria-hidden />委派</>} title="核对委派目标"
-      description="选择运行环境和工具，校验目录后选择模型。本次只预览，不会创建子任务。">
+      description="选择运行环境和工具，校验目录后选择模型。核对目标后，确认派发才会创建子任务。">
       <TargetSelection {...props} renderDelegationPreview={(target, tool) => (
         <Preview key={JSON.stringify([target, tool])} tool={tool} {...props} parentSessionId={parentSessionId} target={target}
           onPreviewChange={onPreviewChange} />
@@ -91,8 +92,10 @@ export function DelegationPreview({
 }
 
 function Preview({
-  target, tool, parentSessionId, csrfToken, onSessionExpired, onPreviewChange,
+  target, tool, parentSessionId, csrfToken, onSessionExpired, onPreviewChange, onConfirm,
 }: PreviewProps & { target: ChatTarget; tool: string }) {
+  const [task, setTask] = useState('')
+  const bytes = new TextEncoder().encode(task).byteLength
   const message = useRef<HTMLDivElement>(null)
   const [snapshot, setSnapshot] = useState<DelegationPreviewSnapshot | null>(null)
   const [error, setError] = useState('')
@@ -121,12 +124,13 @@ function Preview({
       window.removeEventListener('online', reconnect)
     }
   }, [])
+  function expire() {
+    setSnapshot(null)
+    setError('预览已过期，请重新核对目标。')
+  }
+
   useLayoutEffect(() => {
     if (!snapshot) return
-    function expire() {
-      setSnapshot(null)
-      setError('预览已过期，请重新核对目标。')
-    }
     const deadline = snapshot.expiresAt * 1000
     const remaining = deadline - Date.now()
     if (remaining <= 0) return expire()
@@ -186,7 +190,7 @@ function Preview({
     <>
       <Button variant="primary" busy={busy} disabled={offline} onClick={resolve}>核对目标</Button>
       {error && <div ref={message} role="alert" className={styles.error}>{error}</div>}
-      {result && (
+      {snapshot && result && (
         <div ref={message} className={styles.capabilityMatrixGroup} role="status">
           <div className={styles.statusRow}>
             <Badge tone="success">委派目标已核对</Badge>
@@ -206,6 +210,18 @@ function Preview({
             return labels.length > 0 && <span key={state}>{label}　{labels.join('、')}</span>
           })}
         </div>
+      )}
+      {snapshot && onConfirm && (
+        <>
+          <Textarea label="委派任务" rows={3} value={task}
+            onChange={(event) => setTask(event.target.value)} />
+          <span role="status">{bytes} / 6000 字节{bytes > 6000 && '，请缩短任务'}</span>
+          <Button variant="primary" disabled={!task.trim() || bytes > 6000}
+            onClick={() => {
+              if (Date.now() >= snapshot.expiresAt * 1000) return expire()
+              if (navigator.onLine && task.trim() && bytes <= 6000) onConfirm(snapshot, task)
+            }}>确认派发</Button>
+        </>
       )}
     </>
   )
