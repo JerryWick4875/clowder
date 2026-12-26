@@ -5420,7 +5420,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
         return EAGAIN;
     }
     int rc;
-    if (thread_matches_prefix("CLOWDER_TEST_PTHREAD_START_GATE_PREFIX", NULL)) {
+    const char *enable = getenv("CLOWDER_TEST_PTHREAD_START_GATE_ENABLE_FILE");
+    if (thread_matches_prefix("CLOWDER_TEST_PTHREAD_START_GATE_PREFIX", NULL) &&
+        (enable == NULL || path_exists(enable))) {
         struct start_gate_args *gate = (struct start_gate_args *)malloc(sizeof(*gate));
         if (gate == NULL) {
             rc = real_pthread_create(thread, attr, start_routine, arg);
@@ -6958,6 +6960,18 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                     "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
                     "clowder-test-la".to_owned(),
                 ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
+                    "clw-recovery".into(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_DIR",
+                    evidence.path().display().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_ENABLE_FILE",
+                    evidence.path().join("enable").display().to_string(),
+                ),
             ],
         );
         return;
@@ -6965,6 +6979,7 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
     let fail_file = PathBuf::from(
         std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
     );
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
     let work = TempDir::new().unwrap();
     let (_auth_source, auth) = make_auth_file(&work);
     let pid_path = work.path().join("init-child.pid");
@@ -7001,22 +7016,28 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                 // creation and hit the injected EAGAIN instead of reusing an
                 // idle worker.
                 let hold_entered = Arc::new(AtomicUsize::new(0));
-                let hold_release = Arc::new(AtomicBool::new(false));
+                // Also wake the workers on assertion failure so runtime shutdown
+                // cannot obscure the original panic with the child timeout.
+                let hold_release = GateOpenOnDrop {
+                    gate: Arc::new((Mutex::new(false), Condvar::new())),
+                };
                 let mut holds = Vec::new();
                 for _ in 0..8 {
                     let entered = Arc::clone(&hold_entered);
-                    let release = Arc::clone(&hold_release);
+                    let release = Arc::clone(&hold_release.gate);
                     holds.push(tokio::task::spawn_blocking(move || {
                         entered.fetch_add(1, Ordering::SeqCst);
-                        while !release.load(Ordering::SeqCst) {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
+                        let (lock, ready) = &*release;
+                        drop(ready.wait_while(lock.lock().unwrap(), |open| !*open).unwrap());
                     }));
                 }
                 wait_for_condition(Duration::from_secs(3), || {
                     hold_entered.load(Ordering::SeqCst) >= 8
                 })
                 .await;
+                // Let recovery prestart its reserve, then gate every new retry
+                // worker before cancellation publishes the stop and rollback jobs.
+                std::fs::write(evidence.join("enable"), b"").unwrap();
                 std::fs::write(&fail_file_thread, b"4\n").unwrap();
                 let started = Instant::now();
                 launch_task.abort();
@@ -7035,6 +7056,11 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                     !fail_file_thread.exists(),
                     "dedicated-thread and saturated blocking-pool queue fallback must be consumed"
                 );
+                // Include the rendezvous in the original recovery budget.
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let gate_entered = evidence.join("gate-entered");
+                wait_for_condition(remaining(), || gate_entered.exists()).await;
                 assert!(
                     session_root_thread.exists(),
                     "scheduling failure must retain the session directory until retry cleanup"
@@ -7044,14 +7070,15 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                 // the EAGAIN worker-create into a queued fallback rather than a
                 // NoThreads panic; keep every worker occupied while asserting
                 // production recovery completes without that queue.
-                wait_for_condition(Duration::from_secs(4), || {
+                std::fs::write(evidence.join("gate-release"), b"go").unwrap();
+                wait_for_condition(remaining(), || {
                     !pid_alive(pid) && !session_root_thread.exists()
                 })
                 .await;
                 assert!(!pid_alive(pid));
                 assert!(child_waitpid_reaped(pid));
                 assert!(!session_root_thread.exists());
-                hold_release.store(true, Ordering::SeqCst);
+                drop(hold_release);
                 for hold in holds {
                     let _ = hold.await;
                 }
