@@ -1628,6 +1628,10 @@ pub(crate) enum CancelTransportFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CancelTargetSettlementInput {
     ChatStopAck(StopOutcome),
+    /// Late same-generation `chat_stop_ack` consumed only after timeout
+    /// settlement. Rejections from a late ACK always converge to `failed`; the
+    /// in-flight `NotActive` lifecycle-derived branches must never be reused.
+    LateChatStopAck(StopOutcome),
     ChatStopTransportError(CancelTransportFailure),
     DelegationCancelAck {
         outcome: DelegationCancelAckOutcome,
@@ -6505,6 +6509,29 @@ impl Store {
                 Some("query_failed".to_owned()),
                 Some("stop_failed"),
             ),
+            CancelTargetSettlementInput::LateChatStopAck(outcome) => match outcome {
+                StopOutcome::Accepted => (CancelTargetOutcome::Cancelling, None, None),
+                StopOutcome::Unauthorized => (
+                    CancelTargetOutcome::Failed,
+                    Some("binding_mismatch".to_owned()),
+                    Some("unauthorized"),
+                ),
+                StopOutcome::Conflict => (
+                    CancelTargetOutcome::Failed,
+                    Some("invalid_state_transition".to_owned()),
+                    Some("conflict"),
+                ),
+                StopOutcome::Failed => (
+                    CancelTargetOutcome::Failed,
+                    Some("query_failed".to_owned()),
+                    Some("stop_failed"),
+                ),
+                StopOutcome::NotActive => (
+                    CancelTargetOutcome::Failed,
+                    Some("invalid_state_transition".to_owned()),
+                    Some("not_active"),
+                ),
+            },
             CancelTargetSettlementInput::ChatStopTransportError(failure) => match failure {
                 CancelTransportFailure::Timeout => (
                     CancelTargetOutcome::Unconfirmed,
@@ -6767,7 +6794,7 @@ impl Store {
             &tx,
             cancel_id,
             &delegation.id,
-            CancelTargetSettlementInput::ChatStopAck(ack.outcome),
+            CancelTargetSettlementInput::LateChatStopAck(ack.outcome),
             now,
         )?;
         if !settled.updated {
