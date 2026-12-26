@@ -369,6 +369,23 @@ body {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.sessionText .sessionActivity {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sessionActivity span {
+  font-weight: 600;
+}
+.sessionActivity [data-state='waiting'],
+.sessionActivity [data-state='verify'] {
+  color: var(--warning);
+}
+.sessionActivity [data-state='running'] {
+  color: var(--success);
+}
+.sessionActivity [data-state='failed'] {
+  color: var(--danger);
+}
 .sessionButton .sessionText strong {
   font-weight: 500;
 }

@@ -2649,6 +2649,7 @@ async function openMobileChat(uncertain = false) {
       return json(409, {})
     }
     reads.push(url)
+    if (url === '/api/session-activity') return json(200, { items: [] })
     const gate = gates.get(url)
     if (gate) return gate
     if (url === '/api/auth/session') return json(200, login)
@@ -2689,6 +2690,7 @@ test('foreground_reconciles_once', async () => {
     '/api/environments',
     '/api/sessions/clw_ses_recovery',
     '/api/sessions/clw_ses_recovery/events?after_seq=0&limit=200',
+    '/api/session-activity',
   ])
   expect(screen.getByText('已处理')).toBeTruthy()
   expect(screen.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
@@ -2810,7 +2812,7 @@ test.each(['session', 'detail', 'cursor gap', 'event read'])('recovery stays rea
   gates.clear()
   reads.length = 0
   await user.click(screen.getByRole('button', { name: '重新核对' }))
-  expect(reads.at(-1)).toBe(events)
+  expect(reads.slice(-2)).toEqual([events, '/api/session-activity'])
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
   expect(writes).toEqual([])
 })
@@ -2871,13 +2873,13 @@ test('reselecting the same session discards an older check even if it returns 40
   expect(box.value).toBe('未发草稿')
 })
 
-test('with no selected session only identity and directory are rechecked', async () => {
+test('with no selected session only identity, directory and activity are rechecked', async () => {
   const { user, reads, writes, box } = await openMobileChat()
   await user.click(screen.getByRole('button', { name: '新会话' }))
   await user.type(box, '新会话输入')
   reads.length = 0
   await act(async () => resumePage())
-  expect(reads).toEqual(['/api/auth/session', '/api/environments'])
+  expect(reads).toEqual(['/api/auth/session', '/api/environments', '/api/session-activity'])
   expect(box.value).toBe('新会话输入')
   expect(writes).toEqual([])
 })
@@ -2988,4 +2990,31 @@ test('a verified login alone keeps writes blocked during WSS reconnect', async (
   expect(screen.getByRole('button', { name: '仅允许这一次' })).toHaveProperty('disabled', true)
   expect(box.value).toBe('未发草稿')
   expect(writes).toEqual([])
+})
+
+test.each([
+  ['/api/auth/session', false],
+  ['/api/environments', false],
+  ['/api/sessions/clw_ses_recovery', true],
+] as const)('回前台 %s 失败，仅登录与环境均核对通过后恢复活动读取，详情写入保持暂停', async (url, verified) => {
+  const { gates, Socket, reads, other, box, writes } = await openMobileChat()
+  gates.set(url, Promise.resolve(json(500, {})))
+  vi.useFakeTimers()
+  try {
+    await act(async () => resumePage())
+    const activities = () => reads.filter((path) => path === '/api/session-activity').length
+    expect(activities()).toBe(verified ? 1 : 0)
+    await act(async () => Socket.instances[0]!.serverMessage({
+      type: 'chat_event', session_id: other.id, request_id: 'other_request', seq: 1,
+      event: { kind: 'status', status: 'running' },
+    }))
+    expect(activities()).toBe(verified ? 2 : 0)
+    await act(async () => vi.advanceTimersByTimeAsync(15_000))
+    expect(activities()).toBe(verified ? 3 : 0)
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+    expect(box.value).toBe('未发草稿')
+    expect(writes).toEqual([])
+  } finally {
+    vi.useRealTimers()
+  }
 })

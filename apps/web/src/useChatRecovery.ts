@@ -14,6 +14,7 @@ export function useChatRecovery(
   refresh: () => Promise<Outcome>,
 ) {
   const [phase, setPhase] = useState<Phase>('ready')
+  const [accountReady, setAccountReady] = useState(true)
   const blocked = useRef(false)
   const current = useRef<AbortController | null>(null)
   const changed = useRef(false)
@@ -25,6 +26,7 @@ export function useChatRecovery(
     current.current = null
     invalidate()
     blocked.current = true
+    setAccountReady(false)
     setPhase('stale')
   }, [invalidate])
 
@@ -34,10 +36,13 @@ export function useChatRecovery(
     current.current = controller
     invalidate()
     blocked.current = true
+    setAccountReady(false)
     setPhase('checking')
+    let verified = false
     let result: Outcome = 'failed'
     try {
       if (!(await revalidate(controller.signal)) || controller.signal.aborted) return
+      verified = true
       changed.current = false
       let outcome = await refresh()
       if (outcome === 'failed' || controller.signal.aborted) return
@@ -53,6 +58,9 @@ export function useChatRecovery(
         current.current = null
         const next = result === 'ready' && channel.current === 'reconnecting' ? 'stale' : result
         blocked.current = next !== 'ready'
+        // A detail failure blocks writes but does not invalidate the login
+        // and environment checks that finished in this same recovery pass.
+        setAccountReady(verified && channel.current !== 'reconnecting')
         setPhase(next)
       }
     }
@@ -108,5 +116,5 @@ export function useChatRecovery(
     return true
   }
 
-  return { phase, blocked, deferRefresh, recover }
+  return { phase, accountReady, blocked, deferRefresh, recover }
 }
