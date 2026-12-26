@@ -7867,15 +7867,30 @@ fn handle_chat_sync_batch(
     acks
 }
 
+// Protocol v1 defaults an omitted supports_interrupt to false. Read only
+// field presence alongside the typed frame so an explicit false remains
+// authoritative without changing shared decoding or validation.
+#[derive(serde::Deserialize)]
+struct SyncInterruptDeclarations {
+    sessions: Vec<SyncInterruptDeclaration>,
+}
+
+#[derive(serde::Deserialize)]
+struct SyncInterruptDeclaration {
+    supports_interrupt: Option<bool>,
+}
+
 fn handle_chat_sync_done(
     state: &AppState,
     connection_environment_id: &str,
     connection_system_account: &str,
     generation: u64,
     done: ChatSyncDone,
+    declarations: SyncInterruptDeclarations,
 ) -> Vec<(i64, String, bool)> {
     let mut pending = Vec::new();
     if !validate_chat_sync_done(&done)
+        || done.sessions.len() != declarations.sessions.len()
         || done.environment_id != connection_environment_id
         || done.connection_generation != generation
         || done.expected_system_account != connection_system_account
@@ -7893,7 +7908,7 @@ fn handle_chat_sync_done(
             .with_generation_current(connection_environment_id, generation, || {
                 let mut updates: Vec<SyncCapabilityUpdate> = Vec::new();
                 let mut reconciled_delegations: Vec<String> = Vec::new();
-                for status in done.sessions {
+                for (status, declaration) in done.sessions.into_iter().zip(declarations.sessions) {
                     let needs_verification =
                         matches!(status.state, ChatSyncSessionState::NeedsVerification)
                             && !matches!(
@@ -7952,7 +7967,7 @@ fn handle_chat_sync_done(
                                         SyncCapabilityUpdate::LegacyInstanceCompat {
                                             instance_id: applied.instance_id.clone(),
                                             interactions: status.interactions.clone(),
-                                            supports_interrupt: status.supports_interrupt,
+                                            supports_interrupt: declaration.supports_interrupt,
                                         }
                                     }
                                 },
@@ -8052,12 +8067,12 @@ fn handle_chat_sync_done(
 /// the instance record; the Daemon-reported projection is stored at the
 /// session layer so it only narrows that session.
 enum SyncCapabilityUpdate {
-    /// Legacy Daemon (no `capabilities` field): compat refreshes the instance
-    /// record exactly as before #92.
+    /// Legacy sync refreshes compat fields. An absent interrupt declaration
+    /// clears stale support without asserting that the instance rejects it.
     LegacyInstanceCompat {
         instance_id: String,
         interactions: Vec<String>,
-        supports_interrupt: bool,
+        supports_interrupt: Option<bool>,
     },
     /// Current Daemon or `NeedsVerification`: update scoped to one session.
     Session {
@@ -8270,6 +8285,7 @@ async fn run_daemon_reader<St>(
                             }
                         } else if let Ok(done) = serde_json::from_str::<ChatSyncDone>(text.as_str())
                             && done.message_type == CHAT_SYNC_DONE_TYPE
+                            && let Ok(declarations) = serde_json::from_str::<SyncInterruptDeclarations>(text.as_str())
                         {
                             let rebound = handle_chat_sync_done(
                                 &state,
@@ -8277,6 +8293,7 @@ async fn run_daemon_reader<St>(
                                 &system_account,
                                 generation,
                                 done,
+                                declarations,
                             );
                             recovery.confirm(&state, &environment_id, &system_account, generation, rebound);
                         } else if let Some(frame_type) = frame_type
@@ -19032,6 +19049,11 @@ mod daemon_connection_tests {
                     capabilities: None,
                 }],
             },
+            SyncInterruptDeclarations {
+                sessions: vec![SyncInterruptDeclaration {
+                    supports_interrupt: Some(true),
+                }],
+            },
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
@@ -19240,6 +19262,11 @@ mod daemon_connection_tests {
                     capabilities: None,
                 }],
             },
+            SyncInterruptDeclarations {
+                sessions: vec![SyncInterruptDeclaration {
+                    supports_interrupt: Some(true),
+                }],
+            },
         );
         let outbound = tokio::time::timeout(
             Duration::from_secs(2),
@@ -19291,6 +19318,11 @@ mod daemon_connection_tests {
                     interactions: vec![],
                     supports_interrupt: true,
                     capabilities: None,
+                }],
+            },
+            SyncInterruptDeclarations {
+                sessions: vec![SyncInterruptDeclaration {
+                    supports_interrupt: Some(true),
                 }],
             },
         );
@@ -19832,6 +19864,11 @@ mod daemon_connection_tests {
                             interactions: vec![],
                             supports_interrupt: true,
                             capabilities: None,
+                        }],
+                    },
+                    SyncInterruptDeclarations {
+                        sessions: vec![SyncInterruptDeclaration {
+                            supports_interrupt: Some(true),
                         }],
                     },
                 );
