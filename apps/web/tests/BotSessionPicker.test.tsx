@@ -1386,3 +1386,25 @@ test('窄屏预览只允许返回或确认，改用普通目标须从已确认�
   expect(message).toHaveProperty('value', '待核对')
   expect(posts(calls)).toHaveLength(0)
 })
+
+test('unsupported_tool_shows_reason', async () => {
+  const user = userEvent.setup()
+  const calls = installFetch((url, init) => {
+    if (url === '/api/bots') return json(200, { bots: [bot()] })
+    if (url === '/api/sessions' && init?.method === 'POST') {
+      return json(422, { error: 'capability_unsupported', state: 'failed' })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    throw new Error('unexpected request ' + url)
+  })
+  render(<Harness />)
+  await enterBotModeAndPick(user)
+  await user.click(screen.getByRole('radio', { name: /新建会话/ }))
+  const draft = screen.getByRole('textbox', { name: '消息' })
+  await user.type(draft, '先核对')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByText(/当前目标不支持 Bot 职责说明/)).toBeTruthy()
+  expect(draft).toHaveProperty('value', '先核对')
+  expect(posts(calls)).toHaveLength(1)
+  expect(screen.queryByText(/先看日志再动手/)).toBeNull()
+})

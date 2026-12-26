@@ -66,6 +66,10 @@ const CODEX_RECOVERY_GENERATION: u64 = 1;
 pub struct CodexStubFactory;
 
 impl AdapterFactory for CodexStubFactory {
+    fn supports_bot_prompt(&self, def: &InstanceDef) -> bool {
+        def.tool == self.tool_id()
+    }
+
     fn tool_id(&self) -> &str {
         TOOL_CODEX
     }

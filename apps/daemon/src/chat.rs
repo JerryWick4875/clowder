@@ -123,6 +123,25 @@ fn valid_model_label(value: &str, max_chars: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+// Only the adapter input is structured. Persisted text and duplicate checks
+// keep the original message, including when it already looks like JSON.
+fn turn_text(submit: &ChatSubmit) -> String {
+    #[derive(serde::Serialize)]
+    struct BotInput<'a> {
+        bot_prompt: &'a str,
+        user_message: &'a str,
+    }
+
+    match submit.bot_prompt.as_deref() {
+        None | Some("") => submit.text.clone(),
+        Some(bot_prompt) => serde_json::to_string(&BotInput {
+            bot_prompt,
+            user_message: &submit.text,
+        })
+        .expect("a pair of strings always serializes to JSON"),
+    }
+}
+
 fn model_effort(variant: &str) -> Option<String> {
     match variant {
         "" | "default" => None,
@@ -6699,7 +6718,7 @@ impl ChatService {
             .or_else(|| model_effort(&submit.variant));
         let turn_request = TurnRequest {
             bot_prompt: submit.bot_prompt.clone().filter(|s| !s.is_empty()),
-            text: submit.text.clone(),
+            text: turn_text(submit),
             model: model.clone(),
             effort,
             config_options: options.config_options.clone(),

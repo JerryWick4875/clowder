@@ -248,6 +248,9 @@ for line in sys.stdin:
             while True:
                 time.sleep(1)
     elif method == "turn/start":
+        if behavior == "bot":
+            with open(os.path.join(os.path.dirname(__file__), "turns.jsonl"), "a") as f:
+                print(json.dumps(params), file=f)
         if behavior == "hang-turn-start":
             continue
         if behavior == "ignore-sigterm-hang-turn-start":
@@ -16293,4 +16296,42 @@ fn codex_custom_child_rejected_when_both_drivers_unavailable() {
         .unwrap();
     assert!(weak.upgrade().is_none());
     assert!(!pid_alive(guard.pid) && child_waitpid_reaped(guard.pid));
+}
+
+#[path = "support/bot_prompt.rs"]
+mod bot_prompt;
+
+#[tokio::test]
+async fn codex_bot_prompt_reaches_turn_start_once() {
+    let work = TempDir::new().unwrap();
+    let project = make_project(&work);
+    let def = InstanceDef {
+        id: "codex-work".into(),
+        tool: "codex".into(),
+        binary: write_fake_codex_script(work.path(), "codex-cli 0.179.0"),
+        args: vec!["--fake-behavior=bot".into()],
+        env_allowlist: Vec::new(),
+        config_sources: vec![ConfigSource {
+            kind: ConfigSourceKind::CodexAuthReadOnlyMount,
+            path: Some(make_auth_file(&work).1),
+            endpoint: None,
+        }],
+        root: work.path().join("instance-root"),
+        allowed_directories: vec![project.clone()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(current_system_account().unwrap()),
+    };
+    bot_prompt::exercise(def, &project, "gpt-6.3-astra", "low").await;
+    let capture = std::fs::read_to_string(work.path().join("turns.jsonl")).unwrap();
+    bot_prompt::assert_inputs(
+        capture
+            .lines()
+            .map(|line| {
+                let params: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(params["input"].as_array().unwrap().len(), 1);
+                assert_eq!(params["effort"], "low");
+                params["input"][0]["text"].clone()
+            })
+            .collect(),
+    );
 }

@@ -135,6 +135,7 @@ export function BotEditor({
                   </Button>
                 </div>
                 <TargetSelection
+                  hasBotPrompt={prompt.length > 0}
                   key={editor.session}
                   environments={environments}
                   csrfToken={csrfToken}
@@ -211,6 +212,7 @@ export function BotEditor({
                 选择 Bot 使用的运行环境、Agent 实例、工作目录和模型；校验通过后才能创建。
               </p>
               <TargetSelection
+                hasBotPrompt={prompt.length > 0}
                 key={editor.session}
                 environments={environments}
                 csrfToken={csrfToken}

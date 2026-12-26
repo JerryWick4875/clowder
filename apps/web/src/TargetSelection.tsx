@@ -74,6 +74,7 @@ type Validation =
       canonicalDirectory: string
       models: ModelView[]
       capabilities: ParsedTargetCapabilities | null
+      supportsBotPrompt: boolean
     }
 
 const ENVIRONMENT_STATUS_LABEL: Record<TargetEnvironment['status'], string> = {
@@ -210,6 +211,7 @@ function parseCheckResult(
   canonicalDirectory: string
   models: ModelView[]
   capabilities: ParsedTargetCapabilities | null
+  supportsBotPrompt: boolean
 } | null {
   if (!isRecord(value) || !isRecord(value.target) || !Array.isArray(value.models)) return null
   if (
@@ -290,7 +292,12 @@ function parseCheckResult(
       if (capabilities?.fatal) return null
     }
   }
-  return { canonicalDirectory: value.target.canonical_directory, models, capabilities }
+  return {
+    canonicalDirectory: value.target.canonical_directory,
+    models,
+    capabilities,
+    supportsBotPrompt: value.supports_bot_prompt === true,
+  }
 }
 
 function modelSelectionValue(model: { provider_id: string; id: string }): string {
@@ -378,12 +385,14 @@ export function TargetSelection({
   connection,
   onSessionExpired,
   onTargetChange,
+  hasBotPrompt,
   renderDelegationPreview,
 }: {
   environments: TargetEnvironment[] | null
   csrfToken: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  hasBotPrompt?: boolean
   renderDelegationPreview?: (target: ChatTarget, tool: string) => ReactNode
   onTargetChange?: (target: ChatTarget | null) => void
 }) {
@@ -653,6 +662,7 @@ export function TargetSelection({
         canonicalDirectory: parsed.canonicalDirectory,
         models: parsed.models,
         capabilities: parsed.capabilities,
+        supportsBotPrompt: parsed.supportsBotPrompt,
       })
     } catch {
       if (seq === checkEpoch.current) {
@@ -929,6 +939,11 @@ export function TargetSelection({
               {`实际目录：「${visibleValidation.canonicalDirectory}」`}
             </span>
           </div>
+          {hasBotPrompt && !visibleValidation.supportsBotPrompt && (
+            <p role="status" className={styles.error}>
+              当前目标不支持 Bot 职责说明。可保存配置，但发送前需要升级运行环境、改选目标或清空提示词。
+            </p>
+          )}
           {!renderDelegationPreview && showCapabilityMatrix && visibleValidation.capabilities && selectedInstance && (
             <TargetCapabilityMatrix
               groups={[

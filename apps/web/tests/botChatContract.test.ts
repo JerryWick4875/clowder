@@ -244,13 +244,15 @@ describe('botSelectionBindingKey', () => {
 })
 
 describe('botChatErrorReason', () => {
-  test('maps the eight Bot error codes verbatim and ignores unknown or prototype keys', () => {
+  test('maps the nine Bot error codes verbatim and ignores unknown or prototype keys', () => {
     const expected: Record<string, string> = {
       choice_required: '请明确选择新建会话或继续最近的会话；有多个历史会话时不会自动选择。',
       invalid_choice: '会话选择无效，只能选择新建会话或继续最近会话。',
       choice_requires_bot: '会话选择需要同时指定 Bot。',
       no_session: '该 Bot 没有可继续的历史会话，请改为新建会话。',
       choice_conflict: '新建会话不能再指定历史会话，请重新选择。',
+      capability_unsupported:
+        '当前目标不支持 Bot 职责说明。请升级运行环境，或修改 Bot 目标或清空提示词后新建会话。',
       bot_disabled: '该 Bot 已禁用，不能用于新会话；请先在 Bot 管理中启用。',
       bot_deleted: '该 Bot 已删除，不能用于新会话；历史会话仍可查看。',
       not_found: 'Bot 或会话不存在，或不属于当前账号。',

@@ -673,7 +673,7 @@ fn build_registry(factory: Arc<dyn AdapterFactory>) -> Arc<AdapterRegistry> {
 }
 
 #[tokio::test]
-async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_opencode() {
+async fn bot_turn_receives_prompt_once() {
     let work = TempDir::new().unwrap();
     let state_dir = make_state_dir(&work, "state");
     let project = make_project_dir(&work, "project");
@@ -763,7 +763,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
         provider_id: "fake-provider".into(),
         model_id: "fake-model-1".into(),
         variant: "high".into(),
-        text: "hello fake adapter".into(),
+        text: "  你好 \"hello\"\n🌱 ".into(),
 
         references: Vec::new(),
     };
@@ -809,13 +809,63 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
         assert_eq!(st.created_sessions.len(), 1);
         assert_eq!(st.opened_turns.len(), 1);
         let turn = &st.opened_turns[0].request;
-        assert_eq!(turn.text, "hello fake adapter");
+        assert_eq!(
+            turn.text,
+            r#"{"bot_prompt":"职责\n test","user_message":"  你好 \"hello\"\n🌱 "}"#
+        );
+        for event in [ack, text_evt, terminal] {
+            assert!(!event.to_string().contains("职责"));
+        }
         assert_eq!(turn.bot_prompt.as_deref(), Some("职责\n test"));
         assert!(!format!("{turn:?}").contains("职责"));
     }
     target_registry.shutdown().await;
     chat.shutdown().await;
     assert_eq!(fake_state.lock().unwrap().shutdown_count, 2);
+}
+
+#[tokio::test]
+async fn unsupported_bot_prompt_rejected_before_native_session() {
+    let work = TempDir::new().unwrap();
+    let state_dir = make_state_dir(&work, "state");
+    let project = make_project_dir(&work, "project");
+    let state = Arc::new(Mutex::new(FakeToolState::default()));
+    let factory = FakeAdapterFactory::new(
+        "legacy",
+        ProcessLifecyclePolicy::LongLivedShared,
+        Arc::clone(&state),
+    );
+    let def = make_instance_def(&work, "legacy", "legacy", work.path().join("bin"));
+    let chat = Arc::new(
+        ChatService::new("env_fake", account(), vec![def], &state_dir)
+            .unwrap()
+            .with_adapter_registry(build_registry(Arc::new(factory))),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let request = ChatSubmit {
+        bot_prompt: Some("x".repeat(4096)),
+        message_type: CHAT_SUBMIT_TYPE.into(),
+        request_id: "req_bot_prompt_legacy".into(),
+        session_id: "clw_ses_bot".into(),
+        environment_id: "env_fake".into(),
+        instance_id: "legacy".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(account()),
+        allow_create_session: true,
+        provider_id: "fake-provider".into(),
+        model_id: "fake-model-1".into(),
+        variant: "high".into(),
+        text: "user".into(),
+        references: Vec::new(),
+    };
+    Arc::clone(&chat).handle_submit(request, tx).await;
+    let ack = recv_type(&mut rx, "chat_ack").await;
+    assert_eq!(ack["ok"], false);
+    assert_eq!(ack["error"], "capability_unsupported");
+    assert_eq!(state.lock().unwrap().launch_count, 0);
+    assert!(state.lock().unwrap().created_sessions.is_empty());
+    assert!(state.lock().unwrap().opened_turns.is_empty());
+    chat.shutdown().await;
 }
 
 #[tokio::test]
