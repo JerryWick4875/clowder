@@ -1,12 +1,18 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use clowder_protocol::ChatEventData;
+use clowder_protocol::{ChatEventData, TargetResponse};
 use serde::Serialize;
+use tokio::sync::OnceCell;
 
 use super::{AppState, AuthContext, error_response};
-use crate::db::{Store, StoreError};
+use crate::db::{ChatSessionRecord, Store, StoreError};
+use crate::targets::{PendingProbeCheck, PendingProbeGroup, PendingProbeUpdate, PendingTurn};
 
 #[derive(Serialize)]
 struct SessionActivity {
@@ -33,6 +39,8 @@ struct Pending {
     kind: String,
     #[serde(skip)]
     generation: i64,
+    #[serde(skip)]
+    request_id: String,
     #[serde(flatten)]
     controller: Option<Controller>,
 }
@@ -71,7 +79,7 @@ WITH events AS (
     WHERE s.account_id = ?1 GROUP BY i.session_id
 )
 SELECT s.id AS session_id, max(s.updated_at, r.last_turn, coalesce(t.last_interaction, s.updated_at)) AS activity_time,
-       i.interaction_id, i.kind, i.state AS interaction_state, coalesce(r.progress, 0) AS progress,
+       i.interaction_id, i.kind, i.request_id, i.state AS interaction_state, coalesce(r.progress, 0) AS progress,
        s.environment_id, s.instance_id, i.connection_generation,
        CASE WHEN i.state = 'pending' AND i.kind = 'question' THEN i.spec_json END AS question,
        r.state AS request_state, terminal.payload AS terminal,
@@ -236,6 +244,7 @@ fn read_activity(
                     interaction_id,
                     kind: row.get("kind")?,
                     generation: row.get("connection_generation")?,
+                    request_id: row.get("request_id")?,
                     controller,
                 });
             }
@@ -298,4 +307,225 @@ pub(super) async fn list(
         }
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
+}
+
+// Use the same ownership, controller and turn checks as the inbox, before
+// the capability filter. Never hold the database lock over a network await.
+fn pending_requests(
+    store: &Store,
+    owner: i64,
+    generation: u64,
+) -> Result<HashMap<String, PendingTurn>, StoreError> {
+    Ok(store
+        .session_activity(owner)?
+        .into_iter()
+        .filter_map(|item| {
+            let mut pending = item
+                .pending
+                .into_iter()
+                .filter(|p| u64::try_from(p.generation) == Ok(generation))
+                .peekable();
+            let request_id = pending.peek()?.request_id.clone();
+            let kinds = pending.map(|entry| entry.kind).collect();
+            Some((item.session_id, PendingTurn { request_id, kinds }))
+        })
+        .collect())
+}
+
+#[derive(Default)]
+struct PendingProbe {
+    group: Arc<PendingProbeGroup>,
+    response: OnceCell<Option<TargetResponse>>,
+}
+
+// One reader owns the entire recovery round. Dropping the reader aborts
+// outstanding checks. OnceCell coalesces a target even across sync chunks.
+#[derive(Default)]
+pub(super) struct PendingRecovery {
+    awaiting: HashMap<String, String>,
+    reserved: HashMap<String, String>,
+    probes: HashMap<(String, String), Arc<PendingProbe>>,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl PendingRecovery {
+    pub(super) fn new(cursors: Vec<crate::db::SyncSessionCursorRecord>) -> Self {
+        Self {
+            awaiting: cursors
+                .into_iter()
+                .filter(|c| c.unverified_request_id.is_none())
+                .filter_map(|c| Some((c.session_id, c.active_request_id?)))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn confirm(
+        &mut self,
+        state: &AppState,
+        environment_id: &str,
+        account: &str,
+        generation: u64,
+        rebound: Vec<(i64, String, bool)>,
+    ) {
+        let mut owners = HashMap::<_, HashMap<_, _>>::new();
+        for (owner, id, needs_probe) in rebound {
+            if let Some(instance) = self.reserved.remove(&id) {
+                state.targets.update_pending_probe(
+                    environment_id,
+                    generation,
+                    &instance,
+                    &id,
+                    PendingProbeUpdate::Invalidate,
+                );
+            } else if let Some(request) = self.awaiting.remove(&id)
+                && needs_probe
+            {
+                owners.entry(owner).or_default().insert(id, request);
+            }
+        }
+        for (owner, ids) in owners {
+            let Ok(mut pending) = pending_requests(&state.store, owner, generation) else {
+                continue;
+            };
+            let mut groups = HashMap::<_, Vec<_>>::new();
+            for (id, request) in ids {
+                let Some(turn) = pending
+                    .remove(&id)
+                    .filter(|turn| turn.request_id == request)
+                else {
+                    continue;
+                };
+                let Ok(Some(session)) = state.store.find_chat_session_for_account(&id, owner)
+                else {
+                    continue;
+                };
+                if session.environment_id == environment_id
+                    && session.system_account == account
+                    && session.continuation_unavailable_reason.is_none()
+                {
+                    groups
+                        .entry((session.instance_id.clone(), session.directory.clone()))
+                        .or_default()
+                        .push((session, turn));
+                }
+            }
+            for (key, mut sessions) in groups {
+                if self.tasks.len() >= super::MAX_CHAT_SYNC_SESSIONS {
+                    return;
+                }
+                let probe = self.probes.entry(key).or_default().clone();
+                sessions.retain(|(session, turn)| {
+                    if !state.targets.update_pending_probe(
+                        environment_id,
+                        generation,
+                        &session.instance_id,
+                        &session.id,
+                        PendingProbeUpdate::Reserve(&probe.group, turn),
+                    ) {
+                        return false;
+                    }
+                    self.reserved
+                        .insert(session.id.clone(), session.instance_id.clone());
+                    true
+                });
+                // A denied chunk must not consume the shared check for a
+                // subsequent session whose projection permits its request.
+                if sessions.is_empty() {
+                    continue;
+                }
+                self.tasks
+                    .spawn(restore_pending(state.clone(), sessions, generation, probe));
+            }
+        }
+        if self.awaiting.is_empty() {
+            self.probes.clear();
+        }
+    }
+}
+
+async fn restore_pending(
+    state: AppState,
+    sessions: Vec<(ChatSessionRecord, PendingTurn)>,
+    generation: u64,
+    probe: Arc<PendingProbe>,
+) {
+    let first = &sessions[0].0;
+    let Some(response) = probe
+        .response
+        .get_or_init(|| probe_pending(&state, first, generation, &probe.group))
+        .await
+    else {
+        return;
+    };
+    let Ok(pending) = pending_requests(&state.store, first.account_id, generation) else {
+        return;
+    };
+    for (session, turn) in sessions {
+        if pending
+            .get(&session.id)
+            .is_some_and(|current| current.request_id == turn.request_id)
+            && response.canonical_directory.as_ref() == Some(&session.canonical_directory)
+            && response.models.iter().any(|m| {
+                m.provider_id == session.provider_id
+                    && m.id == session.model_id
+                    && m.tools
+                    && (m.variants.contains(&session.variant)
+                        || m.variants.is_empty() && session.variant == "default")
+            })
+        {
+            state.targets.update_pending_probe(
+                &session.environment_id,
+                generation,
+                &session.instance_id,
+                &session.id,
+                PendingProbeUpdate::Confirm(response),
+            );
+        }
+    }
+}
+
+async fn probe_pending(
+    state: &AppState,
+    session: &ChatSessionRecord,
+    generation: u64,
+    group: &Arc<PendingProbeGroup>,
+) -> Option<TargetResponse> {
+    // An empty catalog can be a cold start. Never retry an explicit denial.
+    for delay in [0, 1200, 2200] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let (_, response, _, rejected) = state
+            .targets
+            .check_directory_wire_if_pending(
+                &session.environment_id,
+                &session.instance_id,
+                &session.directory,
+                generation,
+                &session.system_account,
+                Some(PendingProbeCheck {
+                    group,
+                    active_requests: &|| {
+                        pending_requests(&state.store, session.account_id, generation).ok()
+                    },
+                }),
+            )
+            .await
+            .ok()?;
+        if rejected
+            || !response.ok
+            || super::validate_model_catalog(&response).is_err()
+            || !response
+                .canonical_directory
+                .as_deref()
+                .is_some_and(super::valid_canonical_directory)
+        {
+            return None;
+        }
+        if !response.models.is_empty() {
+            return Some(response);
+        }
+    }
+    None
 }

@@ -1951,3 +1951,26 @@ test('detail_retry_restores_focus_to_the_selected_interaction', async () => {
   expect(document.activeElement).toBe(target)
   expect(calls).toEqual(Array(2).fill('/api/sessions/clw_ses_a'))
 })
+
+test('rebound_pending_activity_refreshes_the_open_card_before_enabling_reply', async () => {
+  const user = userEvent.setup()
+  const refreshed = deferred<Response>()
+  let reads = 0
+  const view = pendingChat(
+    () => [activity(sessionA.id, [approval])],
+    (url, init) => {
+      expect(url).toBe('/api/sessions/clw_ses_a')
+      expect(init?.method).not.toBe('POST')
+      return ++reads === 1 ? json(200, pendingDetail([permissionInteraction()])) : refreshed.promise
+    },
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  const allow = await screen.findByRole('button', { name: '仅允许这一次' })
+  expect(allow).toHaveProperty('disabled', false)
+  view.rerender(<Chat {...props} environments={[{ ...environments[0]!, connection_generation: 8 }]} />)
+  await waitFor(() => expect(reads).toBe(2))
+  expect(allow).toHaveProperty('disabled', true)
+  refreshed.resolve(json(200, pendingDetail([permissionInteraction({ connection_generation: 8 })])))
+  await waitFor(() => expect(screen.getByRole('button', { name: '仅允许这一次' })).toHaveProperty('disabled', false))
+  expect(reads).toBe(2)
+})

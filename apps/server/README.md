@@ -173,6 +173,8 @@ cargo run --locked -p clowder-server -- serve --help
 
 `pending` 按创建时间、交互 ID 升序列出当前轮可处理的 `interaction_id` 和 `kind`（`permission` 或 `question`）。提问必须能取消或能合法提交所有必填项，才会列入待办。仅当前浏览器控制者可见子会话待办，子项还含 `delegation_id`、`parent_session_id` 和 `controller_epoch`。回复前须重读树和详情，核实控制者及代次后沿用原回复接口的 `X-Controller-Epoch`。详见 [ADR-0032](../../docs/adr/0032-session-activity.md)。
 
+Daemon 重连时，若同步确认原活跃请求仍有可处理的待办，但尚缺本代次实例能力证明，Server 会在后台用已有的 `check_directory` 核对绑定目标。同一连接下，相同实例和目录共用探测。只有模型目录为空时才会在约 1.2 秒和再过 2.2 秒后各补查一次。核对不阻塞同步。只有账号、目录、模型和代次匹配且工具明确支持时，原会话才能恢复相应交互。会话声明只能收窄实例能力。会话明确支持的待办仍须核对实例，同一目标可以共用有效的核对结果。后续实例检查即使未声明能力，也会使先前的恢复结果及尚在途的核对失效，晚到的同步分片同样不能复用。每次核对前都要确认该目标仍有待处理的有效交互。不会自动批准、拒绝或补发决定，已领取或结果不明的交互不会回到待办。
+
 ### Web 直聊（浏览器会话）
 
 详见 [ADR-0016](../../docs/adr/0016-web-direct-chat.md)。以下接口支持浏览器会话；外部 Bearer 按上节 scope 表进入对应读写入口。浏览器写接口同时要求同源 `Origin` 与匹配的 `X-CSRF-Token`，Bearer 写接口不使用 Cookie/CSRF。

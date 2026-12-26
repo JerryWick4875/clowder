@@ -7641,7 +7641,8 @@ fn handle_chat_sync_done(
     connection_system_account: &str,
     generation: u64,
     done: ChatSyncDone,
-) {
+) -> Vec<(i64, String, bool)> {
+    let mut pending = Vec::new();
     if !validate_chat_sync_done(&done)
         || done.environment_id != connection_environment_id
         || done.connection_generation != generation
@@ -7651,7 +7652,7 @@ fn handle_chat_sync_done(
             environment_id = %connection_environment_id,
             "chat sync done rejected: invalid binding or payload"
         );
-        return;
+        return pending;
     }
     let now = auth::now_unix_secs();
     let Some((capabilities_updates, reconciled_delegations)) =
@@ -7724,6 +7725,12 @@ fn handle_chat_sync_done(
                                     }
                                 },
                             };
+                            // A session projection narrows an instance answer. It
+                            // cannot replace an absent directory check.
+                            let needs_probe = applied.rebound_pending
+                                && valid_synced
+                                && (status.capabilities.is_some() || status.interactions.is_empty());
+                            pending.push((applied.account_id, status.session_id.clone(), needs_probe));
                             if valid_synced
                                 && let Ok(Some(delegation_id)) = state
                                     .store
@@ -7763,7 +7770,7 @@ fn handle_chat_sync_done(
             environment_id = %connection_environment_id,
             "chat sync done rejected: connection generation inactive"
         );
-        return;
+        return pending;
     };
     for update in capabilities_updates {
         match update {
@@ -7806,6 +7813,7 @@ fn handle_chat_sync_done(
             crate::delegation::spawn_supplement_materialization(state.clone(), delegation_id);
         }
     }
+    pending
 }
 
 /// One applied sync session's capability refresh. Compatibility fields update
@@ -7870,6 +7878,7 @@ struct DaemonReaderPending {
     git: crate::targets::GitPendingResponses,
     delegation_submit: crate::targets::DelegationSubmitPendingResponses,
     delegation_cancel: crate::targets::DelegationCancelPendingResponses,
+    recovery: session_activity::PendingRecovery,
     delegation_sync_round: Option<crate::delegation::DelegationSyncRound>,
     resolve_outbound: crate::delegation::ResolveOutboundSender,
 }
@@ -7909,6 +7918,7 @@ async fn run_daemon_reader<St>(
         git: git_pending,
         delegation_submit: delegation_submit_pending,
         delegation_cancel: delegation_cancel_pending,
+        mut recovery,
         mut delegation_sync_round,
         resolve_outbound,
     } = pending;
@@ -8013,13 +8023,14 @@ async fn run_daemon_reader<St>(
                         } else if let Ok(done) = serde_json::from_str::<ChatSyncDone>(text.as_str())
                             && done.message_type == CHAT_SYNC_DONE_TYPE
                         {
-                            handle_chat_sync_done(
+                            let rebound = handle_chat_sync_done(
                                 &state,
                                 &environment_id,
                                 &system_account,
                                 generation,
                                 done,
                             );
+                            recovery.confirm(&state, &environment_id, &system_account, generation, rebound);
                         } else if let Ok(raw) = serde_json::from_str::<serde_json::Value>(text.as_str())
                             && let Some(frame_type) = raw.get("type").and_then(|v| v.as_str())
                             && is_delegation_frame_type(frame_type)
@@ -8229,6 +8240,7 @@ struct DaemonConnectionWiring {
     delegation_cancel_pending: crate::targets::DelegationCancelPendingResponses,
     target_invalidated: tokio::sync::watch::Receiver<bool>,
     write_timeout: Duration,
+    recovery: session_activity::PendingRecovery,
     delegation_sync_round: Option<crate::delegation::DelegationSyncRound>,
 }
 
@@ -8260,6 +8272,7 @@ where
         delegation_cancel_pending,
         mut target_invalidated,
         write_timeout,
+        recovery,
         delegation_sync_round,
     } = wiring;
     let mut events = state.presence.subscribe();
@@ -8281,6 +8294,7 @@ where
             git: git_pending,
             delegation_submit: delegation_submit_pending,
             delegation_cancel: delegation_cancel_pending,
+            recovery,
             delegation_sync_round,
             resolve_outbound: resolve_outbound_tx,
         },
@@ -8927,6 +8941,7 @@ async fn handle_daemon_socket(
             delegation_cancel_pending,
             target_invalidated,
             write_timeout: WS_OUTBOUND_WRITE_TIMEOUT,
+            recovery: session_activity::PendingRecovery::new(sync_cursors),
             delegation_sync_round,
         },
     )
@@ -12179,6 +12194,7 @@ mod daemon_connection_tests {
                 delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
+                recovery: Default::default(),
                 delegation_sync_round: None,
             },
         ));
@@ -12350,6 +12366,7 @@ mod daemon_connection_tests {
                 delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_millis(80),
+                recovery: Default::default(),
                 delegation_sync_round: None,
             },
         ));
@@ -13545,6 +13562,7 @@ mod daemon_connection_tests {
                 delegation_cancel_pending: connection.delegation_cancel_pending,
                 target_invalidated: connection.invalidated,
                 write_timeout: Duration::from_secs(2),
+                recovery: Default::default(),
                 delegation_sync_round: Some(round),
             },
         ));
@@ -17241,6 +17259,7 @@ mod daemon_connection_tests {
                     delegation_cancel_pending: connection.delegation_cancel_pending,
                     target_invalidated: connection.invalidated,
                     write_timeout: Duration::from_secs(2),
+                    recovery: Default::default(),
                     delegation_sync_round: None,
                 },
             ));
@@ -17356,6 +17375,7 @@ mod daemon_connection_tests {
                     delegation_cancel_pending: connection.delegation_cancel_pending,
                     target_invalidated: connection.invalidated,
                     write_timeout: Duration::from_millis(200),
+                    recovery: Default::default(),
                     delegation_sync_round: None,
                 },
             ));
@@ -17505,6 +17525,7 @@ mod daemon_connection_tests {
                 git: git_pending,
                 delegation_submit: delegation_submit_pending,
                 delegation_cancel: delegation_cancel_pending,
+                recovery: Default::default(),
                 delegation_sync_round: None,
                 resolve_outbound,
             },

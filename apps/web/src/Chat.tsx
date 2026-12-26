@@ -4836,6 +4836,24 @@ export function Chat({
     expireSession, sessions, environments,
   )
   const { byId, missing, phase } = activity
+  // A Daemon reconnect can rebind a pending interaction without a chat event.
+  // A fresh inbox snapshot triggers at most one detail read for the open card.
+  const checkedActivity = useRef<typeof byId | null>(null)
+  useEffect(() => {
+    if (phase !== 'ready' || checkedActivity.current === byId || !visibleDetail ||
+        detailLoading || activeEnvironment?.status !== 'online') return
+    checkedActivity.current = byId
+    const pending = byId.get(visibleDetail.session.id)?.pending
+    if (pending?.some((item) => visibleDetail.interactions.some((interaction) =>
+      interaction.interaction_id === item.interaction_id && interaction.state === 'pending' &&
+      (interaction.connection_generation !== activeEnvironment.connection_generation ||
+        !activeInteractionCapabilities?.includes(item.kind)),
+    ))) {
+      nextDetailIncremental.current = true
+      setDetailReload((value) => value + 1)
+    }
+  }, [phase, byId, visibleDetail, detailLoading, activeEnvironment, activeInteractionCapabilities])
+
   const [supplementFailed, setSupplementFailed] = useState(false)
   useEffect(() => {
     setSupplementFailed(false)

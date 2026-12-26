@@ -878,6 +878,7 @@ pub struct SyncSessionCursorRecord {
 }
 
 pub struct AppliedSyncStatus {
+    pub(crate) rebound_pending: bool,
     pub account_id: i64,
     pub instance_id: String,
     pub events: Vec<ChatEventRecord>,
@@ -5777,8 +5778,9 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         };
+        let mut rebound_pending = false;
         for interaction_id in active_interactions {
-            tx.execute(
+            rebound_pending |= tx.execute(
                 "UPDATE chat_interactions
                  SET connection_generation = ?1, updated_at = ?2
                  WHERE session_id = ?3 AND environment_id = ?4
@@ -5790,7 +5792,7 @@ impl Store {
                     environment_id,
                     interaction_id
                 ],
-            )?;
+            )? > 0;
         }
         let mut events = Vec::new();
         let continuation_failure = matches!(
@@ -5888,6 +5890,7 @@ impl Store {
         }
         tx.commit()?;
         Ok(Some(AppliedSyncStatus {
+            rebound_pending,
             account_id,
             instance_id,
             events,
