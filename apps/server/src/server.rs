@@ -16168,6 +16168,155 @@ mod daemon_connection_tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancel_http_real_route_capability_gate_and_error_precedence() {
+        use crate::token::Capability::{ControlStop, Delegation, ReadTargets};
+
+        let fixture = connection_fixture();
+        let id = "dlg_cancel_route_0123456789";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            id,
+            "ses_cancel_parent_0123456789",
+            "ses_cancel_child_0123456789",
+            "creq_cancel_route_0123456789",
+            "rk-cancel-route",
+        );
+        let issue = |scopes: &[_]| {
+            let secret = crate::token::generate_token_secret();
+            bearer_context_with_scopes(
+                &fixture,
+                &crate::token::generate_token_id(),
+                &secret,
+                scopes,
+            );
+            secret
+        };
+        let stop_only = issue(&[ControlStop]);
+        let read_only = issue(&[ReadTargets]);
+        let delegation_only = issue(&[Delegation]);
+        let both = issue(&[Delegation, ControlStop]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app =
+            build_router(fixture.state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/api/delegations/{id}/cancel");
+        let bad_query = format!("{url}?bad=1");
+        let bad_id = format!("http://{addr}/api/delegations/bad/cancel");
+        let post = |url: &str, secret: &str| client.post(url).bearer_auth(secret);
+        let keyed = |url: &str, secret: &str| {
+            post(url, secret).header("Idempotency-Key", "idem-cancel-route")
+        };
+        let check = async |request: reqwest::RequestBuilder, status: u16, error: &str| {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status, "expected {error}");
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["error"],
+                error
+            );
+        };
+
+        // Only the outer guard can reject a missing delegation scope before query validation.
+        for secret in [&stop_only, &read_only] {
+            check(post(&bad_query, secret).body("{"), 403, "forbidden").await;
+        }
+        for secret in [&delegation_only, &both] {
+            check(post(&bad_query, secret).body("{"), 400, "invalid_query").await;
+        }
+        let oversized = |url: &str, secret: &str| keyed(url, secret).body(vec![b'x'; 4097]);
+        check(
+            oversized(&bad_id, &delegation_only),
+            400,
+            "invalid_delegation",
+        )
+        .await;
+        check(post(&url, &delegation_only).body("{"), 403, "forbidden").await;
+        check(oversized(&url, &delegation_only), 403, "forbidden").await;
+
+        check(post(&url, &both).body("{"), 400, "invalid_idempotency_key").await;
+        check(keyed(&url, &both).body("{"), 400, "invalid_request").await;
+        check(oversized(&url, &both), 413, "frame_too_large").await;
+
+        // Exactly 4 KiB reaches the transaction. The browser owns this delegation at epoch 1.
+        let mut valid = br#"{"scope":"current_turn","expected_controller_epoch":1}"#.to_vec();
+        valid.resize(4096, b' ');
+        check(
+            keyed(&url, &both).body(valid),
+            409,
+            "stale_controller_epoch",
+        )
+        .await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancel_http_capability_denial_precedes_oversized_body_read() {
+        use crate::token::Capability::{ControlStop, Delegation};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fixture = connection_fixture();
+        let id = "dlg_cancel_body_0123456789";
+        let uri: Uri = format!("/api/delegations/{id}/cancel").parse().unwrap();
+        for (scopes, status, error) in [
+            (&[Delegation][..], StatusCode::FORBIDDEN, "forbidden"),
+            (&[ControlStop][..], StatusCode::FORBIDDEN, "forbidden"),
+            (
+                &[Delegation, ControlStop][..],
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "frame_too_large",
+            ),
+        ] {
+            let context = bearer_context_with_scopes(
+                &fixture,
+                &crate::token::generate_token_id(),
+                &crate::token::generate_token_secret(),
+                scopes,
+            );
+            for declared in [true, false] {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "idempotency-key",
+                    HeaderValue::from_static("idem-cancel-body"),
+                );
+                if declared {
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4097"));
+                }
+                let polled = Arc::new(AtomicBool::new(false));
+                let probe = Arc::clone(&polled);
+                let stream = futures_util::stream::once(async move {
+                    probe.store(true, Ordering::Relaxed);
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 4097]))
+                });
+                let response = crate::delegation::cancel_delegation_http(
+                    State(fixture.state.clone()),
+                    Extension(context.clone()),
+                    AxumPath(id.to_owned()),
+                    headers,
+                    uri.clone(),
+                    axum::body::Body::from_stream(stream),
+                )
+                .await;
+                let (actual, body) = read_response_json(response).await;
+                assert_eq!(actual, status, "scopes={scopes:?}, declared={declared}");
+                assert_eq!(body["error"], error);
+                // Only an authorized request of unknown length needs to poll the stream.
+                assert_eq!(
+                    polled.load(Ordering::Relaxed),
+                    status == StatusCode::PAYLOAD_TOO_LARGE && !declared,
+                    "scopes={scopes:?}, declared={declared}"
+                );
+            }
+        }
+    }
+
     async fn run_chat_stop_timeout_handoff_case(outcome: StopOutcome, tag: &str) {
         let mut fixture = connection_fixture();
         let environment_id = fixture.environment_id.clone();
@@ -16730,6 +16879,61 @@ mod daemon_connection_tests {
             hook.release();
             self.wait_pong().await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_reader_late_ack_after_real_chat_stop_timeout_converges_same_generation() {
+        let mut h = setup_timeout_handoff_harness("late_failed").await;
+        let cancel = h.start_cancel();
+        h.expect_stop().await;
+        let (status, body) = cancel.await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["status"], "unconfirmed");
+        assert_eq!(body["targets"][0]["outcome"], "unconfirmed");
+        assert_eq!(body["targets"][0]["error_code"], "cancel_unconfirmed");
+        let id = body["cancel_id"].as_str().unwrap();
+        assert_eq!(h.updates.try_recv().unwrap(), h.dlg_id);
+        assert!(h.updates.try_recv().is_err());
+
+        // The HTTP response is complete, so this frame cannot use the timeout handoff.
+        let before = h.snapshot(id);
+        let ack = h.ack(StopOutcome::Failed);
+        h.send_ack_and_wait_pong(&ack).await;
+        let settled = h.snapshot(id);
+        assert_eq!(settled.chat_events, before.chat_events + 1);
+        assert_eq!(settled.target_outcome, "failed");
+        assert_eq!(settled.target_error.as_deref(), Some("query_failed"));
+        assert_eq!(settled.operation_status, "failed");
+        assert_eq!(settled.delegation_state, "running");
+        assert_eq!(h.updates.try_recv().unwrap(), h.dlg_id);
+        let event = h.chat_events.try_recv().unwrap();
+        assert_eq!(event.session_id, h.child_id);
+        assert_eq!(event.request_id, h.child_req);
+        assert_eq!(event.kind, "stop_failed");
+        let payload: String = h
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM chat_events
+             WHERE session_id=?1 AND request_id=?2 AND event_id=?3 AND kind='stop_failed'",
+                rusqlite::params![h.child_id, h.child_req, format!("cancel:{id}:stop_failed")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event.payload, payload);
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["kind"], "stop_failed");
+        assert_eq!(parsed["error"], "stop_failed");
+
+        h.send_ack_and_wait_pong(&ack).await;
+        assert_eq!(h.snapshot(id), settled);
+        assert!(h.updates.try_recv().is_err());
+        assert!(h.chat_events.try_recv().is_err());
+        assert!(h.stop_outbound.try_recv().is_err());
+        stop_timeout_handoff_harness(&mut h).await;
     }
 
     async fn check_rejected_stop_retry(ordinary: bool, resume_after_timeout: bool, tag: &str) {
