@@ -8,13 +8,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::adapter::AdapterFuture;
+use crate::adapter::{AdapterFuture, DEFAULT_STDIN_WRITE_TIMEOUT};
 use crate::opencode::{AdapterError, PermissionDecision, PermissionRequest};
 
+use super::client::SendGate;
 use super::types::{CodexClientError, CodexTransport};
 
 /// The single verified Codex server-request method for #105.
@@ -80,6 +82,7 @@ struct InteractionState {
 /// Per-adapter registry for pending Codex approvals and their turn bindings.
 pub(super) struct InteractionRegistry {
     inner: Arc<dyn CodexTransport>,
+    gate: Arc<SendGate>,
     state: Mutex<InteractionState>,
     signals: broadcast::Sender<String>,
 }
@@ -93,13 +96,32 @@ impl std::fmt::Debug for InteractionRegistry {
 }
 
 impl InteractionRegistry {
+    #[cfg(test)]
     pub(super) fn new(inner: Arc<dyn CodexTransport>) -> Self {
+        Self::with_gate(inner, super::client::new_send_gate())
+    }
+
+    pub(super) fn with_gate(inner: Arc<dyn CodexTransport>, gate: Arc<SendGate>) -> Self {
         let (signals, _) = broadcast::channel(SIGNAL_CAPACITY);
         Self {
             inner,
+            gate,
             state: Mutex::new(InteractionState::default()),
             signals,
         }
+    }
+
+    /// Direct approval/fail-closed responses share the connection send gate
+    /// with client requests: once stop/close publishes the closed state, no
+    /// response may reach the transport stdin while the stop worker is pending.
+    fn send_response(&self, frame: Value) -> Result<(), CodexClientError> {
+        let deadline = Instant::now() + DEFAULT_STDIN_WRITE_TIMEOUT;
+        super::client::send_direct_blocking(
+            Arc::clone(&self.inner),
+            frame,
+            deadline,
+            Arc::clone(&self.gate),
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, InteractionState> {
@@ -203,8 +225,7 @@ impl InteractionRegistry {
             state.staged = remaining;
         }
         for request_id in fail_closed {
-            self.inner
-                .send(fail_closed_response(request_id))
+            self.send_response(fail_closed_response(request_id))
                 .map_err(|_| CodexClientError::WriteFailed)?;
         }
         if promoted {
@@ -358,7 +379,7 @@ impl InteractionRegistry {
             "id": native_request_id,
             "result": {"decision": wire_decision}
         });
-        self.inner.send(response).map_err(|_| {
+        self.send_response(response).map_err(|_| {
             // An upstream write error maps to Failed via the public whitelist
             // rather than Conflict/NotPending; never retry or duplicate.
             AdapterError::Unknown("codex approval reply could not be delivered".into())
@@ -465,8 +486,7 @@ impl InteractionRegistry {
             && item_id.is_some_and(valid_binding)
             && command.is_some_and(valid_command);
         if !valid_params {
-            self.inner
-                .send(fail_closed_response(request_id))
+            self.send_response(fail_closed_response(request_id))
                 .map_err(|_| CodexClientError::WriteFailed)?;
             return Ok(true);
         }
@@ -569,8 +589,7 @@ impl InteractionRegistry {
             return Ok(true);
         }
         if fail_closed {
-            self.inner
-                .send(fail_closed_response(request_id))
+            self.send_response(fail_closed_response(request_id))
                 .map_err(|_| CodexClientError::WriteFailed)?;
         }
         Ok(true)
@@ -680,8 +699,16 @@ impl CodexTransport for InteractionTransport {
         self.inner.shutdown()
     }
 
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        self.inner.shutdown_confirmed()
+    }
+
     fn stop_blocking(&self) {
         self.inner.stop_blocking();
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.inner.stop_blocking_confirmed()
     }
 }
 

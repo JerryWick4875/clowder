@@ -16,7 +16,7 @@ pub mod types;
 pub use client::{CodexClient, StdioTransport, configure_controlled_env};
 pub use types::*;
 
-use self::client::BLOCKING_STOP_WAIT;
+use self::client::{BLOCKING_STOP_WAIT, new_send_gate};
 use self::interaction::{InteractionRegistry, InteractionTransport, form_unavailable};
 use self::interrupt::{
     AckFailureDecision, CleanupTrigger, InterruptCoordinator, InterruptDiagnostic, InterruptGate,
@@ -494,6 +494,40 @@ enum CleanupMode {
 struct CleanupStatus {
     started: bool,
     completed: bool,
+    failed: bool,
+}
+
+/// RAII completion marker for a cleanup executor. Any panic, dropped task, or
+/// unconfirmed stop marks the gate failed instead of leaving waiters blocked
+/// forever; only verified reclamation completes the gate.
+struct CleanupFinishGuard {
+    gate: Arc<CleanupGate>,
+    armed: bool,
+}
+
+impl CleanupFinishGuard {
+    fn new(gate: Arc<CleanupGate>) -> Self {
+        Self { gate, armed: true }
+    }
+
+    fn complete(mut self) {
+        self.armed = false;
+        self.gate.complete();
+    }
+
+    fn fail(mut self) {
+        self.armed = false;
+        self.gate.fail();
+    }
+}
+
+impl Drop for CleanupFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.gate.fail();
+        }
+    }
 }
 
 /// One-shot cleanup coordination shared by cancellation/Drop and async
@@ -535,23 +569,42 @@ impl CleanupGate {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             status.completed = true;
+            status.failed = false;
         }
         self.condvar.notify_all();
         self.notify.notify_waiters();
     }
 
-    async fn wait_async(&self) {
+    fn fail(&self) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !status.completed {
+                status.failed = true;
+            }
+        }
+        self.condvar.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_async(&self) -> bool {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self
-                .status
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .completed
             {
-                return;
+                let status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if status.completed {
+                    return true;
+                }
+                if status.failed {
+                    return false;
+                }
             }
             notified.await;
         }
@@ -566,6 +619,9 @@ impl CleanupGate {
         loop {
             if status.completed {
                 return true;
+            }
+            if status.failed {
+                return false;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -583,29 +639,28 @@ impl CleanupGate {
 fn run_cleanup_executor(
     client: Arc<CodexClient>,
     env: CodexSessionEnvironment,
-    gate: Arc<CleanupGate>,
     mode: CleanupMode,
+    completion: CleanupFinishGuard,
 ) {
-    match mode {
+    let confirmed = match mode {
         CleanupMode::Force => client.stop_and_finalize_blocking(),
-        CleanupMode::Graceful => {
-            let fallback = Arc::clone(&client);
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => {
-                    runtime.block_on(async move {
-                        client.shutdown().await;
-                    });
-                }
-                Err(_) => fallback.stop_and_finalize_blocking(),
-            }
-        }
+        CleanupMode::Graceful => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(async move { client.shutdown_confirmed().await }),
+            Err(_) => client.stop_and_finalize_blocking(),
+        },
+    };
+    if !confirmed {
+        // Unconfirmed stop/reap: retain the directory for a later retry and
+        // notify waiters with a failure state instead of marking success.
+        completion.fail();
+        return;
     }
     // Directory removal is strictly ordered after confirmed stop/reap.
     env.cleanup_after_shutdown();
-    gate.complete();
+    completion.complete();
 }
 
 struct FailClosedScope {
@@ -656,14 +711,23 @@ impl FailClosedScope {
         let fallback_gate = Arc::clone(&self.cleanup_gate);
         let spawned = std::thread::Builder::new()
             .name("clowder-codex-cleanup".to_owned())
-            .spawn(move || run_cleanup_executor(client, env, gate, mode));
+            .spawn(move || {
+                let completion = CleanupFinishGuard::new(Arc::clone(&gate));
+                run_cleanup_executor(client, env, mode, completion);
+            });
         if spawned.is_err() {
+            // Thread creation failed: fall back to a bounded blocking task.
+            // The completion guard is moved into the task closure so a task
+            // dropped by runtime shutdown still marks the gate failed instead
+            // of leaving waiters blocked forever.
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let completion = CleanupFinishGuard::new(Arc::clone(&fallback_gate));
                 drop(handle.spawn_blocking(move || {
-                    run_cleanup_executor(fallback_client, fallback_env, fallback_gate, mode);
+                    run_cleanup_executor(fallback_client, fallback_env, mode, completion);
                 }));
             } else {
-                run_cleanup_executor(fallback_client, fallback_env, fallback_gate, mode);
+                let completion = CleanupFinishGuard::new(Arc::clone(&fallback_gate));
+                run_cleanup_executor(fallback_client, fallback_env, mode, completion);
             }
         }
     }
@@ -677,7 +741,7 @@ impl FailClosedScope {
         if self.cleanup_gate.claim() {
             self.launch_cleanup_executor(CleanupMode::Graceful);
         }
-        self.cleanup_gate.wait_async().await;
+        let _ = self.cleanup_gate.wait_async().await;
     }
 
     /// Cancellation/Drop path: synchronously publish the stop state and run
@@ -814,7 +878,11 @@ impl CodexAdapter {
         transport: Arc<dyn CodexTransport>,
         mut guard: SessionLaunchGuard,
     ) -> Result<Arc<Self>, AdapterError> {
-        let interactions = Arc::new(InteractionRegistry::new(Arc::clone(&transport)));
+        let send_gate = new_send_gate();
+        let interactions = Arc::new(InteractionRegistry::with_gate(
+            Arc::clone(&transport),
+            Arc::clone(&send_gate),
+        ));
         let interaction_transport: Arc<dyn CodexTransport> = Arc::new(InteractionTransport::new(
             Arc::clone(&transport),
             Arc::clone(&interactions),
@@ -823,10 +891,11 @@ impl CodexAdapter {
         // other server request (including question and the nine unverified
         // server-request classes) stays fail-closed with `-32601`, regardless
         // of the legacy #96 policy setting kept in the frozen config DTO.
-        let client = Arc::new(CodexClient::new(
+        let client = Arc::new(CodexClient::new_with_send_gate(
             interaction_transport,
             config.request_timeout,
             ApprovalFailClosedPolicy::MethodNotFound,
+            send_gate,
         ));
         let init_params = json!({
             "clientInfo": {

@@ -4,8 +4,10 @@
 //! and item IDs, upstream error text, stderr, credentials and raw frames stay
 //! inside the adapter and never cross public events or logs.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -98,10 +100,28 @@ pub trait CodexTransport: Send + Sync {
         None
     }
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()>;
+    /// Confirmation-returning async shutdown used by callers that must not
+    /// finalize `shutdown_done` or delete session directories unless the child
+    /// is confirmed stopped and reaped. Synchronous test transports that
+    /// implement `shutdown` by stopping inline keep the default `true`.
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let shutdown = self.shutdown();
+        Box::pin(async move {
+            shutdown.await;
+            true
+        })
+    }
     /// Synchronous bounded stop used by Drop/cancellation paths. Must stop
     /// and reap the child before returning so directory cleanup is ordered
     /// after process termination.
     fn stop_blocking(&self);
+    /// Confirmation-returning variant of `stop_blocking`. Only implementations
+    /// that can observe reclamation failures need to override this; otherwise
+    /// the default preserves the synchronous stop contract.
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.stop_blocking();
+        true
+    }
 }
 
 /// Instance-level launch configuration for a single controlled Codex process.
@@ -170,6 +190,34 @@ pub struct CodexSessionEnvironment {
     pub persistent: bool,
     /// True when this launch created the directory (rollback removes it).
     pub created: bool,
+    /// Process-local launch ownership generation for this deterministic
+    /// directory; rollback may only remove a directory still owned by this
+    /// launch generation.
+    ownership_generation: u64,
+}
+
+struct SessionOwnershipTable {
+    next_generation: u64,
+    current: HashMap<PathBuf, u64>,
+}
+
+static SESSION_OWNERSHIP: OnceLock<Mutex<SessionOwnershipTable>> = OnceLock::new();
+
+fn ownership_table() -> &'static Mutex<SessionOwnershipTable> {
+    SESSION_OWNERSHIP.get_or_init(|| {
+        Mutex::new(SessionOwnershipTable {
+            next_generation: 1,
+            current: HashMap::new(),
+        })
+    })
+}
+
+fn claim_session_ownership_locked(table: &mut SessionOwnershipTable, session_root: &Path) -> u64 {
+    let generation = table.next_generation;
+    let next = generation.wrapping_add(1);
+    table.next_generation = if next == 0 { 1 } else { next };
+    table.current.insert(session_root.to_path_buf(), generation);
+    generation
 }
 
 fn normalized_absolute(path: &Path) -> bool {
@@ -343,7 +391,12 @@ impl CodexSessionEnvironment {
     /// copied by Clowder. Any partial failure rolls back only this session's
     /// controlled directory.
     pub fn prepare(config: &CodexInstanceConfig) -> Result<Self, AdapterError> {
-        Self::prepare_inner(config, None)
+        let mut table = ownership_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = Self::prepare_inner(config, None)?;
+        env.ownership_generation = claim_session_ownership_locked(&mut table, &env.session_root);
+        Ok(env)
     }
 
     fn prepare_inner(
@@ -427,6 +480,7 @@ impl CodexSessionEnvironment {
                 auth_source: canonical_auth,
                 persistent: false,
                 created: true,
+                ownership_generation: 0,
             })
         })();
         match created {
@@ -443,16 +497,29 @@ impl CodexSessionEnvironment {
     /// metadata file; reopen accepts only this instance's 0700 non-symlink
     /// directories and the declared read-only auth symlink.
     pub fn prepare_or_reopen(config: &CodexInstanceConfig) -> Result<Self, AdapterError> {
-        let (base_root, canonical_auth) = validate_isolated_locations(config)?;
-        match std::fs::symlink_metadata(&config.session_root) {
-            Ok(_) => Self::reopen_persistent(config, &base_root, &canonical_auth),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::create_persistent(config, &base_root, &canonical_auth)
+        // Ownership handoff and rollback removal share this lock: a new
+        // successful reopen claims the deterministic directory before the old
+        // launch's asynchronous rollback can inspect/remove it, so the old
+        // rollback cannot delete a directory now owned by the new launch.
+        let mut table = ownership_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = {
+            let (base_root, canonical_auth) = validate_isolated_locations(config)?;
+            match std::fs::symlink_metadata(&config.session_root) {
+                Ok(_) => Self::reopen_persistent(config, &base_root, &canonical_auth)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Self::create_persistent(config, &base_root, &canonical_auth)?
+                }
+                Err(_) => {
+                    return Err(AdapterError::StartFailed(
+                        "codex session directory could not be inspected".into(),
+                    ));
+                }
             }
-            Err(_) => Err(AdapterError::StartFailed(
-                "codex session directory could not be inspected".into(),
-            )),
-        }
+        };
+        env.ownership_generation = claim_session_ownership_locked(&mut table, &env.session_root);
+        Ok(env)
     }
 
     fn create_persistent(
@@ -518,6 +585,7 @@ impl CodexSessionEnvironment {
                 auth_source: canonical_auth.to_path_buf(),
                 persistent: true,
                 created: true,
+                ownership_generation: 0,
             })
         })();
         match created {
@@ -616,6 +684,7 @@ impl CodexSessionEnvironment {
             auth_source: canonical_auth.to_path_buf(),
             persistent: true,
             created: false,
+            ownership_generation: 0,
         })
     }
 
@@ -630,7 +699,7 @@ impl CodexSessionEnvironment {
     /// is preserved so a failed reopen cannot destroy prior history.
     pub fn cleanup_on_failure(&self) {
         if !self.persistent || self.created {
-            self.cleanup();
+            self.cleanup_if_owner();
         }
     }
 
@@ -638,8 +707,22 @@ impl CodexSessionEnvironment {
     /// directories keep `codex-home` and metadata for cross-process recovery.
     pub fn cleanup_after_shutdown(&self) {
         if !self.persistent {
-            self.cleanup();
+            self.cleanup_if_owner();
         }
+    }
+
+    /// Remove the controlled directory only while this launch still owns the
+    /// deterministic path. A newer launch's reopen/claim revokes older
+    /// rollback cleanup so an already-taken-over directory is never deleted.
+    fn cleanup_if_owner(&self) {
+        let mut table = ownership_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if table.current.get(&self.session_root).copied() != Some(self.ownership_generation) {
+            return;
+        }
+        self.cleanup();
+        table.current.remove(&self.session_root);
     }
 }
 

@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::adapter::{
-    BoundedFrameReader, BoundedStdioProcess, MAX_STDIO_RPC_FRAME_BYTES, StdioShutdownPolicy,
+    BoundedFrameReader, BoundedStdioProcess, MAX_STDIO_RPC_FRAME_BYTES, ReclaimStatus,
+    StdioShutdownPolicy,
 };
 
 use super::types::{
@@ -162,6 +163,23 @@ impl CodexClient {
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
     ) -> Self {
+        Self::new_with_send_gate(
+            transport,
+            request_timeout,
+            server_request_policy,
+            new_send_gate(),
+        )
+    }
+
+    /// Shared-boundary constructor used by the adapter so every production send
+    /// entry (client requests/notifications and direct approval responses)
+    /// observes the same connection send gate.
+    pub(super) fn new_with_send_gate(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+        send_gate: Arc<SendGate>,
+    ) -> Self {
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (raw_tx, raw_rx) =
             mpsc::channel::<Result<Value, CodexClientError>>(MAX_INCOMING_FRAMES);
@@ -172,7 +190,7 @@ impl CodexClient {
             next_id: AtomicU64::new(1),
             notifications: Mutex::new(Some(notifications)),
             closed: Mutex::new(None),
-            send_gate: Arc::new(SendGate::new()),
+            send_gate,
             reader_thread: Mutex::new(None),
             dispatcher: Mutex::new(None),
             shutdown_lock: tokio::sync::Mutex::new(()),
@@ -402,17 +420,28 @@ impl CodexClient {
 
     /// Bounded shutdown: the transport performs EOF → SIGTERM → SIGKILL with
     /// deadlines, then pending requests fail closed. `shutdown_done` is only
-    /// set after transport shutdown (confirmed stop/reap), close_all and
-    /// dispatcher abort complete, so a cancelled call is completed by the next
-    /// caller.
+    /// set after transport shutdown confirmed stop/reap, close_all and
+    /// dispatcher abort complete, so a cancelled or failed call is completed
+    /// by the next caller.
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_confirmed().await;
+    }
+
+    pub(super) async fn shutdown_confirmed(&self) -> bool {
         let _guard = self.state.shutdown_lock.lock().await;
         if self.state.shutdown_done.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
         let transport = Arc::clone(&self.state.transport);
-        transport.shutdown().await;
-        finalize_shutdown_state(&self.state);
+        let confirmed = transport.shutdown_confirmed().await;
+        if confirmed {
+            finalize_shutdown_state(&self.state);
+        } else {
+            // Publish the fail-closed connection state but never convert an
+            // unconfirmed reclamation into shutdown_done.
+            close_all(&self.state, CodexClientError::Closed);
+        }
+        confirmed
     }
 
     /// Publish the connection stop state synchronously without waiting for the
@@ -423,10 +452,11 @@ impl CodexClient {
     }
 
     /// Dedicated blocking cleanup executor path: stop and reap the child
-    /// before finalizing shutdown. Must only be called from a non-worker
-    /// cleanup thread (or explicit blocking test thread).
-    pub(super) fn stop_and_finalize_blocking(&self) {
-        stop_and_finalize_state(&self.state);
+    /// before finalizing shutdown. Returns true only for confirmed reclamation.
+    /// Must only be called from a non-worker cleanup thread (or explicit
+    /// blocking test thread).
+    pub(super) fn stop_and_finalize_blocking(&self) -> bool {
+        stop_and_finalize_state(&self.state)
     }
 }
 
@@ -449,12 +479,17 @@ fn finalize_shutdown_state(state: &Arc<ClientState>) {
     state.shutdown_done.store(true, Ordering::SeqCst);
 }
 
-fn stop_and_finalize_state(state: &Arc<ClientState>) {
-    // Trait contract: `stop_blocking` only returns after the child is stopped
-    // and reaped, so `shutdown_done` and any following directory cleanup are
-    // ordered after process termination.
-    state.transport.stop_blocking();
-    finalize_shutdown_state(state);
+fn stop_and_finalize_state(state: &Arc<ClientState>) -> bool {
+    // Trait contract: the confirmed stop only returns true after the child is
+    // stopped and reaped, so `shutdown_done` and any following directory
+    // cleanup are ordered after confirmed process termination.
+    let confirmed = state.transport.stop_blocking_confirmed();
+    if confirmed {
+        finalize_shutdown_state(state);
+    } else {
+        close_all(state, CodexClientError::Closed);
+    }
+    confirmed
 }
 
 fn close_all(state: &Arc<ClientState>, error: CodexClientError) {
@@ -524,8 +559,12 @@ struct SendGateState {
     stop_scheduled: bool,
 }
 
-struct SendGate {
+pub(super) struct SendGate {
     state: Mutex<SendGateState>,
+}
+
+pub(super) fn new_send_gate() -> Arc<SendGate> {
+    Arc::new(SendGate::new())
 }
 
 impl SendGate {
@@ -752,6 +791,44 @@ fn active_send_control() -> Option<Arc<SendControl>> {
     ACTIVE_SEND_CONTROL.with(|slot| slot.borrow().clone())
 }
 
+/// Synchronous send path for production entries that cannot await a Tokio
+/// task (approval responses answered by `InteractionRegistry`). It enters the
+/// same shared send gate and thread-local send context as async client sends,
+/// so a closed/cancelled connection rejects the frame before transport and an
+/// in-flight write observes the same cancellation predicate and absolute
+/// deadline.
+pub(super) fn send_direct_blocking(
+    transport: Arc<dyn CodexTransport>,
+    frame: Value,
+    deadline: Instant,
+    gate: Arc<SendGate>,
+) -> Result<(), CodexClientError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CodexClientError::Timeout);
+    }
+    let control = Arc::new(SendControl {
+        state: Mutex::new(SendState {
+            cancelled: false,
+            writing: false,
+        }),
+        cancelled_flag: AtomicBool::new(false),
+        deadline,
+        gate,
+        transport,
+    });
+    control.gate.begin(&control)?;
+    let mut attempt = SendAttempt {
+        control: Arc::clone(&control),
+        armed: true,
+    };
+    let _context = SendContextGuard::enter(Arc::clone(&control));
+    let result = control.transport.send(frame);
+    control.gate.finish(&control);
+    attempt.disarm();
+    result
+}
+
 async fn send_transport_blocking(
     transport: Arc<dyn CodexTransport>,
     frame: Value,
@@ -885,10 +962,17 @@ async fn dispatcher_loop(
     close_connection(&state, error).await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopPhase {
+    Running,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
 struct StdioProcessState {
     process: Option<Arc<BoundedStdioProcess>>,
-    started: bool,
-    stopped: bool,
+    phase: StopPhase,
     shutdown_task: Option<std::thread::JoinHandle<()>>,
     notify: Arc<Notify>,
 }
@@ -921,22 +1005,27 @@ impl Drop for StdioTransport {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            !guard.stopped && !guard.started
+            matches!(guard.phase, StopPhase::Running | StopPhase::Failed)
         };
         if !should_spawn {
             // An already-started graceful/force stop worker owns the process
-            // and will mark stopped; never wait for another stop task here.
+            // and will mark a confirmed stop; never wait for another stop task
+            // here.
             return;
         }
         let fallback = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("clowder-codex-transport-drop".to_owned())
-            .spawn(move || stop_stdio_blocking(&shared));
+            .spawn(move || {
+                let _ = stop_stdio_blocking_checked(&shared);
+            });
         if spawned.is_err() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn_blocking(move || stop_stdio_blocking(&fallback)));
+                drop(handle.spawn_blocking(move || {
+                    let _ = stop_stdio_blocking_checked(&fallback);
+                }));
             } else {
-                stop_stdio_blocking(&fallback);
+                let _ = stop_stdio_blocking_checked(&fallback);
             }
         }
     }
@@ -958,8 +1047,7 @@ impl StdioTransport {
             shared: Arc::new(StdioShared {
                 state: Mutex::new(StdioProcessState {
                     process: Some(process),
-                    started: false,
-                    stopped: false,
+                    phase: StopPhase::Running,
                     shutdown_task: None,
                     notify: Arc::new(Notify::new()),
                 }),
@@ -994,23 +1082,30 @@ impl StdioTransport {
         let spawned = std::thread::Builder::new()
             .name("clowder-codex-shutdown".to_owned())
             .spawn(move || {
-                if let Some(process) = process {
-                    match tokio::runtime::Builder::new_current_thread()
+                let status = match process.as_ref() {
+                    Some(process) => match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                     {
-                        Ok(runtime) => {
-                            let _ = runtime.block_on(process.shutdown());
-                        }
-                        Err(_) => process.force_kill_blocking(),
-                    }
-                }
+                        Ok(runtime) => runtime.block_on(process.shutdown_with_status()).1,
+                        Err(_) => process.force_kill_blocking_checked(),
+                    },
+                    None => ReclaimStatus::Reclaimed,
+                };
                 let notify = {
                     let mut guard = thread_shared
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.stopped = true;
+                    if status.is_reclaimed() {
+                        guard.phase = StopPhase::Stopped;
+                        guard.process = None;
+                    } else {
+                        // Unconfirmed reclamation: retain ownership for a retry
+                        // and never publish stopped.
+                        guard.phase = StopPhase::Failed;
+                        guard.process = process;
+                    }
                     Arc::clone(&guard.notify)
                 };
                 thread_shared.ready.notify_all();
@@ -1026,23 +1121,72 @@ impl StdioTransport {
                 guard.shutdown_task = Some(handle);
             }
             Err(_) => {
-                // Thread creation failed: force-kill synchronously so the
-                // captured process can never outlive the reported stop.
-                if let Some(process) = fallback_process {
-                    process.force_kill_blocking();
-                }
+                // Thread creation failed: attempt the verified synchronous
+                // force-kill fallback, but only publish stopped when the reap
+                // is actually confirmed.
+                let status = match fallback_process.as_ref() {
+                    Some(process) => process.force_kill_blocking_checked(),
+                    None => ReclaimStatus::Reclaimed,
+                };
                 let notify = {
                     let mut guard = self
                         .shared
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.stopped = true;
+                    if status.is_reclaimed() {
+                        guard.phase = StopPhase::Stopped;
+                        guard.process = None;
+                    } else {
+                        guard.phase = StopPhase::Failed;
+                        guard.process = fallback_process;
+                    }
                     Arc::clone(&guard.notify)
                 };
                 shared.ready.notify_all();
                 notify.notify_waiters();
             }
+        }
+    }
+
+    async fn shutdown_confirmed_inner(&self) -> bool {
+        loop {
+            let notify = {
+                let mut guard = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match guard.phase {
+                    StopPhase::Stopped => return true,
+                    StopPhase::Failed => return false,
+                    StopPhase::Stopping => Arc::clone(&guard.notify),
+                    StopPhase::Running => {
+                        guard.phase = StopPhase::Stopping;
+                        let process = guard.process.take();
+                        let notify = Arc::clone(&guard.notify);
+                        drop(guard);
+                        self.spawn_background_shutdown(process);
+                        notify
+                    }
+                }
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let guard = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match guard.phase {
+                    StopPhase::Stopped => return true,
+                    StopPhase::Failed => return false,
+                    StopPhase::Running | StopPhase::Stopping => {}
+                }
+            }
+            notified.await;
         }
     }
 }
@@ -1060,7 +1204,7 @@ impl CodexTransport for StdioTransport {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.stopped || guard.started {
+            if guard.phase != StopPhase::Running {
                 return Err(CodexClientError::Closed);
             }
             Arc::clone(guard.process.as_ref().ok_or(CodexClientError::Closed)?)
@@ -1103,16 +1247,14 @@ impl CodexTransport for StdioTransport {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.stopped {
-            return true;
+        match guard.phase {
+            StopPhase::Stopped => true,
+            StopPhase::Stopping | StopPhase::Failed => false,
+            StopPhase::Running => guard
+                .process
+                .as_ref()
+                .is_none_or(|process| process.has_exited()),
         }
-        if guard.started {
-            return false;
-        }
-        guard
-            .process
-            .as_ref()
-            .is_none_or(|process| process.has_exited())
     }
 
     fn pid(&self) -> Option<u32> {
@@ -1127,92 +1269,72 @@ impl CodexTransport for StdioTransport {
 
     fn shutdown<'a>(&'a self) -> crate::adapter::AdapterFuture<'a, ()> {
         Box::pin(async move {
-            loop {
-                let notify = {
-                    let mut guard = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.stopped {
-                        return;
-                    }
-                    if !guard.started {
-                        guard.started = true;
-                        let process = guard.process.take();
-                        let notify = Arc::clone(&guard.notify);
-                        drop(guard);
-                        self.spawn_background_shutdown(process);
-                        notify
-                    } else {
-                        Arc::clone(&guard.notify)
-                    }
-                };
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let guard = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.stopped {
-                        return;
-                    }
-                }
-                notified.await;
-            }
+            let _ = self.shutdown_confirmed_inner().await;
         })
     }
 
+    fn shutdown_confirmed<'a>(&'a self) -> crate::adapter::AdapterFuture<'a, bool> {
+        Box::pin(async move { self.shutdown_confirmed_inner().await })
+    }
+
     fn stop_blocking(&self) {
-        stop_stdio_blocking(&self.shared);
+        let _ = stop_stdio_blocking_checked(&self.shared);
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        stop_stdio_blocking_checked(&self.shared).is_reclaimed()
     }
 }
 
 /// Stop/reap the stdio child before returning. If a graceful or force stop
-/// worker already owns the process, wait until it confirms the real reap;
-/// never return early while the process state is unconfirmed.
-fn stop_stdio_blocking(shared: &Arc<StdioShared>) {
+/// worker already owns the process, wait until it finishes; only confirmed
+/// reclamation returns `Reclaimed`/`ReclaimedAfterFailure`. Unconfirmed states
+/// retain child ownership for a later retry and never mark stopped.
+fn stop_stdio_blocking_checked(shared: &Arc<StdioShared>) -> ReclaimStatus {
     let mut guard = shared
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     loop {
-        if guard.stopped {
-            return;
-        }
-        if !guard.started {
-            guard.started = true;
-            if let Some(process) = guard.process.take() {
+        match guard.phase {
+            StopPhase::Stopped => return ReclaimStatus::Reclaimed,
+            StopPhase::Running | StopPhase::Failed => {
+                guard.phase = StopPhase::Stopping;
+                let process = guard.process.take();
                 drop(guard);
-                // Explicitly force-kill and reap synchronously so an
-                // in-flight send holding an Arc clone cannot delay stop.
-                process.force_kill_blocking();
+                let status = match process.as_ref() {
+                    Some(process) => {
+                        // Explicitly force-kill and reap synchronously so an
+                        // in-flight send holding an Arc clone cannot delay stop.
+                        process.force_kill_blocking_checked()
+                    }
+                    None => ReclaimStatus::Reclaimed,
+                };
                 let notify = {
                     let mut guard = shared
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.stopped = true;
+                    if status.is_reclaimed() {
+                        guard.phase = StopPhase::Stopped;
+                        guard.process = None;
+                    } else {
+                        guard.phase = StopPhase::Failed;
+                        guard.process = process;
+                    }
                     Arc::clone(&guard.notify)
                 };
                 shared.ready.notify_all();
                 notify.notify_waiters();
-                return;
+                return status;
             }
-            guard.stopped = true;
-            let notify = Arc::clone(&guard.notify);
-            drop(guard);
-            shared.ready.notify_all();
-            notify.notify_waiters();
-            return;
+            StopPhase::Stopping => {
+                guard = shared
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
         }
-        guard = shared
-            .ready
-            .wait(guard)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 

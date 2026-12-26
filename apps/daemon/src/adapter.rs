@@ -1650,14 +1650,13 @@ pub const DEFAULT_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// stdin cannot stall `pid()`, `has_exited()`, shutdown, or drop paths.
 pub struct BoundedStdioProcess {
     pid: u32,
-    lifecycle_taken: AtomicBool,
     stdin_closed: AtomicBool,
     #[cfg(unix)]
     wake_read: OwnedFd,
     #[cfg(unix)]
     wake_write: OwnedFd,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
-    lifecycle: Mutex<Option<ManagedLifecycleInner>>,
+    lifecycle: Arc<Mutex<LifecycleSlot>>,
     policy: StdioShutdownPolicy,
 }
 
@@ -1665,6 +1664,94 @@ struct ManagedLifecycleInner {
     child: Child,
     stdout: Option<ChildStdout>,
     process_group: bool,
+}
+
+/// Exclusive ownership of the child lifecycle object. `Owned` is the only
+/// state that may perform reclamation; `Reclaiming` marks the lease currently
+/// running on another thread/task; `Reaped` is terminal only after a verified
+/// `wait` confirmed the child was reaped.
+enum LifecycleSlot {
+    Owned(ManagedLifecycleInner),
+    Reclaiming,
+    Reaped,
+}
+
+/// Classification of one reclamation attempt. Callers must only publish
+/// stopped/shutdown-done and delete controlled directories for confirmed
+/// reclamation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimStatus {
+    /// Normal bounded shutdown confirmed the child exited and was reaped.
+    Reclaimed,
+    /// The graceful task failed/panicked (JoinError) or hit a wait error, but
+    /// ownership was retained and verified fallback reclamation reaped it.
+    ReclaimedAfterFailure,
+    /// Reclamation failed; ownership remains retained for a later retry and
+    /// callers must treat reclamation as unconfirmed.
+    Failed,
+    /// Another path currently owns reclamation or no attempt was possible;
+    /// callers must treat reclamation as unconfirmed.
+    Incomplete,
+}
+
+impl ReclaimStatus {
+    pub(crate) fn is_reclaimed(self) -> bool {
+        matches!(self, Self::Reclaimed | Self::ReclaimedAfterFailure)
+    }
+}
+
+/// RAII lease for the lifecycle object. Dropping an unconfirmed lease restores
+/// `Owned` so a panic/JoinError/wait error never loses the ability to reap.
+struct ReclaimLease {
+    slot: Arc<Mutex<LifecycleSlot>>,
+    inner: Option<ManagedLifecycleInner>,
+}
+
+impl ReclaimLease {
+    fn new(slot: Arc<Mutex<LifecycleSlot>>, inner: ManagedLifecycleInner) -> Self {
+        Self {
+            slot,
+            inner: Some(inner),
+        }
+    }
+
+    fn mark_reaped(mut self) {
+        self.inner.take();
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = LifecycleSlot::Reaped;
+    }
+}
+
+impl Drop for ReclaimLease {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = LifecycleSlot::Owned(inner);
+        }
+    }
+}
+
+fn take_owned_lifecycle(
+    slot: &Arc<Mutex<LifecycleSlot>>,
+) -> Result<Option<ReclaimLease>, ReclaimStatus> {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match std::mem::replace(&mut *guard, LifecycleSlot::Reclaiming) {
+        LifecycleSlot::Owned(inner) => Ok(Some(ReclaimLease::new(Arc::clone(slot), inner))),
+        LifecycleSlot::Reclaiming => {
+            *guard = LifecycleSlot::Reclaiming;
+            Err(ReclaimStatus::Incomplete)
+        }
+        LifecycleSlot::Reaped => {
+            *guard = LifecycleSlot::Reaped;
+            Ok(None)
+        }
+    }
 }
 
 impl std::fmt::Debug for BoundedStdioProcess {
@@ -1803,27 +1890,30 @@ impl BoundedStdioProcess {
         let pid = child.id();
         Ok(Self {
             pid,
-            lifecycle_taken: AtomicBool::new(false),
             stdin_closed: AtomicBool::new(false),
             #[cfg(unix)]
             wake_read,
             #[cfg(unix)]
             wake_write,
             stdin: Arc::new(Mutex::new(stdin)),
-            lifecycle: Mutex::new(Some(ManagedLifecycleInner {
+            lifecycle: Arc::new(Mutex::new(LifecycleSlot::Owned(ManagedLifecycleInner {
                 child,
                 stdout,
                 process_group,
-            })),
+            }))),
             policy,
         })
     }
 
     pub fn pid(&self) -> Option<u32> {
-        if self.lifecycle_taken.load(Ordering::SeqCst) {
-            None
-        } else {
+        let guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*guard, LifecycleSlot::Owned(_)) {
             Some(self.pid)
+        } else {
+            None
         }
     }
 
@@ -2128,30 +2218,21 @@ impl BoundedStdioProcess {
     /// by cancellation, Drop and `stop_blocking` paths; preempts any blocked
     /// stdin writer via the wake pipe and never depends on Arc refcount drops.
     pub fn force_kill_blocking(&self) {
+        let _ = self.force_kill_blocking_checked();
+    }
+
+    /// Confirmation-returning force-kill used by production stop paths. Only
+    /// `Reclaimed`/`ReclaimedAfterFailure` means the child was verified reaped;
+    /// failed `wait` errors restore ownership for a later retry.
+    pub(crate) fn force_kill_blocking_checked(&self) -> ReclaimStatus {
         self.wake_stdin_waiters();
-        {
-            let mut guard = self
-                .stdin
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop(guard.take());
-        }
-        let inner = {
-            let mut guard = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let inner = guard.take();
-            self.lifecycle_taken.store(true, Ordering::SeqCst);
-            inner
-        };
-        if let Some(mut inner) = inner {
-            drop(inner.stdout.take());
-            if !matches!(inner.child.try_wait(), Ok(Some(_))) {
-                kill_child_process_group(&mut inner.child, inner.process_group, true);
-                let _ = inner.child.wait();
-            }
-        }
+        let (_, status) = force_kill_lifecycle(
+            &self.lifecycle,
+            Some(&self.stdin),
+            Instant::now(),
+            ReclaimStatus::Reclaimed,
+        );
+        status
     }
 
     /// Close the process-owned stdin, producing EOF for the child.
@@ -2166,48 +2247,85 @@ impl BoundedStdioProcess {
 
     /// Take ownership of the child's `stdout` handle for reading framed output.
     pub fn take_stdout(&self) -> Option<ChildStdout> {
-        self.lifecycle
+        match &mut *self
+            .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-            .and_then(|inner| inner.stdout.take())
+        {
+            LifecycleSlot::Owned(inner) => inner.stdout.take(),
+            LifecycleSlot::Reclaiming | LifecycleSlot::Reaped => None,
+        }
     }
 
-    /// True once the child has exited or been shut down.
+    /// True once the child has exited or been confirm-reaped.
     pub fn has_exited(&self) -> bool {
         let mut guard = self
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_mut() {
-            Some(inner) => matches!(inner.child.try_wait(), Ok(Some(_))),
-            None => true,
+        match &mut *guard {
+            LifecycleSlot::Owned(inner) => matches!(inner.child.try_wait(), Ok(Some(_))),
+            LifecycleSlot::Reclaiming => false,
+            LifecycleSlot::Reaped => true,
         }
     }
 
     /// Close stdin (EOF), wait up to `eof_grace`, then send `SIGTERM` to the
     /// child's process group and wait up to `term_grace`, then escalate to
     /// `SIGKILL` and reap the child off the Tokio worker thread.
+    ///
+    /// The returned report only carries success flags for confirmed
+    /// reclamation; callers that must gate shutdown/cleanup use
+    /// `shutdown_with_status` so JoinError/panic/wait failures are never
+    /// converted into completion.
     pub async fn shutdown(&self) -> ProcessShutdownReport {
+        self.shutdown_with_status().await.0
+    }
+
+    pub(crate) async fn shutdown_with_status(&self) -> (ProcessShutdownReport, ReclaimStatus) {
         self.wake_stdin_waiters();
-        let inner = {
-            let mut guard = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let inner = guard.take();
-            self.lifecycle_taken.store(true, Ordering::SeqCst);
-            inner
-        };
-        let Some(inner) = inner else {
-            return empty_shutdown_report();
+        let start = Instant::now();
+        let slot = Arc::clone(&self.lifecycle);
+        let lease = match take_owned_lifecycle(&slot) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return (empty_shutdown_report(), ReclaimStatus::Reclaimed),
+            Err(status) => return (empty_shutdown_report(), status),
         };
         let policy = self.policy;
         let stdin = Arc::clone(&self.stdin);
-        match tokio::task::spawn_blocking(move || shutdown_stdio_inner(inner, stdin, policy)).await
-        {
-            Ok(report) => report,
-            Err(_) => empty_shutdown_report(),
+        let fallback_slot = Arc::clone(&self.lifecycle);
+        let fallback_stdin = Arc::clone(&self.stdin);
+        let task = tokio::task::spawn_blocking(move || {
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shutdown_stdio_inner(lease, Arc::clone(&stdin), policy)
+            }));
+            match attempt {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    // The lease restored `Owned` while unwinding; reclaim with
+                    // the verified fallback before classifying the outcome.
+                    force_kill_lifecycle(
+                        &fallback_slot,
+                        Some(&fallback_stdin),
+                        start,
+                        ReclaimStatus::ReclaimedAfterFailure,
+                    )
+                }
+            }
+        });
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // A blocked-task JoinError/cancellation also must not become a
+                // success report; attempt verified fallback using retained
+                // ownership, otherwise leave the state retryable.
+                force_kill_lifecycle(
+                    &self.lifecycle,
+                    Some(&self.stdin),
+                    start,
+                    ReclaimStatus::ReclaimedAfterFailure,
+                )
+            }
         }
     }
 }
@@ -2259,17 +2377,52 @@ pub(crate) fn spawn_bounded_stderr_drain(mut stderr: impl Read + Send + 'static)
     });
 }
 
-fn wait_until_exited(child: &mut Child, deadline: Instant, poll_interval: Duration) -> bool {
+enum ExitWait {
+    Exited,
+    Running,
+    Error,
+}
+
+fn wait_until_exited(child: &mut Child, deadline: Instant, poll_interval: Duration) -> ExitWait {
     let step = poll_interval.max(Duration::from_millis(5));
     loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
+        match child.try_wait() {
+            Ok(Some(_)) => return ExitWait::Exited,
+            Err(_) => return ExitWait::Error,
+            Ok(None) => {}
         }
         let now = Instant::now();
         if now >= deadline {
-            return matches!(child.try_wait(), Ok(Some(_)));
+            return match child.try_wait() {
+                Ok(Some(_)) => ExitWait::Exited,
+                Ok(None) => ExitWait::Running,
+                Err(_) => ExitWait::Error,
+            };
         }
         std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn close_shared_stdin(stdin: &Arc<Mutex<Option<ChildStdin>>>) {
+    let mut guard = stdin
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    drop(guard.take());
+}
+
+fn shutdown_report(
+    pid: Option<u32>,
+    started: Instant,
+    exited_cleanly_after_eof: bool,
+    escalated_to_sigterm: bool,
+    escalated_to_sigkill: bool,
+) -> ProcessShutdownReport {
+    ProcessShutdownReport {
+        pid,
+        exited_cleanly_after_eof,
+        escalated_to_sigterm,
+        escalated_to_sigkill,
+        elapsed: started.elapsed(),
     }
 }
 
@@ -2304,74 +2457,163 @@ fn kill_child_process_group(child: &mut Child, process_group: bool, force_kill: 
     }
 }
 
+fn force_kill_lease(
+    mut lease: ReclaimLease,
+    started: Instant,
+    success_status: ReclaimStatus,
+) -> (ProcessShutdownReport, ReclaimStatus) {
+    let pid = lease.inner.as_ref().map(|inner| inner.child.id());
+    let mut killed = false;
+    let reaped = {
+        let Some(inner) = lease.inner.as_mut() else {
+            return (
+                shutdown_report(pid, started, false, false, false),
+                ReclaimStatus::Failed,
+            );
+        };
+        drop(inner.stdout.take());
+        match inner.child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) | Err(_) => {
+                kill_child_process_group(&mut inner.child, inner.process_group, true);
+                killed = true;
+                inner.child.wait().is_ok()
+            }
+        }
+    };
+    let report = shutdown_report(pid, started, false, false, killed);
+    if reaped {
+        lease.mark_reaped();
+        (report, success_status)
+    } else {
+        // Dropping the lease restores `Owned` so a later attempt can retry.
+        (report, ReclaimStatus::Failed)
+    }
+}
+
+fn force_kill_lifecycle(
+    slot: &Arc<Mutex<LifecycleSlot>>,
+    stdin: Option<&Arc<Mutex<Option<ChildStdin>>>>,
+    started: Instant,
+    success_status: ReclaimStatus,
+) -> (ProcessShutdownReport, ReclaimStatus) {
+    if let Some(stdin) = stdin {
+        close_shared_stdin(stdin);
+    }
+    match take_owned_lifecycle(slot) {
+        Ok(Some(lease)) => force_kill_lease(lease, started, success_status),
+        Ok(None) => (
+            shutdown_report(None, started, false, false, false),
+            ReclaimStatus::Reclaimed,
+        ),
+        Err(status) => (shutdown_report(None, started, false, false, false), status),
+    }
+}
+
 fn shutdown_stdio_inner(
-    mut inner: ManagedLifecycleInner,
+    mut lease: ReclaimLease,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     policy: StdioShutdownPolicy,
-) -> ProcessShutdownReport {
+) -> (ProcessShutdownReport, ReclaimStatus) {
     let start = Instant::now();
-    let pid = Some(inner.child.id());
+    let (report, status) = shutdown_stdio_borrowed(&mut lease, &stdin, policy, start);
+    if status.is_reclaimed() {
+        lease.mark_reaped();
+    }
+    (report, status)
+}
+
+fn shutdown_stdio_borrowed(
+    lease: &mut ReclaimLease,
+    stdin: &Arc<Mutex<Option<ChildStdin>>>,
+    policy: StdioShutdownPolicy,
+    start: Instant,
+) -> (ProcessShutdownReport, ReclaimStatus) {
+    let Some(first) = lease.inner.as_ref() else {
+        return (
+            shutdown_report(None, start, false, false, false),
+            ReclaimStatus::Failed,
+        );
+    };
+    let pid = Some(first.child.id());
+    let inner = lease.inner.as_mut().expect("lease owns lifecycle");
 
     // Step 1: Close stdin first to give stdio servers a clean EOF shutdown.
-    {
-        let mut guard = stdin
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        drop(guard.take());
+    close_shared_stdin(stdin);
+    match inner.child.try_wait() {
+        Ok(Some(_)) => {
+            drop(inner.stdout.take());
+            return (
+                shutdown_report(pid, start, true, false, false),
+                ReclaimStatus::Reclaimed,
+            );
+        }
+        Err(_) => {
+            return (
+                shutdown_report(pid, start, false, false, false),
+                ReclaimStatus::Failed,
+            );
+        }
+        Ok(None) => {}
     }
-    if matches!(inner.child.try_wait(), Ok(Some(_))) {
-        drop(inner.stdout.take());
-        return ProcessShutdownReport {
-            pid,
-            exited_cleanly_after_eof: true,
-            escalated_to_sigterm: false,
-            escalated_to_sigkill: false,
-            elapsed: start.elapsed(),
-        };
-    }
-    if !policy.eof_grace.is_zero()
-        && wait_until_exited(
+    if !policy.eof_grace.is_zero() {
+        match wait_until_exited(
             &mut inner.child,
             Instant::now() + policy.eof_grace,
             policy.poll_interval,
-        )
-    {
-        drop(inner.stdout.take());
-        return ProcessShutdownReport {
-            pid,
-            exited_cleanly_after_eof: true,
-            escalated_to_sigterm: false,
-            escalated_to_sigkill: false,
-            elapsed: start.elapsed(),
-        };
+        ) {
+            ExitWait::Exited => {
+                drop(inner.stdout.take());
+                return (
+                    shutdown_report(pid, start, true, false, false),
+                    ReclaimStatus::Reclaimed,
+                );
+            }
+            ExitWait::Error => {
+                return (
+                    shutdown_report(pid, start, false, false, false),
+                    ReclaimStatus::Failed,
+                );
+            }
+            ExitWait::Running => {}
+        }
     }
 
     // Step 2: Drop stdout and send SIGTERM to the isolated process group.
     drop(inner.stdout.take());
     kill_child_process_group(&mut inner.child, inner.process_group, false);
-    if wait_until_exited(
+    match wait_until_exited(
         &mut inner.child,
         Instant::now() + policy.term_grace,
         policy.poll_interval,
     ) {
-        return ProcessShutdownReport {
-            pid,
-            exited_cleanly_after_eof: false,
-            escalated_to_sigterm: true,
-            escalated_to_sigkill: false,
-            elapsed: start.elapsed(),
-        };
+        ExitWait::Exited => {
+            return (
+                shutdown_report(pid, start, false, true, false),
+                ReclaimStatus::Reclaimed,
+            );
+        }
+        ExitWait::Error => {
+            return (
+                shutdown_report(pid, start, false, true, false),
+                ReclaimStatus::Failed,
+            );
+        }
+        ExitWait::Running => {}
     }
 
-    // Step 3: Escalate to SIGKILL for the entire process group and reap.
+    // Step 3: Escalate to SIGKILL for the entire process group and reap. A
+    // `wait` error is an unconfirmed result and restores ownership on drop.
     kill_child_process_group(&mut inner.child, inner.process_group, true);
-    let _ = inner.child.wait();
-    ProcessShutdownReport {
-        pid,
-        exited_cleanly_after_eof: false,
-        escalated_to_sigterm: true,
-        escalated_to_sigkill: true,
-        elapsed: start.elapsed(),
+    match inner.child.wait() {
+        Ok(_) => (
+            shutdown_report(pid, start, false, true, true),
+            ReclaimStatus::Reclaimed,
+        ),
+        Err(_) => (
+            shutdown_report(pid, start, false, true, true),
+            ReclaimStatus::Failed,
+        ),
     }
 }
 
@@ -2952,7 +3194,10 @@ pub(crate) fn stop_managed_child(
         return Ok(());
     }
     kill_child_process_group(child, process_group, false);
-    if wait_until_exited(child, Instant::now() + grace, Duration::from_millis(50)) {
+    if matches!(
+        wait_until_exited(child, Instant::now() + grace, Duration::from_millis(50)),
+        ExitWait::Exited
+    ) {
         return Ok(());
     }
     kill_child_process_group(child, process_group, true);

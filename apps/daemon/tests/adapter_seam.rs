@@ -114,6 +114,27 @@ fn pid_alive(pid: u32) -> bool {
     err.raw_os_error() != Some(libc::ESRCH)
 }
 
+#[cfg(unix)]
+fn child_waitpid_reaped(pid: u32) -> bool {
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+}
+
+struct KillPidOnDrop {
+    pid: u32,
+}
+
+impl Drop for KillPidOnDrop {
+    fn drop(&mut self) {
+        if pid_alive(self.pid) {
+            unsafe {
+                let _ = libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RecordedTurnOpen {
     native_session_id: String,
@@ -1634,13 +1655,43 @@ elif mode == "slow-reader":
             handle.flush()
             time.sleep(0.01)
 elif mode == "cancel-full-pipe":
-    os.read(0, 1)
-    with open(sys.argv[2], "w") as handle:
-        handle.write("started")
-        handle.flush()
-    while not os.path.exists(sys.argv[3]):
-        time.sleep(0.005)
     with open(sys.argv[4], "wb") as handle:
+        first = os.read(0, 1)
+        handle.write(first)
+        handle.flush()
+        try:
+            pipe_size = fcntl.fcntl(0, 1032)
+        except Exception:
+            pipe_size = 65536
+        if pipe_size <= 0:
+            pipe_size = 65536
+        last = -1
+        stable = 0
+        while True:
+            pending = 0
+            try:
+                probe = array.array("i", [0])
+                fcntl.ioctl(0, 0x541B, probe)
+                pending = probe[0]
+            except Exception:
+                pending = 0
+            if pending >= pipe_size - 1:
+                if pending == last:
+                    stable += 1
+                else:
+                    stable = 0
+                last = pending
+                if stable >= 2:
+                    with open(sys.argv[2], "w") as marker:
+                        marker.write(str(pending))
+                        marker.flush()
+                    break
+            else:
+                last = -1
+                stable = 0
+            time.sleep(0.005)
+        while not os.path.exists(sys.argv[3]):
+            time.sleep(0.005)
         while True:
             chunk = os.read(0, 4096)
             if not chunk:
@@ -1890,7 +1941,55 @@ async fn bounded_stdio_process_cancellation_predicate_preempts_full_pipe_writer(
     );
     assert!(
         bytes.len() < payload.len(),
-        "cancellation must preempt before the entire payload is written"
+        "cancellation must preempt before the entire payload (including the first recorded byte) is written; got {} bytes",
+        bytes.len()
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_abnormal_shutdown_task_falls_back_and_confirms_reap() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("abnormal-reap-stdio.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::MAX,
+        term_grace: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(10),
+    };
+    let process = BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap();
+    let child_pid = process.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid: child_pid };
+    assert!(pid_alive(child_pid));
+
+    let report = process.shutdown().await;
+
+    assert_eq!(
+        report.pid,
+        Some(child_pid),
+        "abnormal reclamation must not return an empty success report"
+    );
+    assert!(!report.exited_cleanly_after_eof);
+    assert!(
+        report.escalated_to_sigkill,
+        "join-error fallback must clearly report the force-kill path"
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "abnormal graceful task must fall back and reap the real child pid"
+    );
+    assert!(
+        child_waitpid_reaped(child_pid),
+        "waitpid must confirm ECHILD after fallback reclamation, not leave a live child"
+    );
+    assert!(
+        process.has_exited(),
+        "confirmed fallback reclamation must publish exited state"
+    );
+    assert_eq!(
+        process.pid(),
+        None,
+        "reclaimed process must no longer advertise a pid"
     );
 }
 
