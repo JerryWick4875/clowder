@@ -719,6 +719,15 @@ fn validate_outbound_indexes(conn: &Connection) -> Result<(), ChatStoreError> {
     Ok(())
 }
 
+pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
+    clowder_offline::check(path, "chat.sqlite", |conn| {
+        validate_schema(conn).map_err(|e| match e {
+            ChatStoreError::UnsupportedSchema => clowder_offline::VERSION,
+            _ => clowder_offline::STRUCTURE,
+        })
+    })
+}
+
 fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
