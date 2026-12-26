@@ -36,7 +36,7 @@ S5 跨设备委派（`#73` / `#107`）需要让父会话中的 Agent 通过本�
    - 每个 `McpBridgeHost` 持有常驻 OS 线程 `bridge-spawner-reaper`，统一承担 `fork/exec`（保持 `PR_SET_PDEATHSIG(SIGTERM)` 线程语义，配合 `getppid()` 竞态检查与 `setpgid(0, 0)`）与异步收尸。
    - `Drop` 严格 O(1) 非阻塞（关 FD → `SIGKILL(-pgid/pid)` → 至多 1 次 `waitpid(WNOHANG)`，不在 `Drop` 中同步重试 `EINTR`），未确认退出即移交携带稳定固定 `Arc<PinnedRuntimeDir>` 句柄的 `ReapTicket` 至 reaper，永不阻塞 Tokio worker。
    - **账本与清扫不变量**：运行期目录全程经 `PinnedRuntimeDir` 操作；活跃实例同时对 `inst_dirfd` 与固定 `instance.lock` FD 持 `flock(LOCK_EX)`，`owner.json` 与 `b*.pid.json` 原子创建并绑定 `(st_dev, st_ino)`；清扫校验双锁、inode、`boot_id`、`starttime`、`exe` inode、6 段 `cmdline` 与 `live_ppid` 非活 Daemon；仅在 `waitpid == pid` / `poll(pidfd, POLLIN)` 确认目标进程已退出后才允许 `safe_unlinkat` 删除 `b*.pid.json`，未确认退出（如 `D`-state 超时残留）时记入 `residual_pids` 并保留 `b*.pid.json`、`owner.json`、`instance.lock` 与目录供下次启动清扫。
-   - **#204 残量交接补充（保留上述 `Drop` 有界契约）**：残量交接在共享账本争用时使用固定容量原子回退槽表。单次记录执行固定上限的探测、复核与确认操作，不等待其他写者或排空者。只有经验证的不同键满载才计入饱和事件。持续竞争耗尽固定尝试预算，或无法安全复用记录标识时，显式记录相应退让事件并保守保留 `ReaperHandoffFailed` 残量。回退表不覆盖已有不同键，不引入运行期堆分配、阻塞锁或 I/O。
+   - **#204 残量交接补充（保留上述 `Drop` 有界契约）**：残量交接在共享账本争用时使用固定容量原子回退槽表。单次记录最多八轮探测与复核，另有固定上限的收尾和确认，最多执行 `38C + 48` 次单字原子操作（`C` 为槽数）。峰值采样至多尝试 `C` 次强 CAS，保证峰值至少达到样本值与槽数的较小者。竞争更新可使样本超出槽数的部分未被记录。记录过程不等待其他写者或排空者。只有经验证的不同键满载才计入饱和事件。持续竞争耗尽固定尝试预算，或无法安全复用记录标识时，显式记录相应退让事件并保守保留 `ReaperHandoffFailed` 残量。记录标识的安全复用以 64 位序号未回绕为前提。回退表不覆盖已有不同键，不引入运行期堆分配、阻塞锁或 I/O。
 
 ## 备选方案
 
