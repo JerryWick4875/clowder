@@ -5329,6 +5329,7 @@ async fn codex_adapter_stalled_large_turn_cleans_production_session_root() {
                     model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                     effort: Some("low".into()),
                     config_options: Vec::new(),
+                    bot_prompt: None,
                 },
             )
             .await
@@ -7116,6 +7117,7 @@ fn codex_adapter_open_turn_cancel_interleaved_with_shutdown_keeps_worker_timer_p
                         model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                         effort: Some("low".into()),
                         config_options: Vec::new(),
+                        bot_prompt: None,
                     },
                 )
                 .await
@@ -7260,6 +7262,7 @@ async fn codex_adapter_delayed_reap_past_wait_budget_keeps_session_root_until_re
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
                 config_options: Vec::new(),
+                bot_prompt: None,
             },
         )
         .await
