@@ -1,3 +1,5 @@
+mod logging;
+
 use std::env;
 use std::process::ExitCode;
 
@@ -27,7 +29,7 @@ fn main() -> ExitCode {
         }
         Command::Init(args) => report(init::run_init(args)),
         Command::Serve(args) => {
-            init_logging();
+            logging::init();
             let config = match args.resolve() {
                 Ok(config) => config,
                 Err(error) => {
@@ -48,18 +50,6 @@ fn main() -> ExitCode {
             report(runtime.block_on(clowder_server::server::run(config)))
         }
     }
-}
-
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_target(false)
-        .without_time()
-        .try_init();
 }
 
 fn report(result: Result<(), clowder_server::error::CliError>) -> ExitCode {
