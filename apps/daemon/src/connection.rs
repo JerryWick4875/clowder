@@ -9,8 +9,8 @@ use clowder_protocol::{
     CHAT_EVENT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
     CHAT_SYNC_REQUEST_TYPE, ChatEventAck, ChatInteractionReply, ChatStop, ChatSubmit,
     ChatSyncRequest, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, FILE_REQUEST_TYPE,
-    FileRequest, GIT_REQUEST_TYPE, GitRequest, PROTOCOL_VERSION, TARGET_REQUEST_TYPE,
-    TargetRequest,
+    FileRequest, GIT_REQUEST_TYPE, GitRequest, PROTOCOL_VERSION, StrictJson, StrictValue,
+    TARGET_REQUEST_TYPE, TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -26,9 +26,7 @@ use crate::error::DaemonError;
 use crate::state;
 use crate::tls;
 use clowder_daemon::chat::ChatService;
-use clowder_daemon::delegation::{
-    DelegationInbound, DelegationService, parse_delegation_inbound_text,
-};
+use clowder_daemon::delegation::{DelegationInbound, DelegationService, parse_delegation_inbound};
 use clowder_daemon::files::FileService;
 use clowder_daemon::git::GitService;
 use clowder_daemon::mcp_bridge::{
@@ -237,7 +235,7 @@ where
                     "中心服务没有完成实时握手，正在重连…".to_owned(),
                 ));
             };
-            let ready: DaemonReady =
+            let StrictJson(ready): StrictJson<DaemonReady> =
                 serde_json::from_str(text.as_str()).map_err(|_| ConnectFailure::Protocol)?;
             if ready.message_type != "daemon_ready"
                 || ready.protocol != PROTOCOL_VERSION
@@ -412,7 +410,18 @@ where
                         // Stage 1 strict delegation decode before any side-effect
                         // dispatch: malformed/unknown/invalid frames collapse to
                         // Ignore and keep the connection alive with zero effects.
-                        let delegation_inbound = parse_delegation_inbound_text(text.as_str());
+                        if text.trim() == "ping" {
+                            let pong = serde_json::json!({ "type": "pong" }).to_string();
+                            if out_tx.send(Message::Text(pong.into())).is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        // A failed decode must not fall through to non-delegation handlers.
+                        let Ok(value) = serde_json::from_str::<StrictValue>(text.as_str()) else {
+                            continue;
+                        };
+                        let delegation_inbound = parse_delegation_inbound(value);
                         let delegation_handled = match delegation_inbound {
                             DelegationInbound::Submit(submit) => {
                                 delegation.spawn_submit(submit);
@@ -432,12 +441,7 @@ where
                             }
                             DelegationInbound::Ignore => false,
                         };
-                        if text.trim() == "ping" {
-                            let pong = serde_json::json!({ "type": "pong" }).to_string();
-                            if out_tx.send(Message::Text(pong.into())).is_err() {
-                                return Ok(());
-                            }
-                        } else if !delegation_handled && let Ok(request) = serde_json::from_str::<TargetRequest>(text.as_str())
+                        if !delegation_handled && let Ok(request) = serde_json::from_str::<TargetRequest>(text.as_str())
                             && request.message_type == TARGET_REQUEST_TYPE
                         {
                             // Target probing may start an isolated tool process; keep the
