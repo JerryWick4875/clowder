@@ -2,9 +2,10 @@ import { Button, Input } from '@clowder/ui'
 import { ListFilter } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ChatSession } from './Chat'
+import { group, groups, type useSessionActivity } from './useSessionActivity'
 import styles from './SessionFilter.module.css'
 
-const initial = { query: '', device: '', bot: 'all' }
+const initial = { query: '', device: '', bot: 'all', status: '' }
 type Filters = typeof initial
 
 function botChoice(id: string | null) {
@@ -34,7 +35,11 @@ function botLabels(data: unknown) {
   return names
 }
 
-export function useSessionFilter(sessions: ChatSession[] | null, onSessionExpired: () => void) {
+export function useSessionFilter(
+  sessions: ChatSession[] | null,
+  onSessionExpired: () => void,
+  activity: ReturnType<typeof useSessionActivity>,
+) {
   const [value, setValue] = useState(initial)
   // A native select falls back to its first option when the directory drops an ID.
   // Keep filtering in sync before paint, without clearing the other conditions.
@@ -81,17 +86,34 @@ export function useSessionFilter(sessions: ChatSession[] | null, onSessionExpire
   function botLabel(id: string) {
     return names ? names.get(id) ?? '身份不可用' : '正在核对…'
   }
-  const visible = filterSessions(sessions ?? [], value)
+  const matches = filterSessions(sessions ?? [], value)
+  const visible = []
+  const counts = new Map<string, number>()
+  // Until a snapshot arrives, zero actionable tasks would be misleading.
+  if (activity.byId.size) {
+    for (const key of Object.keys(groups)) counts.set(key, 0)
+  }
+  for (const session of matches) {
+    const item = activity.byId.get(session.id)
+    const status = group(session, item)
+    if (!value.status || status === value.status) visible.push({ session, item, status })
+    counts.set(status, (counts.get(status) ?? 0) + 1)
+  }
+  counts.set('', matches.length)
   return {
     botLabel,
     visible,
     controls: sessions && (
-      <SessionFilter sessions={sessions} count={visible.length} botLabel={botLabel} value={value} onChange={setValue} />
+      <SessionFilter
+        counts={counts} sessions={sessions} count={visible.length}
+        botLabel={botLabel} value={value} onChange={setValue}
+      />
     ),
   }
 }
 
-function SessionFilter({ sessions, count, botLabel, value, onChange }: {
+function SessionFilter({ sessions, count, botLabel, value, onChange, counts }: {
+  counts: Map<string, number>
   sessions: ChatSession[]
   count: number
   botLabel: (id: string) => string
@@ -123,7 +145,18 @@ function SessionFilter({ sessions, count, botLabel, value, onChange }: {
           <ListFilter aria-hidden />筛选
         </Button>
       </div>
-      {(value.query || value.device || value.bot !== 'all') && (
+      <select
+        className={styles.status}
+        aria-label="任务状态"
+        value={value.status}
+        onChange={(e) => onChange({ ...value, status: e.target.value })}
+      >
+        <option value="">全部状态 · {counts.get('')}</option>
+        {Object.entries(groups).map(([key, name]) => (counts.has(key) || key === value.status) && (
+          <option key={key} value={key}>{name} · {counts.get(key) ?? 0}</option>
+        ))}
+      </select>
+      {(value.status || value.query || value.device || value.bot !== 'all') && (
         <div className={styles.results}>
           <span aria-live="polite">{count ? `匹配 ${count} 条会话` : '没有匹配的会话'}</span>
           <Button variant="quiet" onClick={() => onChange(initial)}>清空筛选</Button>

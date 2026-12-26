@@ -32,6 +32,7 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
+import { groups, useSessionActivity } from './useSessionActivity'
 import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree } from './DelegationTree'
 import { DelegationPreview } from './DelegationPreview'
@@ -1447,8 +1448,8 @@ function mergeSessionLists(
   startedSeq: number,
   locallyConfirmed: Map<string, number>,
 ): ChatSession[] {
-  if (!current) return snapshot
   const snapshotById = new Map(snapshot.map((item) => [item.id, item]))
+  if (!current) return Array.from(snapshotById.values())
   const ordered: ChatSession[] = []
   const seen = new Set<string>()
   for (const existing of current) {
@@ -1465,7 +1466,7 @@ function mergeSessionLists(
     }
     // The authoritative list no longer contains this session (for example a
     // first request that failed and hid the ghost session). Keep it only when
-    // a local POST confirmed it after this list request started.
+    // a POST or an activity supplement confirmed it after this read started.
     if ((locallyConfirmed.get(existing.id) ?? -1) >= startedSeq) {
       ordered.push(existing)
       seen.add(existing.id)
@@ -3946,7 +3947,6 @@ export function Chat({
     }
     onSessionExpired()
   }, [onSessionExpired])
-  const sessionFilter = useSessionFilter(sessions, expireSession)
 
   function controllerHeader(sessionId: string): { blocked: boolean; epoch?: number } {
     const store = epochStore.current
@@ -4725,34 +4725,34 @@ export function Chat({
     setDetailReload((value) => value + 1)
   }, [])
 
+  const readSessions = useCallback(async (signal: AbortSignal) => {
+    const response = await fetch('/api/sessions', { credentials: 'same-origin', signal })
+    signal.throwIfAborted()
+    if (response.status === 401) {
+      expireSession()
+      return null
+    }
+    if (!response.ok) return null
+    const data: unknown = await response.json()
+    signal.throwIfAborted()
+    const snapshot = sessionSummaryFromJson(data)
+    return isRecord(data) && Array.isArray(data.sessions) && snapshot.length === data.sessions.length
+      ? snapshot : null
+  }, [expireSession])
+
   useEffect(() => {
     if (!hasEnvironments) {
       setSessions([])
       return
     }
-    let cancelled = false
+    const controller = new AbortController()
     const startedSeq = ++listRequestSeq.current
     setSessionsError('')
     async function loadSessions() {
       try {
-        const response = await fetch('/api/sessions', { credentials: 'same-origin' })
-        if (cancelled) return
-        if (response.status === 401) {
-          expireSession()
-          return
-        }
-        if (!response.ok) {
-          setSessionsError('无法加载会话列表，请稍后重试。')
-          return
-        }
-        const data: unknown = await response.json()
-        if (cancelled) return
-        const snapshot = sessionSummaryFromJson(data)
-        if (
-          !isRecord(data) ||
-          !Array.isArray(data.sessions) ||
-          snapshot.length !== data.sessions.length
-        ) {
+        const snapshot = await readSessions(controller.signal)
+        if (controller.signal.aborted) return
+        if (!snapshot) {
           setSessionsError('无法加载会话列表，请稍后重试。')
           return
         }
@@ -4770,14 +4770,56 @@ export function Chat({
           mergeSessionLists(current, snapshot, startedSeq, locallyConfirmedSessions.current),
         )
       } catch {
-        if (!cancelled) setSessionsError('无法连接服务器，加载会话列表失败，请稍后重试。')
+        if (!controller.signal.aborted) setSessionsError('无法连接服务器，加载会话列表失败，请稍后重试。')
       }
     }
     void loadSessions()
-    return () => {
-      cancelled = true
+    return () => controller.abort()
+  }, [hasEnvironments, reloadSessions, readSessions, startNewSession])
+
+  const activity = useSessionActivity(
+    hasEnvironments && recovery.accountReady && connection !== 'reconnecting',
+    expireSession, sessions, environments,
+  )
+  const { byId, missing, phase } = activity
+  const [supplementFailed, setSupplementFailed] = useState(false)
+  useEffect(() => {
+    setSupplementFailed(false)
+    if (!missing || phase !== 'ready') return
+    // One additive pass per activity snapshot. A partial directory must never
+    // evict the current selection or turn this lookup into a retry loop.
+    const controller = new AbortController()
+    const { signal } = controller
+    const startedSeq = listRequestSeq.current
+    async function supplement() {
+      try {
+        const snapshot = await readSessions(signal)
+        if (signal.aborted || startedSeq !== listRequestSeq.current) return
+        if (!snapshot) {
+          setSupplementFailed(true)
+          return
+        }
+        // Protect only new IDs from older in-flight lists. The next
+        // authoritative read has a higher sequence and may remove them.
+        const known = new Set(sessionsRef.current?.map((session) => session.id))
+        const additions = snapshot.filter(({ id }) => byId.has(id) && !known.has(id))
+        for (const { id } of additions) locallyConfirmedSessions.current.set(id, startedSeq)
+        setSessions((current) => {
+          if (!current) return current
+          const merged = new Map(current.map((session) => [session.id, session]))
+          for (const session of additions) {
+            if (!merged.has(session.id)) merged.set(session.id, session)
+          }
+          return Array.from(merged.values())
+        })
+      } catch {
+        if (!signal.aborted && startedSeq === listRequestSeq.current) setSupplementFailed(true)
+      }
     }
-  }, [hasEnvironments, reloadSessions, expireSession, startNewSession])
+    void supplement()
+    return () => controller.abort()
+  }, [byId, missing, phase, readSessions])
+  const sessionFilter = useSessionFilter(sessions, expireSession, activity)
 
   // Register every queued WSS event in order; a render batch can contain more
   // than one delta/tool/terminal frame and none may be dropped. Only the active
@@ -4901,7 +4943,10 @@ export function Chat({
         return { ...existing, events: mergeEvents(existing.events, batch) }
       })
     }
-    if (progressed) onChatEventsConsumed?.(processedEventNonce.current)
+    if (progressed) {
+      activity.refresh()
+      onChatEventsConsumed?.(processedEventNonce.current)
+    }
   }, [chatEvents, onChatEventsConsumed, confirmSubmission])
 
   // An event can already be in a snapshot whose request is stale. Reconcile
@@ -4960,6 +5005,7 @@ export function Chat({
   useEffect(() => {
     if (chatResync === previousResync.current) return
     previousResync.current = chatResync
+    if (!revalidate || !activeSessionIdRef.current) activity.refresh()
     if (activeSessionIdRef.current) {
       if (revalidate) {
         if (!recovery.deferRefresh()) void recovery.recover()
@@ -5396,6 +5442,7 @@ export function Chat({
     } catch {
       report('提交结果不确定：无法连接服务器，消息可能已提交。', 'uncertain')
     } finally {
+      activity.refresh()
       setSendingKeys((current) => {
         const next = { ...current }
         delete next[startSubmissionKey]
@@ -5637,6 +5684,7 @@ export function Chat({
       }))
       if (activeAtStart) reloadIfActive()
     } finally {
+      activity.refresh()
       stopInFlight.current.delete(key)
     }
   }
@@ -5852,6 +5900,7 @@ export function Chat({
       })
       reloadIfActive()
     } finally {
+      activity.refresh()
       interactionInFlight.current.delete(key)
     }
   }
@@ -5861,6 +5910,7 @@ export function Chat({
   const diffPanelOpen = showDiff && activeSessionId !== null
   const delegationsPanelOpen = showDelegations && activeSessionId !== null
 
+  const offlineEnvironments = new Set(environments?.filter((env) => env.status === 'offline').map((env) => env.id))
   const sessionList = (
       <aside className={styles.sessionList} aria-label="会话导航">
         <div className={styles.statusRow}>
@@ -5875,6 +5925,21 @@ export function Chat({
             新会话
           </Button>
         </div>
+        {hasEnvironments && activity.stale && (
+          <div aria-live="polite">
+            <small>
+              {activity.phase === 'loading' ? '正在加载任务状态…'
+                : activity.phase === 'failed' ? '任务状态加载失败，数据可能已过期。'
+                : !recovery.accountReady ? '任务状态已过期，等待恢复核对。'
+                : supplementFailed ? '会话目录补查失败，列表可能已过期。'
+                : activity.missing ? '会话目录已过期，部分任务尚未核对。'
+                : '任务状态已过期，正在核对…'}
+            </small>
+            {activity.phase === 'failed' && (
+              <Button variant="quiet" onClick={activity.refresh}>重试任务状态</Button>
+            )}
+          </div>
+        )}
         {!sessionsError && sessions?.length ? sessionFilter.controls : null}
         {sessionsError ? (
           <div className={styles.environmentError}>
@@ -5887,13 +5952,13 @@ export function Chat({
           <p className={styles.note}>
             {hasEnvironments ? '正在加载会话列表…' : '接入运行环境后可查看会话。'}
           </p>
-        ) : sessions.length === 0 ? (
+        ) : sessions.length === 0 && !activity.missing ? (
           <Empty title="暂无会话">
             <span>选好目标或 Bot 后发送第一条消息，会创建一条 Clowder 会话。</span>
           </Empty>
         ) : (
           <ul className={styles.sessionItems}>
-            {sessionFilter.visible.map((session) => (
+            {sessionFilter.visible.map(({ session, item, status }) => (
               <li key={session.id}>
                 <button
                   type="button"
@@ -5916,11 +5981,14 @@ export function Chat({
                       {session.device_name} · {session.system_account} · {session.instance_id}
                     </small>
                     {session.bot_id && <small>Bot · {sessionFilter.botLabel(session.bot_id)}</small>}
+                    <small className={styles.sessionActivity}>
+                      <span data-state={status}>{groups[status]}</span>
+                      {item?.phase === 'interrupted' && ' · 已中断'}
+                      {item && item.processing_count > 0 && ' · 处理中 ' + item.processing_count}
+                      {offlineEnvironments.has(session.environment_id) && ' · 离线'}
+                    </small>
                     <span className={styles.visuallyHidden}>{session.id}</span>
                   </span>
-                  {session.needs_verification && (
-                    <small className={styles.warning}>待核对</small>
-                  )}
                   {drafts[session.id]?.text && <small>草稿</small>}
                 </button>
               </li>
