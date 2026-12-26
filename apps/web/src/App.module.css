@@ -1105,6 +1105,7 @@ body:has(.workspace) [role='option'] small {
     max-height: 20vh;
   }
   .chatGridWithFiles .sessionItems {
+    flex-shrink: 0;
     display: flex;
     overflow-x: auto;
     min-width: 0;

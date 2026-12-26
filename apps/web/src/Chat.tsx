@@ -38,6 +38,7 @@ import { DelegationPreview } from './DelegationPreview'
 import { SessionDiff } from './SessionDiff'
 import { AgentReply } from './AgentReply'
 import { SessionFiles } from './SessionFiles'
+import { useSessionFilter } from './SessionFilter'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
 import {
   parseTargetCapabilities,
@@ -3902,6 +3903,7 @@ export function Chat({
     }
     onSessionExpired()
   }, [onSessionExpired])
+  const sessionFilter = useSessionFilter(sessions, expireSession)
 
   function controllerHeader(sessionId: string): { blocked: boolean; epoch?: number } {
     const store = epochStore.current
@@ -5826,6 +5828,7 @@ export function Chat({
             新会话
           </Button>
         </div>
+        {!sessionsError && sessions?.length ? sessionFilter.controls : null}
         {sessionsError ? (
           <div className={styles.environmentError}>
             <p role="note" aria-live="polite" className={styles.error}>
@@ -5843,7 +5846,7 @@ export function Chat({
           </Empty>
         ) : (
           <ul className={styles.sessionItems}>
-            {sessions.map((session) => (
+            {sessionFilter.visible.map((session) => (
               <li key={session.id}>
                 <button
                   type="button"
@@ -5865,6 +5868,7 @@ export function Chat({
                     <small>
                       {session.device_name} · {session.system_account} · {session.instance_id}
                     </small>
+                    {session.bot_id && <small>Bot · {sessionFilter.botLabel(session.bot_id)}</small>}
                     <span className={styles.visuallyHidden}>{session.id}</span>
                   </span>
                   {session.needs_verification && (

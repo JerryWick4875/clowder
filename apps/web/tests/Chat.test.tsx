@@ -166,6 +166,187 @@ const props = {
   onSessionExpired: vi.fn(),
 }
 
+test('search_first_message：只按首条消息或会话 ID 做字面子串匹配', async () => {
+  const sessions = [
+    session('build_a', '今晚检查 API[2] 延时'),
+    session('build_b', '今晚检查 API2 延时'),
+    { ...session('build_c', ''), first_message: null },
+  ]
+  const fetchMock = vi.fn(async () => json(200, { sessions }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const search = await screen.findByRole('searchbox', { name: '搜索会话' })
+  fireEvent.change(search, { target: { value: '  检查 api[2]  ' } })
+  expect(screen.getByText('build_a')).toBeTruthy()
+  expect(screen.queryByText('build_b')).toBeNull()
+  expect(screen.queryByText('build_c')).toBeNull()
+  fireEvent.change(search, { target: { value: 'ILD_C' } })
+  expect(screen.getByText('build_c')).toBeTruthy()
+  expect(screen.queryByText('build_a')).toBeNull()
+  fireEvent.change(search, { target: { value: 'laptop' } })
+  expect(screen.queryByRole('listitem')).toBeNull()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('intersect_device_bot：按稳定 ID 区分同名设备与 Bot，和搜索取交集，可单选普通会话', async () => {
+  const user = userEvent.setup()
+  const sessions = [
+    { ...session('a', '修复甲'), bot_id: 'bot1' },
+    { ...session('b', '修复乙'), bot_id: 'bot2' },
+    { ...session('c', '修复丙'), bot_id: 'bot1', environment_id: 'env_two' },
+    { ...session('d', '查看丁'), bot_id: 'bot1' },
+    session('e', '修复戊'),
+  ]
+  const bots = ['bot1', 'bot2'].map((id) => ({ id, name: '助手', status: 'enabled' }))
+  const fetchMock = vi.fn(async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { bots }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await user.type(await nav.findByRole('searchbox'), '修复')
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: '设备' }),
+    await screen.findByRole('option', { name: /laptop.*env_laptop_alice/ }),
+  )
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: 'Bot' }),
+    await screen.findByRole('option', { name: /助手.*bot1/ }),
+  )
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(nav.getByText('修复甲')).toBeTruthy()
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: 'Bot' }),
+    await screen.findByRole('option', { name: '普通会话' }),
+  )
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(nav.getByText('修复戊')).toBeTruthy()
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/bots'])
+})
+
+test.each(['设备', 'Bot'])('重连后只清除已无会话的%s筛选，保留搜索和另一筛选条件', async (removed) => {
+  const user = userEvent.setup()
+  const sessions = [
+    { ...session('a', '检查甲'), bot_id: 'b1' },
+    { ...session('b', '检查乙'), bot_id: 'b1', environment_id: 'env_two' },
+    { ...session('c', '检查丙'), bot_id: 'b2' },
+    { ...session('d', '普通任务'), bot_id: 'b1' },
+  ]
+  const bots = ['b1', 'b2'].map((id) => ({ id, name: id, status: 'enabled' }))
+  vi.stubGlobal('fetch', async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { bots }))
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  const search = await nav.findByRole('searchbox')
+  await user.type(search, '检查')
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  const device = nav.getByRole('combobox', { name: '设备' })
+  const bot = nav.getByRole('combobox', { name: 'Bot' })
+  const dropDevice = removed === '设备'
+  await user.selectOptions(device, dropDevice ? 'env_two' : 'env_laptop_alice')
+  await user.selectOptions(bot, dropDevice ? 'bot:b1' : 'bot:b2')
+  expect(nav.getByText(dropDevice ? '检查乙' : '检查丙')).toBeTruthy()
+
+  view.rerender(<Chat {...props} connection="reconnecting" />)
+  sessions.splice(dropDevice ? 1 : 2, 1)
+  view.rerender(<Chat {...props} connection="connected" />)
+  expect(await nav.findByText('检查甲')).toBeTruthy()
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(search).toHaveProperty('value', '检查')
+  expect(device).toHaveProperty('value', dropDevice ? '' : 'env_laptop_alice')
+  expect(bot).toHaveProperty('value', dropDevice ? 'bot:b1' : 'all')
+})
+
+test('deleted_bot_history：已删除和已禁用的 Bot 历史可筛选，缺项不推断删除，不读提示词', async () => {
+  const user = userEvent.setup()
+  const sessions = ['old', 'idle', 'unknown'].map((bot_id) => ({
+    ...session('session_' + bot_id, '任务 ' + bot_id),
+    bot_id,
+    bot_snapshot: { ...sessionA, bot_id, version: 1, connection_generation: 1, prompt: '隐藏的词' },
+  }))
+  const bots = [
+    { id: 'old', name: '旧助手', status: 'deleted' },
+    { id: 'idle', name: '暂停助手', status: 'disabled' },
+    { id: 'other', name: '目录外助手', status: 'enabled' },
+  ]
+  vi.stubGlobal('fetch', async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { bots }))
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  expect(await nav.findByRole('button', { name: /任务 old.*已删除.*旧助手/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务 idle.*已禁用.*暂停助手/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务 unknown.*身份不可用/ })).toBeTruthy()
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  expect(screen.queryByRole('option', { name: /目录外助手/ })).toBeNull()
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: 'Bot' }),
+    await screen.findByRole('option', { name: /已删除.*旧助手.*old/ }),
+  )
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(nav.getByText('任务 old')).toBeTruthy()
+  await user.type(nav.getByRole('searchbox'), '隐藏的词')
+  expect(nav.queryByRole('listitem')).toBeNull()
+})
+
+test('clearing_keeps_selection：清空组合筛选按原序恢复，不改变当前目标或草稿', async () => {
+  const user = userEvent.setup()
+  const sessions = [sessionB, sessionA]
+  const fetchMock = vi.fn(async (url: string) => json(200, url === '/api/sessions' ? { sessions } : detailA))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await user.click(await nav.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('甲的中文回答')
+  const draft = screen.getByRole('textbox', { name: '消息' })
+  await user.type(draft, '保留草稿')
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: '设备' }),
+    await screen.findByRole('option', { name: /laptop/ }),
+  )
+  await user.type(nav.getByRole('searchbox'), '无匹配')
+  expect(nav.getByText('没有匹配的会话')).toBeTruthy()
+  expect(screen.getByText('甲的中文回答')).toBeTruthy()
+  expect(draft).toHaveProperty('value', '保留草稿')
+  await user.click(nav.getByRole('button', { name: '清空筛选' }))
+  expect(nav.getByRole('searchbox')).toHaveProperty('value', '')
+  expect(nav.getByText('全部设备')).toBeTruthy()
+  expect(nav.getAllByRole('listitem').map((item) => within(item).getByText(/会话.的问题/).textContent))
+    .toEqual(['会话乙的问题', '会话甲的问题'])
+  expect(nav.getByRole('button', { current: 'page' }).textContent).toContain('会话甲的问题')
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '保留草稿')
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/sessions/clw_ses_a'])
+})
+
+test('Bot 目录无权限时仅显示身份不可用，不查询详情或显示响应中的配置', async () => {
+  const sessions = [{ ...sessionA, bot_id: 'bot_a' }]
+  const fetchMock = vi.fn(async (url: string) => url === '/api/sessions'
+    ? json(200, { sessions })
+    : json(403, { bots: [{ id: 'bot_a', status: 'deleted', name: '不应显示' }] }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  expect(await screen.findByRole('button', { name: /会话甲.*身份不可用/ })).toBeTruthy()
+  expect(screen.queryByText(/已删除|不应显示/)).toBeNull()
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/bots'])
+})
+
+test('换账号后不沿用筛选，忽略上次登录的迟到结果，只响应当前登录的 401', async () => {
+  const sessions = [{ ...sessionA, bot_id: 'bot_a' }]
+  const old = deferred<Response>()
+  const current = deferred<Response>()
+  const expire = vi.fn()
+  let reads = 0
+  vi.stubGlobal('fetch', async (url: string) => url === '/api/sessions'
+    ? json(200, { sessions })
+    : ++reads === 1 ? old.promise : current.promise)
+  const first = render(<Chat {...props} onSessionExpired={expire} />)
+  await userEvent.type(await screen.findByRole('searchbox'), '前一账号')
+  first.unmount()
+  render(<Chat {...props} onSessionExpired={expire} />)
+  expect(await screen.findByRole('searchbox')).toHaveProperty('value', '')
+  await act(async () => old.resolve(json(401, {})))
+  expect(expire).not.toHaveBeenCalled()
+  await act(async () => current.resolve(json(401, {})))
+  expect(expire).toHaveBeenCalledTimes(1)
+})
+
 test('会话列表可重新打开历史、显示工具终态但不在界面展示原生标识，切换会话保留各自草稿且不串消息', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
