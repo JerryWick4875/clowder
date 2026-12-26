@@ -3859,3 +3859,195 @@ async fn malformed_projection_or_tool_mismatch_fails_closed() {
         json!(false)
     );
 }
+
+#[tokio::test]
+async fn concurrency_limit_returns_429_and_preserves_confirmed_instance_capabilities() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+
+    let session_id = "clw_ses_cap_limit_0001";
+    let directory = "/workspace/demo";
+    {
+        let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE accounts SET capabilities = ?1 WHERE id = 1",
+            rusqlite::params![
+                serde_json::to_string(&[
+                    "read_targets",
+                    "write_sessions",
+                    "control_stop",
+                    "files",
+                    "delegation"
+                ])
+                .unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions
+                (id, account_id, environment_id, instance_id, directory, canonical_directory,
+                 provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+             VALUES (?1, 1, ?2, 'oc-demo', ?3, ?3, 'opencode', 'model-demo', 'default', 100, 100, NULL, NULL)",
+            rusqlite::params![session_id, &env_id, directory],
+        )
+        .unwrap();
+    }
+
+    // 1. Confirm healthy capabilities first.
+    let projection = capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation
+        }),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": directory,
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": projection,
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+    let detail = session_detail(&server, &client, &cookie, session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    // 2. Fill the per-connection check lane (16) without answering the daemon
+    // requests; the 17th check must fail fast with 429.
+    let mut held_checks = Vec::new();
+    for _ in 0..16 {
+        held_checks.push(spawn_check(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &env_id,
+            json!({
+                "instance_id": "oc-demo",
+                "directory": directory,
+                "connection_generation": generation
+            }),
+        ));
+    }
+    for _ in 0..16 {
+        let _ = next_target_request(&mut daemon).await;
+    }
+
+    let overflow = client
+        .post(server.url(&format!("/api/environments/{env_id}/target/check")))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), 429);
+    assert_eq!(
+        overflow.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+
+    // 3. Delegation target resolve maps the same capacity rejection to
+    // 429 limit_exceeded + Retry-After: 1 without clearing site capabilities.
+    let resolve = browser_post(
+        &server,
+        &client,
+        "/api/delegations/target/resolve",
+        &cookie,
+        &csrf,
+        &server.origin(),
+        json!({
+            "parent_session_id": session_id,
+            "target": {
+                "environment_id": env_id,
+                "instance_id": "oc-demo",
+                "system_account": "alice",
+                "directory": directory,
+                "provider_id": "opencode",
+                "model_id": "model-demo",
+                "variant": "default"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resolve.status(), 429);
+    assert_eq!(
+        resolve
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        resolve.json::<Value>().await.unwrap()["error"],
+        json!("limit_exceeded")
+    );
+
+    let detail = session_detail(&server, &client, &cookie, session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    for handle in held_checks {
+        handle.abort();
+        let _ = handle.await;
+    }
+}

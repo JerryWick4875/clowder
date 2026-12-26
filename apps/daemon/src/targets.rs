@@ -6,23 +6,32 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use clowder_protocol::{
     CapabilitySource, TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES,
-    TARGET_RESPONSE_TYPE, TOOL_OPENCODE, TargetInstanceView, TargetRequest, TargetResponse,
-    is_known_tool, is_valid_instance_id, tool_label,
+    TARGET_CANCEL_TYPE, TARGET_RESPONSE_TYPE, TOOL_OPENCODE, TargetCancel, TargetInstanceView,
+    TargetRequest, TargetResponse, is_known_tool, is_valid_instance_id, tool_label,
 };
 use serde::Deserialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::adapter::{
-    AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
-    AdapterRegistry, AgentAdapter, CapabilitiesCache, MCP_SHELL_METACHARACTERS, NativeModelEntry,
-    normalized_absolute_path, project_capabilities, project_model_for_tool, rejected_command_flag,
-    rejected_entry_path,
+    AdapterCapabilities, AdapterFactory, AdapterLaunchOptions, AdapterLaunchRequest,
+    AdapterPurpose, AdapterRegistry, AgentAdapter, CapabilitiesCache, MCP_SHELL_METACHARACTERS,
+    NativeModelEntry, normalized_absolute_path, project_capabilities, project_model_for_tool,
+    rejected_command_flag, rejected_entry_path,
 };
 use crate::opencode::AdapterError;
 
 const MAX_DIRECTORY_CHARS: usize = 4096;
+
+pub const DAEMON_MAX_CONCURRENT_CHECKS: usize = 4;
+pub const DAEMON_MAX_QUEUED_CHECKS: usize = 12;
+pub const DAEMON_MAX_IN_FLIGHT_PER_INSTANCE: usize = 4;
+pub const DAEMON_MAX_IN_FLIGHT_LIST_INSTANCES: usize = 4;
+pub const DAEMON_TARGET_OUTBOUND_CAPACITY: usize = 32;
 
 /// Controlled-launch limits for `InstanceDef` (§4.1).
 pub const MAX_INSTANCE_ARGS: usize = 64;
@@ -563,9 +572,14 @@ pub fn load_instances(path: &Path) -> Result<Vec<InstanceDef>, String> {
     Ok(file.instances)
 }
 
+struct InstanceAdapterSlot {
+    adapter: Option<Arc<dyn AgentAdapter>>,
+    closed: bool,
+}
+
 struct RuntimeInstance {
     def: InstanceDef,
-    adapter: Option<Arc<dyn AgentAdapter>>,
+    slot: tokio::sync::Mutex<InstanceAdapterSlot>,
 }
 
 /// Actual instances belonging to this paired environment identity, keyed by
@@ -582,7 +596,8 @@ pub struct TargetRegistry {
     instances: Vec<RuntimeInstance>,
     adapter_registry: Arc<AdapterRegistry>,
     capabilities_cache: InstanceCapabilitiesCache,
-    connection_generation: Option<u64>,
+    connection_generation: AtomicU64,
+    closed: AtomicBool,
 }
 
 impl TargetRegistry {
@@ -604,11 +619,18 @@ impl TargetRegistry {
             account_error,
             instances: definitions
                 .into_iter()
-                .map(|def| RuntimeInstance { def, adapter: None })
+                .map(|def| RuntimeInstance {
+                    def,
+                    slot: tokio::sync::Mutex::new(InstanceAdapterSlot {
+                        adapter: None,
+                        closed: false,
+                    }),
+                })
                 .collect(),
             adapter_registry: Arc::new(AdapterRegistry::with_builtin_tools()),
             capabilities_cache: CapabilitiesCache::new(),
-            connection_generation: None,
+            connection_generation: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -629,19 +651,44 @@ impl TargetRegistry {
 
     /// Pin this connection-scoped registry to a specific connection generation
     /// so stale probes can never overwrite a newer connection's capabilities.
-    pub fn with_connection_generation(mut self, generation: u64) -> Self {
-        self.connection_generation = Some(generation);
+    pub fn with_connection_generation(self, generation: u64) -> Self {
+        self.connection_generation
+            .store(generation, Ordering::Release);
         self
     }
 
     /// Update the pinned connection generation after handshake completes.
     pub fn set_connection_generation(&mut self, generation: u64) {
-        self.connection_generation = Some(generation);
+        self.set_connection_generation_shared(generation);
+    }
+
+    /// Shared-reference variant used by the connection loop before probes run.
+    pub fn set_connection_generation_shared(&self, generation: u64) {
+        self.connection_generation
+            .store(generation, Ordering::Release);
     }
 
     fn effective_generation(&self) -> u64 {
-        self.connection_generation
-            .unwrap_or_else(|| self.capabilities_cache.current_generation())
+        let pinned = self.connection_generation.load(Ordering::Acquire);
+        if pinned == 0 {
+            self.capabilities_cache.current_generation()
+        } else {
+            pinned
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    fn instance_index(&self, instance_id: &str) -> Option<usize> {
+        self.instances
+            .iter()
+            .position(|item| item.def.id == instance_id)
     }
 
     /// Server-assigned connection generation the active handshake announced.
@@ -678,27 +725,44 @@ impl TargetRegistry {
     }
 
     /// Stop and drop a cached probe adapter for one instance after a timed-out probe.
-    pub async fn clear_adapter(&mut self, instance_id: &str) {
+    pub async fn clear_adapter_shared(&self, instance_id: &str) {
         let generation = self.effective_generation();
         self.clear_capabilities(generation, instance_id);
-        if let Some(index) = self
-            .instances
-            .iter()
-            .position(|item| item.def.id == instance_id)
-            && let Some(adapter) = self.instances[index].adapter.take()
-        {
-            adapter.shutdown().await;
-        }
-    }
-
-    /// Bounded shutdown of all probe adapters owned by this connection-scoped
-    /// registry. Never stops `ChatService`-owned execution adapters.
-    pub async fn shutdown(&mut self) {
-        for item in &mut self.instances {
-            if let Some(adapter) = item.adapter.take() {
+        if let Some(index) = self.instance_index(instance_id) {
+            let adapter = {
+                let mut slot = self.instances[index].slot.lock().await;
+                slot.adapter.take()
+            };
+            if let Some(adapter) = adapter {
                 adapter.shutdown().await;
             }
         }
+    }
+
+    /// Compatibility `&mut self` wrapper for existing callers.
+    pub async fn clear_adapter(&mut self, instance_id: &str) {
+        self.clear_adapter_shared(instance_id).await;
+    }
+
+    /// Bounded, parallel shutdown of all probe adapters owned by this
+    /// connection-scoped registry. Never stops `ChatService`-owned execution
+    /// adapters.
+    pub async fn shutdown_shared(&self) {
+        self.closed.store(true, Ordering::Release);
+        let mut adapters = Vec::new();
+        for item in &self.instances {
+            let mut slot = item.slot.lock().await;
+            slot.closed = true;
+            if let Some(adapter) = slot.adapter.take() {
+                adapters.push(adapter);
+            }
+        }
+        futures_util::future::join_all(adapters.iter().map(|adapter| adapter.shutdown())).await;
+    }
+
+    /// Compatibility `&mut self` wrapper for existing callers.
+    pub async fn shutdown(&mut self) {
+        self.shutdown_shared().await;
     }
 
     fn error_response(
@@ -727,58 +791,151 @@ impl TargetRegistry {
         }
     }
 
-    pub async fn handle(&mut self, request: TargetRequest) -> TargetResponse {
+    fn precheck_request(
+        &self,
+        request: &TargetRequest,
+    ) -> Result<PrecheckedRequest, Box<TargetResponse>> {
         if request.message_type != clowder_protocol::TARGET_REQUEST_TYPE {
-            return self.error_response(&request, "invalid_request", None, None);
+            return Err(Box::new(self.error_response(
+                request,
+                "invalid_request",
+                None,
+                None,
+            )));
         }
         if request.environment_id != self.environment_id {
-            return self.error_response(
-                &request,
+            return Err(Box::new(self.error_response(
+                request,
                 "environment_mismatch",
                 request.instance_id.clone(),
                 request.directory.clone(),
-            );
+            )));
         }
         if let Some(error) = self.account_error {
-            return self.error_response(
-                &request,
+            return Err(Box::new(self.error_response(
+                request,
                 error,
                 request.instance_id.clone(),
                 request.directory.clone(),
-            );
+            )));
         }
         let Some(expected_account) = request.expected_system_account.as_deref() else {
-            return self.error_response(
-                &request,
+            return Err(Box::new(self.error_response(
+                request,
                 "execution_account_mismatch",
                 request.instance_id.clone(),
                 request.directory.clone(),
-            );
+            )));
         };
         let Some(actual_account) = self.actual_account.as_deref() else {
-            return self.error_response(
-                &request,
+            return Err(Box::new(self.error_response(
+                request,
                 "execution_account_unavailable",
                 request.instance_id.clone(),
                 request.directory.clone(),
-            );
+            )));
         };
         if expected_account != self.system_account || self.system_account != actual_account {
-            return self.error_response(
-                &request,
+            return Err(Box::new(self.error_response(
+                request,
                 "execution_account_mismatch",
                 request.instance_id.clone(),
                 request.directory.clone(),
-            );
+            )));
         }
         match request.action.as_str() {
-            TARGET_ACTION_LIST_INSTANCES => self.list_instances(&request),
-            TARGET_ACTION_CHECK_DIRECTORY => self.check_directory(&request).await,
-            _ => self.error_response(&request, "invalid_request", None, None),
+            TARGET_ACTION_LIST_INSTANCES => Ok(PrecheckedRequest::List),
+            TARGET_ACTION_CHECK_DIRECTORY => {
+                let probe_generation = self.effective_generation();
+                let Some(instance_id) = request.instance_id.clone() else {
+                    return Err(Box::new(self.error_response(
+                        request,
+                        "invalid_request",
+                        None,
+                        request.directory.clone(),
+                    )));
+                };
+                let Some(directory_text) = request.directory.clone() else {
+                    return Err(Box::new(self.error_response(
+                        request,
+                        "invalid_request",
+                        Some(instance_id),
+                        None,
+                    )));
+                };
+                if !valid_directory_text(&directory_text) {
+                    return Err(Box::new(self.error_response(
+                        request,
+                        "invalid_directory",
+                        Some(instance_id),
+                        Some(directory_text),
+                    )));
+                }
+                let Some(index) = self.instance_index(&instance_id) else {
+                    self.clear_capabilities(probe_generation, &instance_id);
+                    return Err(Box::new(self.error_response(
+                        request,
+                        "instance_not_found",
+                        Some(instance_id),
+                        Some(directory_text),
+                    )));
+                };
+                let actual = self
+                    .actual_account
+                    .as_deref()
+                    .unwrap_or(&self.system_account);
+                if let Some(account) = self.instances[index].def.system_account.as_deref()
+                    && account != actual
+                {
+                    self.clear_capabilities(probe_generation, &instance_id);
+                    return Err(Box::new(self.error_response(
+                        request,
+                        "account_mismatch",
+                        Some(instance_id),
+                        Some(directory_text),
+                    )));
+                }
+                let Some(factory) = self.adapter_registry.get(&self.instances[index].def.tool)
+                else {
+                    self.clear_capabilities(probe_generation, &instance_id);
+                    return Err(Box::new(self.error_response(
+                        request,
+                        "tool_unavailable",
+                        Some(instance_id),
+                        Some(directory_text),
+                    )));
+                };
+                Ok(PrecheckedRequest::Check(PrecheckedCheck {
+                    index,
+                    instance_id,
+                    directory_text,
+                    factory,
+                }))
+            }
+            _ => Err(Box::new(self.error_response(
+                request,
+                "invalid_request",
+                None,
+                None,
+            ))),
         }
     }
 
-    fn list_instances(&self, request: &TargetRequest) -> TargetResponse {
+    pub async fn handle(&mut self, request: TargetRequest) -> TargetResponse {
+        self.handle_shared(request).await
+    }
+
+    pub async fn handle_shared(&self, request: TargetRequest) -> TargetResponse {
+        match self.precheck_request(&request) {
+            Ok(PrecheckedRequest::List) => self.list_instances_shared(&request),
+            Ok(PrecheckedRequest::Check(check)) => {
+                self.check_directory_shared(&request, &check).await
+            }
+            Err(response) => *response,
+        }
+    }
+
+    pub fn list_instances_shared(&self, request: &TargetRequest) -> TargetResponse {
         let instances = self
             .instances
             .iter()
@@ -837,112 +994,87 @@ impl TargetRegistry {
         }
     }
 
-    async fn check_directory(&mut self, request: &TargetRequest) -> TargetResponse {
-        let probe_generation = self.effective_generation();
-        let Some(instance_id) = request.instance_id.clone() else {
-            return self.error_response(
-                request,
-                "invalid_request",
-                None,
-                request.directory.clone(),
-            );
-        };
-        let Some(directory_text) = request.directory.clone() else {
-            return self.error_response(request, "invalid_request", Some(instance_id), None);
-        };
-        if !valid_directory_text(&directory_text) {
-            return self.error_response(
-                request,
-                "invalid_directory",
-                Some(instance_id),
-                Some(directory_text),
-            );
-        }
-        let Some(index) = self
-            .instances
-            .iter()
-            .position(|item| item.def.id == instance_id)
-        else {
-            self.clear_capabilities(probe_generation, &instance_id);
-            return self.error_response(
-                request,
-                "instance_not_found",
-                Some(instance_id),
-                Some(directory_text),
-            );
-        };
-        if let Some(account) = self.instances[index].def.system_account.as_deref()
-            && account
-                != self
-                    .actual_account
-                    .as_deref()
-                    .unwrap_or(&self.system_account)
-        {
-            self.clear_capabilities(probe_generation, &instance_id);
-            return self.error_response(
-                request,
-                "account_mismatch",
-                Some(instance_id),
-                Some(directory_text),
-            );
-        }
-
-        let Some(factory) = self.adapter_registry.get(&self.instances[index].def.tool) else {
-            self.clear_capabilities(probe_generation, &instance_id);
-            return self.error_response(
-                request,
-                "tool_unavailable",
-                Some(instance_id),
-                Some(directory_text),
-            );
-        };
-
-        let directory = Path::new(&directory_text);
-        // Validate directory against this exact instance's allowed roots before
-        // starting or reusing any tool process.
-        let canonical = match factory.validate_directory(&self.instances[index].def, directory) {
+    fn validate_check_directory(
+        &self,
+        request: &TargetRequest,
+        check: &PrecheckedCheck,
+    ) -> Result<(PathBuf, String), Box<TargetResponse>> {
+        let def = &self.instances[check.index].def;
+        let directory = Path::new(&check.directory_text);
+        let canonical = match check.factory.validate_directory(def, directory) {
             Ok(path) => path,
             Err(AdapterError::InvalidDirectory(_)) => {
-                return self.error_response(
+                return Err(Box::new(self.error_response(
                     request,
                     "invalid_directory",
-                    Some(instance_id),
-                    Some(directory_text),
-                );
+                    Some(check.instance_id.clone()),
+                    Some(check.directory_text.clone()),
+                )));
             }
             Err(_) => {
-                return self.error_response(
+                return Err(Box::new(self.error_response(
                     request,
                     "query_failed",
-                    Some(instance_id),
-                    Some(directory_text),
-                );
+                    Some(check.instance_id.clone()),
+                    Some(check.directory_text.clone()),
+                )));
             }
         };
-
-        // Reject non-UTF-8 canonical paths losslessly before starting or querying tools.
         let Some(canonical_text) = canonical.to_str().map(ToOwned::to_owned) else {
-            return self.error_response(
+            return Err(Box::new(self.error_response(
                 request,
                 "invalid_directory",
-                Some(instance_id),
-                Some(directory_text),
-            );
+                Some(check.instance_id.clone()),
+                Some(check.directory_text.clone()),
+            )));
         };
+        Ok((canonical, canonical_text))
+    }
+
+    async fn check_directory_shared(
+        &self,
+        request: &TargetRequest,
+        check: &PrecheckedCheck,
+    ) -> TargetResponse {
+        let (canonical, canonical_text) = match self.validate_check_directory(request, check) {
+            Ok(paths) => paths,
+            Err(response) => return *response,
+        };
+        let mut slot = self.instances[check.index].slot.lock().await;
+        if slot.closed || self.is_closed() {
+            return query_failed_response(request);
+        }
+        self.run_launch_and_probe(request, check, canonical, canonical_text, &mut slot)
+            .await
+    }
+
+    async fn run_launch_and_probe(
+        &self,
+        request: &TargetRequest,
+        check: &PrecheckedCheck,
+        canonical: PathBuf,
+        canonical_text: String,
+        slot: &mut InstanceAdapterSlot,
+    ) -> TargetResponse {
+        let probe_generation = self.effective_generation();
+        let instance_id = check.instance_id.clone();
+        let directory_text = check.directory_text.clone();
+        let def = &self.instances[check.index].def;
+        let factory = &check.factory;
 
         // Recover from a previously launched process that exited unexpectedly.
-        if self.instances[index]
+        if slot
             .adapter
             .as_ref()
             .is_some_and(|adapter| adapter.process_exited())
-            && let Some(dead) = self.instances[index].adapter.take()
+            && let Some(dead) = slot.adapter.take()
         {
             self.clear_capabilities(probe_generation, &instance_id);
             dead.shutdown().await;
         }
 
-        if self.instances[index].adapter.is_none() {
-            if !factory.is_available(&self.instances[index].def) {
+        if slot.adapter.is_none() {
+            if !factory.is_available(def) {
                 self.clear_capabilities(probe_generation, &instance_id);
                 return self.error_response(
                     request,
@@ -953,14 +1085,14 @@ impl TargetRegistry {
             }
             let launch_options = AdapterLaunchOptions::default();
             let launch_request = AdapterLaunchRequest {
-                def: &self.instances[index].def,
+                def,
                 purpose: AdapterPurpose::Probe,
                 model: None,
                 session_id: None,
                 launch_options: &launch_options,
             };
             match factory.launch(launch_request).await {
-                Ok(adapter) => self.instances[index].adapter = Some(adapter),
+                Ok(adapter) => slot.adapter = Some(adapter),
                 Err(AdapterError::NotInstalled) => {
                     self.clear_capabilities(probe_generation, &instance_id);
                     return self.error_response(
@@ -999,7 +1131,7 @@ impl TargetRegistry {
                 }
             }
         }
-        let probe_result = match self.instances[index].adapter.as_ref() {
+        let probe_result = match slot.adapter.as_ref() {
             Some(adapter) => adapter.probe_directory(&canonical).await,
             None => {
                 self.clear_capabilities(probe_generation, &instance_id);
@@ -1015,7 +1147,7 @@ impl TargetRegistry {
         let probe = match probe_result {
             Ok(probe) => probe,
             Err(error) => {
-                let exited = self.instances[index]
+                let exited = slot
                     .adapter
                     .as_ref()
                     .is_some_and(|adapter| adapter.process_exited());
@@ -1026,7 +1158,7 @@ impl TargetRegistry {
                             | AdapterError::Protocol(_)
                             | AdapterError::VersionUnsupported { .. }
                     ))
-                    && let Some(dead) = self.instances[index].adapter.take()
+                    && let Some(dead) = slot.adapter.take()
                 {
                     dead.shutdown().await;
                 }
@@ -1054,7 +1186,7 @@ impl TargetRegistry {
         // keeps native ids, Codex/Hermes fold onto their stable provider id.
         // An entry missing provider/model or carrying an empty variant fails
         // closed and is dropped from the catalog.
-        let tool = self.instances[index].def.tool.clone();
+        let tool = def.tool.clone();
         let models = probe
             .models
             .iter()
@@ -1082,7 +1214,7 @@ impl TargetRegistry {
                     let supports_delegation = sanitized.supports_delegation;
                     let projection = self.projection_generation().map(|generation| {
                         project_capabilities(
-                            &self.instances[index].def.tool,
+                            &tool,
                             &instance_id,
                             generation,
                             &sanitized,
@@ -1119,6 +1251,623 @@ impl TargetRegistry {
             supports_delegation,
             capabilities,
             error: None,
+        }
+    }
+}
+
+struct PrecheckedCheck {
+    index: usize,
+    instance_id: String,
+    directory_text: String,
+    factory: Arc<dyn AdapterFactory>,
+}
+
+enum PrecheckedRequest {
+    List,
+    Check(PrecheckedCheck),
+}
+
+/// Redacted `concurrency_limit_exceeded` response bound to the rejected request.
+pub fn concurrency_limit_response(request: &TargetRequest) -> TargetResponse {
+    TargetResponse {
+        message_type: TARGET_RESPONSE_TYPE.to_owned(),
+        request_id: request.request_id.clone(),
+        environment_id: request.environment_id.clone(),
+        action: request.action.clone(),
+        ok: false,
+        instances: Vec::new(),
+        instance_id: request.instance_id.clone(),
+        directory: request.directory.clone(),
+        canonical_directory: None,
+        models: Vec::new(),
+        interactions: Vec::new(),
+        supports_interrupt: false,
+        supports_delegation: false,
+        capabilities: None,
+        error: Some("concurrency_limit_exceeded".to_owned()),
+    }
+}
+
+/// Validate an inbound `target_cancel` binding without touching the cancel table.
+pub fn valid_target_cancel(
+    cancel: &TargetCancel,
+    environment_id: &str,
+    server_generation: Option<u64>,
+) -> bool {
+    cancel.message_type == TARGET_CANCEL_TYPE
+        && !cancel.request_id.is_empty()
+        && cancel.environment_id == environment_id
+        && match (cancel.connection_generation, server_generation) {
+            (Some(cancel_generation), Some(current_generation)) => {
+                cancel_generation == current_generation
+            }
+            _ => true,
+        }
+}
+
+fn try_send_target_response(outbound: &mpsc::Sender<Message>, response: TargetResponse) {
+    let Ok(serialized) = serde_json::to_string(&response) else {
+        return;
+    };
+    match outbound.try_send(Message::Text(serialized.into())) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            eprintln!("警告：目标探测出站队列已满，已丢弃一个目标响应。");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+async fn send_target_response_with_backpressure(
+    outbound: &mpsc::Sender<Message>,
+    response: TargetResponse,
+    conn_cancel: &mut watch::Receiver<bool>,
+    req_cancel: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let Ok(serialized) = serde_json::to_string(&response) else {
+        return false;
+    };
+    let send = outbound.send(Message::Text(serialized.into()));
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        _ = conn_cancel.changed() => false,
+        _ = req_cancel.changed() => false,
+        _ = tokio::time::sleep_until(deadline) => false,
+        result = &mut send => result.is_ok(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetProbeLimits {
+    pub max_concurrent_checks: usize,
+    pub max_queued_checks: usize,
+    pub max_in_flight_per_instance: usize,
+    pub max_in_flight_list_instances: usize,
+}
+
+impl Default for TargetProbeLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_checks: DAEMON_MAX_CONCURRENT_CHECKS,
+            max_queued_checks: DAEMON_MAX_QUEUED_CHECKS,
+            max_in_flight_per_instance: DAEMON_MAX_IN_FLIGHT_PER_INSTANCE,
+            max_in_flight_list_instances: DAEMON_MAX_IN_FLIGHT_LIST_INSTANCES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TargetProbeMetricsSnapshot {
+    pub active_checks: usize,
+    pub active_lists: usize,
+    pub running_checks: usize,
+    pub active_requests: usize,
+    pub rejected_total: usize,
+    pub cancelled_before_start_total: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestLane {
+    Check,
+    List,
+}
+
+struct ActiveRequestEntry {
+    registration_id: u64,
+    cancel: watch::Sender<bool>,
+}
+
+struct ActiveRequestGuard {
+    coordinator: Arc<TargetProbeCoordinator>,
+    request_id: String,
+    registration_id: u64,
+    lane: RequestLane,
+    _check_admit_permit: Option<OwnedSemaphorePermit>,
+    _instance_admit_permit: Option<OwnedSemaphorePermit>,
+    _list_admit_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        {
+            let mut active = self
+                .coordinator
+                .active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active
+                .get(&self.request_id)
+                .is_some_and(|entry| entry.registration_id == self.registration_id)
+            {
+                active.remove(&self.request_id);
+            }
+        }
+        match self.lane {
+            RequestLane::Check => {
+                self.coordinator
+                    .active_checks
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+            RequestLane::List => {
+                self.coordinator.active_lists.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+struct RunningCheckGuard {
+    coordinator: Arc<TargetProbeCoordinator>,
+}
+
+impl RunningCheckGuard {
+    fn new(coordinator: Arc<TargetProbeCoordinator>) -> Self {
+        coordinator.running_checks.fetch_add(1, Ordering::AcqRel);
+        Self { coordinator }
+    }
+}
+
+impl Drop for RunningCheckGuard {
+    fn drop(&mut self) {
+        self.coordinator
+            .running_checks
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Connection-scoped admission and execution coordinator for target probes.
+///
+/// `check_directory` has a bounded admission queue (execution + waiting) and a
+/// separate execution semaphore, with a per-instance admission cap so one
+/// slow/blocked instance cannot exhaust the queue. `list_instances` runs on an
+/// independent fast lane and never touches instance locks or execution permits.
+pub struct TargetProbeCoordinator {
+    limits: TargetProbeLimits,
+    check_admit_semaphore: Arc<Semaphore>,
+    check_exec_semaphore: Arc<Semaphore>,
+    list_admit_semaphore: Arc<Semaphore>,
+    instance_admit_semaphores: Vec<Arc<Semaphore>>,
+    active_requests: std::sync::Mutex<std::collections::HashMap<String, ActiveRequestEntry>>,
+    next_registration: AtomicU64,
+    active_checks: AtomicUsize,
+    active_lists: AtomicUsize,
+    running_checks: AtomicUsize,
+    rejected_total: AtomicUsize,
+    cancelled_before_start_total: AtomicUsize,
+    closed: AtomicBool,
+}
+
+impl TargetProbeCoordinator {
+    pub fn new(instance_count: usize) -> Self {
+        Self::with_limits(instance_count, TargetProbeLimits::default())
+    }
+
+    pub fn with_limits(instance_count: usize, limits: TargetProbeLimits) -> Self {
+        let admit = limits.max_concurrent_checks + limits.max_queued_checks;
+        Self {
+            limits,
+            check_admit_semaphore: Arc::new(Semaphore::new(admit)),
+            check_exec_semaphore: Arc::new(Semaphore::new(limits.max_concurrent_checks)),
+            list_admit_semaphore: Arc::new(Semaphore::new(limits.max_in_flight_list_instances)),
+            instance_admit_semaphores: (0..instance_count)
+                .map(|_| Arc::new(Semaphore::new(limits.max_in_flight_per_instance)))
+                .collect(),
+            active_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_registration: AtomicU64::new(1),
+            active_checks: AtomicUsize::new(0),
+            active_lists: AtomicUsize::new(0),
+            running_checks: AtomicUsize::new(0),
+            rejected_total: AtomicUsize::new(0),
+            cancelled_before_start_total: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn limits(&self) -> TargetProbeLimits {
+        self.limits
+    }
+
+    pub fn metrics(&self) -> TargetProbeMetricsSnapshot {
+        let active_requests = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        TargetProbeMetricsSnapshot {
+            active_checks: self.active_checks.load(Ordering::Acquire),
+            active_lists: self.active_lists.load(Ordering::Acquire),
+            running_checks: self.running_checks.load(Ordering::Acquire),
+            active_requests,
+            rejected_total: self.rejected_total.load(Ordering::Acquire),
+            cancelled_before_start_total: self.cancelled_before_start_total.load(Ordering::Acquire),
+        }
+    }
+
+    /// Cancel one in-flight or queued target request. Unknown ids are a no-op.
+    pub fn cancel_request(&self, request_id: &str) -> bool {
+        let active = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = active.get(request_id) {
+            let _ = entry.cancel.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stop admitting new work and signal cancellation to every active request.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let active = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in active.values() {
+            let _ = entry.cancel.send(true);
+        }
+    }
+
+    fn reject_capacity(&self, outbound: &mpsc::Sender<Message>, request: &TargetRequest) {
+        self.rejected_total.fetch_add(1, Ordering::AcqRel);
+        try_send_target_response(outbound, concurrency_limit_response(request));
+    }
+
+    /// Perform the O(1) precheck, non-blocking admission, and spawn the bounded
+    /// task into the connection-owned `JoinSet`.
+    pub fn dispatch(
+        self: &Arc<Self>,
+        registry: Arc<TargetRegistry>,
+        request: TargetRequest,
+        outbound: mpsc::Sender<Message>,
+        conn_cancel: watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+        probe_tasks: &mut tokio::task::JoinSet<()>,
+    ) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            try_send_target_response(&outbound, query_failed_response(&request));
+            return false;
+        }
+        let precheck = match registry.precheck_request(&request) {
+            Ok(precheck) => precheck,
+            Err(response) => {
+                try_send_target_response(&outbound, *response);
+                return false;
+            }
+        };
+        let mut check_admit_permit: Option<OwnedSemaphorePermit> = None;
+        let mut instance_admit_permit: Option<OwnedSemaphorePermit> = None;
+        let mut list_admit_permit: Option<OwnedSemaphorePermit> = None;
+        let lane = match &precheck {
+            PrecheckedRequest::List => {
+                match Arc::clone(&self.list_admit_semaphore).try_acquire_owned() {
+                    Ok(permit) => list_admit_permit = Some(permit),
+                    Err(_) => {
+                        self.reject_capacity(&outbound, &request);
+                        return false;
+                    }
+                }
+                RequestLane::List
+            }
+            PrecheckedRequest::Check(check) => {
+                match Arc::clone(&self.check_admit_semaphore).try_acquire_owned() {
+                    Ok(permit) => check_admit_permit = Some(permit),
+                    Err(_) => {
+                        self.reject_capacity(&outbound, &request);
+                        return false;
+                    }
+                }
+                match Arc::clone(&self.instance_admit_semaphores[check.index]).try_acquire_owned() {
+                    Ok(permit) => instance_admit_permit = Some(permit),
+                    Err(_) => {
+                        drop(check_admit_permit.take());
+                        self.reject_capacity(&outbound, &request);
+                        return false;
+                    }
+                }
+                RequestLane::Check
+            }
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let registration_id = self.next_registration.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut active = self
+                .active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.contains_key(&request.request_id) {
+                drop(active);
+                drop(check_admit_permit);
+                drop(instance_admit_permit);
+                drop(list_admit_permit);
+                let response = registry.error_response(
+                    &request,
+                    "invalid_request",
+                    request.instance_id.clone(),
+                    request.directory.clone(),
+                );
+                try_send_target_response(&outbound, response);
+                return false;
+            }
+            active.insert(
+                request.request_id.clone(),
+                ActiveRequestEntry {
+                    registration_id,
+                    cancel: cancel_tx,
+                },
+            );
+        }
+        match lane {
+            RequestLane::Check => {
+                self.active_checks.fetch_add(1, Ordering::AcqRel);
+            }
+            RequestLane::List => {
+                self.active_lists.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let guard = ActiveRequestGuard {
+            coordinator: Arc::clone(self),
+            request_id: request.request_id.clone(),
+            registration_id,
+            lane,
+            _check_admit_permit: check_admit_permit,
+            _instance_admit_permit: instance_admit_permit,
+            _list_admit_permit: list_admit_permit,
+        };
+        match precheck {
+            PrecheckedRequest::List => {
+                probe_tasks.spawn(run_list_task(
+                    Arc::clone(&registry),
+                    request,
+                    outbound,
+                    conn_cancel,
+                    cancel_rx,
+                    deadline,
+                    guard,
+                ));
+            }
+            PrecheckedRequest::Check(check) => {
+                probe_tasks.spawn(run_check_task(CheckTask {
+                    coordinator: Arc::clone(self),
+                    registry,
+                    request,
+                    check,
+                    outbound,
+                    conn_cancel,
+                    req_cancel: cancel_rx,
+                    deadline,
+                    guard,
+                }));
+            }
+        }
+        true
+    }
+}
+
+async fn run_list_task(
+    registry: Arc<TargetRegistry>,
+    request: TargetRequest,
+    outbound: mpsc::Sender<Message>,
+    mut conn_cancel: watch::Receiver<bool>,
+    mut req_cancel: watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+    _guard: ActiveRequestGuard,
+) {
+    if *conn_cancel.borrow() || *req_cancel.borrow() || registry.is_closed() {
+        return;
+    }
+    let response = registry.list_instances_shared(&request);
+    let _ = send_target_response_with_backpressure(
+        &outbound,
+        response,
+        &mut conn_cancel,
+        &mut req_cancel,
+        deadline,
+    )
+    .await;
+}
+
+enum RunOutcome {
+    ConnCancel,
+    ReqCancel,
+    Deadline,
+    Completed(Box<TargetResponse>),
+}
+
+struct CheckTask {
+    coordinator: Arc<TargetProbeCoordinator>,
+    registry: Arc<TargetRegistry>,
+    request: TargetRequest,
+    check: PrecheckedCheck,
+    outbound: mpsc::Sender<Message>,
+    conn_cancel: watch::Receiver<bool>,
+    req_cancel: watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+    guard: ActiveRequestGuard,
+}
+
+async fn run_check_task(task: CheckTask) {
+    let CheckTask {
+        coordinator,
+        registry,
+        request,
+        check,
+        outbound,
+        mut conn_cancel,
+        mut req_cancel,
+        deadline,
+        guard: _guard,
+    } = task;
+    // Step 1: validate the directory without touching the instance slot lock.
+    let (canonical, canonical_text) = match registry.validate_check_directory(&request, &check) {
+        Ok(paths) => paths,
+        Err(response) => {
+            let _ = send_target_response_with_backpressure(
+                &outbound,
+                *response,
+                &mut conn_cancel,
+                &mut req_cancel,
+                deadline,
+            )
+            .await;
+            return;
+        }
+    };
+
+    // Step 2: wait for the per-instance FIFO slot.
+    if *conn_cancel.borrow() || *req_cancel.borrow() || registry.is_closed() {
+        coordinator
+            .cancelled_before_start_total
+            .fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    let mut slot = tokio::select! {
+        biased;
+        _ = conn_cancel.changed() => {
+            coordinator
+                .cancelled_before_start_total
+                .fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        _ = req_cancel.changed() => {
+            coordinator
+                .cancelled_before_start_total
+                .fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            try_send_target_response(&outbound, query_failed_response(&request));
+            return;
+        }
+        guard = registry.instances[check.index].slot.lock() => guard,
+    };
+
+    // Step 3: wait for the shared execution permit while holding only this
+    // instance's slot (lock order instance.slot -> check_exec_semaphore).
+    if *conn_cancel.borrow() || *req_cancel.borrow() || slot.closed || registry.is_closed() {
+        coordinator
+            .cancelled_before_start_total
+            .fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    let exec_permit = tokio::select! {
+        biased;
+        _ = conn_cancel.changed() => {
+            coordinator
+                .cancelled_before_start_total
+                .fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        _ = req_cancel.changed() => {
+            coordinator
+                .cancelled_before_start_total
+                .fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            drop(slot);
+            try_send_target_response(&outbound, query_failed_response(&request));
+            return;
+        }
+        permit = Arc::clone(&coordinator.check_exec_semaphore).acquire_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => {
+                drop(slot);
+                try_send_target_response(&outbound, query_failed_response(&request));
+                return;
+            }
+        },
+    };
+
+    if *conn_cancel.borrow() || *req_cancel.borrow() || slot.closed || registry.is_closed() {
+        drop(exec_permit);
+        drop(slot);
+        coordinator
+            .cancelled_before_start_total
+            .fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+
+    let running_guard = RunningCheckGuard::new(Arc::clone(&coordinator));
+    let outcome = {
+        let run =
+            registry.run_launch_and_probe(&request, &check, canonical, canonical_text, &mut slot);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = conn_cancel.changed() => RunOutcome::ConnCancel,
+            _ = req_cancel.changed() => RunOutcome::ReqCancel,
+            _ = tokio::time::sleep_until(deadline) => RunOutcome::Deadline,
+            response = &mut run => RunOutcome::Completed(Box::new(response)),
+        }
+    };
+    drop(running_guard);
+
+    match outcome {
+        RunOutcome::Completed(response) => {
+            drop(exec_permit);
+            drop(slot);
+            let _ = send_target_response_with_backpressure(
+                &outbound,
+                *response,
+                &mut conn_cancel,
+                &mut req_cancel,
+                deadline,
+            )
+            .await;
+        }
+        RunOutcome::Deadline => {
+            let generation = registry.effective_generation();
+            registry.clear_capabilities(generation, &check.instance_id);
+            if let Some(adapter) = slot.adapter.take() {
+                adapter.shutdown().await;
+            }
+            drop(slot);
+            drop(exec_permit);
+            if !*conn_cancel.borrow() && !*req_cancel.borrow() {
+                try_send_target_response(&outbound, query_failed_response(&request));
+            }
+        }
+        RunOutcome::ReqCancel => {
+            let generation = registry.effective_generation();
+            let adapter_dead_or_absent = slot
+                .adapter
+                .as_ref()
+                .is_none_or(|adapter| adapter.process_exited());
+            if adapter_dead_or_absent {
+                registry.clear_capabilities(generation, &check.instance_id);
+                if let Some(adapter) = slot.adapter.take() {
+                    adapter.shutdown().await;
+                }
+            }
+            drop(slot);
+            drop(exec_permit);
+        }
+        RunOutcome::ConnCancel => {
+            drop(slot);
+            drop(exec_permit);
         }
     }
 }

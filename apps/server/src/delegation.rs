@@ -3587,6 +3587,13 @@ async fn resolve_authoritative_target(
             invalidation_guard.disarm();
             return Err(DelegationProbeError::EnvironmentOffline);
         }
+        Err(TargetError::ConcurrencyLimit) => {
+            state.targets.publish_directory_catalog_invalid(&key);
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::LimitExceeded {
+                retry_after_secs: 1,
+            });
+        }
         Err(_) => {
             state
                 .targets
@@ -3656,6 +3663,13 @@ async fn resolve_authoritative_target(
 
     if !response.ok {
         let code = classify_target_error(response.error.as_deref());
+        if code == "concurrency_limit_exceeded" {
+            state.targets.publish_directory_catalog_invalid(&key);
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::LimitExceeded {
+                retry_after_secs: 1,
+            });
+        }
         if code != "invalid_directory" {
             state
                 .targets
@@ -11626,5 +11640,37 @@ mod target_handle_unit_tests {
             );
             assert!(ctrl_rx.try_recv().is_err());
         }
+    }
+    #[tokio::test]
+    async fn concurrency_limit_returns_429_and_preserves_confirmed_instance_capabilities() {
+        let h = ProductionHarness::new(1_900_000_000);
+        h.state.targets.set_instance_capabilities(
+            &h.env_id,
+            h.generation,
+            "opencode-work",
+            vec!["permission".to_owned()],
+            true,
+            None,
+        );
+        {
+            let mut cfg = h.target_cfg.lock().unwrap();
+            cfg.reply_mode = ProdCheckReplyMode::Failed("concurrency_limit_exceeded");
+        }
+        let (status, headers, body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(body["error"], "limit_exceeded");
+        let view =
+            h.state
+                .targets
+                .target_capabilities_view(&h.env_id, h.generation, "opencode-work");
+        assert_eq!(view.interactions, vec!["permission".to_owned()]);
+        assert!(view.supports_interrupt);
+        assert_eq!(view.interrupt_capability, "supported");
     }
 }

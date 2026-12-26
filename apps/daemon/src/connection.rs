@@ -9,11 +9,11 @@ use clowder_protocol::{
     CHAT_EVENT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
     CHAT_SYNC_REQUEST_TYPE, ChatEventAck, ChatInteractionReply, ChatStop, ChatSubmit,
     ChatSyncRequest, DAEMON_WS_MAX_MESSAGE_BYTES, DAEMON_WS_PATH, DaemonReady, FILE_REQUEST_TYPE,
-    FileRequest, GIT_REQUEST_TYPE, GitRequest, PROTOCOL_VERSION, TARGET_REQUEST_TYPE,
-    TargetRequest,
+    FileRequest, GIT_REQUEST_TYPE, GitRequest, PROTOCOL_VERSION, TARGET_CANCEL_TYPE,
+    TARGET_REQUEST_TYPE, TargetCancel, TargetRequest,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -97,7 +97,7 @@ struct ConnectOnceRequest<'a, F> {
     identity_environment_id: &'a str,
     identity_system_account: &'a str,
     chat: Arc<ChatService>,
-    registry: Arc<Mutex<TargetRegistry>>,
+    registry: Arc<TargetRegistry>,
     shutdown: Pin<&'a mut F>,
     definitions: Vec<InstanceDef>,
     bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
@@ -250,7 +250,7 @@ where
         } => result?,
     };
     println!("运行环境 {} 已连接中心服务。", ready.environment_id);
-    let account_error = registry.lock().await.account_error();
+    let account_error = registry.account_error();
     let mut bridge_host = BridgeHostCancelGuard {
         host: match (
             ready
@@ -294,6 +294,8 @@ where
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let (chat_out_tx, mut chat_out_rx) = mpsc::channel::<Message>(256);
     let (delegation_out_tx, mut delegation_out_rx) = mpsc::channel::<Message>(64);
+    let (target_out_tx, mut target_out_rx) =
+        mpsc::channel::<Message>(targets::DAEMON_TARGET_OUTBOUND_CAPACITY);
     let chat_generation = if ready.sync_required {
         chat.attach_bounded_outbound_for_sync_with_server_generation(
             chat_out_tx.clone(),
@@ -305,11 +307,11 @@ where
             ready.connection_generation,
         )
     };
-    registry
-        .lock()
-        .await
-        .set_connection_generation(chat_generation);
+    registry.set_connection_generation_shared(chat_generation);
     let server_generation = ready.connection_generation;
+    let coordinator = Arc::new(targets::TargetProbeCoordinator::new(
+        registry.instance_count(),
+    ));
     // Connection-scoped delegation outbox and replay window; disconnect drops
     // every unconfirmed row and never reuses the ordinary chat channel.
     let delegation = Arc::new(DelegationService::new(
@@ -362,6 +364,20 @@ where
             }
             delegation_outgoing = delegation_out_rx.recv() => {
                 match delegation_outgoing {
+                    Some(message) => {
+                        if send_outbound(OUTBOUND_SEND_TIMEOUT, sink.send(message))
+                            .await
+                            .is_err()
+                        {
+                            eprintln!("中心服务出站写入超时或失败，正在重连…");
+                            return Ok(());
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+            target_outgoing = target_out_rx.recv() => {
+                match target_outgoing {
                     Some(message) => {
                         if send_outbound(OUTBOUND_SEND_TIMEOUT, sink.send(message))
                             .await
@@ -437,55 +453,37 @@ where
                             if out_tx.send(Message::Text(pong.into())).is_err() {
                                 return Ok(());
                             }
+                        } else if !delegation_handled
+                            && let Ok(cancel) = serde_json::from_str::<TargetCancel>(text.as_str())
+                            && cancel.message_type == TARGET_CANCEL_TYPE
+                        {
+                            // Additive control frame: mismatched/unknown cancels are
+                            // silent idempotent no-ops and never close the connection.
+                            if targets::valid_target_cancel(
+                                &cancel,
+                                identity_environment_id,
+                                server_generation,
+                            ) {
+                                coordinator.cancel_request(&cancel.request_id);
+                            }
                         } else if !delegation_handled && let Ok(request) = serde_json::from_str::<TargetRequest>(text.as_str())
                             && request.message_type == TARGET_REQUEST_TYPE
                         {
                             // Target probing may start an isolated tool process; keep the
                             // connection loop responsive to heartbeats while it runs.
                             // Tasks are scoped to this connection and cancelled on disconnect.
-                            let registry = Arc::clone(&registry);
-                            let replies = out_tx.clone();
-                            let mut cancelled = cancel_rx.clone();
                             let now = tokio::time::Instant::now();
                             let deadline = now
                                 .checked_add(probe_timeout())
                                 .unwrap_or(now + DEFAULT_PROBE_TIMEOUT);
-                            probe_tasks.spawn(async move {
-                                if *cancelled.borrow() {
-                                    return;
-                                }
-                                let wait_failure = request.clone();
-                                let mut guard = tokio::select! {
-                                    biased;
-                                    _ = cancelled.changed() => return,
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        let response = targets::query_failed_response(&wait_failure);
-                                        if let Ok(serialized) = serde_json::to_string(&response) {
-                                            let _ = replies.send(Message::Text(serialized.into()));
-                                        }
-                                        return;
-                                    }
-                                    guard = registry.lock() => guard,
-                                };
-                                if *cancelled.borrow() {
-                                    return;
-                                }
-                                let run_failure = request.clone();
-                                let response = tokio::select! {
-                                    biased;
-                                    _ = cancelled.changed() => return,
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        if let Some(instance_id) = run_failure.instance_id.as_deref() {
-                                            guard.clear_adapter(instance_id).await;
-                                        }
-                                        targets::query_failed_response(&run_failure)
-                                    }
-                                    response = guard.handle(request) => response,
-                                };
-                                if let Ok(serialized) = serde_json::to_string(&response) {
-                                    let _ = replies.send(Message::Text(serialized.into()));
-                                }
-                            });
+                            let _ = coordinator.dispatch(
+                                Arc::clone(&registry),
+                                request,
+                                target_out_tx.clone(),
+                                cancel_rx.clone(),
+                                deadline,
+                                &mut probe_tasks,
+                            );
                         } else if let Ok(submit) = serde_json::from_str::<ChatSubmit>(text.as_str())
                             && submit.message_type == CHAT_SUBMIT_TYPE
                         {
@@ -582,15 +580,16 @@ where
     }
     chat.detach_outbound(chat_generation);
     let _ = cancel_tx.send(true);
+    coordinator.close();
     probe_tasks.abort_all();
     while probe_tasks.join_next().await.is_some() {}
     file_tasks.abort_all();
     while file_tasks.join_next().await.is_some() {}
     git_tasks.abort_all();
     while git_tasks.join_next().await.is_some() {}
-    // Bounded cleanup of connection-scoped probe adapters; ChatService-owned
-    // execution adapters and active turns stay alive across reconnects.
-    registry.lock().await.shutdown().await;
+    // Bounded harmony: all probe tasks are drained before the connection-scoped
+    // registry shuts down its cached probe adapters in parallel.
+    registry.shutdown_shared().await;
     outcome.map(|()| {
         if shutdown_requested {
             ConnectOutcome::Shutdown
@@ -745,7 +744,7 @@ async fn run_connect_with_runtime_dir(
     tokio::pin!(shutdown);
     let outcome = async {
         loop {
-            let registry = Arc::new(Mutex::new(
+            let registry = Arc::new(
                 TargetRegistry::new(
                     &identity.environment_id,
                     &identity.system_account,
@@ -753,7 +752,7 @@ async fn run_connect_with_runtime_dir(
                 )
                 .with_adapter_registry(chat.adapter_registry())
                 .with_capabilities_cache(chat.capabilities_cache()),
-            ));
+            );
             let result = connect_once(ConnectOnceRequest {
                 url: &url,
                 credential: &identity.credential,
@@ -775,7 +774,7 @@ async fn run_connect_with_runtime_dir(
                     // `chat.shutdown()` below. `connect_once` already ran the
                     // bounded cleanup on graceful loop exit; awaiting here also
                     // covers a canceled connection/setup future.
-                    registry.lock().await.shutdown().await;
+                    registry.shutdown_shared().await;
                     return Ok(());
                 }
                 Ok(ConnectOutcome::Disconnected) => {
@@ -806,7 +805,7 @@ async fn run_connect_with_runtime_dir(
             }
             tokio::select! {
                 _ = shutdown.as_mut() => {
-                    registry.lock().await.shutdown().await;
+                    registry.shutdown_shared().await;
                     return Ok(());
                 }
                 _ = tokio::time::sleep(RECONNECT_DELAY) => {}

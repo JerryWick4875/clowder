@@ -42,7 +42,7 @@ cargo run --locked -p clowder-daemon -- connect \
 | `--state-dir <目录>` | `CLOWDER_DAEMON_STATE_DIR` | 可选；独立受限身份存储目录 |
 | `--device <设备名>` | 无 | `pair` 必填；供用户核对的设备名称 |
 | `--account <系统账号>` | 无 | `pair` 必填；供用户核对的系统账号 |
-| 无 | `CLOWDER_DAEMON_PROBE_TIMEOUT_SECS` | 可选；目标探测任务从入队起的总期限秒数，默认 35（略小于 Server 40 秒，经 `checked_add` 计算截止时间，极端值回退默认）。排队等待注册表锁超时直接返回 `query_failed`（不清理其他请求正在使用的 adapter）；取得锁后执行超时停止并清理该实例缓存 adapter 后返回 `query_failed` |
+| 无 | `CLOWDER_DAEMON_PROBE_TIMEOUT_SECS` | 可选；目标探测任务从入队起的总期限秒数，默认 35（略小于 Server 40 秒，经 `checked_add` 计算截止时间，极端值回退默认）。单连接 `check_directory` 使用有界准入：最多 4 个同时执行 + 12 个排队（合计 16），每实例最多 1 个执行 + 3 个排队（4），`list_instances` 独立快车道上限 4；排队等待实例槽位或执行许可超时直接返回 `query_failed`（不清理其他请求正在使用的 adapter）；取得实例槽位与执行许可后运行超时才停止并清理该实例缓存 adapter 后返回 `query_failed`。读循环非阻塞拒绝超限请求并返回 `concurrency_limit_exceeded`，不清空健康能力缓存 |
 | `--instances <路径>` | `CLOWDER_DAEMON_INSTANCES` | `connect` 可选；JSON 实例配置（`instances[].id/tool/binary/root/allowed_directories/allowed_git_metadata_roots/system_account`），当前只接受 `opencode`；`id` 为单个普通路径组件（不能是 `.`/`..`），`binary`、`root`、允许目录与可选 `allowed_git_metadata_roots` 必须为绝对路径 |
 
 ## 发送前目标选择
@@ -52,9 +52,10 @@ cargo run --locked -p clowder-daemon -- connect \
 - Daemon 在建立目标注册表前通过 `geteuid` + `getpwuid_r` 解析实际有效 UID 的系统账号，并与配对身份 `system_account` 核对；每个目标请求还携带 Server 从配对记录提供的 `expected_system_account`；Daemon 在任何实例探测、目录校验或工具启动前核对 Server 预期账号、本地配对账号、实际有效系统账号三者一致，缺失或不一致拒绝探测并返回脱敏的 `execution_account_mismatch` / `execution_account_unavailable`，不启动工具、不查询模型。执行账号核对失败时连接后输出不含账号值的脱敏本地提示；目录 schedulable 是否纳入执行身份状态留给 #14。
 - `list_instances` 只返回属于实际有效系统账号的显式配置实例（实例配置 `system_account` 仅用于过滤，不得覆盖实际执行身份）；`system_account` 不匹配的实例不展示，`binary` 不存在或不可执行时标记 `not_installed`；可执行性按当前有效身份检查执行权限（`faccessat` `AT_EACCESS`），而非只看任一执行位，实际启动失败仍按 `tool_unavailable` 兜底。规范工作目录必须能无损表示为 UTF-8，否则在模型查询前返回 `invalid_directory`；已启动工具进程确认退出或连接失效后清除缓存 adapter，下次显式校验重新启动。
 - `check_directory` 核对请求里的环境标识、实例与账号，再用 OpenCode 适配器的 `validate_directory` 校验规范路径与允许目录（拒绝相对路径、目录越界与符号链接逃逸，保留目录原始字节/尾随空格），之后才启动/复用隔离实例并调用真实 `probe_directory`（核验 `/api/info` 版本/能力与 `/api/model` 实时模型目录）。返回实际启用的模型、实际声明的 `variants` 与由适配器探测推导出的交互/中断能力（无启用且支持 `tools` 的模型时 `interactions=[]`；`/api/info` 显式声明不支持中断时 `supports_interrupt=false`；探测失败或能力不可确认时清空缓存并按 `[]` / `false` fail-closed）；缺能力不生成默认或模拟选项。
-- 上游错误只投影为安全类别（`invalid_directory`、`instance_not_found`、`account_mismatch`、`not_installed`、`tool_unavailable`、`login_unavailable`、`rate_limited`、`query_failed`），不包含原始响应或凭据；`not_installed` 与 `tool_unavailable` 分开报告。该能力只做目录与模型核对，不创建会话、不发送消息、不列文件。
+- 上游错误只投影为安全类别（`invalid_directory`、`instance_not_found`、`account_mismatch`、`not_installed`、`tool_unavailable`、`login_unavailable`、`rate_limited`、`concurrency_limit_exceeded`、`query_failed`），不包含原始响应或凭据；`not_installed` 与 `tool_unavailable` 分开报告。该能力只做目录与模型核对，不创建会话、不发送消息、不列文件。
+- 并发与锁分片：移除了连接级目标注册表大锁，每个实例持有独立适配器槽位（同实例按 FIFO 串行，不同实例并行，最多 4 个同时执行）；`list_instances` 不获取任何实例锁或执行许可。目标探测响应经独立的专用有界出站队列（容量 32）发送，与无界 `out_tx` 解耦；完成探测后先释放实例槽位与执行许可再施加有界背压，取消或断线可立即唤醒阻塞发送并回收全部许可。Server 仅在已开始写出的探测上发送新增的可兼容 `target_cancel` 控制帧（`PROTOCOL_VERSION = 1`）；Daemon 校验环境与可选连接代次，取消未开始或已开始的探测，未知或不匹配的取消静默忽略且不关闭连接。旧 Daemon 忽略未知帧。
 - 出站 `sink.send` 有有界超时；写入持续阻塞时结束当前连接并清理探测任务与注册表后重连，避免背压长期阻塞心跳。
-- `connect` 在断开重连等待期间持续监听 SIGTERM/SIGINT；收到一次退出信号即优雅退出并停止它启动的隔离实例进程。目标探测任务与探测注册表均属于单次 WSS 连接：断线/重连时通过连接级取消信号与任务集合取消尚未开始或进行中的探测，任务全部退出后释放该连接的注册表并停止其已成功启动的隔离工具实例；重连使用新注册表重新探测。活动连接收到 SIGTERM/SIGINT 时优雅退出（退出码 0）并清理已启动的隔离实例。
+- `connect` 在断开重连等待期间持续监听 SIGTERM/SIGINT；收到一次退出信号即优雅退出并停止它启动的隔离实例进程。目标探测任务与探测注册表均属于单次 WSS 连接：断线/重连时通过连接级取消信号与任务集合取消尚未开始或进行中的探测，等待探测任务全部排空后再并行停止该连接的探测注册表已启动的隔离工具实例；重连使用新注册表并恢复满额配额。活动连接收到 SIGTERM/SIGINT 时优雅退出（退出码 0）并清理已启动的隔离实例。
 
 ## Web 直聊与本地 SQLite
 

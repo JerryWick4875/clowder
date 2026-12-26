@@ -2900,3 +2900,1326 @@ async fn launch_rechecks_binary_entry_point_before_spawn() {
         other => panic!("expected fail-closed StartFailed, got {other:?}"),
     }
 }
+
+mod probe_concurrency_tests {
+    use super::*;
+    use clowder_daemon::adapter::{
+        AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
+        AdapterLaunchRequest, AdapterRegistry, AdapterTurn, AgentAdapter, NativeTurnHandle,
+        ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
+        TurnRequest,
+    };
+    use clowder_daemon::opencode::{
+        AdapterError, FormDetail, ModelOption, PermissionDecision, PermissionRequest, TurnResult,
+    };
+    use clowder_daemon::targets::{
+        TargetProbeCoordinator, TargetProbeLimits, TargetProbeMetricsSnapshot,
+    };
+    use clowder_protocol::{
+        TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
+        TargetRequest, TargetResponse,
+    };
+    use serde_json::{Map, Value};
+    use std::collections::HashMap;
+    use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, mpsc, watch};
+    use tokio::task::JoinSet;
+    use tokio::time::{Instant, timeout, timeout_at};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[derive(Default)]
+    struct ControlledControl {
+        launch_calls: Mutex<HashMap<String, usize>>,
+        launch_drops: Mutex<HashMap<String, usize>>,
+        launch_gates: Mutex<HashMap<String, Arc<Gate>>>,
+        probe_gates: Mutex<HashMap<String, Arc<Gate>>>,
+        probe_calls: Mutex<Vec<(String, String)>>,
+        spawn_child_ids: Mutex<std::collections::HashSet<String>>,
+        child_pids: Mutex<Vec<(String, u32)>>,
+        shutdown_calls: AtomicUsize,
+    }
+
+    struct Gate {
+        entered: Arc<Semaphore>,
+        released: watch::Sender<bool>,
+    }
+
+    impl Gate {
+        fn new() -> Self {
+            let (released, _) = watch::channel(false);
+            Self {
+                entered: Arc::new(Semaphore::new(0)),
+                released,
+            }
+        }
+
+        async fn enter_and_wait(&self) {
+            self.entered.add_permits(1);
+            let mut rx = self.released.subscribe();
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        async fn wait_entered(&self) {
+            let _ = self.entered.acquire().await;
+        }
+
+        fn release(&self) {
+            self.released.send_replace(true);
+        }
+    }
+
+    impl ControlledControl {
+        fn block_launch(&self, id: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate::new());
+            self.launch_gates
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), Arc::clone(&gate));
+            gate
+        }
+
+        fn block_probe(&self, id: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate::new());
+            self.probe_gates
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), Arc::clone(&gate));
+            gate
+        }
+
+        fn clear_launch_gate(&self, id: &str) {
+            self.launch_gates.lock().unwrap().remove(id);
+        }
+
+        fn clear_probe_gate(&self, id: &str) {
+            self.probe_gates.lock().unwrap().remove(id);
+        }
+
+        fn spawn_launch_child(&self, id: &str) {
+            self.spawn_child_ids.lock().unwrap().insert(id.to_owned());
+        }
+
+        fn clear_spawn_child(&self, id: &str) {
+            self.spawn_child_ids.lock().unwrap().remove(id);
+        }
+
+        fn launch_count(&self, id: &str) -> usize {
+            self.launch_calls
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn launch_drops(&self, id: &str) -> usize {
+            self.launch_drops
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn child_pids(&self, id: &str) -> Vec<u32> {
+            self.child_pids
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(child_id, _)| child_id == id)
+                .map(|(_, pid)| *pid)
+                .collect()
+        }
+
+        fn probe_order(&self) -> Vec<String> {
+            self.probe_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(instance, directory)| format!("{instance}:{directory}"))
+                .collect()
+        }
+
+        fn maybe_spawn_launch_child(&self, id: &str) -> Option<LaunchChildGuard> {
+            if !self.spawn_child_ids.lock().unwrap().contains(id) {
+                return None;
+            }
+            let child = Command::new("sleep").arg("30").spawn().ok()?;
+            let pid = child.id();
+            self.child_pids.lock().unwrap().push((id.to_owned(), pid));
+            Some(LaunchChildGuard { child: Some(child) })
+        }
+    }
+
+    struct LaunchChildGuard {
+        child: Option<Child>,
+    }
+
+    impl LaunchChildGuard {
+        fn kill(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for LaunchChildGuard {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    struct LaunchDropMarker {
+        control: Arc<ControlledControl>,
+        instance_id: String,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl Drop for LaunchDropMarker {
+        fn drop(&mut self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let mut drops = self.control.launch_drops.lock().unwrap();
+                *drops.entry(self.instance_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    struct ControlledAdapter {
+        instance_id: String,
+        control: Arc<ControlledControl>,
+        exited: AtomicBool,
+        child: Mutex<Option<LaunchChildGuard>>,
+    }
+
+    impl AgentAdapter for ControlledAdapter {
+        fn process_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        fn probe_directory<'a>(
+            &'a self,
+            directory: &'a Path,
+        ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
+            let directory = directory.to_string_lossy().into_owned();
+            Box::pin(async move {
+                self.control
+                    .probe_calls
+                    .lock()
+                    .unwrap()
+                    .push((self.instance_id.clone(), directory));
+                let gate = self
+                    .control
+                    .probe_gates
+                    .lock()
+                    .unwrap()
+                    .get(&self.instance_id)
+                    .cloned();
+                if let Some(gate) = gate {
+                    gate.enter_and_wait().await;
+                }
+                Ok(AdapterDirectoryProbe {
+                    models: vec![ModelOption {
+                        provider_id: "fake-provider".into(),
+                        id: "fake-model".into(),
+                        model_id: "fake-model".into(),
+                        name: "Fake Model".into(),
+                        enabled: true,
+                        status: "active".into(),
+                        variants: vec!["default".into()],
+                        tools: true,
+                    }],
+                    capabilities: Some(AdapterCapabilities {
+                        interactions: vec!["permission".into(), "question".into()],
+                        supports_interrupt: true,
+                        supports_delegation: true,
+                        ..AdapterCapabilities::default()
+                    }),
+                })
+            })
+        }
+
+        fn create_session<'a>(
+            &'a self,
+            _request: SessionCreateRequest,
+        ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn adopt_session<'a>(
+            &'a self,
+            _request: SessionAdoptRequest,
+        ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn open_turn<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _request: TurnRequest,
+        ) -> AdapterFuture<'a, Result<Box<dyn AdapterTurn>, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn interrupt<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _turn_handle: &'a NativeTurnHandle,
+        ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn get_permission<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _request_id: &'a str,
+        ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn reply_permission<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _request_id: &'a str,
+            _decision: PermissionDecision,
+            _message: Option<&'a str>,
+        ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn get_form<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _form_id: &'a str,
+        ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn reply_form<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _form_id: &'a str,
+            _answer: Map<String, Value>,
+        ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn cancel_form<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _form_id: &'a str,
+            _message: Option<&'a str>,
+        ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn recover_turn<'a>(
+            &'a self,
+            _native_session_id: &'a str,
+            _turn_handle: &'a NativeTurnHandle,
+        ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
+            Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+        }
+
+        fn shutdown(&self) -> AdapterFuture<'_, ()> {
+            Box::pin(async move {
+                self.exited.store(true, Ordering::SeqCst);
+                if let Some(mut child) = self.child.lock().unwrap().take() {
+                    child.kill();
+                }
+                self.control.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct ControlledFactory {
+        control: Arc<ControlledControl>,
+    }
+
+    impl AdapterFactory for ControlledFactory {
+        fn tool_id(&self) -> &str {
+            "opencode"
+        }
+
+        fn tool_label(&self) -> &str {
+            "OpenCode"
+        }
+
+        fn process_policy(&self) -> ProcessLifecyclePolicy {
+            ProcessLifecyclePolicy::LongLivedShared
+        }
+
+        fn is_available(&self, _def: &InstanceDef) -> bool {
+            true
+        }
+
+        fn launch<'a>(
+            &'a self,
+            request: AdapterLaunchRequest<'a>,
+        ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
+            let instance_id = request.def.id.clone();
+            let control = Arc::clone(&self.control);
+            Box::pin(async move {
+                *control
+                    .launch_calls
+                    .lock()
+                    .unwrap()
+                    .entry(instance_id.clone())
+                    .or_insert(0) += 1;
+                let mut child_guard = control.maybe_spawn_launch_child(&instance_id);
+                let gate = control
+                    .launch_gates
+                    .lock()
+                    .unwrap()
+                    .get(&instance_id)
+                    .cloned();
+                if let Some(gate) = gate {
+                    let armed = Arc::new(AtomicBool::new(true));
+                    let drop_marker = LaunchDropMarker {
+                        control: Arc::clone(&control),
+                        instance_id: instance_id.clone(),
+                        armed: Arc::clone(&armed),
+                    };
+                    gate.enter_and_wait().await;
+                    armed.store(false, Ordering::SeqCst);
+                    drop(drop_marker);
+                }
+                let _ = &mut child_guard;
+                Ok(Arc::new(ControlledAdapter {
+                    instance_id,
+                    control: Arc::clone(&control),
+                    exited: AtomicBool::new(false),
+                    child: Mutex::new(child_guard),
+                }) as Arc<dyn AgentAdapter>)
+            })
+        }
+    }
+
+    fn make_def(work: &TempDir, id: &str) -> InstanceDef {
+        InstanceDef {
+            id: id.into(),
+            tool: "opencode".into(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
+            binary: work.path().join("fake-binary"),
+            root: work.path().join(format!("root-{id}")),
+            allowed_directories: vec![work.path().to_path_buf()],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: Some(effective_account()),
+        }
+    }
+
+    fn build_registry(
+        work: &TempDir,
+        ids: &[&str],
+        control: Arc<ControlledControl>,
+    ) -> Arc<TargetRegistry> {
+        let definitions = ids.iter().map(|id| make_def(work, id)).collect();
+        let mut adapter_registry = AdapterRegistry::new();
+        assert!(adapter_registry.register(Arc::new(ControlledFactory { control })));
+        Arc::new(
+            TargetRegistry::new("env_pair", effective_account(), definitions)
+                .with_adapter_registry(Arc::new(adapter_registry)),
+        )
+    }
+
+    fn check_request(id: &str, instance: &str, directory: &str) -> TargetRequest {
+        TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: id.into(),
+            environment_id: "env_pair".into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            instance_id: Some(instance.into()),
+            directory: Some(directory.into()),
+            expected_system_account: Some(effective_account()),
+        }
+    }
+
+    fn list_request(id: &str) -> TargetRequest {
+        TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: id.into(),
+            environment_id: "env_pair".into(),
+            action: TARGET_ACTION_LIST_INSTANCES.into(),
+            instance_id: None,
+            directory: None,
+            expected_system_account: Some(effective_account()),
+        }
+    }
+
+    fn parse_message(message: Message) -> TargetResponse {
+        match message {
+            Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            _ => panic!("expected text target response"),
+        }
+    }
+
+    async fn wait_metrics(
+        coordinator: &TargetProbeCoordinator,
+        mut predicate: impl FnMut(TargetProbeMetricsSnapshot) -> bool,
+    ) -> TargetProbeMetricsSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = coordinator.metrics();
+            if predicate(snapshot) {
+                return snapshot;
+            }
+            if Instant::now() >= deadline {
+                panic!("metrics condition timeout: {snapshot:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_probe_count(control: &ControlledControl, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if control.probe_order().len() >= expected {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "probe count timeout: {expected}, got {control:?}",
+                    control = control.probe_order()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn join_tasks(tasks: &mut JoinSet<()>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tasks.is_empty() {
+            match timeout_at(deadline, tasks.join_next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(error))) => panic!("probe task failed: {error:?}"),
+                Ok(None) => break,
+                Err(_) => panic!("probe task join timeout"),
+            }
+        }
+    }
+
+    fn dir_text(work: &TempDir) -> String {
+        std::fs::canonicalize(work.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[tokio::test]
+    async fn slow_instance_launch_does_not_block_list_instances_or_other_instance_check() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["slow", "fast"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let launch_gate = control.block_launch("slow");
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_slow", "slow", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        launch_gate.wait_entered().await;
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            list_request("req_list"),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let listed = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("list response timeout")
+            .expect("list response");
+        let listed = parse_message(listed);
+        assert!(listed.ok);
+        assert_eq!(listed.action, TARGET_ACTION_LIST_INSTANCES);
+        assert_eq!(listed.instances.len(), 2);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_fast", "fast", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let fast = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("fast response timeout")
+            .expect("fast response");
+        let fast = parse_message(fast);
+        assert!(fast.ok, "{fast:?}");
+        assert_eq!(fast.instance_id.as_deref(), Some("fast"));
+
+        launch_gate.release();
+        let slow = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("slow response timeout")
+            .expect("slow response");
+        let slow = parse_message(slow);
+        assert!(slow.ok, "{slow:?}");
+        assert_eq!(slow.instance_id.as_deref(), Some("slow"));
+
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics(), TargetProbeMetricsSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn same_instance_concurrent_checks_serialize_and_launch_once() {
+        let work = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(work.path()).unwrap();
+        let d1 = root.join("d1");
+        let d2 = root.join("d2");
+        let d3 = root.join("d3");
+        for dir in [&d1, &d2, &d3] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let probe_gate = control.block_probe("same");
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let d1_text = d1.to_string_lossy().into_owned();
+        let d2_text = d2.to_string_lossy().into_owned();
+        let d3_text = d3.to_string_lossy().into_owned();
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_same_1", "same", &d1_text),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        probe_gate.wait_entered().await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_same_2", "same", &d2_text),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| m.active_checks == 2).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_same_3", "same", &d3_text),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| m.active_checks == 3).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        probe_gate.release();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let response = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("same-instance response timeout")
+                .expect("same-instance response");
+            let response = parse_message(response);
+            assert!(response.ok, "{response:?}");
+            ids.push(response.request_id);
+        }
+        assert_eq!(ids, vec!["req_same_1", "req_same_2", "req_same_3"]);
+        assert_eq!(control.launch_count("same"), 1);
+        assert_eq!(
+            control.probe_order(),
+            vec![
+                format!("same:{d1_text}"),
+                format!("same:{d2_text}"),
+                format!("same:{d3_text}"),
+            ]
+        );
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics(), TargetProbeMetricsSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn same_instance_queue_does_not_starve_other_instances_exec_permits() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["slow", "fast"], Arc::clone(&control));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 2,
+            max_queued_checks: 12,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 4,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let launch_gate = control.block_launch("slow");
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        for index in 0..4 {
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                check_request(&format!("req_slow_{index}"), "slow", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                deadline,
+                &mut tasks,
+            ));
+        }
+        launch_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| m.active_checks == 4).await;
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_fast", "fast", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let fast = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("fast response timeout")
+            .expect("fast response");
+        let fast = parse_message(fast);
+        assert!(fast.ok, "{fast:?}");
+        assert_eq!(fast.request_id, "req_fast");
+
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_slow_4", "slow", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let rejected = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("rejection response timeout")
+            .expect("rejection response");
+        let rejected = parse_message(rejected);
+        assert_eq!(rejected.request_id, "req_slow_4");
+        assert!(!rejected.ok);
+        assert_eq!(
+            rejected.error.as_deref(),
+            Some("concurrency_limit_exceeded")
+        );
+        assert_eq!(control.launch_count("slow"), 1);
+
+        launch_gate.release();
+        for _ in 0..4 {
+            let response = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("slow response timeout")
+                .expect("slow response");
+            assert!(parse_message(response).ok);
+        }
+        join_tasks(&mut tasks).await;
+        let metrics = coordinator.metrics();
+        assert_eq!(metrics.active_checks, 0);
+        assert_eq!(metrics.active_requests, 0);
+        assert_eq!(metrics.running_checks, 0);
+        assert_eq!(metrics.rejected_total, 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_probe_queue_full_rejects_excess_checks_while_list_instances_succeeds() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 1,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 2,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Populate confirmed capabilities first.
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_prefill", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let prefill = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("prefill response timeout")
+            .expect("prefill response");
+        assert!(parse_message(prefill).ok);
+        assert!(registry.probed_capabilities("same").is_some());
+        join_tasks(&mut tasks).await;
+
+        let probe_gate = control.block_probe("same");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_hold_1", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        probe_gate.wait_entered().await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_hold_2", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| m.active_checks == 2).await;
+
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_overflow", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let rejected = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("overflow response timeout")
+            .expect("overflow response");
+        let rejected = parse_message(rejected);
+        assert_eq!(rejected.request_id, "req_overflow");
+        assert_eq!(
+            rejected.error.as_deref(),
+            Some("concurrency_limit_exceeded")
+        );
+        assert!(
+            registry.probed_capabilities("same").is_some(),
+            "queue rejection must not clear confirmed capabilities"
+        );
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            list_request("req_list_fast"),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let listed = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("list response timeout")
+            .expect("list response");
+        let listed = parse_message(listed);
+        assert!(listed.ok);
+        assert_eq!(listed.request_id, "req_list_fast");
+        assert_eq!(listed.action, TARGET_ACTION_LIST_INSTANCES);
+
+        probe_gate.release();
+        for _ in 0..2 {
+            let response = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("held response timeout")
+                .expect("held response");
+            assert!(parse_message(response).ok);
+        }
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics().active_requests, 0);
+        assert_eq!(coordinator.metrics().rejected_total, 1);
+    }
+
+    #[tokio::test]
+    async fn target_cancel_aborts_queued_probe_before_launch_and_releases_permits() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["a", "b"], Arc::clone(&control));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 12,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 4,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let launch_gate = control.block_launch("a");
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_run", "a", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        launch_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| m.running_checks == 1).await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_queued", "b", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 2 && m.active_requests == 2
+        })
+        .await;
+        assert_eq!(control.launch_count("b"), 0);
+
+        assert!(coordinator.cancel_request("req_queued"));
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 1 && m.active_requests == 1
+        })
+        .await;
+        timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .expect("cancelled queued task must finish promptly")
+            .expect("task join result")
+            .expect("task ok");
+        assert_eq!(control.launch_count("b"), 0);
+        assert!(rx.try_recv().is_err());
+        let metrics = coordinator.metrics();
+        assert_eq!(metrics.active_checks, 1);
+        assert_eq!(metrics.running_checks, 1);
+        assert_eq!(metrics.cancelled_before_start_total, 1);
+
+        launch_gate.release();
+        let response = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("running response timeout")
+            .expect("running response");
+        assert!(parse_message(response).ok);
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics().active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn target_cancel_converges_running_launch_without_leaking_child_or_permits() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(
+            &work,
+            &["cancel-launch", "probe-cancel"],
+            Arc::clone(&control),
+        );
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let launch_gate = control.block_launch("cancel-launch");
+        control.spawn_launch_child("cancel-launch");
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_launch_cancel", "cancel-launch", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        launch_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| m.running_checks == 1).await;
+        let pids = control.child_pids("cancel-launch");
+        assert_eq!(pids.len(), 1);
+        let pid = pids[0];
+        assert!(process_alive(pid as i32));
+
+        assert!(coordinator.cancel_request("req_launch_cancel"));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        assert_eq!(control.launch_drops("cancel-launch"), 1);
+        assert!(
+            !process_alive(pid as i32),
+            "cancelled launch child process must be reaped"
+        );
+        assert!(rx.try_recv().is_err());
+
+        control.clear_launch_gate("cancel-launch");
+        control.clear_spawn_child("cancel-launch");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_after_cancel", "cancel-launch", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let after = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("post-cancel response timeout")
+            .expect("post-cancel response");
+        let after = parse_message(after);
+        assert!(after.ok, "{after:?}");
+        assert_eq!(control.launch_count("cancel-launch"), 2);
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics().active_requests, 0);
+
+        // Probe-phase cancellation keeps the live cached adapter.
+        let probe_gate = control.block_probe("probe-cancel");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_probe_cancel", "probe-cancel", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        probe_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| m.running_checks == 1).await;
+        assert_eq!(control.launch_count("probe-cancel"), 1);
+        assert!(coordinator.cancel_request("req_probe_cancel"));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        assert_eq!(control.shutdown_calls.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+
+        control.clear_probe_gate("probe-cancel");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_probe_after", "probe-cancel", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let after_probe = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("post-probe-cancel response timeout")
+            .expect("post-probe-cancel response");
+        assert!(parse_message(after_probe).ok);
+        assert_eq!(control.launch_count("probe-cancel"), 1);
+        assert_eq!(control.shutdown_calls.load(Ordering::SeqCst), 0);
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics().active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn daemon_bounded_reply_channel_backpressure_does_not_deadlock_or_drop_control() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 1,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 4,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let (outbound, mut rx) = mpsc::channel(1);
+        outbound
+            .try_send(Message::Text("busy".into()))
+            .expect("prefill bounded reply channel");
+        let (conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_block_1", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 1 && m.running_checks == 0
+        })
+        .await;
+        wait_probe_count(&control, 1).await;
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_block_2", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 2 && m.running_checks == 0
+        })
+        .await;
+        wait_probe_count(&control, 2).await;
+        assert_eq!(control.probe_order().len(), 2);
+
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_rejected", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        assert_eq!(coordinator.metrics().rejected_total, 1);
+        assert_eq!(coordinator.metrics().active_requests, 2);
+
+        assert!(coordinator.cancel_request("req_block_1"));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 1 && m.active_checks == 1
+        })
+        .await;
+        timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .expect("cancelled blocked reply task must finish promptly")
+            .expect("join result")
+            .expect("task ok");
+
+        let _ = conn_tx.send(true);
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        let busy = parse_busy(rx.try_recv().expect("prefilled busy frame"));
+        assert_eq!(busy, "busy");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(control.probe_order().len(), 2);
+        assert_eq!(coordinator.metrics().active_requests, 0);
+    }
+
+    fn parse_busy(message: Message) -> String {
+        match message {
+            Message::Text(text) => text.to_string(),
+            _ => panic!("expected text"),
+        }
+    }
+
+    #[tokio::test]
+    async fn burst_cancel_timeout_disconnect_leaves_zero_leaked_permits_and_entries() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(
+            &work,
+            &[
+                "success",
+                "reject",
+                "timeout",
+                "cancel",
+                "disconnect",
+                "final",
+            ],
+            Arc::clone(&control),
+        );
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 1,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 2,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let (outbound, mut rx) = mpsc::channel(32);
+        let mut tasks = JoinSet::new();
+
+        // Success round.
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_success", "success", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        let success = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(success.ok);
+        join_tasks(&mut tasks).await;
+
+        // Reconciled reject round: fill admit with 1 running + 1 queued, reject 3rd.
+        let reject_gate = control.block_probe("reject");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_reject_1", "reject", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        reject_gate.wait_entered().await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_reject_2", "reject", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| m.active_checks == 2).await;
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_reject_3", "reject", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        let rejected = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            rejected.error.as_deref(),
+            Some("concurrency_limit_exceeded")
+        );
+        assert!(coordinator.cancel_request("req_reject_1"));
+        assert!(coordinator.cancel_request("req_reject_2"));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        control.clear_probe_gate("reject");
+
+        // Timeout round: block the probe so the total deadline fires.
+        let timeout_gate = control.block_probe("timeout");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_timeout", "timeout", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_millis(60),
+            &mut tasks,
+        ));
+        timeout_gate.wait_entered().await;
+        let timed_out = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(timed_out.error.as_deref(), Some("query_failed"));
+        join_tasks(&mut tasks).await;
+        control.clear_probe_gate("timeout");
+
+        // Cancellation round (queued behind running).
+        let cancel_gate = control.block_launch("cancel");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_cancel_1", "cancel", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        cancel_gate.wait_entered().await;
+        assert!(coordinator.cancel_request("req_cancel_1"));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        control.clear_launch_gate("cancel");
+
+        // Disconnect round via cancellation watch.
+        let disconnect_gate = control.block_probe("disconnect");
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_disconnect", "disconnect", &directory),
+            outbound.clone(),
+            disconnect_rx.clone(),
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        disconnect_gate.wait_entered().await;
+        let _ = disconnect_tx.send(true);
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        control.clear_probe_gate("disconnect");
+
+        let snapshot = coordinator.metrics();
+        assert_eq!(snapshot.active_checks, 0);
+        assert_eq!(snapshot.active_lists, 0);
+        assert_eq!(snapshot.running_checks, 0);
+        assert_eq!(snapshot.active_requests, 0);
+        assert!(snapshot.rejected_total >= 1);
+
+        // A final request proves every permit was returned.
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_final", "final", &directory),
+            outbound.clone(),
+            conn_rx,
+            Instant::now() + Duration::from_secs(5),
+            &mut tasks,
+        ));
+        let final_response = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(final_response.ok);
+        join_tasks(&mut tasks).await;
+        assert_eq!(coordinator.metrics().active_requests, 0);
+        assert_eq!(coordinator.metrics().active_checks, 0);
+        assert_eq!(coordinator.metrics().running_checks, 0);
+    }
+}

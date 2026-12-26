@@ -1211,16 +1211,35 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
     write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let slow_marker = dir.path().join("slow-started");
-    let slow_script = dir.path().join("slow-probe.sh");
-    std::fs::write(
-        &slow_script,
-        format!(
-            "#!/bin/sh\necho started > '{}'\nsleep 0.8\nexit 1\n",
-            slow_marker.display()
-        ),
-    )
-    .unwrap();
+
+    let mut slow_markers = Vec::new();
+    let mut instances = Vec::new();
+    for index in 0..4 {
+        let marker = dir.path().join(format!("slow-{index}-started"));
+        let script = dir.path().join(format!("slow-{index}-probe.sh"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho started > '{}'\nsleep 1.0\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        slow_markers.push(marker);
+        instances.push(json!({
+            "id": format!("slow{index}"),
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join(format!("root-slow-{index}")),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+    }
     let marker_started = dir.path().join("second-started");
     let marker_script = dir.path().join("second-probe.sh");
     std::fs::write(
@@ -1234,30 +1253,19 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for script in [&slow_script, &marker_script] {
-            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::set_permissions(&marker_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    instances.push(json!({
+        "id": "second",
+        "tool": "opencode",
+        "binary": marker_script,
+        "root": dir.path().join("root-second"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+
     let config = dir.path().join("instances.json");
-    std::fs::write(
-        &config,
-        json!({"instances": [
-            {
-                "id": "slow", "tool": "opencode", "binary": slow_script,
-                "root": dir.path().join("root-slow"),
-                "allowed_directories": [work],
-                "system_account": account.clone(),
-            },
-            {
-                "id": "second", "tool": "opencode", "binary": marker_script,
-                "root": dir.path().join("root-second"),
-                "allowed_directories": [work],
-                "system_account": account.clone(),
-            },
-        ]})
-        .to_string(),
-    )
-    .unwrap();
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
     let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
     args.push("--instances".into());
     args.push(config.display().to_string());
@@ -1279,23 +1287,25 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         "first websocket subscription",
     );
     let directory = work.display().to_string();
-    let slow_request = json!({
-        "type": "target_request",
-        "request_id": "tgt_slow",
-        "environment_id": "env-randomized",
-        "action": "check_directory",
-        "instance_id": "slow",
-        "directory": directory,
-        "expected_system_account": account.clone(),
-    });
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Text(slow_request.to_string()));
+    for index in 0..4 {
+        let slow_request = json!({
+            "type": "target_request",
+            "request_id": format!("tgt_slow_{index}"),
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": format!("slow{index}"),
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        });
+        let _ = stub
+            .state
+            .control
+            .send(WsControl::Text(slow_request.to_string()));
+    }
     wait_until(
         Duration::from_secs(5),
-        || slow_marker.exists(),
-        "first probe acquired the registry lock and started",
+        || slow_markers.iter().all(|marker| marker.exists()),
+        "four slow probes occupy all DAEMON_MAX_CONCURRENT_CHECKS execution slots",
     );
     let second_request = json!({
         "type": "target_request",
@@ -1310,19 +1320,18 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         .state
         .control
         .send(WsControl::Text(second_request.to_string()));
-    // The second request has no response when correctly queued behind the registry lock;
+    // The second request is queued behind the saturated execution semaphore;
     // give the daemon task a bounded scheduling slice before disconnecting.
     std::thread::sleep(Duration::from_millis(50));
-    // Disconnect while the first probe holds the registry lock and the second is queued.
     let _ = stub.state.control.send(WsControl::Drop);
     wait_until(
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "reconnect after dropping the connection",
     );
-    // Negative observation window: a buggy queued probe would launch after the first
-    // script's 0.8s delay and create the marker. Explicitly poll with a bounded deadline.
-    let deadline = Instant::now() + Duration::from_millis(900);
+    // Negative observation window: a buggy queued probe would launch after one
+    // of the slow scripts finishes (~1.0s) and create the marker.
+    let deadline = Instant::now() + Duration::from_millis(1400);
     while !marker_started.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2643,4 +2652,424 @@ async fn connect_reports_independent_safe_local_state_error_without_connecting()
         before
     );
     assert_eq!(stub.state.request_paths.lock().unwrap().len(), 0);
+}
+
+fn unix_script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_cancel_stops_queued_probe()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("slow-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+
+    let mut slow_markers = Vec::new();
+    let mut slow_pids = Vec::new();
+    let mut instances = Vec::new();
+    for index in 0..4 {
+        let pid_file = dir.path().join(format!("slow-{index}.pid"));
+        let marker = dir.path().join(format!("slow-{index}-started"));
+        let script = dir.path().join(format!("slow-{index}.sh"));
+        unix_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\necho started > '{}'\nexec sleep 30\n",
+                pid_file.display(),
+                marker.display()
+            ),
+        );
+        slow_markers.push(marker);
+        slow_pids.push(pid_file);
+        instances.push(json!({
+            "id": format!("slow{index}"),
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join(format!("root-slow-{index}")),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+    }
+    let fast_pid = dir.path().join("fast.pid");
+    let fast_script = dir.path().join("fast-opencode.sh");
+    unix_script(
+        &fast_script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            fast_pid.display(),
+            fake.base_url()
+        ),
+    );
+    instances.push(json!({
+        "id": "fast",
+        "tool": "opencode",
+        "binary": fast_script,
+        "root": dir.path().join("root-fast"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let queued_marker = dir.path().join("queued-started");
+    let queued_script = dir.path().join("queued-opencode.sh");
+    unix_script(
+        &queued_script,
+        &format!(
+            "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+            queued_marker.display()
+        ),
+    );
+    instances.push(json!({
+        "id": "queued-fast",
+        "tool": "opencode",
+        "binary": queued_script,
+        "root": dir.path().join("root-queued"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    );
+    let directory = work.display().to_string();
+
+    let send_request = |request_id: &str, instance: &str| {
+        let _ = stub.state.control.send(WsControl::Text(
+            json!({
+                "type": "target_request",
+                "request_id": request_id,
+                "environment_id": "env-randomized",
+                "action": "check_directory",
+                "instance_id": instance,
+                "directory": directory,
+                "expected_system_account": account.clone(),
+            })
+            .to_string(),
+        ));
+    };
+    let send_cancel = |request_id: &str| {
+        let _ = stub.state.control.send(WsControl::Text(
+            json!({
+                "type": "target_cancel",
+                "request_id": request_id,
+                "environment_id": "env-randomized",
+            })
+            .to_string(),
+        ));
+    };
+
+    // Phase 1: one slow launch must not block list_instances or another instance.
+    send_request("req_slow0", "slow0");
+    wait_until(
+        Duration::from_secs(5),
+        || slow_markers[0].exists(),
+        "slow0 launch started",
+    );
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_list1",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "req_list1", Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    send_request("req_fast", "fast");
+    let fast = wait_target_response(&stub, "req_fast", Duration::from_secs(10));
+    assert_eq!(fast["ok"], json!(true), "{fast}");
+
+    // Phase 2: occupy all four execution permits, queue a marker probe, cancel
+    // it and then free one execution permit so a missed cancellation would start it.
+    for index in 1..4 {
+        send_request(&format!("req_slow{index}"), &format!("slow{index}"));
+    }
+    for marker in slow_markers.iter().skip(1) {
+        wait_until(
+            Duration::from_secs(5),
+            || marker.exists(),
+            "slow probe launch started",
+        );
+    }
+    send_request("req_queued", "queued-fast");
+    send_cancel("req_queued");
+    send_cancel("req_slow0");
+    let slow0_pid: i32 = std::fs::read_to_string(&slow_pids[0])
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(slow0_pid),
+        "cancelled running launch child process stopped",
+    );
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while !queued_marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !queued_marker.exists(),
+        "target_cancel must stop the queued probe before launch"
+    );
+    assert!(
+        !stub
+            .state
+            .target_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|value| value["request_id"] == json!("req_queued")),
+        "cancelled request must not emit a response"
+    );
+
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5));
+    for pid_file in slow_pids.iter().skip(1) {
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            || !process_alive(pid),
+            "slow probe child stopped on daemon exit",
+        );
+    }
+    let fast_pid_value: i32 = std::fs::read_to_string(&fast_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(fast_pid_value),
+        "fast probe child stopped on daemon exit",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("overflow-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+
+    let mut slow_markers = Vec::new();
+    let mut slow_pid_files = Vec::new();
+    let mut instances = Vec::new();
+    for index in 0..5 {
+        let pid_file = dir.path().join(format!("overflow-slow-{index}.pid"));
+        let marker = dir.path().join(format!("overflow-slow-{index}-started"));
+        let script = dir.path().join(format!("overflow-slow-{index}.sh"));
+        unix_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\necho started > '{}'\nexec sleep 30\n",
+                pid_file.display(),
+                marker.display()
+            ),
+        );
+        slow_markers.push(marker);
+        slow_pid_files.push(pid_file);
+        instances.push(json!({
+            "id": format!("slow{index}"),
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join(format!("root-overflow-{index}")),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+    }
+    let fast_pid = dir.path().join("overflow-fast.pid");
+    let fast_script = dir.path().join("overflow-fast.sh");
+    unix_script(
+        &fast_script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            fast_pid.display(),
+            fake.base_url()
+        ),
+    );
+    instances.push(json!({
+        "id": "fast",
+        "tool": "opencode",
+        "binary": fast_script,
+        "root": dir.path().join("root-overflow-fast"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    let daemon_pid = child.id() as i32;
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "first websocket subscription",
+    );
+    let directory = work.display().to_string();
+
+    // 4 instances * 4 admitted requests each = 16 check_admit slots (one running
+    // launch per instance, three queued per instance).
+    for index in 0..4 {
+        for slot in 0..4 {
+            let _ = stub.state.control.send(WsControl::Text(
+                json!({
+                    "type": "target_request",
+                    "request_id": format!("req_admit_{index}_{slot}"),
+                    "environment_id": "env-randomized",
+                    "action": "check_directory",
+                    "instance_id": format!("slow{index}"),
+                    "directory": directory,
+                    "expected_system_account": account.clone(),
+                })
+                .to_string(),
+            ));
+        }
+    }
+    for marker in slow_markers.iter().take(4) {
+        wait_until(
+            Duration::from_secs(5),
+            || marker.exists(),
+            "running slow probe launch started",
+        );
+    }
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_overflow",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "slow4",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let overflow = wait_target_response(&stub, "req_overflow", Duration::from_secs(5));
+    assert_eq!(overflow["ok"], json!(false), "{overflow}");
+    assert_eq!(
+        overflow["error"],
+        json!("concurrency_limit_exceeded"),
+        "{overflow}"
+    );
+    assert!(
+        !slow_markers[4].exists(),
+        "overflow request must not launch a tool"
+    );
+    let old_pids: Vec<i32> = slow_pid_files[..4]
+        .iter()
+        .map(|pid_file| {
+            std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    for pid in &old_pids {
+        assert!(
+            process_alive(*pid),
+            "slow probe child {pid} must be running"
+        );
+    }
+
+    let _ = stub.state.control.send(WsControl::Drop);
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "reconnect after drop",
+    );
+    for (index, pid) in old_pids.iter().enumerate() {
+        wait_until(
+            Duration::from_secs(5),
+            || !process_alive(*pid),
+            "old probe child must be reaped after disconnect",
+        );
+        let _ = index;
+    }
+
+    // Reconnected connection starts with full quota and can list/check again.
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_after_list",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "req_after_list", Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_after_fast",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "fast",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let after_fast = wait_target_response(&stub, "req_after_fast", Duration::from_secs(10));
+    assert_eq!(after_fast["ok"], json!(true), "{after_fast}");
+    let fresh_fast_pid: i32 = std::fs::read_to_string(&fast_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_alive(fresh_fast_pid));
+
+    unsafe {
+        libc::kill(daemon_pid, libc::SIGTERM);
+    }
+    let output = wait_child(child, Duration::from_secs(5));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "daemon exit code must be 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_until(
+        Duration::from_secs(5),
+        || !process_alive(fresh_fast_pid),
+        "fresh fast probe child stopped on daemon exit",
+    );
+    let _ = fake;
 }
