@@ -354,7 +354,8 @@ def handle_request(msg):
         if SCENARIO.get("load_error"):
             respond(rid, error={"code": -32603, "message": "Internal error", "data": {"details": "not_found"}})
             return
-        replay = int(SCENARIO.get("load_replay", 0))
+        history = STATE.get("history", [])
+        replay = len(history) if SCENARIO.get("replay_turns") else int(SCENARIO.get("load_replay", 0))
         sid = params.get("sessionId")
         for index in range(replay):
             kind = "user_message_chunk" if index % 2 == 0 else "agent_message_chunk"
@@ -362,7 +363,7 @@ def handle_request(msg):
                 "sessionId": sid,
                 "update": {
                     "sessionUpdate": kind,
-                    "content": {"type": "text", "text": "replay"},
+                    "content": {"type": "text", "text": history[index] if history else "replay"},
                 },
             })
         marker = SCENARIO.get("load_session_id", "missing")
@@ -406,6 +407,8 @@ def handle_request(msg):
             ["third-", "turn-", "alpha"],
         ]
         chunks = chunk_sets[min(index, len(chunk_sets) - 1)]
+        if SCENARIO.get("replay_turns"):
+            STATE.setdefault("history", []).extend([params["prompt"][0]["text"], "".join(chunks)])
         sid = params.get("sessionId")
         if SCENARIO.get("thought_chunks"):
             notify("session/update", {
@@ -3651,4 +3654,31 @@ async fn hermes_real_restart_reuses_placeholder_and_resumes_session() {
         "real hermes gateway/descendants must be cleaned after restart"
     );
     assert!(!scan_files_for(&upstream_host, &hermes_home));
+}
+
+#[path = "support/bot_prompt.rs"]
+mod bot_prompt;
+
+#[tokio::test]
+async fn hermes_bot_prompt_reaches_acp_once() {
+    let fixture = make_fixture(&json!({"replay_turns": true}));
+    bot_prompt::exercise(
+        fixture.def,
+        &fixture.workspace,
+        "custom:fake-model",
+        "default",
+    )
+    .await;
+    let log = read_log(&fixture.log_path);
+    bot_prompt::assert_inputs(
+        log.iter()
+            .filter(|f| f["method"] == "session/prompt")
+            .map(|f| {
+                let parts = f["params"]["prompt"].as_array().unwrap();
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0]["type"], "text");
+                parts[0]["text"].clone()
+            })
+            .collect(),
+    );
 }

@@ -3119,6 +3119,10 @@ impl OpenCodeAdapterFactory {
 }
 
 impl AdapterFactory for OpenCodeAdapterFactory {
+    fn supports_bot_prompt(&self, def: &crate::targets::InstanceDef) -> bool {
+        def.tool == self.tool_id()
+    }
+
     fn tool_id(&self) -> &str {
         TOOL_OPENCODE
     }

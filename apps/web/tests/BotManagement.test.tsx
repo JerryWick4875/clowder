@@ -904,3 +904,27 @@ test('bot_management_confirms_before_discarding_unsaved_draft', async () => {
   expect(within(editor()).getByLabelText('名称')).toHaveProperty('value', '运维助手')
   expect(botWrites()).toStrictEqual([])
 })
+
+test.each([undefined, false, 'true', true])(
+  'Bot 提示词只信任本次目录校验明确支持，返回值为 %j',
+  async (supported) => {
+    const user = userEvent.setup()
+    installFetch(async (url, init) => {
+      if (url === '/api/bots') return json(200, { bots: [] })
+      const result = targetApi(url, init)
+      if (result && url.endsWith('/target/check')) {
+        return json(200, { ...(await result.json()), supports_bot_prompt: supported })
+      }
+      if (result) return result
+      throw new Error('unexpected request ' + url)
+    })
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: '新建 Bot' }))
+    await selectTarget(user, '/work/ops')
+    expect(screen.queryByText(/当前目标不支持 Bot 职责说明/)).toBeNull()
+    await user.type(screen.getByLabelText('提示词'), '只读')
+    expect(Boolean(screen.queryByText(/当前目标不支持 Bot 职责说明/))).toBe(supported !== true)
+    await user.type(screen.getByLabelText('工作目录'), '2')
+    expect(screen.queryByText(/当前目标不支持 Bot 职责说明/)).toBeNull()
+  },
+)

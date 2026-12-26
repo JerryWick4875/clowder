@@ -2502,7 +2502,7 @@ async fn bot_prompt_rejected_before_native_session() {
     for (i, (prompt, error)) in [
         ("x\0y".to_owned(), "invalid_request"),
         ("责".repeat(1366), "invalid_request"),
-        ("x".repeat(4096), "capability_unsupported"),
+        ("x".repeat(4097), "invalid_request"),
     ]
     .into_iter()
     .enumerate()
@@ -2517,4 +2517,61 @@ async fn bot_prompt_rejected_before_native_session() {
         assert_eq!(db_count(&state_dir, "chat_sessions"), 0);
     }
     chat.shutdown().await;
+}
+
+#[tokio::test]
+async fn resumed_turn_keeps_snapshot() {
+    let prompt = "🪴".repeat(1024);
+    let message = "问".repeat(2000);
+    let json_input = r#"{"bot_prompt":"literal"}"#;
+    let inputs = opencode_turns([Some(&prompt), Some(&prompt)], [&message, json_input]).await;
+    for (input, expected) in inputs.iter().zip([message.as_str(), json_input]) {
+        assert_eq!(
+            serde_json::from_str::<Value>(input).unwrap(),
+            json!({"bot_prompt":prompt,"user_message":expected})
+        );
+    }
+}
+
+#[tokio::test]
+async fn plain_turn_is_unchanged() {
+    let messages = ["  Hello\n世界  ", r#"{"user_message":"原文"}"#];
+    assert_eq!(opencode_turns([None, Some("")], messages).await, messages);
+}
+
+async fn opencode_turns(prompts: [Option<&str>; 2], messages: [&str; 2]) -> Vec<String> {
+    let work = TempDir::new().unwrap();
+    let fake = start_fake().await;
+    let (chat, canonical, state_dir) = start_chat(&fake, &work).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for (i, text) in messages.into_iter().enumerate() {
+        let id = format!("req_bot_open_turn_{i}");
+        let mut request = submit_with_allow(&id, "clw_ses_bot", &canonical, text, i == 0);
+        request.bot_prompt = prompts[i].map(str::to_owned);
+        spawn_submit(&chat, &tx, request.clone());
+        assert_eq!(recv_ack(&mut rx, &id).await["ok"], true);
+        let (sid, inbox) = wait_prompts(&fake, i + 1).await[i].clone();
+        fake.send_event(envelope(
+            "session.inbox.delivered",
+            &format!("evt_delivered_{i}"),
+            json!({"sessionID":sid,"inboxID":inbox}),
+        ));
+        fake.send_event(envelope(
+            "session.execution.succeeded",
+            &format!("evt_done_{i}"),
+            json!({"sessionID":sid}),
+        ));
+        assert_eq!(recv_terminal(&mut rx, &id).await["status"], "succeeded");
+        Arc::clone(&chat).handle_submit(request, tx.clone()).await;
+        assert_eq!(recv_ack(&mut rx, &id).await["ok"], true);
+    }
+    chat.shutdown().await;
+    assert_eq!(db_count(&state_dir, "chat_sessions"), 1);
+    assert_eq!(db_count(&state_dir, "chat_requests"), 2);
+    assert_eq!(prompt_count(&fake), 2);
+    fake.requests()
+        .into_iter()
+        .filter(|(method, path, _)| method == "POST" && path.ends_with("/prompt"))
+        .map(|(_, _, body)| body.unwrap()["text"].as_str().unwrap().to_owned())
+        .collect()
 }

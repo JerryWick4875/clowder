@@ -56,6 +56,7 @@ export type BotChatErrorCode =
   | 'choice_requires_bot'
   | 'no_session'
   | 'choice_conflict'
+  | 'capability_unsupported'
   | 'bot_disabled'
   | 'bot_deleted'
   | 'not_found'
@@ -263,6 +264,8 @@ export function botChatErrorReason(code: string): string | null {
       return '该 Bot 没有可继续的历史会话，请改为新建会话。'
     case 'choice_conflict':
       return '新建会话不能再指定历史会话，请重新选择。'
+    case 'capability_unsupported':
+      return '当前目标不支持 Bot 职责说明。请升级运行环境，或修改 Bot 目标或清空提示词后新建会话。'
     case 'bot_disabled':
       return '该 Bot 已禁用，不能用于新会话；请先在 Bot 管理中启用。'
     case 'bot_deleted':

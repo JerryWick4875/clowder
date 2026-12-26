@@ -49,6 +49,10 @@ pub struct HermesStubFactory;
 pub type HermesAdapterFactory = HermesStubFactory;
 
 impl AdapterFactory for HermesStubFactory {
+    fn supports_bot_prompt(&self, def: &InstanceDef) -> bool {
+        def.tool == self.tool_id()
+    }
+
     fn tool_id(&self) -> &str {
         clowder_protocol::TOOL_HERMES
     }

@@ -1306,8 +1306,9 @@ pub struct SessionAdoptRequest {
 /// `AgentAdapter::open_turn`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TurnRequest {
-    /// Server-bound context for opted-in adapters only, never a permission.
+    /// Snapshot metadata only. Never append it to the input or grant permissions.
     pub bot_prompt: Option<String>,
+    /// Exact input to send and use for history reconciliation, already encoded.
     pub text: String,
     pub model: ModelSelection,
     /// Explicit per-turn reasoning/effort label (derived from explicit option

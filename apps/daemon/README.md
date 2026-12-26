@@ -72,9 +72,13 @@ cargo run --locked -p clowder-daemon -- connect \
 
 Codex 每轮默认最多连续等待 180 秒。每次适配器交付本轮的开始、文本、工具或审批事件后重新计时，整轮可超过 180 秒。工具静默运行、等待审批或长时间思考期间，若一直没有这类事件，仍会超时并标记为 `incomplete`。停止请求有独立期限。超时会关闭本次使用的 Codex 进程，保留持久会话目录供后续核验，不自动重发消息。
 
-### Bot 职责说明（#238）
+### Bot 职责说明（#238、#239）
 
-连接声明 `bot_prompt` 表示 Daemon 能识别和检查独立的职责字段。适配器通过 `AdapterFactory::supports_bot_prompt` 按实例明确启用，目录检查成功才返回支持。当前内置 OpenCode、Codex 和 Hermes 均未启用。非空职责遇到不支持的实例会在创建上游会话前拒绝。可控适配器通过 `TurnRequest.bot_prompt` 和 `text` 分别取得职责和用户原文。去重命中不会再打开轮次。详见 [ADR-0027](../../docs/adr/0027-bot-schema-and-owner-scope.md)。
+连接声明 `bot_prompt` 表示 Daemon 能识别和检查独立的职责字段。适配器通过 `AdapterFactory::supports_bot_prompt` 按实例明确启用，目录检查成功才返回支持。内置 OpenCode、Codex 和 Hermes 均已启用。非空职责遇到不支持的实例会在创建上游聊天会话前拒绝。
+
+`ChatService` 为每个新轮次生成一次 `TurnRequest.text`。有职责时传入紧凑 JSON 文本 `{"bot_prompt":"职责说明","user_message":"本轮消息"}`，两项都按原字符串编码。普通直聊和空职责逐字传入用户原文。适配器按该文本发送和核对历史，Hermes 也用它计算恢复摘要。不得再次拼接 `TurnRequest.bot_prompt`。去重命中不会再打开轮次。职责只提供普通上下文，不改变模型、权限、审批或停止行为。
+
+Clowder 聊天记录保留用户原文，不把职责拼进公开事件、诊断或日志。上游工具会在自己的会话中保留输入，OpenCode 和 Hermes 还可能为生成标题将首轮内容另发给模型。模型回答也可能复述输入。不要在职责中填写秘密。详见 [ADR-0027](../../docs/adr/0027-bot-schema-and-owner-scope.md)。
 
 ### 聊天引用二次核对（#94）
 
