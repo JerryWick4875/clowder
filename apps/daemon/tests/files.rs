@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::files::{
-    BlockingWorkHook, FileOpError, FileService, ReadFileOutcome, safe_read_file,
+    BlockingWorkHook, FileOpError, FileService, PinnedAllowedRoot, ReadFileOutcome,
+    safe_read_file_pinned,
 };
 use clowder_daemon::targets::{InstanceDef, current_system_account};
 use clowder_protocol::{
@@ -430,6 +431,8 @@ fn directory_swap_never_returns_outside_content() {
     std::fs::write(real_sub.join("note.txt"), "INSIDE_SAFE_CONTENT").unwrap();
     std::fs::write(fx.outside.join("note.txt"), "OUTSIDE_SECRET_CONTENT").unwrap();
 
+    let pinned_roots = [PinnedAllowedRoot::open(&fx.allowed_dir).unwrap()];
+    let cancelled = AtomicBool::new(false);
     let stop = Arc::new(AtomicBool::new(false));
     let swaps = Arc::new(AtomicUsize::new(0));
     let ws = fx.workspace.clone();
@@ -456,11 +459,12 @@ fn directory_swap_never_returns_outside_content() {
     let mut ok_inside = 0usize;
     let mut rejected = 0usize;
     for _ in 0..1500 {
-        match safe_read_file(
+        match safe_read_file_pinned(
             &fx.workspace,
-            std::slice::from_ref(&fx.allowed_dir),
+            &pinned_roots,
             "sub/note.txt",
             FILE_READ_MAX_BYTES,
+            &cancelled,
         ) {
             Ok(ReadFileOutcome::Text {
                 content,
@@ -498,11 +502,12 @@ fn directory_swap_never_returns_outside_content() {
     let swapped_root = fx.allowed_dir.join("swapped_ws");
     symlink(&fx.outside, &swapped_root).unwrap();
     assert_eq!(
-        safe_read_file(
+        safe_read_file_pinned(
             &swapped_root,
-            std::slice::from_ref(&fx.allowed_dir),
+            &pinned_roots,
             "note.txt",
             FILE_READ_MAX_BYTES,
+            &cancelled,
         ),
         Err(FileOpError::SymlinkNotAllowed)
     );

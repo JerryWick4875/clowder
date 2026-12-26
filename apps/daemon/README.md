@@ -99,6 +99,8 @@ Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-s
 - **Linux Descriptor-Relative FD 与防 TOCTOU**：`FileService` 启动时即把每个实例的 `allowed_directories` 从 `/` 逐段以 `fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat` 固定为 `PinnedAllowedRoot`（持有 `allow_fd` 与 `(st_dev, st_ino)`）；每次请求先核验该 allow-root 路径在磁盘上仍指向同一 `(st_dev, st_ino)`（防祖先非符号链接真实目录替换），再**严格相对 `allow_fd`** 逐段打开工作区 `root_fd`。文件读取逐段打开子目录并对目标文件先 `fstatat(AT_SYMLINK_NOFOLLOW)` 再以 `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` 打开并立即对**同一 FD**执行 `fstat` 确认 `S_ISREG`（所有读取结果 `size_bytes` 统一取该 `fstat` 大小）后仅从该 FD 读取，FIFO/socket/设备/目录/符号链接均不阻塞直接拒绝。目录遍历在同一打开目录 FD 上执行 `fdopendir` + `readdir` + `fstatat(AT_SYMLINK_NOFOLLOW)`，常规文件实测可读性（`000` 标 `readable: false, error: "permission_denied"`），非 `ENOENT` 的 `fstatat` 错误绝不静默丢弃且含不可读子目录的树恒标 `complete: false`。
 - **`.git`、非 UTF-8、超时取消与生命周期并发上限**：任何含 `.git` 组件的请求返回 `git_path_forbidden`，目录树完全隐藏 `.git`；非 UTF-8 文件名与内容返回稳定 `invalid_utf8` 状态（绝不做 lossy 解码）；含 NUL 字节文件归 `binary`。硬上限为深度 8、节点 1000、单文件 512 KiB（超限返回截断前缀且无 `digest`）、完整 UTF-8 文本计算 SHA-256（复用工作区既有 `sha2`）、序列化响应不超过 `DAEMON_WS_MAX_MESSAGE_BYTES`（超限返回紧凑 `response_too_large`）、单请求 5 秒、单会话最多 4 并发且全进程最多 16 个活动阻塞工作槽；工作 permit 移入阻塞闭包直至线程真正退出才释放，超时置位协作取消标志并立即返回 `timeout` 而不提前释放活动槽位。
 
+直接调用 Rust 文件原语时，在初始化时用 `PinnedAllowedRoot::open` 固定每个允许目录，跨请求复用同一组句柄。原有的 `safe_read_file` 和 `safe_list_tree` 已移除，调用方需改用 `safe_read_file_pinned` 和 `safe_list_tree_pinned`，传入句柄切片和请求的取消标志。每次请求都重新固定路径会把替换后的目录当作已授权目录。
+
 ### 安全只读 Git status/diff 与 worktree 元数据
 
 `connect` 通过 `GitService`（`src/git.rs`，详见 [ADR-0023](../../docs/adr/0023-safe-readonly-git-access.md)）处理 Server 的 `git_request`（`git_status`/`git_diff`）：
