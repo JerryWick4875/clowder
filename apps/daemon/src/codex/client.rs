@@ -135,30 +135,17 @@ impl std::fmt::Debug for CodexClient {
 impl Drop for CodexClient {
     fn drop(&mut self) {
         // Cancellation/drop path: publish the stop state immediately and hand
-        // the potentially blocking stop/reap to a dedicated executor thread so
-        // dropping on a Tokio worker never waits for process exit.
+        // the potentially blocking stop/reap to the shared stop scheduler so
+        // dropping on a Tokio worker or without a runtime never waits for
+        // process exit or another stop task.
         close_all(&self.state, CodexClientError::Closed);
         if self.state.shutdown_done.load(Ordering::SeqCst) {
             return;
         }
         let state = Arc::clone(&self.state);
-        let fallback_state = Arc::clone(&self.state);
-        let spawned = std::thread::Builder::new()
-            .name("clowder-codex-client-drop".to_owned())
-            .spawn(move || stop_and_finalize_state(&state));
-        if spawned.is_err() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let final_fallback = Arc::clone(&fallback_state);
-                let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(handle.spawn_blocking(move || stop_and_finalize_state(&fallback_state)));
-                }));
-                if scheduled.is_err() {
-                    stop_and_finalize_state(&final_fallback);
-                }
-            } else {
-                stop_and_finalize_state(&fallback_state);
-            }
-        }
+        schedule_blocking_stop_task(move || {
+            let _ = stop_and_finalize_state(&state);
+        });
     }
 }
 
@@ -186,6 +173,11 @@ impl CodexClient {
         server_request_policy: ApprovalFailClosedPolicy,
         send_gate: Arc<SendGate>,
     ) -> Self {
+        // Establish the independent recovery/stop-dispatch executor before a
+        // client can retain any stop responsibility. Failure only leaves the
+        // retry task scheduled; direct adapter launches establish the thread
+        // synchronously before accepting their environment.
+        let _ = super::ensure_recovery_driver();
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (raw_tx, raw_rx) =
             mpsc::channel::<Result<Value, CodexClientError>>(MAX_INCOMING_FRAMES);
@@ -792,24 +784,115 @@ impl SendControl {
     }
 }
 
-fn schedule_blocking_stop(transport: Arc<dyn CodexTransport>) {
-    let fallback = Arc::clone(&transport);
-    let spawned = std::thread::Builder::new()
-        .name("clowder-codex-cancel-stop".to_owned())
-        .spawn(move || transport.stop_blocking());
-    if spawned.is_err() {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let final_fallback = Arc::clone(&fallback);
-            let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(handle.spawn_blocking(move || fallback.stop_blocking()));
-            }));
-            if scheduled.is_err() {
-                final_fallback.stop_blocking();
-            }
-        } else {
-            fallback.stop_blocking();
+/// Durable stop task slot: multiple dispatch attempts (dedicated thread, Tokio
+/// blocking submission, recovery drain) all race through the mutex, so the
+/// stop operation is executed at most once even when a submission panics after
+/// queueing. Stop implementations themselves also remain idempotent.
+struct StopSlot {
+    task: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+}
+
+impl StopSlot {
+    fn is_done(&self) -> bool {
+        self.task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+    }
+}
+
+fn pending_stop_slots() -> &'static Mutex<std::collections::VecDeque<Arc<StopSlot>>> {
+    static QUEUE: std::sync::OnceLock<Mutex<std::collections::VecDeque<Arc<StopSlot>>>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn prune_pending_stop_slots() {
+    pending_stop_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|slot| !slot.is_done());
+}
+
+fn run_stop_slot(slot: Arc<StopSlot>) {
+    let task = slot
+        .task
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(task) = task {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+    }
+    prune_pending_stop_slots();
+}
+
+fn spawn_stop_task_thread(slot: &Arc<StopSlot>, name: &str) -> bool {
+    let worker = Arc::clone(slot);
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || run_stop_slot(worker))
+        .is_ok()
+}
+
+fn submit_stop_task_blocking(slot: &Arc<StopSlot>) -> bool {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let worker = Arc::clone(slot);
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(handle.spawn_blocking(move || run_stop_slot(worker)));
+    }));
+    submitted.is_ok()
+}
+
+/// Schedule a potentially blocking stop operation without ever executing it
+/// synchronously on the caller (Tokio worker or destructor). A dedicated
+/// thread is preferred; a Tokio blocking submission is the next attempt; if
+/// both fail (including submission panic after queueing), the durable slot is
+/// drained by the independent recovery executor once thread resources recover.
+fn schedule_blocking_stop_task<F>(task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let slot = Arc::new(StopSlot {
+        task: Mutex::new(Some(Box::new(task))),
+    });
+    pending_stop_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(Arc::clone(&slot));
+    if spawn_stop_task_thread(&slot, "clowder-codex-stop") {
+        return;
+    }
+    if submit_stop_task_blocking(&slot) {
+        return;
+    }
+    let recovery_ready = super::ensure_recovery_driver();
+    if !recovery_ready {
+        let _ = super::schedule_recovery_retry();
+    }
+}
+
+/// Called by the production recovery driver; retries pending stop slots and
+/// prunes completed ones so queued closures do not retain state forever.
+pub(super) fn retry_pending_stop_tasks() {
+    prune_pending_stop_slots();
+    let slots: Vec<Arc<StopSlot>> = pending_stop_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|slot| !slot.is_done())
+        .cloned()
+        .collect();
+    for slot in slots {
+        if !spawn_stop_task_thread(&slot, "clowder-codex-stop") {
+            break;
         }
     }
+}
+
+fn schedule_blocking_stop(transport: Arc<dyn CodexTransport>) {
+    schedule_blocking_stop_task(move || transport.stop_blocking());
 }
 
 struct SendAttempt {
@@ -921,13 +1004,24 @@ async fn send_transport_blocking(
         control: Arc::clone(&control),
         armed: true,
     };
-    let closure_control = Arc::clone(&control);
+    // Execution permit: the queued closure must not touch the transport until
+    // the submitter has observed that submission succeeded. Tokio queues the
+    // blocking task before possibly panicking while creating its first worker;
+    // another worker can then run this closure before `catch_unwind` returns.
+    // Delivering the permit only after submission returns (or dropping the
+    // sender on failure) closes that late-write window.
+    let (permit_tx, permit_rx) = std::sync::mpsc::channel::<()>();
     // Tokio can panic inside `spawn_blocking` when creating the first blocking
     // worker fails (after the task may already have been queued). Catch that
-    // submission panic, cancel the control so a late queued closure can never
-    // write, and map it to the same sanitized business error.
+    // submission panic, disconnect the permit so a late queued closure can
+    // never write, cancel the control, and map it to the same sanitized
+    // business error.
     let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let closure_control = Arc::clone(&control);
         tokio::task::spawn_blocking(move || {
+            if permit_rx.recv().is_err() {
+                return Err(CodexClientError::Closed);
+            }
             // Confirm validity against connection close, cancellation and the
             // original deadline atomically before the actual transport write.
             closure_control.gate.begin(&closure_control)?;
@@ -938,8 +1032,14 @@ async fn send_transport_blocking(
         })
     }));
     let task = match submitted {
-        Ok(task) => task,
+        Ok(task) => {
+            // Submission succeeded: delivering the permit is the linearization
+            // point after which the closure may obtain send permission.
+            let _ = permit_tx.send(());
+            task
+        }
         Err(_) => {
+            drop(permit_tx);
             attempt.disarm();
             control.cancel();
             return Err(CodexClientError::Closed);
@@ -974,13 +1074,15 @@ async fn close_connection(state: &Arc<ClientState>, error: CodexClientError) {
     }));
     match submitted {
         Ok(task) => {
-            let _ = task.await;
+            if task.await.is_err() {
+                // A panicked/aborted stop worker does not confirm reclamation;
+                // hand the idempotent stop operation to the durable scheduler.
+                schedule_blocking_stop(fallback);
+            }
         }
         Err(_) => {
             // Worker creation failed after the queue accepted (or rejected)
-            // the task; use the shared bounded stop scheduler that prefers a
-            // dedicated thread before falling back to the runtime or direct
-            // best-effort stop.
+            // the task; use the shared scheduler that never blocks the caller.
             schedule_blocking_stop(fallback);
         }
     }
@@ -1165,27 +1267,9 @@ impl Drop for StdioTransport {
             // here.
             return;
         }
-        let fallback = Arc::clone(&shared);
-        let spawned = std::thread::Builder::new()
-            .name("clowder-codex-transport-drop".to_owned())
-            .spawn(move || {
-                let _ = stop_stdio_blocking_checked(&shared);
-            });
-        if spawned.is_err() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let final_fallback = Arc::clone(&fallback);
-                let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(handle.spawn_blocking(move || {
-                        let _ = stop_stdio_blocking_checked(&fallback);
-                    }));
-                }));
-                if scheduled.is_err() {
-                    let _ = stop_stdio_blocking_checked(&final_fallback);
-                }
-            } else {
-                let _ = stop_stdio_blocking_checked(&fallback);
-            }
-        }
+        schedule_blocking_stop_task(move || {
+            let _ = stop_stdio_blocking_checked(&shared);
+        });
     }
 }
 
@@ -1201,7 +1285,7 @@ impl StdioTransport {
             Ok(transport) => Ok(transport),
             Err(failure) => {
                 if let Some(process) = failure.retained {
-                    super::submit_retained_process(process);
+                    crate::adapter::retain_orphaned_stdio_process(process);
                 }
                 Err(failure.error)
             }
@@ -1304,25 +1388,28 @@ impl StdioTransport {
                 guard.shutdown_task = Some(handle);
             }
             Err(_) => {
-                // Thread creation failed: attempt the verified synchronous
-                // force-kill fallback, but only publish stopped when the reap
-                // is actually confirmed.
-                let guard = StdioStopThreadGuard {
-                    shared: Arc::clone(&self.shared),
-                    process: fallback_process,
-                    armed: true,
-                };
-                let outcome =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Thread creation failed: hand the bounded force-kill to the
+                // shared stop scheduler so an async shutdown on a Tokio
+                // worker never blocks on process reclamation. The guard keeps
+                // the retained process ownership recoverable.
+                let shared = Arc::clone(&self.shared);
+                schedule_blocking_stop_task(move || {
+                    let guard = StdioStopThreadGuard {
+                        shared: Arc::clone(&shared),
+                        process: fallback_process,
+                        armed: true,
+                    };
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         match guard.process.as_ref() {
                             Some(process) => process.force_kill_blocking_checked(),
                             None => ReclaimStatus::Reclaimed,
                         }
                     }));
-                match outcome {
-                    Ok(status) => guard.complete(status),
-                    Err(_) => drop(guard),
-                }
+                    match outcome {
+                        Ok(status) => guard.complete(status),
+                        Err(_) => drop(guard),
+                    }
+                });
             }
         }
     }

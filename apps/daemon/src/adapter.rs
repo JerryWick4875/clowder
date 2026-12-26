@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1891,11 +1891,119 @@ fn retry_orphaned_stdio_processes() {
     pending.retain(|process| !process.force_kill_blocking_checked().is_reclaimed());
 }
 
-fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
+static ORPHAN_RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
+static ORPHAN_RECOVERY_LEASE: AtomicU64 = AtomicU64::new(0);
+static ORPHAN_RECOVERY_NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn orphan_recovery_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct OrphanRetryLease {
+    id: u64,
+}
+
+impl Drop for OrphanRetryLease {
+    fn drop(&mut self) {
+        let _ =
+            ORPHAN_RECOVERY_LEASE.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+fn orphan_recovery_loop() {
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = std::panic::catch_unwind(retry_orphaned_stdio_processes);
+    }
+}
+
+fn try_start_orphan_recovery_thread() -> bool {
+    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("clowder-stdio-orphan".to_owned())
+        .spawn(orphan_recovery_loop);
+    if spawned.is_ok() {
+        ORPHAN_RECOVERY_STARTED.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+fn ensure_orphan_recovery_driver() -> bool {
+    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let guard = orphan_recovery_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if try_start_orphan_recovery_thread() {
+        return true;
+    }
+    drop(guard);
+    schedule_orphan_recovery_retry();
+    false
+}
+
+fn schedule_orphan_recovery_retry() -> bool {
+    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let _guard = orphan_recovery_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if ORPHAN_RECOVERY_LEASE.load(Ordering::SeqCst) != 0 {
+        return true;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let id = ORPHAN_RECOVERY_NEXT.fetch_add(1, Ordering::SeqCst);
+    if ORPHAN_RECOVERY_LEASE
+        .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
+    }
+    let lease = OrphanRetryLease { id };
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let task_lease = lease;
+        drop(handle.spawn(async move {
+            let _lease = task_lease;
+            loop {
+                if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = std::panic::catch_unwind(retry_orphaned_stdio_processes);
+                if ensure_orphan_recovery_driver() {
+                    break;
+                }
+            }
+        }));
+    }));
+    if submitted.is_err() {
+        let _ = ORPHAN_RECOVERY_LEASE.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        false
+    } else {
+        true
+    }
+}
+
+pub(crate) fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
     orphaned_stdio_processes()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(process);
+    let _ = ensure_orphan_recovery_driver();
 }
 
 impl BoundedStdioProcess {
@@ -1903,6 +2011,11 @@ impl BoundedStdioProcess {
     /// group isolation (`setpgid(0, 0)`), spawn it, and start a fixed-buffer
     /// background thread to drain and discard `stderr`.
     pub fn spawn(cmd: Command, policy: StdioShutdownPolicy) -> Result<Self, AdapterError> {
+        if !ensure_orphan_recovery_driver() {
+            return Err(AdapterError::StartFailed(
+                "shared stdio process recovery could not start".into(),
+            ));
+        }
         match Self::spawn_recoverable(cmd, policy) {
             Ok(process) => Ok(process),
             Err(failure) => {

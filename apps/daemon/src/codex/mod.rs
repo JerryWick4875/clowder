@@ -235,19 +235,126 @@ fn deterministic_session_root(base_root: &Path, instance_id: &str, session_id: &
         .join(format!("session-{}", &digest[..32]))
 }
 
-fn prepare_environment(
+struct PreparedEnvironmentWait {
+    slot: Arc<Mutex<Option<CodexSessionEnvironment>>>,
+    rx: Option<tokio::sync::oneshot::Receiver<Result<(), AdapterError>>>,
+    armed: bool,
+}
+
+impl PreparedEnvironmentWait {
+    async fn finish(mut self) -> Result<CodexSessionEnvironment, AdapterError> {
+        let rx = self.rx.take().ok_or_else(|| {
+            AdapterError::StartFailed("codex environment preparation is unavailable".into())
+        })?;
+        match rx.await {
+            Ok(Ok(())) => {
+                let env = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match env {
+                    Some(env) => {
+                        self.armed = false;
+                        Ok(env)
+                    }
+                    None => Err(AdapterError::StartFailed(
+                        "codex environment preparation produced no environment".into(),
+                    )),
+                }
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(AdapterError::StartFailed(
+                "codex environment preparation task failed".into(),
+            )),
+        }
+    }
+}
+
+impl Drop for PreparedEnvironmentWait {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.rx.take();
+        let env = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(env) = env {
+            // Cancellation after the prepare thread produced a directory owns
+            // rollback responsibility; hand it to the independent executor
+            // instead of doing filesystem work on the cancellation caller.
+            submit_launch_rollback(env, None);
+        }
+    }
+}
+
+/// Establish the independent recovery executor and prepare the controlled
+/// session directory on a dedicated thread so the global ownership lock and
+/// filesystem work can never block a Tokio worker. Cancellation while
+/// waiting leaves rollback responsibility with the prepare thread or the
+/// durable launch-rollback owner.
+async fn prepare_environment(
     config: &CodexInstanceConfig,
 ) -> Result<CodexSessionEnvironment, AdapterError> {
-    if !ensure_recovery_driver() {
+    if !ensure_recovery_driver_for_launch().await {
         return Err(AdapterError::StartFailed(
             "codex cleanup recovery could not start".into(),
         ));
     }
-    if config.persistent_session {
-        CodexSessionEnvironment::prepare_or_reopen(config)
-    } else {
-        CodexSessionEnvironment::prepare(config)
+    let config = config.clone();
+    let slot = Arc::new(Mutex::new(None::<CodexSessionEnvironment>));
+    let thread_slot = Arc::clone(&slot);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), AdapterError>>();
+    let spawned = std::thread::Builder::new()
+        .name("clw-prepare".to_owned())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if config.persistent_session {
+                    CodexSessionEnvironment::prepare_or_reopen(&config)
+                } else {
+                    CodexSessionEnvironment::prepare(&config)
+                }
+            }));
+            match result {
+                Ok(Ok(env)) => {
+                    *thread_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(env);
+                    if tx.send(Ok(())).is_err() {
+                        let env = thread_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(env) = env {
+                            submit_launch_rollback(env, None);
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    let _ = tx.send(Err(error));
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(AdapterError::StartFailed(
+                        "codex environment preparation task failed".into(),
+                    )));
+                }
+            }
+        });
+    if spawned.is_err() {
+        return Err(AdapterError::StartFailed(
+            "codex environment preparation could not start".into(),
+        ));
     }
+    PreparedEnvironmentWait {
+        slot,
+        rx: Some(rx),
+        armed: true,
+    }
+    .finish()
+    .await
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -863,6 +970,7 @@ struct RollbackJobState {
     running: bool,
     driver_active: bool,
     completed: bool,
+    process_confirmed: bool,
 }
 
 /// RAII reset for a single rollback attempt: a panic in stop/reap or cleanup
@@ -900,6 +1008,7 @@ impl LaunchRollbackJob {
                 running: false,
                 driver_active: false,
                 completed: false,
+                process_confirmed: false,
             }),
             not_before: Mutex::new(Instant::now()),
         }
@@ -954,7 +1063,18 @@ impl LaunchRollbackJob {
     }
 
     fn try_once(&self) -> bool {
-        {
+        self.try_attempt(true)
+    }
+
+    /// Bounded blocking-worker fallback: only confirm process stop/reap. The
+    /// session directory cleanup (which can wait on another session's global
+    /// ownership lock) is always handed to the independent rollback executor.
+    fn try_process_once(&self) -> bool {
+        self.try_attempt(false)
+    }
+
+    fn try_attempt(&self, allow_directory_cleanup: bool) -> bool {
+        let process_already_confirmed = {
             let mut state = self
                 .state
                 .lock()
@@ -966,26 +1086,40 @@ impl LaunchRollbackJob {
                 return false;
             }
             state.running = true;
-        }
+            state.process_confirmed
+        };
         let _run_guard = RollbackRunGuard { state: &self.state };
         // Protect execution exceptions: a panicking stop/reap or filesystem
         // step must release `running` and retain the job for a later attempt.
-        let confirmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.process
-                .as_ref()
-                .is_none_or(RollbackProcess::stop_confirmed)
-        }))
-        .unwrap_or(false);
-        let done = if confirmed {
-            match &self.env {
-                Some(env) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    env.cleanup_on_failure_status().is_done()
-                }))
-                .unwrap_or(false),
-                None => true,
-            }
+        let confirmed = if process_already_confirmed {
+            true
         } else {
-            false
+            let confirmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.process
+                    .as_ref()
+                    .is_none_or(RollbackProcess::stop_confirmed)
+            }))
+            .unwrap_or(false);
+            if confirmed {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .process_confirmed = true;
+            }
+            confirmed
+        };
+        if !confirmed {
+            return false;
+        }
+        if !allow_directory_cleanup {
+            return false;
+        }
+        let done = match &self.env {
+            Some(env) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                env.cleanup_on_failure_status().is_done()
+            }))
+            .unwrap_or(false),
+            None => true,
         };
         let mut state = self
             .state
@@ -1063,7 +1197,7 @@ fn run_launch_rollback_blocking_once(job: Arc<LaunchRollbackJob>) {
     let _driver = RollbackDriverGuard {
         job: Arc::clone(&job),
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.try_once()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.try_process_once()));
     if !matches!(result, Ok(true)) && !job.is_completed() {
         job.schedule_retry_after(Duration::from_millis(150));
     }
@@ -1084,10 +1218,16 @@ fn schedule_launch_rollback(job: Arc<LaunchRollbackJob>) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         // Tokio may panic while creating a blocking worker after the task
         // was queued. The job stays registered as the durable owner; never
-        // let a scheduling panic escape a Drop or cancel caller.
-        let blocking_job = Arc::clone(&job);
+        // let a scheduling panic escape a Drop or cancel caller. The worker
+        // holds only a weak reference so the durable pending list, not a
+        // queued closure, owns the job's lifetime.
+        let weak_job = Arc::downgrade(&job);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(handle.spawn_blocking(move || run_launch_rollback_blocking_once(blocking_job)));
+            drop(handle.spawn_blocking(move || {
+                if let Some(blocking_job) = weak_job.upgrade() {
+                    run_launch_rollback_blocking_once(blocking_job);
+                }
+            }));
         }));
         scheduled = result.is_ok();
     }
@@ -1110,7 +1250,7 @@ fn retry_pending_launch_rollbacks() {
 }
 
 fn submit_launch_rollback(env: CodexSessionEnvironment, process: Option<LaunchProcessOwner>) {
-    ensure_recovery_driver();
+    let recovery_ready = ensure_recovery_driver();
     let job = Arc::new(LaunchRollbackJob::new(
         Some(env),
         process.map(|owner| match owner {
@@ -1121,31 +1261,34 @@ fn submit_launch_rollback(env: CodexSessionEnvironment, process: Option<LaunchPr
     ));
     register_launch_rollback(Arc::clone(&job));
     retry_pending_launch_rollbacks();
-}
-
-pub(crate) fn submit_retained_process(process: Arc<BoundedStdioProcess>) {
-    ensure_recovery_driver();
-    let job = Arc::new(LaunchRollbackJob::new(
-        None,
-        Some(RollbackProcess::RawStdio(process)),
-    ));
-    register_launch_rollback(Arc::clone(&job));
-    retry_pending_launch_rollbacks();
+    if !recovery_ready {
+        let scheduled = schedule_recovery_retry();
+        if !scheduled {
+            // The per-job dedicated rollback thread above still owns the job
+            // when it could be created; keep the durable registration for any
+            // future recovery attempt.
+            schedule_launch_rollback(job);
+        }
+    }
 }
 
 static RECOVERY_DRIVER_STARTED: AtomicBool = AtomicBool::new(false);
-static RECOVERY_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static RECOVERY_RETRY_LEASE: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_RETRY_NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn recovery_driver_lock() -> &'static Mutex<()> {
     static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-struct RecoveryRetryGuard;
+struct RecoveryRetryGuard {
+    id: u64,
+}
 
 impl Drop for RecoveryRetryGuard {
     fn drop(&mut self) {
-        RECOVERY_RETRY_SCHEDULED.store(false, Ordering::SeqCst);
+        let _ =
+            RECOVERY_RETRY_LEASE.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -1154,6 +1297,7 @@ fn recovery_driver_loop() {
         std::thread::sleep(Duration::from_millis(50));
         let _ = std::panic::catch_unwind(retry_pending_launch_rollbacks);
         let _ = std::panic::catch_unwind(retry_pending_cleanups);
+        let _ = std::panic::catch_unwind(self::client::retry_pending_stop_tasks);
     }
 }
 
@@ -1171,19 +1315,39 @@ fn try_start_recovery_thread() -> bool {
     false
 }
 
-/// If the dedicated recovery thread cannot be created, install a retry task on
-/// an already-running Tokio runtime so the retry does not require creating a
-/// new OS thread. A task that never got a runtime cannot promise recovery.
-fn schedule_recovery_retry() -> bool {
+/// Install a nonblocking retry task on the current Tokio runtime when the
+/// dedicated recovery thread cannot be created right now. The guard is
+/// constructed before submission and moved into the future so cancellation
+/// before the first poll, runtime shutdown and submission failure all release
+/// the lease. The lease id prevents a late-dropping task from clearing a newer
+/// task's lease.
+pub(super) fn schedule_recovery_retry() -> bool {
     if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
         return true;
     }
-    if RECOVERY_RETRY_SCHEDULED.swap(true, Ordering::SeqCst) {
+    let _guard = recovery_driver_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
         return true;
     }
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _guard = RecoveryRetryGuard;
+    if RECOVERY_RETRY_LEASE.load(Ordering::SeqCst) != 0 {
+        return true;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let id = RECOVERY_RETRY_NEXT.fetch_add(1, Ordering::SeqCst);
+    if RECOVERY_RETRY_LEASE
+        .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
+    }
+    let lease = RecoveryRetryGuard { id };
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(handle.spawn(async move {
+            let _lease = lease;
             loop {
                 if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
                     break;
@@ -1191,32 +1355,73 @@ fn schedule_recovery_retry() -> bool {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let _ = std::panic::catch_unwind(ensure_recovery_driver);
             }
-        });
-        true
-    } else {
-        RECOVERY_RETRY_SCHEDULED.store(false, Ordering::SeqCst);
+        }));
+    }));
+    if submitted.is_err() {
+        let _ = RECOVERY_RETRY_LEASE.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
         false
+    } else {
+        true
     }
 }
 
-/// Ensure a recovery executor exists (the dedicated thread, or a retry task on
-/// an already-running runtime that will start it). Returns false only when no
-/// recovery guarantee could be established.
+/// Ensure a recovery executor exists. Returns false when the independent
+/// recovery thread is not established yet; callers that are about to take
+/// over durable cleanup ownership must wait for `RECOVERY_DRIVER_STARTED`
+/// (async launch does this before preparing the environment), while existing
+/// retained owners keep the retry task registered and rely on the per-job
+/// dedicated threads plus the recovery retry task.
 fn ensure_recovery_driver() -> bool {
     if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
         return true;
     }
-    let guard = recovery_driver_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let _guard = recovery_driver_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if try_start_recovery_thread() {
+            return true;
+        }
+    }
+    let _ = schedule_recovery_retry();
+    false
+}
+
+/// Async launch entry: establish the independent recovery thread (or its
+/// runtime retry task) before accepting any session environment. Waiting is
+/// bounded; a runtime that disappears takes the retry task with it and the
+/// resource is never accepted.
+async fn ensure_recovery_driver_for_launch() -> bool {
     if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
         return true;
     }
-    if try_start_recovery_thread() {
-        return true;
+    {
+        let _guard = recovery_driver_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if try_start_recovery_thread() {
+            return true;
+        }
     }
-    drop(guard);
-    schedule_recovery_retry()
+    if !schedule_recovery_retry() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(750);
+    loop {
+        if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Run one cleanup attempt off the Tokio worker and retain retry
@@ -1311,6 +1516,7 @@ struct CleanupStatus {
     generation: u64,
     requested: bool,
     reclaimed: bool,
+    directory_pending: bool,
 }
 
 /// RAII completion marker for a cleanup executor. Any panic, dropped task, or
@@ -1334,6 +1540,14 @@ impl CleanupFinishGuard {
 
     fn mark_reclaimed(&self) {
         self.gate.confirm_reclaimed(self.generation);
+    }
+
+    /// Hand the directory-cleanup stage to the independent driver while
+    /// retaining the reclaimed publication and the Running generation.
+    fn handoff_directory(self) {
+        let mut this = self;
+        this.armed = false;
+        this.gate.open_directory_stage(this.generation);
     }
 
     fn complete(mut self) {
@@ -1395,6 +1609,7 @@ impl CleanupGate {
                 generation: 0,
                 requested: false,
                 reclaimed: false,
+                directory_pending: false,
             }),
             condvar: Condvar::new(),
             notify: tokio::sync::Notify::new(),
@@ -1470,11 +1685,38 @@ impl CleanupGate {
                 status.generation = status.generation.wrapping_add(1);
                 status.requested = false;
                 status.reclaimed = false;
+                status.directory_pending = false;
                 let generation = status.generation;
                 drop(status);
                 self.wake_all();
                 Some(generation)
             }
+        }
+    }
+
+    fn open_directory_stage(&self, generation: u64) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.directory_pending = true;
+            }
+        }
+        self.wake_all();
+    }
+
+    fn claim_directory_stage(&self) -> Option<u64> {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.phase == CleanupPhase::Running && status.directory_pending {
+            status.directory_pending = false;
+            Some(status.generation)
+        } else {
+            None
         }
     }
 
@@ -1500,6 +1742,7 @@ impl CleanupGate {
             if status.phase == CleanupPhase::Running && status.generation == generation {
                 status.phase = CleanupPhase::Completed;
                 status.requested = false;
+                status.directory_pending = false;
             }
         }
         self.wake_all();
@@ -1513,6 +1756,7 @@ impl CleanupGate {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if status.phase == CleanupPhase::Running && status.generation == generation {
                 status.phase = CleanupPhase::Failed;
+                status.directory_pending = false;
             }
         }
         self.wake_all();
@@ -1744,13 +1988,8 @@ fn retry_pending_cleanups() {
     }
 }
 
-fn run_cleanup_attempt(
-    client: Arc<CodexClient>,
-    env: CodexSessionEnvironment,
-    mode: CleanupMode,
-    completion: CleanupFinishGuard,
-) {
-    let confirmed = match mode {
+fn stop_cleanup_process(client: &Arc<CodexClient>, mode: CleanupMode) -> bool {
+    match mode {
         CleanupMode::Force => client.stop_and_finalize_blocking(),
         CleanupMode::Graceful => match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1759,7 +1998,16 @@ fn run_cleanup_attempt(
             Ok(runtime) => runtime.block_on(async move { client.shutdown_confirmed().await }),
             Err(_) => client.stop_and_finalize_blocking(),
         },
-    };
+    }
+}
+
+fn run_cleanup_attempt(
+    client: Arc<CodexClient>,
+    env: CodexSessionEnvironment,
+    mode: CleanupMode,
+    completion: CleanupFinishGuard,
+) {
+    let confirmed = stop_cleanup_process(&client, mode);
     if !confirmed {
         // Unconfirmed stop/reap: retain the directory for a later retry and
         // notify waiters with a failure state instead of marking success.
@@ -1804,20 +2052,34 @@ fn run_cleanup_driver(
             let _ = job.gate.wait_delay(first_delay);
             first_delay = Duration::ZERO;
         }
-        let Some(generation) = job.gate.begin_attempt() else {
-            if job.gate.is_completed() {
-                break;
-            }
-            let _ = job.gate.wait_delay(delay);
-            delay = (delay * 2).min(Duration::from_millis(200));
-            continue;
-        };
-        let mode = job.next_mode();
-        let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_cleanup_attempt(Arc::clone(&job.client), job.env.clone(), mode, completion);
-        }));
-        let _ = attempt;
+        if let Some(generation) = job.gate.claim_directory_stage() {
+            // A blocking fallback already confirmed stop/reap and handed the
+            // filesystem-only continuation here; never repeat process work.
+            let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if job.env.cleanup_after_shutdown_status().is_done() {
+                    completion.complete();
+                } else {
+                    completion.fail();
+                }
+            }));
+            let _ = attempt;
+        } else {
+            let Some(generation) = job.gate.begin_attempt() else {
+                if job.gate.is_completed() {
+                    break;
+                }
+                let _ = job.gate.wait_delay(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+                continue;
+            };
+            let mode = job.next_mode();
+            let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_cleanup_attempt(Arc::clone(&job.client), job.env.clone(), mode, completion);
+            }));
+            let _ = attempt;
+        }
         if job.gate.is_completed() {
             break;
         }
@@ -1841,10 +2103,11 @@ fn run_cleanup_driver(
     }
 }
 
-/// One bounded attempt on a Tokio blocking worker. It releases the driver
-/// token on return and leaves the durable pending job for the independent
-/// production recovery executor, so runtime shutdown never waits for a
-/// blocking worker stuck in a retry loop.
+/// One bounded blocking-worker fallback: only confirm process stop/reap and
+/// publish `reclaimed`, then release the driver token and hand the directory
+/// stage (which may wait on the cross-session ownership lock) to the
+/// independent recovery executor. It never touches the filesystem or ownership
+/// lock, so runtime shutdown cannot wait behind another session's deletion.
 fn run_cleanup_driver_once(job: Arc<CleanupJob>, token: Arc<CleanupDriverRegistration>) {
     let _token = token;
     if job.gate.is_completed() {
@@ -1856,7 +2119,13 @@ fn run_cleanup_driver_once(job: Arc<CleanupJob>, token: Arc<CleanupDriverRegistr
     let mode = job.next_mode();
     let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_cleanup_attempt(Arc::clone(&job.client), job.env.clone(), mode, completion);
+        let confirmed = stop_cleanup_process(&job.client, mode);
+        if !confirmed {
+            completion.fail();
+            return;
+        }
+        completion.mark_reclaimed();
+        completion.handoff_directory();
     }));
     let _ = attempt;
 }
@@ -1887,10 +2156,12 @@ fn start_cleanup_driver(job: Arc<CleanupJob>) {
     // fallback or the recovery driver can take over without double loops.
     drop(token);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let blocking_job = Arc::clone(&job);
+        let weak_job = Arc::downgrade(&job);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(handle.spawn_blocking(move || {
-                if let Some(token) = blocking_job.gate.try_claim_driver() {
+                if let Some(blocking_job) = weak_job.upgrade()
+                    && let Some(token) = blocking_job.gate.try_claim_driver()
+                {
                     run_cleanup_driver_once(blocking_job, token);
                 }
             }));
@@ -1944,8 +2215,15 @@ impl FailClosedScope {
             return target;
         }
         register_cleanup_job(Arc::clone(&self.cleanup_job));
-        let _ = ensure_recovery_driver();
+        let recovery_ready = ensure_recovery_driver();
         start_cleanup_driver(Arc::clone(&self.cleanup_job));
+        if !recovery_ready {
+            // The per-job dedicated cleanup thread is itself an independent
+            // executor with a retry loop. If even the global recovery thread
+            // could not start, keep its retry task registered so a queued
+            // blocking process-stage handoff always has a future driver.
+            let _ = schedule_recovery_retry();
+        }
         target
     }
 
@@ -2095,7 +2373,7 @@ impl CodexAdapter {
     /// Launch the real app-server binary in an isolated environment and
     /// complete `initialize` / `initialized`.
     pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
-        let env = prepare_environment(&config)?;
+        let env = prepare_environment(&config).await?;
         let mut guard = SessionLaunchGuard::new(&env);
         let version = Arc::new(VersionCheckShared::new());
         guard.set_version(Arc::clone(&version));
@@ -2171,7 +2449,7 @@ impl CodexAdapter {
         config: CodexInstanceConfig,
         transport: Arc<dyn CodexTransport>,
     ) -> Result<Arc<Self>, AdapterError> {
-        let env = prepare_environment(&config)?;
+        let env = prepare_environment(&config).await?;
         let mut guard = SessionLaunchGuard::new(&env);
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
