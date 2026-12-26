@@ -731,19 +731,27 @@ impl SendControl {
             .write_commit
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.is_cancelled()
-            || self.gate.closed_flag.load(Ordering::SeqCst)
-            || self
-                .gate
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .closed
-                .is_some()
-        {
+        let gate_closed = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+            .is_some();
+        if self.is_cancelled() || self.gate.closed_flag.load(Ordering::SeqCst) || gate_closed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "stdin write cancelled",
+            ));
+        }
+        // Final absolute-deadline decision inside the commit lock: a sender
+        // that passed the outer pre-lock check can be delayed behind
+        // write_commit/gate.state or descheduled past its deadline. It must
+        // not issue another syscall after expiry.
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "stdin write deadline elapsed",
             ));
         }
         std::io::Write::write(stdin, bytes)
@@ -1160,10 +1168,41 @@ impl StdioTransport {
         cmd: Command,
         policy: StdioShutdownPolicy,
     ) -> Result<Self, crate::opencode::AdapterError> {
-        let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy)?);
-        let stdout = process.take_stdout().ok_or_else(|| {
-            crate::opencode::AdapterError::StartFailed("codex stdout pipe unavailable".into())
-        })?;
+        match Self::spawn_recoverable_with(cmd, policy) {
+            Ok(transport) => Ok(transport),
+            Err(failure) => {
+                if let Some(process) = failure.retained {
+                    super::submit_retained_process(process);
+                }
+                Err(failure.error)
+            }
+        }
+    }
+
+    pub(crate) fn spawn_for_launch(
+        cmd: Command,
+    ) -> Result<Self, crate::adapter::StdioSpawnFailure> {
+        Self::spawn_recoverable_with(cmd, StdioShutdownPolicy::default())
+    }
+
+    fn spawn_recoverable_with(
+        cmd: Command,
+        policy: StdioShutdownPolicy,
+    ) -> Result<Self, crate::adapter::StdioSpawnFailure> {
+        let process = BoundedStdioProcess::spawn_recoverable(cmd, policy)?;
+        let Some(stdout) = process.take_stdout() else {
+            let error =
+                crate::opencode::AdapterError::StartFailed("codex stdout pipe unavailable".into());
+            let status = process.force_kill_blocking_checked();
+            if status.is_reclaimed() {
+                return Err(crate::adapter::StdioSpawnFailure::confirmed_for(error));
+            }
+            return Err(crate::adapter::StdioSpawnFailure::retained_for(
+                error,
+                Arc::new(process),
+            ));
+        };
+        let process = Arc::new(process);
         Ok(Self {
             shared: Arc::new(StdioShared {
                 state: Mutex::new(StdioProcessState {

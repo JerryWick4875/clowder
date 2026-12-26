@@ -1844,50 +1844,185 @@ fn empty_shutdown_report() -> ProcessShutdownReport {
     }
 }
 
+pub(crate) struct StdioSpawnFailure {
+    pub(crate) error: AdapterError,
+    /// Process ownership retained when post-spawn configuration/thread
+    /// creation failed without confirmed reclamation. Callers must hand this
+    /// to a retryable rollback owner before deleting any session directory.
+    pub(crate) retained: Option<Arc<BoundedStdioProcess>>,
+}
+
+impl StdioSpawnFailure {
+    fn confirmed(error: AdapterError) -> Self {
+        Self {
+            error,
+            retained: None,
+        }
+    }
+
+    fn retained(error: AdapterError, process: Arc<BoundedStdioProcess>) -> Self {
+        Self {
+            error,
+            retained: Some(process),
+        }
+    }
+
+    pub(crate) fn confirmed_for(error: AdapterError) -> Self {
+        Self::confirmed(error)
+    }
+
+    pub(crate) fn retained_for(error: AdapterError, process: Arc<BoundedStdioProcess>) -> Self {
+        Self::retained(error, process)
+    }
+}
+
+static ORPHANED_STDIO_PROCESSES: std::sync::OnceLock<
+    std::sync::Mutex<Vec<Arc<BoundedStdioProcess>>>,
+> = std::sync::OnceLock::new();
+
+fn orphaned_stdio_processes() -> &'static std::sync::Mutex<Vec<Arc<BoundedStdioProcess>>> {
+    ORPHANED_STDIO_PROCESSES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn retry_orphaned_stdio_processes() {
+    let mut pending = orphaned_stdio_processes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.retain(|process| !process.force_kill_blocking_checked().is_reclaimed());
+}
+
+fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
+    orphaned_stdio_processes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(process);
+}
+
 impl BoundedStdioProcess {
     /// Configure `cmd` with piped `stdin`/`stdout`/`stderr` and Unix process
     /// group isolation (`setpgid(0, 0)`), spawn it, and start a fixed-buffer
     /// background thread to drain and discard `stderr`.
-    pub fn spawn(mut cmd: Command, policy: StdioShutdownPolicy) -> Result<Self, AdapterError> {
+    pub fn spawn(cmd: Command, policy: StdioShutdownPolicy) -> Result<Self, AdapterError> {
+        match Self::spawn_recoverable(cmd, policy) {
+            Ok(process) => Ok(process),
+            Err(failure) => {
+                if let Some(retained) = failure.retained {
+                    // Public callers have no directory/rollback context; keep
+                    // the process-owned reclamation retryable rather than
+                    // dropping an unconfirmed child.
+                    retain_orphaned_stdio_process(retained);
+                }
+                Err(failure.error)
+            }
+        }
+    }
+
+    pub(crate) fn spawn_recoverable(
+        cmd: Command,
+        policy: StdioShutdownPolicy,
+    ) -> Result<Self, StdioSpawnFailure> {
+        retry_orphaned_stdio_processes();
+        Self::spawn_inner(cmd, policy)
+    }
+
+    fn spawn_inner(
+        mut cmd: Command,
+        policy: StdioShutdownPolicy,
+    ) -> Result<Self, StdioSpawnFailure> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let process_group = configure_isolated_process_group(&mut cmd);
         #[cfg(unix)]
         let (wake_read, wake_write) = create_wake_pipe().map_err(|err| {
-            AdapterError::StartFailed(format!("wake pipe failed: {}", err.kind()))
+            StdioSpawnFailure::confirmed(AdapterError::StartFailed(format!(
+                "wake pipe failed: {}",
+                err.kind()
+            )))
         })?;
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(AdapterError::NotInstalled);
+                return Err(StdioSpawnFailure::confirmed(AdapterError::NotInstalled));
             }
             Err(err) => {
-                return Err(AdapterError::StartFailed(format!(
-                    "spawn failed: {}",
-                    err.kind()
+                return Err(StdioSpawnFailure::confirmed(AdapterError::StartFailed(
+                    format!("spawn failed: {}", err.kind()),
                 )));
             }
         };
+        let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         #[cfg(unix)]
         if let Some(stdin_handle) = stdin.as_ref()
             && let Err(err) = set_stdin_nonblocking(stdin_handle)
         {
+            let error =
+                AdapterError::StartFailed(format!("failed to configure stdin: {}", err.kind()));
+            // From a successful spawn onward, failure to configure/start
+            // helpers must either confirm reclamation or retain ownership.
             drop(stdin);
             drop(stdout);
             kill_child_process_group(&mut child, process_group, true);
-            let _ = child.wait();
-            return Err(AdapterError::StartFailed(format!(
-                "failed to configure stdin: {}",
-                err.kind()
-            )));
+            let retained_result = child.wait();
+            return match retained_result {
+                Ok(_) => Err(StdioSpawnFailure::confirmed(error)),
+                Err(_) => {
+                    let retained = Arc::new(Self {
+                        pid,
+                        stdin_closed: AtomicBool::new(true),
+                        #[cfg(unix)]
+                        wake_read,
+                        #[cfg(unix)]
+                        wake_write,
+                        stdin: Arc::new(Mutex::new(None)),
+                        lifecycle: Arc::new(Mutex::new(LifecycleSlot::Owned(
+                            ManagedLifecycleInner {
+                                child,
+                                stdout: None,
+                                process_group,
+                            },
+                        ))),
+                        policy,
+                    });
+                    Err(StdioSpawnFailure::retained(error, retained))
+                }
+            };
         }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_bounded_stderr_drain(stderr);
+        if let Some(stderr) = child.stderr.take()
+            && let Err(err) = spawn_bounded_stderr_drain_checked(stderr)
+        {
+            let error =
+                AdapterError::StartFailed(format!("failed to start stderr drain: {}", err.kind()));
+            drop(stdin);
+            drop(stdout);
+            kill_child_process_group(&mut child, process_group, true);
+            let retained_result = child.wait();
+            return match retained_result {
+                Ok(_) => Err(StdioSpawnFailure::confirmed(error)),
+                Err(_) => {
+                    let retained = Arc::new(Self {
+                        pid,
+                        stdin_closed: AtomicBool::new(true),
+                        #[cfg(unix)]
+                        wake_read,
+                        #[cfg(unix)]
+                        wake_write,
+                        stdin: Arc::new(Mutex::new(None)),
+                        lifecycle: Arc::new(Mutex::new(LifecycleSlot::Owned(
+                            ManagedLifecycleInner {
+                                child,
+                                stdout: None,
+                                process_group,
+                            },
+                        ))),
+                        policy,
+                    });
+                    Err(StdioSpawnFailure::retained(error, retained))
+                }
+            };
         }
-        let pid = child.id();
         Ok(Self {
             pid,
             stdin_closed: AtomicBool::new(false),
@@ -2418,16 +2553,25 @@ pub(crate) fn configure_isolated_process_group(cmd: &mut Command) -> bool {
 /// Drain an upstream stderr pipe using fixed bounded memory (4 KiB) and
 /// discard every byte so noisy stderr never deadlocks pipes or leaks into
 /// errors/logs.
-pub(crate) fn spawn_bounded_stderr_drain(mut stderr: impl Read + Send + 'static) {
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            match stderr.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+pub(crate) fn spawn_bounded_stderr_drain(stderr: impl Read + Send + 'static) {
+    let _ = spawn_bounded_stderr_drain_checked(stderr);
+}
+
+fn spawn_bounded_stderr_drain_checked(
+    mut stderr: impl Read + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("clowder-codex-stderr-drain".to_owned())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
-        }
-    });
+        })
+        .map(|_| ())
 }
 
 enum ExitWait {
