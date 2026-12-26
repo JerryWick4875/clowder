@@ -2142,7 +2142,7 @@ async fn probe_target_common(
             // Server-side instance and session cache fail-closed. Capacity
             // rejection must not flush healthy confirmed capabilities.
             if error != TargetError::ConcurrencyLimit {
-                state.targets.clear_instance_capabilities(
+                state.targets.clear_instance_capabilities_keeping_blocked(
                     &record.id,
                     input.connection_generation,
                     input.instance_id,
@@ -2152,9 +2152,11 @@ async fn probe_target_common(
         }
     };
     if let Err(error) = ensure_current_generation(&state.presence, &record.id, generation) {
-        state
-            .targets
-            .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        state.targets.clear_instance_capabilities_keeping_blocked(
+            &record.id,
+            generation,
+            input.instance_id,
+        );
         return Err(target_error_failure(error));
     }
     if capabilities_rejected {
@@ -2176,9 +2178,11 @@ async fn probe_target_common(
                 "invalid_directory" | "concurrency_limit_exceeded"
             )
         {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            state.targets.clear_instance_capabilities_keeping_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+            );
         }
         return Err(target_response_failure(&response));
     }
@@ -2193,9 +2197,11 @@ async fn probe_target_common(
                     .targets
                     .set_instance_capabilities_blocked(record_id, generation, instance_id);
             } else {
-                state
-                    .targets
-                    .clear_instance_capabilities(record_id, generation, instance_id);
+                state.targets.clear_instance_capabilities_keeping_blocked(
+                    record_id,
+                    generation,
+                    instance_id,
+                );
             }
         };
     let canonical_directory = match response

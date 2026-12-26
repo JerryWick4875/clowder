@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::adapter::AdapterFuture;
+use crate::adapter::{AdapterFuture, StdioWritePolicy};
 use crate::opencode::{AdapterError, PermissionDecision, PermissionRequest};
 
 use super::types::{CodexClientError, CodexTransport};
@@ -82,6 +82,7 @@ pub(super) struct InteractionRegistry {
     inner: Arc<dyn CodexTransport>,
     state: Mutex<InteractionState>,
     signals: broadcast::Sender<String>,
+    probe_mode: bool,
 }
 
 impl std::fmt::Debug for InteractionRegistry {
@@ -93,12 +94,26 @@ impl std::fmt::Debug for InteractionRegistry {
 }
 
 impl InteractionRegistry {
+    #[cfg(test)]
     pub(super) fn new(inner: Arc<dyn CodexTransport>) -> Self {
+        Self::new_with_probe_mode(inner, false)
+    }
+
+    pub(super) fn new_with_probe_mode(inner: Arc<dyn CodexTransport>, probe_mode: bool) -> Self {
         let (signals, _) = broadcast::channel(SIGNAL_CAPACITY);
         Self {
             inner,
             state: Mutex::new(InteractionState::default()),
             signals,
+            probe_mode,
+        }
+    }
+
+    fn write_policy(&self) -> StdioWritePolicy {
+        if self.probe_mode {
+            StdioWritePolicy::Probe
+        } else {
+            StdioWritePolicy::Chat
         }
     }
 
@@ -132,6 +147,7 @@ impl InteractionRegistry {
     /// Bind the response turn id. Staged approvals with an exact turn-id match
     /// are promoted (quota/unique public id required) and broadcast; every
     /// other staged entry for this session is fail-closed with `-32601`.
+    #[cfg(test)]
     pub(super) fn bind_turn(
         &self,
         native_session_id: &str,
@@ -205,6 +221,90 @@ impl InteractionRegistry {
         for request_id in fail_closed {
             self.inner
                 .send(fail_closed_response(request_id))
+                .map_err(|_| CodexClientError::WriteFailed)?;
+        }
+        if promoted {
+            let _ = self.signals.send(native_session_id.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Async variant used by the runtime adapter: all fail-closed replies go
+    /// through the transport's single bounded async writer boundary.
+    pub(super) async fn bind_turn_async(
+        &self,
+        native_session_id: &str,
+        turn_id: &str,
+    ) -> Result<(), CodexClientError> {
+        let mut fail_closed = Vec::new();
+        let mut promoted = false;
+        {
+            let mut state = self.lock();
+            state
+                .turns
+                .insert(native_session_id.to_owned(), Some(turn_id.to_owned()));
+            let mut remaining = VecDeque::new();
+            while let Some(entry) = state.staged.pop_front() {
+                if entry.native_session_id != native_session_id {
+                    remaining.push_back(entry);
+                    continue;
+                }
+                if entry.turn_id != turn_id {
+                    fail_closed.push(entry.native_request_id);
+                    continue;
+                }
+                let duplicate = state.pending.values().any(|pending| {
+                    pending.native_session_id == native_session_id
+                        && pending.native_request_id == entry.native_request_id
+                });
+                let session_pending = state
+                    .pending
+                    .values()
+                    .filter(|pending| pending.native_session_id == native_session_id)
+                    .count();
+                if duplicate
+                    || session_pending >= MAX_PENDING_INTERACTIONS
+                    || state.pending.len() >= MAX_PENDING_INTERACTIONS
+                {
+                    fail_closed.push(entry.native_request_id);
+                    continue;
+                }
+                let Some(next_seq) = state.next_seq.checked_add(1) else {
+                    fail_closed.push(entry.native_request_id);
+                    continue;
+                };
+                let public_id = format!("codex-permission-{next_seq}");
+                let key = (native_session_id.to_owned(), public_id.clone());
+                if state.pending.contains_key(&key)
+                    || state
+                        .pending
+                        .values()
+                        .any(|pending| pending.public_id == public_id)
+                {
+                    fail_closed.push(entry.native_request_id);
+                    continue;
+                }
+                state.next_seq = next_seq;
+                let request = permission_request(&public_id, native_session_id, &entry.command);
+                state.pending.insert(
+                    key,
+                    PendingPermission {
+                        public_id,
+                        native_session_id: native_session_id.to_owned(),
+                        turn_id: entry.turn_id,
+                        item_id: entry.item_id,
+                        native_request_id: entry.native_request_id,
+                        request,
+                    },
+                );
+                promoted = true;
+            }
+            state.staged = remaining;
+        }
+        for request_id in fail_closed {
+            self.inner
+                .send_with_policy(fail_closed_response(request_id), self.write_policy())
+                .await
                 .map_err(|_| CodexClientError::WriteFailed)?;
         }
         if promoted {
@@ -304,6 +404,7 @@ impl InteractionRegistry {
     /// Single-winner CAS reply: exactly one caller removes the pending entry
     /// and writes the upstream response; duplicates/late replies get
     /// `InteractionNotPending` without any wire side effect.
+    #[cfg(test)]
     pub(super) fn reply_permission(
         &self,
         native_session_id: &str,
@@ -363,6 +464,68 @@ impl InteractionRegistry {
             // rather than Conflict/NotPending; never retry or duplicate.
             AdapterError::Unknown("codex approval reply could not be delivered".into())
         })
+    }
+
+    pub(super) async fn reply_permission_async(
+        &self,
+        native_session_id: &str,
+        public_id: &str,
+        decision: PermissionDecision,
+        message: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        if message.is_some() {
+            return Err(AdapterError::Unsupported(
+                "codex permission reject message is not supported".into(),
+            ));
+        }
+        let wire_decision = match decision {
+            PermissionDecision::Once => "accept",
+            PermissionDecision::Reject => "decline",
+            PermissionDecision::Always => {
+                return Err(AdapterError::Unsupported(
+                    "codex permission always is not supported".into(),
+                ));
+            }
+        };
+        let native_request_id = {
+            let mut state = self.lock();
+            let key = (native_session_id.to_owned(), public_id.to_owned());
+            let pending = match state.pending.get(&key) {
+                Some(entry) => entry,
+                None => {
+                    if state
+                        .pending
+                        .values()
+                        .any(|entry| entry.public_id == public_id)
+                    {
+                        return Err(AdapterError::SessionNotOwned(
+                            "codex approval belongs to a different session".into(),
+                        ));
+                    }
+                    return Err(AdapterError::InteractionNotPending);
+                }
+            };
+            let bound = matches!(
+                state.turns.get(native_session_id),
+                Some(Some(active)) if active == &pending.turn_id
+            );
+            if !bound {
+                return Err(AdapterError::InteractionNotPending);
+            }
+            let entry = state.pending.remove(&key).expect("pending entry vanished");
+            entry.native_request_id
+        };
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": native_request_id,
+            "result": {"decision": wire_decision}
+        });
+        self.inner
+            .send_with_policy(response, self.write_policy())
+            .await
+            .map_err(|_| {
+                AdapterError::Unknown("codex approval reply could not be delivered".into())
+            })
     }
 
     /// Upstream settlement notification (`serverRequest/resolved`): atomically
@@ -661,6 +824,14 @@ impl CodexTransport for InteractionTransport {
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), CodexClientError> {
         self.inner.send_cancellable(frame, cancelled)
+    }
+
+    fn send_with_policy<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        self.inner.send_with_policy(frame, policy)
     }
 
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {

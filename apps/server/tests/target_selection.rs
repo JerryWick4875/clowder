@@ -2088,6 +2088,40 @@ async fn session_detail(
         .unwrap()
 }
 
+async fn assert_session_capabilities_blocked(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    session_id: &str,
+) {
+    let detail = session_detail(server, client, cookie, session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!([]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "{detail}"
+    );
+}
+
 #[tokio::test]
 async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
     let fixture = Fixture::new();
@@ -4462,6 +4496,7 @@ async fn bot_composite_anomalous_projection_with_model_or_catalog_errors_keeps_b
         response.json::<Value>().await.unwrap()["error"],
         json!("model_unavailable")
     );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
 
     // Case 2: anomalous projection + invalid canonical directory.
     let pending = spawn_bot_create(
@@ -4510,6 +4545,7 @@ async fn bot_composite_anomalous_projection_with_model_or_catalog_errors_keeps_b
         response.json::<Value>().await.unwrap()["error"],
         json!("target_mismatch")
     );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
 
     // Case 3: anomalous projection + invalid model catalog entry.
     let pending = spawn_bot_create(
@@ -4558,6 +4594,7 @@ async fn bot_composite_anomalous_projection_with_model_or_catalog_errors_keeps_b
         response.json::<Value>().await.unwrap()["error"],
         json!("target_mismatch")
     );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
 
     // A later legacy compat-only update (no capabilities projection) must not
     // clear the blocked marker or restore the rejected capabilities.
@@ -4611,4 +4648,203 @@ async fn bot_composite_anomalous_projection_with_model_or_catalog_errors_keeps_b
         json!("blocked"),
         "{detail}"
     );
+}
+
+#[tokio::test]
+async fn composite_anomaly_missing_canonical_or_invalid_interactions_and_ordinary_error_stay_blocked()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+    let directory = "/workspace/demo";
+    let cross_tool = capability_projection_json("codex", "oc-demo", generation, true, true);
+    let valid_projection =
+        capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let valid_models = json!([{
+        "provider_id": "opencode",
+        "id": "model-demo",
+        "name": "Model Demo",
+        "variants": ["default"],
+        "tools": true,
+    }]);
+
+    macro_rules! send_check {
+        ($overrides:expr) => {{
+            let pending = spawn_check(
+                &server,
+                &client,
+                &cookie,
+                &csrf,
+                &env_id,
+                json!({
+                    "instance_id": "oc-demo",
+                    "directory": directory,
+                    "connection_generation": generation,
+                }),
+            );
+            let request = next_target_request(&mut daemon).await;
+            let mut frame = json!({
+                "type": "target_response",
+                "request_id": request["request_id"],
+                "environment_id": env_id,
+                "action": "check_directory",
+                "ok": true,
+                "instance_id": "oc-demo",
+                "directory": directory,
+                "canonical_directory": directory,
+                "models": valid_models,
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "capabilities": valid_projection,
+            });
+            if let Some(object) = $overrides.as_object() {
+                for (key, value) in object {
+                    if value.is_null() && key == "capabilities" {
+                        frame.as_object_mut().unwrap().remove("capabilities");
+                    } else {
+                        frame[key] = value.clone();
+                    }
+                }
+            }
+            send_frame(&mut daemon, frame).await;
+            pending.await.unwrap()
+        }};
+    }
+
+    macro_rules! restore {
+        () => {{
+            let response = send_check!(json!({}));
+            assert_eq!(response.status(), 200);
+            let detail = session_detail(&server, &client, &cookie, &session_id).await;
+            assert_eq!(
+                detail["target_capabilities"]["supports_interrupt"],
+                json!(true),
+                "{detail}"
+            );
+            assert_eq!(
+                detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+                json!("supported"),
+                "{detail}"
+            );
+        }};
+    }
+
+    // Case A: anomalous projection + ok=true missing canonical_directory in the
+    // same response. Binding is valid (action/instance/directory match), but the
+    // anomalous projection must still block instead of being cleared.
+    restore!();
+    let response = send_check!(json!({
+        "canonical_directory": null,
+        "capabilities": cross_tool,
+    }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Case A2: PresentInvalid malformed projection + missing canonical
+    // directory in the same response must also block, not clear blocked.
+    restore!();
+    let response = send_check!(json!({
+        "canonical_directory": null,
+        "capabilities": {"tool": "opencode", "bad": true},
+    }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Case B: anomalous projection + illegal interactions in the same
+    // response. Must fail closed and preserve blocked.
+    restore!();
+    let response = send_check!(json!({
+        "interactions": ["permission", "bogus"],
+        "capabilities": cross_tool,
+    }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Cross-request: after an anomalous projection blocks, an ordinary failure
+    // response (no capability projection) must not clear the blocked marker.
+    restore!();
+    let blocked = send_check!(json!({"capabilities": cross_tool}));
+    assert_eq!(blocked.status(), 200);
+    let blocked_body: Value = blocked.json().await.unwrap();
+    assert_eq!(
+        blocked_body["target_capabilities"]["supports_interrupt"],
+        json!(false),
+        "{blocked_body}"
+    );
+    assert_eq!(
+        blocked_body["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "{blocked_body}"
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+    let ordinary_failure = send_check!(json!({
+        "ok": false,
+        "error": "query_failed",
+        "canonical_directory": null,
+        "capabilities": null,
+        "interactions": [],
+    }));
+    assert_eq!(ordinary_failure.status(), 502);
+    assert_eq!(
+        ordinary_failure.json::<Value>().await.unwrap()["error"],
+        json!("query_failed")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Legacy compat updates still cannot restore capabilities after blocked.
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": session_id,
+                "state": "synced",
+                "active_interactions": [],
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+            }],
+        }),
+    )
+    .await;
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(&mut daemon, &request, json!([instance("oc-demo", "alice")])).await;
+    assert_eq!(pending.await.unwrap().status(), 200);
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
 }

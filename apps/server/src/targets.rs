@@ -1475,12 +1475,12 @@ impl TargetBroker {
             )
             .await?;
         let mut response = wire.response;
-        let valid_capabilities = valid_interaction_capabilities(&response.interactions);
+        // 1) Request/response identity binding is checked first: a frame for a
+        // different action/instance/directory is never allowed to mutate
+        // capability state.
         if response.action != TARGET_ACTION_CHECK_DIRECTORY
             || response.instance_id.as_deref() != Some(instance_id)
             || response.directory.as_deref() != Some(directory)
-            || (response.ok && response.canonical_directory.is_none())
-            || !valid_capabilities
         {
             tracing::warn!(
                 environment_id,
@@ -1490,6 +1490,11 @@ impl TargetBroker {
             );
             return Err(TargetError::Mismatch);
         }
+        // Content validity is evaluated together with anomalous capability
+        // projection so a malformed content field cannot hide a rejected
+        // projection and clear the fail-closed `blocked` marker.
+        let valid_capabilities = valid_interaction_capabilities(&response.interactions);
+        let missing_canonical = response.ok && response.canonical_directory.is_none();
         let mut capabilities_rejected = false;
         let capabilities_wire = match wire.capabilities_wire {
             TargetCapabilitiesWire::PresentValid(projection)
@@ -1564,6 +1569,18 @@ impl TargetBroker {
                 TargetCapabilitiesWire::Absent
             }
         };
+        if missing_canonical || !valid_capabilities {
+            if capabilities_rejected {
+                self.set_instance_capabilities_blocked(environment_id, generation, instance_id);
+            }
+            tracing::warn!(
+                environment_id,
+                request_id = %response.request_id,
+                instance_id,
+                "target directory response content mismatch"
+            );
+            return Err(TargetError::Mismatch);
+        }
         Ok((
             generation,
             response,
@@ -2068,10 +2085,14 @@ impl TargetBroker {
             {
                 if let Some(record) = entry.capabilities.get_mut(instance_id) {
                     record.interactions.clear();
-                    record.supports_interrupt = None;
-                    record.supports_delegation = None;
+                    if record.blocked {
+                        record.supports_interrupt = Some(false);
+                        record.supports_delegation = Some(false);
+                    } else {
+                        record.supports_interrupt = None;
+                        record.supports_delegation = None;
+                    }
                     record.projection = None;
-                    record.blocked = false;
                 }
                 entry
                     .session_capabilities
@@ -2460,6 +2481,40 @@ impl TargetBroker {
                 record.supports_delegation = None;
                 record.projection = None;
                 record.blocked = false;
+            }
+            entry
+                .session_capabilities
+                .retain(|(session_instance, _), _| session_instance != instance_id);
+        }
+    }
+
+    /// Ordinary probe-failure cleanup: reset the capability answer and session
+    /// records but never unblock an existing fail-closed `blocked` marker.
+    /// Only a fresh valid instance answer may unblock it.
+    pub fn clear_instance_capabilities_keeping_blocked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            if let Some(record) = entry.capabilities.get_mut(instance_id) {
+                record.interactions.clear();
+                if record.blocked {
+                    record.supports_interrupt = Some(false);
+                    record.supports_delegation = Some(false);
+                } else {
+                    record.supports_interrupt = None;
+                    record.supports_delegation = None;
+                }
+                record.projection = None;
             }
             entry
                 .session_capabilities

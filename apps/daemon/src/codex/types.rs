@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterFuture, MAX_MODEL_LABEL_CHARS, MAX_MODEL_VARIANT_CHARS,
+    StdioWritePolicy,
 };
 use crate::opencode::{AdapterError, ModelOption};
 
@@ -102,6 +103,16 @@ pub trait CodexTransport: Send + Sync {
         let _ = cancelled;
         self.send(frame)
     }
+    /// Async send through the transport's single bounded writer boundary.
+    /// Default forwards to the synchronous seam for synthetic transports.
+    fn send_with_policy<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        let _ = policy;
+        Box::pin(async move { self.send(frame) })
+    }
     /// Blocking read of the next JSON object frame. `Ok(None)` means EOF.
     fn recv(&self) -> Result<Option<Value>, CodexClientError>;
     fn is_exited(&self) -> bool;
@@ -139,6 +150,9 @@ pub struct CodexInstanceConfig {
     /// directory that survives shutdown for cross-process recovery (#101).
     /// Direct construction and Probe launches keep temporary cleanup.
     pub persistent_session: bool,
+    /// True only for `AdapterPurpose::Probe`: selects the bounded 250 ms
+    /// probe write policy. Chat launches keep the normal execution contract.
+    pub probe: bool,
 }
 
 impl CodexInstanceConfig {
@@ -163,6 +177,7 @@ impl CodexInstanceConfig {
             request_timeout: Duration::from_secs(30),
             turn_timeout: Duration::from_secs(180),
             persistent_session: false,
+            probe: false,
         }
     }
 }

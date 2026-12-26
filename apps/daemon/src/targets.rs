@@ -19,9 +19,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::adapter::{
     AdapterCapabilities, AdapterFactory, AdapterLaunchOptions, AdapterLaunchRequest,
-    AdapterPurpose, AdapterRegistry, AgentAdapter, CapabilitiesCache, MCP_SHELL_METACHARACTERS,
-    NativeModelEntry, normalized_absolute_path, project_capabilities, project_model_for_tool,
-    rejected_command_flag, rejected_entry_path,
+    AdapterPurpose, AdapterRegistry, AgentAdapter, CapabilitiesCache, CleanupContext, CleanupScope,
+    MCP_SHELL_METACHARACTERS, NativeModelEntry, normalized_absolute_path, project_capabilities,
+    project_model_for_tool, rejected_command_flag, rejected_entry_path, report_cleanup_outcomes,
+    with_cleanup_context,
 };
 use crate::opencode::AdapterError;
 
@@ -598,6 +599,7 @@ pub struct TargetRegistry {
     adapter_registry: Arc<AdapterRegistry>,
     capabilities_cache: InstanceCapabilitiesCache,
     connection_generation: AtomicU64,
+    cleanup_scope: Arc<CleanupScope>,
     closed: AtomicBool,
 }
 
@@ -639,6 +641,7 @@ impl TargetRegistry {
             adapter_registry: Arc::new(AdapterRegistry::with_builtin_tools()),
             capabilities_cache: CapabilitiesCache::new(),
             connection_generation: AtomicU64::new(0),
+            cleanup_scope: CleanupScope::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -731,6 +734,13 @@ impl TargetRegistry {
         self.account_error
     }
 
+    /// Connection-owned cleanup scope: only probe work started on this
+    /// connection registers here; chat adapters and other connections never
+    /// extend this connection's drain.
+    pub fn cleanup_scope(&self) -> Arc<CleanupScope> {
+        Arc::clone(&self.cleanup_scope)
+    }
+
     /// Stop and drop a cached probe adapter for one instance after a timed-out probe.
     pub async fn clear_adapter_shared(&self, instance_id: &str) {
         let generation = self.effective_generation();
@@ -742,10 +752,6 @@ impl TargetRegistry {
             };
             if let Some(adapter) = adapter {
                 adapter.shutdown().await;
-            }
-            let tool = self.instances[index].def.tool.clone();
-            if let Some(factory) = self.adapter_registry.get(&tool) {
-                factory.flush_pending_cleanups().await;
             }
         }
     }
@@ -769,17 +775,11 @@ impl TargetRegistry {
             }
         }
         futures_util::future::join_all(adapters.iter().map(|adapter| adapter.shutdown())).await;
-        // Drain any background cleanup that outlived an aborted probe task or
-        // cancelled launch (for example a disconnected Hermes teardown).
-        let mut seen_tools = HashSet::new();
-        for item in &self.instances {
-            if !seen_tools.insert(item.def.tool.clone()) {
-                continue;
-            }
-            if let Some(factory) = self.adapter_registry.get(&item.def.tool) {
-                factory.flush_pending_cleanups().await;
-            }
-        }
+        // Drain only cleanup handles owned by this connection's probe tasks;
+        // unrelated chat cleanups and cleanups registered later by other
+        // owners are never included.
+        let outcomes = self.cleanup_scope.wait_all().await;
+        report_cleanup_outcomes(&outcomes);
     }
 
     /// Compatibility `&mut self` wrapper for existing callers.
@@ -2026,9 +2026,16 @@ async fn run_check_task(task: CheckTask) {
     }
 
     let running_guard = RunningCheckGuard::new(Arc::clone(&coordinator));
+    let request_cleanup = CleanupScope::new();
+    let cleanup_context = CleanupContext {
+        request: Arc::clone(&request_cleanup),
+        connection: registry.cleanup_scope(),
+    };
     let outcome = {
-        let run =
-            registry.run_launch_and_probe(&request, &check, canonical, canonical_text, &mut slot);
+        let run = with_cleanup_context(
+            cleanup_context,
+            registry.run_launch_and_probe(&request, &check, canonical, canonical_text, &mut slot),
+        );
         tokio::pin!(run);
         tokio::select! {
             biased;
@@ -2042,6 +2049,12 @@ async fn run_check_task(task: CheckTask) {
 
     match outcome {
         RunOutcome::Completed(response) => {
+            // A normal completion can still have spawned background cleanup
+            // (for example a Hermes launch early-exit/cancel guard). The
+            // request owns those handles and must converge them before its
+            // execution permit/instance slot are returned.
+            let outcomes = request_cleanup.wait_all().await;
+            report_cleanup_outcomes(&outcomes);
             drop(exec_permit);
             drop(slot);
             drop(turn_guard);
@@ -2060,9 +2073,10 @@ async fn run_check_task(task: CheckTask) {
             if let Some(adapter) = slot.adapter.take() {
                 adapter.shutdown().await;
             }
-            // Keep the execution permit until any cancelled launch's
-            // background cleanup (e.g. isolated Hermes home sweep) converges.
-            check.factory.flush_pending_cleanups().await;
+            // Keep the execution permit until this request's cancelled launch
+            // cleanup converges; unrelated cleanups never extend the wait.
+            let outcomes = request_cleanup.wait_all().await;
+            report_cleanup_outcomes(&outcomes);
             drop(slot);
             drop(exec_permit);
             drop(turn_guard);
@@ -2082,13 +2096,15 @@ async fn run_check_task(task: CheckTask) {
                     adapter.shutdown().await;
                 }
             }
-            check.factory.flush_pending_cleanups().await;
+            let outcomes = request_cleanup.wait_all().await;
+            report_cleanup_outcomes(&outcomes);
             drop(slot);
             drop(exec_permit);
             drop(turn_guard);
         }
         RunOutcome::ConnCancel => {
-            check.factory.flush_pending_cleanups().await;
+            let outcomes = request_cleanup.wait_all().await;
+            report_cleanup_outcomes(&outcomes);
             drop(slot);
             drop(exec_permit);
             drop(turn_guard);

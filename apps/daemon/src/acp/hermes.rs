@@ -61,10 +61,11 @@ use crate::acp::recovery::{
 use crate::acp::transport::{AcpClient, AcpReply, AcpTurnFrame};
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFuture, AdapterLaunchRequest,
-    AdapterPurpose, AdapterTurn, AgentAdapter, BoundedStdioProcess, ConfigOptionChoice,
-    ConfigOptionOverride, ConfigOptionSpec, NativeTurnHandle, ProcessShutdownReport,
-    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, StdioShutdownPolicy,
-    TurnRequest, validate_allowed_directory,
+    AdapterPurpose, AdapterTurn, AgentAdapter, BoundedStdioProcess, CleanupContext, CleanupHandle,
+    CleanupOutcome, ConfigOptionChoice, ConfigOptionOverride, ConfigOptionSpec, NativeTurnHandle,
+    ProcessShutdownReport, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
+    StdioShutdownPolicy, TurnRequest, current_cleanup_context, register_cleanup,
+    validate_allowed_directory,
 };
 use crate::opencode::{
     AdapterError, AdapterEvent, FormDetail, FormInfo, FormState, ModelOption, ModelRef,
@@ -1147,46 +1148,121 @@ impl HermesCleanupOutcome {
     }
 }
 
+const HERMES_MAX_PENDING_CLEANUP_RECORDS: usize = 64;
+static HERMES_CLEANUP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct HermesPendingCleanup {
+    id: u64,
     done: std::sync::atomic::AtomicBool,
     notify: Notify,
     outcome: StdMutex<Option<HermesCleanupOutcome>>,
+    registered_global: std::sync::atomic::AtomicBool,
+    completion: Arc<CleanupHandle>,
 }
 
 impl HermesPendingCleanup {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            id: HERMES_CLEANUP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             done: std::sync::atomic::AtomicBool::new(false),
             notify: Notify::new(),
             outcome: StdMutex::new(None),
+            registered_global: std::sync::atomic::AtomicBool::new(false),
+            completion: CleanupHandle::new(),
         })
     }
 
     fn complete(&self, outcome: HermesCleanupOutcome) {
+        if self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         outcome.report_if_unclean();
         *self
             .outcome
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+        if self
+            .registered_global
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut pending = HERMES_PENDING_CLEANUPS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.retain(|entry| entry.id != self.id);
+        }
         self.notify.notify_waiters();
+        self.completion.complete(CleanupOutcome {
+            context: outcome.context,
+            residual: outcome.residual.len(),
+            failed: outcome.failed || !outcome.platform_supported,
+        });
+    }
+
+    fn complete_if_pending(&self, outcome: HermesCleanupOutcome) {
+        if !self.done.load(std::sync::atomic::Ordering::SeqCst) {
+            self.complete(outcome);
+        }
+    }
+
+    fn completion_handle(&self) -> Arc<CleanupHandle> {
+        Arc::clone(&self.completion)
+    }
+
+    async fn wait(&self) -> HermesCleanupOutcome {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.done.load(std::sync::atomic::Ordering::SeqCst) {
+                return self
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| HermesCleanupOutcome::failed("hermes_cleanup"));
+            }
+            notified.await;
+        }
     }
 }
 
+/// Bounded active-cleanup diagnostics only. Completed records remove
+/// themselves by owner id; probes/connections never wait on this table.
 static HERMES_PENDING_CLEANUPS: StdMutex<Vec<Arc<HermesPendingCleanup>>> =
     StdMutex::new(Vec::new());
 
 fn register_hermes_cleanup() -> Arc<HermesPendingCleanup> {
     let entry = HermesPendingCleanup::new();
-    HERMES_PENDING_CLEANUPS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(Arc::clone(&entry));
+    entry
+        .registered_global
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut pending = HERMES_PENDING_CLEANUPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.retain(|candidate| !candidate.done.load(std::sync::atomic::Ordering::SeqCst));
+        if pending.len() >= HERMES_MAX_PENDING_CLEANUP_RECORDS {
+            pending.remove(0);
+        }
+        pending.push(Arc::clone(&entry));
+    }
     entry
 }
 
+/// Bounded active cleanup diagnostic record count (for lifecycle regression).
+#[doc(hidden)]
+pub fn active_hermes_cleanup_records() -> usize {
+    HERMES_PENDING_CLEANUPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
 /// Spawn a detached home cleanup thread that retains `ownership` (when given)
-/// until cleanup converges. Never blocks the Tokio runtime thread.
+/// until cleanup converges. Never blocks the Tokio runtime thread. The returned
+/// handle is owned by the caller and can be registered into a request or
+/// connection cleanup scope; a thread spawn failure completes the same handle
+/// with an explicit failed outcome.
 fn spawn_background_home_cleanup(
     context: &'static str,
     hermes_home: PathBuf,
@@ -1196,9 +1272,17 @@ fn spawn_background_home_cleanup(
 ) -> Arc<HermesPendingCleanup> {
     let entry = register_hermes_cleanup();
     let thread_entry = Arc::clone(&entry);
+    struct HomeCleanupFinishGuard(Arc<HermesPendingCleanup>, &'static str);
+    impl Drop for HomeCleanupFinishGuard {
+        fn drop(&mut self) {
+            self.0
+                .complete_if_pending(HermesCleanupOutcome::failed(self.1));
+        }
+    }
     let spawned = std::thread::Builder::new()
         .name("hermes-home-cleanup".into())
         .spawn(move || {
+            let _finish = HomeCleanupFinishGuard(Arc::clone(&thread_entry), context);
             let _ownership = ownership;
             let report = cleanup_hermes_home_processes_owned(&hermes_home, generation, grace);
             thread_entry.complete(HermesCleanupOutcome::from_report(context, &report));
@@ -1209,56 +1293,29 @@ fn spawn_background_home_cleanup(
     entry
 }
 
-/// Wait for every pending Hermes background cleanup to converge, draining and
-/// returning their explicit outcomes. Used by the probe coordinator (holding
-/// its execution permit) and connection teardown before releasing ownership.
+/// Wait for the active Hermes cleanup records that exist at call time,
+/// draining only that snapshot. Production probe/connection callers use their
+/// own owner-scoped handles instead; this remains as a bounded diagnostic
+/// helper (and test seam).
 pub async fn wait_pending_hermes_cleanups() -> Vec<(String, usize, bool)> {
+    let entries: Vec<Arc<HermesPendingCleanup>> = HERMES_PENDING_CLEANUPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let mut outcomes = Vec::new();
-    loop {
-        let entries: Vec<Arc<HermesPendingCleanup>> = HERMES_PENDING_CLEANUPS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if entries.is_empty() {
-            return outcomes;
-        }
-        for entry in &entries {
-            let notified = entry.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !entry.done.load(std::sync::atomic::Ordering::SeqCst) {
-                notified.await;
-            }
-        }
-        let mut drained = Vec::new();
-        {
-            let mut pending = HERMES_PENDING_CLEANUPS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            pending.retain(|candidate| {
-                if entries.iter().any(|entry| Arc::ptr_eq(entry, candidate)) {
-                    drained.push(Arc::clone(candidate));
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        for entry in drained {
-            if let Some(outcome) = entry
-                .outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
-                outcomes.push((
-                    outcome.context.to_owned(),
-                    outcome.residual.len(),
-                    outcome.failed || !outcome.platform_supported,
-                ));
-            }
-        }
+    for entry in &entries {
+        let outcome = entry.wait().await;
+        outcomes.push((
+            outcome.context.to_owned(),
+            outcome.residual.len(),
+            outcome.failed || !outcome.platform_supported,
+        ));
     }
+    let mut pending = HERMES_PENDING_CLEANUPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.retain(|candidate| !entries.iter().any(|entry| entry.id == candidate.id));
+    outcomes
 }
 
 async fn cleanup_home_owned_async(
@@ -2451,7 +2508,8 @@ impl HermesAdapter {
         };
         self.inner
             .client
-            .reply_result(&pending.wire_id, result)
+            .reply_result_async(&pending.wire_id, result)
+            .await
             .map_err(map_acp_error)
     }
 
@@ -2537,7 +2595,8 @@ impl HermesAdapter {
         };
         self.inner
             .client
-            .reply_result(&pending.wire_id, result)
+            .reply_result_async(&pending.wire_id, result)
+            .await
             .map_err(map_acp_error)
     }
 
@@ -2569,7 +2628,8 @@ impl HermesAdapter {
         };
         self.inner
             .client
-            .reply_result(&pending.wire_id, result)
+            .reply_result_async(&pending.wire_id, result)
+            .await
             .map_err(map_acp_error)
     }
 
@@ -2761,9 +2821,35 @@ impl HermesAdapterInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&entry));
         let inner = Arc::clone(self);
         let thread_entry = Arc::clone(&entry);
+        struct TeardownFinishGuard {
+            inner: Arc<HermesAdapterInner>,
+            entry: Arc<HermesPendingCleanup>,
+            armed: bool,
+        }
+        impl Drop for TeardownFinishGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.inner
+                    .torn_down
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.inner
+                    .teardown_complete
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.inner.teardown_notify.notify_waiters();
+                self.entry
+                    .complete_if_pending(HermesCleanupOutcome::failed("hermes_teardown"));
+            }
+        }
         let spawned = std::thread::Builder::new()
             .name("hermes-teardown".into())
             .spawn(move || {
+                let mut finish = TeardownFinishGuard {
+                    inner: Arc::clone(&inner),
+                    entry: Arc::clone(&thread_entry),
+                    armed: true,
+                };
                 let result: Result<(ProcessShutdownReport, Vec<u32>), String> = (|| {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -2795,12 +2881,15 @@ impl HermesAdapterInner {
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 inner.teardown_notify.notify_waiters();
                 thread_entry.complete(outcome);
+                finish.armed = false;
             });
         if spawned.is_err() {
             // Thread creation failure: fail explicitly instead of pretending
             // cleanup converged; Drop will not retry because started is set.
             let outcome = HermesCleanupOutcome::failed("hermes_teardown");
             entry.complete(outcome);
+            self.torn_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.teardown_complete
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.teardown_notify.notify_waiters();
@@ -2813,29 +2902,40 @@ impl HermesAdapterInner {
     /// to converge; dropping the awaiting future never interrupts cleanup.
     async fn teardown(self: &Arc<Self>) -> ProcessShutdownReport {
         self.start_teardown();
-        loop {
-            let notified = self.teardown_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self
-                .teardown_complete
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                return self
-                    .teardown_report
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-                    .unwrap_or(ProcessShutdownReport {
-                        pid: None,
-                        exited_cleanly_after_eof: false,
-                        escalated_to_sigterm: false,
-                        escalated_to_sigkill: false,
-                        elapsed: Duration::ZERO,
-                    });
+        let entry = self
+            .teardown_entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(entry) = entry {
+            // Same completion handle receives async completion or thread
+            // failure; waiting on it never touches any process-wide table.
+            let _outcome = entry.wait().await;
+        } else {
+            loop {
+                let notified = self.teardown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self
+                    .teardown_complete
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                notified.await;
             }
-            notified.await;
         }
+        self.teardown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or(ProcessShutdownReport {
+                pid: None,
+                exited_cleanly_after_eof: false,
+                escalated_to_sigterm: false,
+                escalated_to_sigkill: false,
+                elapsed: Duration::ZERO,
+            })
     }
 
     /// Bounded teardown of this session's whole process tree: agent EOF →
@@ -3136,7 +3236,9 @@ impl HermesActiveTurn {
     ) -> Result<(), AdapterError> {
         let (code, message) = refused_server_request_error();
         if let Some(turn) = self.turn.as_ref() {
-            turn.reply_error(id, code, message).map_err(map_acp_error)?;
+            turn.reply_error_async(id, code, message)
+                .await
+                .map_err(map_acp_error)?;
         }
         self.start_minus_32601_wait(diagnostic).await;
         Ok(())
@@ -3937,6 +4039,7 @@ struct HermesLaunchGuard {
     ownership: Option<HomeOwnership>,
     hermes_home: PathBuf,
     generation: u64,
+    cleanup: Option<CleanupContext>,
     armed: bool,
 }
 
@@ -3947,6 +4050,7 @@ impl HermesLaunchGuard {
             ownership: Some(ownership),
             hermes_home,
             generation,
+            cleanup: current_cleanup_context(),
             armed: true,
         }
     }
@@ -3979,13 +4083,19 @@ impl Drop for HermesLaunchGuard {
         // cleanup thread owns the generation token until convergence; the
         // coordinator/factory flush awaits this tracked entry before releasing
         // the execution permit.
-        let _ = spawn_background_home_cleanup(
+        let entry = spawn_background_home_cleanup(
             "hermes_launch_cancel",
             self.hermes_home.clone(),
             self.generation,
             Some(ownership),
             HERMES_LAUNCH_CANCEL_CLEANUP_GRACE,
         );
+        let completion = entry.completion_handle();
+        if let Some(context) = &self.cleanup {
+            context.register(completion);
+        } else {
+            register_cleanup(completion);
+        }
     }
 }
 
@@ -4266,7 +4376,8 @@ pub async fn launch_hermes_with(
             "hermes stdout pipe is unavailable".into(),
         ));
     };
-    let client = AcpClient::new(process, stdout);
+    let client =
+        AcpClient::with_probe_mode(process, stdout, request.purpose == AdapterPurpose::Probe);
     if let Err(error) = client
         .initialize_with_elicitation_form(question_mode.declares_elicitation_form())
         .await

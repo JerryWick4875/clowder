@@ -18,6 +18,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::adapter::{
     BoundedFrameReader, BoundedStdioProcess, MAX_STDIO_RPC_FRAME_BYTES, StdioShutdownPolicy,
+    StdioWriteErrorKind, StdioWritePolicy,
 };
 
 use super::types::{
@@ -111,6 +112,7 @@ struct ClientState {
     server_requests_seen: AtomicU64,
     shutdown_done: AtomicBool,
     overflowed: AtomicBool,
+    probe_mode: AtomicBool,
 }
 
 /// Authenticated, id-bound Codex app-server client.
@@ -130,9 +132,18 @@ impl std::fmt::Debug for CodexClient {
 
 impl Drop for CodexClient {
     fn drop(&mut self) {
-        // Cancellation/drop path: stop and reap the child synchronously so no
-        // reader/dispatcher task can keep the process or directory alive.
-        self.shutdown_blocking();
+        // Direct Drop must never block the single-threaded Daemon runtime on
+        // an in-flight shutdown grace window. The adapter's explicit Drop
+        // path still calls `shutdown_blocking` synchronously; an abandoned
+        // client (e.g. a cancelled launch) hands its bounded stop to a
+        // dedicated thread.
+        if self.state.shutdown_done.load(Ordering::SeqCst) {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let _ = std::thread::Builder::new()
+            .name("clowder-codex-client-drop".to_owned())
+            .spawn(move || shutdown_state_blocking(&state));
     }
 }
 
@@ -142,6 +153,15 @@ impl CodexClient {
         transport: Arc<dyn CodexTransport>,
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
+    ) -> Self {
+        Self::new_with_probe_mode(transport, request_timeout, server_request_policy, false)
+    }
+
+    pub fn new_with_probe_mode(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+        probe_mode: bool,
     ) -> Self {
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (raw_tx, raw_rx) =
@@ -159,6 +179,7 @@ impl CodexClient {
             server_requests_seen: AtomicU64::new(0),
             shutdown_done: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
+            probe_mode: AtomicBool::new(probe_mode),
         });
 
         let reader_state = Arc::clone(&state);
@@ -272,7 +293,18 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
-        self.state.transport.send(frame)
+        self.state
+            .transport
+            .send_with_policy(frame, self.write_policy())
+            .await
+    }
+
+    fn write_policy(&self) -> StdioWritePolicy {
+        if self.state.probe_mode.load(Ordering::SeqCst) {
+            StdioWritePolicy::Probe
+        } else {
+            StdioWritePolicy::Chat
+        }
     }
 
     /// Send one request and return the raw response frame (with `result` or
@@ -314,32 +346,11 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
-        let write_cancelled = Arc::new(AtomicBool::new(false));
-        struct WriteCancelGuard {
-            flag: Arc<AtomicBool>,
-            armed: bool,
-        }
-        impl Drop for WriteCancelGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.flag.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-        let mut write_guard = WriteCancelGuard {
-            flag: Arc::clone(&write_cancelled),
-            armed: true,
-        };
-        let transport = Arc::clone(&self.state.transport);
-        let send_result = tokio::task::spawn_blocking(move || {
-            transport.send_cancellable(frame, &write_cancelled)
-        })
-        .await;
-        write_guard.armed = false;
-        let send_result = match send_result {
-            Ok(result) => result,
-            Err(_) => Err(CodexClientError::Closed),
-        };
+        let send_result = self
+            .state
+            .transport
+            .send_with_policy(frame, self.write_policy())
+            .await;
         if let Err(error) = send_result {
             guard.remove_with(error);
             return Err(error);
@@ -425,26 +436,28 @@ impl CodexClient {
     /// transport stops and reaps the process before `close_all` wakes pending
     /// requests and before callers remove the session directory.
     pub fn shutdown_blocking(&self) {
-        self.state.transport.stop_blocking();
-        close_all(&self.state, CodexClientError::Closed);
-        let dispatcher = self
-            .state
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.abort();
-        }
-        let reader = self
-            .state
-            .reader_thread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        drop(reader);
-        self.state.shutdown_done.store(true, Ordering::SeqCst);
+        shutdown_state_blocking(&self.state);
     }
+}
+
+fn shutdown_state_blocking(state: &Arc<ClientState>) {
+    state.transport.stop_blocking();
+    close_all(state, CodexClientError::Closed);
+    let dispatcher = state
+        .dispatcher
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(dispatcher) = dispatcher {
+        dispatcher.abort();
+    }
+    let reader = state
+        .reader_thread
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(reader);
+    state.shutdown_done.store(true, Ordering::SeqCst);
 }
 
 fn close_all(state: &Arc<ClientState>, error: CodexClientError) {
@@ -530,7 +543,17 @@ async fn dispatcher_loop(
         if has_method && has_id {
             state.server_requests_seen.fetch_add(1, Ordering::SeqCst);
             let response = fail_closed_server_request(&frame, server_request_policy);
-            if state.transport.send(response).is_err() {
+            let policy = if state.probe_mode.load(Ordering::SeqCst) {
+                StdioWritePolicy::Probe
+            } else {
+                StdioWritePolicy::Chat
+            };
+            if state
+                .transport
+                .send_with_policy(response, policy)
+                .await
+                .is_err()
+            {
                 close_connection(&state, CodexClientError::WriteFailed).await;
                 return;
             }
@@ -590,6 +613,7 @@ struct StdioShared {
 pub struct StdioTransport {
     shared: Arc<StdioShared>,
     reader: Mutex<BoundedFrameReader>,
+    probe_mode: AtomicBool,
 }
 
 impl std::fmt::Debug for StdioTransport {
@@ -631,7 +655,12 @@ impl StdioTransport {
                 ready: Condvar::new(),
             }),
             reader: Mutex::new(BoundedFrameReader::new(stdout, MAX_STDIO_RPC_FRAME_BYTES)),
+            probe_mode: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_probe_mode(&mut self, probe_mode: bool) {
+        self.probe_mode.store(probe_mode, Ordering::SeqCst);
     }
 
     pub fn command_for(
@@ -698,30 +727,64 @@ impl StdioTransport {
 }
 
 impl StdioTransport {
-    fn write_frame(
-        &self,
-        frame: Value,
-        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<(), CodexClientError> {
+    fn frame_bytes(frame: Value) -> Result<Vec<u8>, CodexClientError> {
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| CodexClientError::Malformed)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_STDIO_RPC_FRAME_BYTES {
             return Err(CodexClientError::Malformed);
         }
-        let process = {
-            let guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.stopped || guard.started {
-                return Err(CodexClientError::Closed);
-            }
-            Arc::clone(guard.process.as_ref().ok_or(CodexClientError::Closed)?)
-        };
+        Ok(bytes)
+    }
+
+    fn writable_process(&self) -> Result<Arc<BoundedStdioProcess>, CodexClientError> {
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.stopped || guard.started {
+            return Err(CodexClientError::Closed);
+        }
+        let process = guard.process.as_ref().ok_or(CodexClientError::Closed)?;
+        Ok(Arc::clone(process))
+    }
+
+    fn write_frame(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = self.writable_process()?;
+        if self.probe_mode.load(Ordering::SeqCst) {
+            process
+                .write_stdin_bounded(&bytes, Duration::from_millis(250), cancelled)
+                .map_err(|_| CodexClientError::WriteFailed)
+        } else {
+            process
+                .write_stdin(&bytes)
+                .map_err(|_| CodexClientError::WriteFailed)
+        }
+    }
+
+    async fn write_frame_async(
+        &self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = self.writable_process()?;
         process
-            .write_stdin_bounded(&bytes, Duration::from_millis(250), cancelled)
-            .map_err(|_| CodexClientError::WriteFailed)
+            .write_async(bytes, policy)
+            .await
+            .map_err(|error| match error.kind() {
+                StdioWriteErrorKind::Closed | StdioWriteErrorKind::CancelledBeforeWrite => {
+                    CodexClientError::Closed
+                }
+                StdioWriteErrorKind::TimedOut | StdioWriteErrorKind::WriteFailed => {
+                    CodexClientError::WriteFailed
+                }
+            })
     }
 }
 
@@ -737,6 +800,14 @@ impl CodexTransport for StdioTransport {
         cancelled: &Arc<AtomicBool>,
     ) -> Result<(), CodexClientError> {
         self.write_frame(frame, cancelled)
+    }
+
+    fn send_with_policy<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
+        Box::pin(async move { self.write_frame_async(frame, policy).await })
     }
 
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {

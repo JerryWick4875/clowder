@@ -27,7 +27,8 @@ pub mod transport;
 pub use hermes::{
     BrokerRecord, HERMES_DISABLE_LAZY_INSTALLS_ENV, HERMES_DUMMY_API_KEY, HERMES_PROVIDER_ID,
     HERMES_SESSIONS_DIR, HermesBroker, HermesCleanupReport, HermesForkRequest, HermesLaunchOptions,
-    cleanup_hermes_home_processes, find_hermes_home_processes, launch_hermes, launch_hermes_with,
+    active_hermes_cleanup_records, cleanup_hermes_home_processes, find_hermes_home_processes,
+    launch_hermes, launch_hermes_with,
 };
 pub use jsonrpc::{
     ACP_MAX_FRAME_BYTES, ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError,

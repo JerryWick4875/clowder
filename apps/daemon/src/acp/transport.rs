@@ -22,7 +22,9 @@ use std::process::ChildStdout;
 use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::adapter::{BoundedStdioProcess, ProcessShutdownReport};
+use crate::adapter::{
+    BoundedStdioProcess, ProcessShutdownReport, StdioWriteErrorKind, StdioWritePolicy,
+};
 
 use super::jsonrpc::{
     ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError, AcpIncompleteReason,
@@ -147,6 +149,7 @@ struct AcpClientInner {
     next_id: AtomicU64,
     closed: AtomicBool,
     rejected_server_requests: AtomicU64,
+    probe_mode: bool,
 }
 
 /// Cloneable handle over one ACP connection generation.
@@ -284,11 +287,36 @@ impl AcpClient {
         Self::with_frame_channel_capacity(process, stdout, ACP_FRAME_CHANNEL_CAPACITY)
     }
 
+    /// Wrap a process with an explicit probe/chat write policy. Probe launches
+    /// use the bounded 250 ms cancellable write policy; chat keeps the normal
+    /// execution contract.
+    pub fn with_probe_mode(
+        process: BoundedStdioProcess,
+        stdout: ChildStdout,
+        probe_mode: bool,
+    ) -> Self {
+        Self::with_frame_channel_capacity_and_mode(
+            process,
+            stdout,
+            ACP_FRAME_CHANNEL_CAPACITY,
+            probe_mode,
+        )
+    }
+
     /// Test seam: wrap a process with an explicit bounded frame queue depth.
     pub fn with_frame_channel_capacity(
         process: BoundedStdioProcess,
         stdout: ChildStdout,
         capacity: usize,
+    ) -> Self {
+        Self::with_frame_channel_capacity_and_mode(process, stdout, capacity, false)
+    }
+
+    fn with_frame_channel_capacity_and_mode(
+        process: BoundedStdioProcess,
+        stdout: ChildStdout,
+        capacity: usize,
+        probe_mode: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<FrameEvent>(capacity.max(1));
         std::thread::spawn(move || {
@@ -321,6 +349,7 @@ impl AcpClient {
                 next_id: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
                 rejected_server_requests: AtomicU64::new(0),
+                probe_mode,
             }),
         }
     }
@@ -367,51 +396,44 @@ impl AcpClient {
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(AcpError::Closed);
         }
-        self.inner.process.write_stdin(bytes).map_err(|_| {
+        let result = if self.inner.probe_mode {
+            static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+            self.inner.process.write_stdin_bounded(
+                bytes,
+                Duration::from_millis(250),
+                &NEVER_CANCELLED,
+            )
+        } else {
+            self.inner.process.write_stdin(bytes)
+        };
+        result.map_err(|_| {
             self.mark_closed();
             AcpError::Closed
         })
     }
 
-    /// Bounded, cancellable write for async probe/handshake paths. The
-    /// blocking write runs off the Tokio runtime thread and observes a
-    /// cancellation flag when the caller future is dropped, killing the
-    /// unusable adapter process so it is reliably evicted.
-    async fn write_bytes_cancellable(&self, bytes: Vec<u8>) -> Result<(), AcpError> {
+    /// Async write through the process's single bounded writer boundary.
+    /// Dropping this future cancels the write at the boundary: a probe write
+    /// cancelled before any byte is safe, while a partial/blocked probe write
+    /// fails the adapter closed.
+    async fn write_bytes_async(&self, bytes: Vec<u8>) -> Result<(), AcpError> {
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(AcpError::Closed);
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        struct WriteCancelGuard {
-            flag: Arc<AtomicBool>,
-            armed: bool,
-        }
-        impl Drop for WriteCancelGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.flag.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-        let mut guard = WriteCancelGuard {
-            flag: Arc::clone(&cancelled),
-            armed: true,
+        let policy = if self.inner.probe_mode {
+            StdioWritePolicy::Probe
+        } else {
+            StdioWritePolicy::Chat
         };
-        let process = Arc::clone(&self.inner.process);
-        let result = tokio::task::spawn_blocking(move || {
-            process.write_stdin_bounded(&bytes, Duration::from_millis(250), &cancelled)
-        })
-        .await;
-        guard.armed = false;
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => {
-                self.mark_closed();
-                Err(AcpError::Closed)
-            }
-            Err(_) => {
-                self.inner.process.terminate_now();
-                self.mark_closed();
+        match self.inner.process.write_async(bytes, policy).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    StdioWriteErrorKind::TimedOut | StdioWriteErrorKind::WriteFailed
+                ) {
+                    self.mark_closed();
+                }
                 Err(AcpError::Closed)
             }
         }
@@ -420,7 +442,7 @@ impl AcpClient {
     async fn send_request_bytes(&self, method: &str, params: Value) -> Result<u64, AcpError> {
         let id = self.allocate_id()?;
         let bytes = request_frame(id, method, Some(params))?;
-        self.write_bytes_cancellable(bytes).await?;
+        self.write_bytes_async(bytes).await?;
         Ok(id)
     }
 
@@ -471,7 +493,7 @@ impl AcpClient {
     /// `ensure_initialized` gate.
     async fn reject_server_request(&self, id: &Value) -> Result<(), AcpError> {
         let frame = error_response_frame(id, RPC_METHOD_NOT_FOUND, "Method not found")?;
-        self.write_bytes_cancellable(frame).await?;
+        self.write_bytes_async(frame).await?;
         self.inner
             .rejected_server_requests
             .fetch_add(1, Ordering::SeqCst);
@@ -487,6 +509,12 @@ impl AcpClient {
         self.write_bytes(&frame)
     }
 
+    pub async fn reply_result_async(&self, id: &Value, result: Value) -> Result<(), AcpError> {
+        self.ensure_initialized()?;
+        let frame = result_response_frame(id, result)?;
+        self.write_bytes_async(frame).await
+    }
+
     /// Answer a surfaced server request with a JSON-RPC error (#102), e.g. a
     /// fail-closed `-32601` for a request shape the adapter cannot handle.
     pub fn reply_error(
@@ -498,6 +526,17 @@ impl AcpClient {
         self.ensure_initialized()?;
         let frame = error_response_frame(id, code, message)?;
         self.write_bytes(&frame)
+    }
+
+    pub async fn reply_error_async(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &'static str,
+    ) -> Result<(), AcpError> {
+        self.ensure_initialized()?;
+        let frame = error_response_frame(id, code, message)?;
+        self.write_bytes_async(frame).await
     }
 
     /// Perform the ACP v1 handshake with the default client capabilities
@@ -541,7 +580,7 @@ impl AcpClient {
             }
         });
         let bytes = request_frame(id, "initialize", Some(params))?;
-        self.write_bytes_cancellable(bytes).await?;
+        self.write_bytes_async(bytes).await?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -594,7 +633,7 @@ impl AcpClient {
                         .load_session
                         .store(load_session, Ordering::SeqCst);
                     let initialized = notification_frame("initialized", None)?;
-                    self.write_bytes_cancellable(initialized).await?;
+                    self.write_bytes_async(initialized).await?;
                     self.inner.initialized.store(true, Ordering::SeqCst);
                     return Ok(AcpInitialize {
                         protocol_version: ACP_PROTOCOL_VERSION,
@@ -689,7 +728,7 @@ impl AcpClient {
             return Err(AcpError::UnknownMethod);
         }
         let bytes = notification_frame(method, params)?;
-        self.write_bytes_cancellable(bytes).await
+        self.write_bytes_async(bytes).await
     }
 
     /// Begin a turn request while keeping exclusive ownership of the request
@@ -728,6 +767,10 @@ impl AcpTurnHandle {
         self.client.reply_result(id, result)
     }
 
+    pub async fn reply_result_async(&self, id: &Value, result: Value) -> Result<(), AcpError> {
+        self.client.reply_result_async(id, result).await
+    }
+
     /// Answer a surfaced server request with a JSON-RPC error (#102).
     pub fn reply_error(
         &self,
@@ -736,6 +779,15 @@ impl AcpTurnHandle {
         message: &'static str,
     ) -> Result<(), AcpError> {
         self.client.reply_error(id, code, message)
+    }
+
+    pub async fn reply_error_async(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &'static str,
+    ) -> Result<(), AcpError> {
+        self.client.reply_error_async(id, code, message).await
     }
 
     /// Read the next turn frame. Unknown notifications and mismatched
