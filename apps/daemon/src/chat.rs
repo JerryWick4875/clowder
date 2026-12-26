@@ -6590,15 +6590,37 @@ impl ChatService {
             effort,
             config_options: options.config_options.clone(),
         };
-        let mut turn = match adapter.open_turn(native_session_id, turn_request).await {
-            Ok(turn) => turn,
-            Err(error) => {
+        // The turn deadline covers adapter turn opening (queue/write/response)
+        // as well as event streaming, so a stopped reader cannot hold the
+        // readiness handle and stop path open indefinitely.
+        let opened = tokio::time::timeout(
+            self.turn_timeout,
+            adapter.open_turn(native_session_id, turn_request),
+        )
+        .await;
+        let mut turn = match opened {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(error)) => {
                 let _ = adapter_tx.send(Some(None));
                 self.send_event(
                     submit,
                     ChatEventData::Terminal {
                         status: "failed".to_owned(),
                         error: Some(Self::map_error(&error).to_owned()),
+                    },
+                );
+                if ephemeral {
+                    adapter.shutdown().await;
+                }
+                return;
+            }
+            Err(_) => {
+                let _ = adapter_tx.send(Some(None));
+                self.send_event(
+                    submit,
+                    ChatEventData::Terminal {
+                        status: "incomplete".to_owned(),
+                        error: Some("timeout".to_owned()),
                     },
                 );
                 if ephemeral {

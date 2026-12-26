@@ -3451,10 +3451,9 @@ async fn run_post_init_hermes_shutdown_case(scenario: &str) {
     let agent_pid_file = dir.path().join("post-init-agent.pid");
     let session_new_marker = dir.path().join("post-init-session-new");
     let eof_marker = dir.path().join("post-init-eof");
-    let mode = if scenario == "error_cancel" {
-        "error"
-    } else {
-        "block"
+    let mode = match scenario {
+        "timeout_disconnect" => "block",
+        _ => "error",
     };
     let handler_script = dir.path().join("fake-hermes-post-init.py");
     std::fs::write(
@@ -3571,7 +3570,7 @@ time.sleep(10)
     } else {
         Vec::new()
     };
-    let (child, _stdin) = spawn_daemon(&args, &envs);
+    let (mut child, _stdin) = spawn_daemon(&args, &envs);
     let kill_guard = ProcessKillGuard::new();
     wait_until(
         Duration::from_secs(10),
@@ -3639,6 +3638,7 @@ time.sleep(10)
         || eof_marker.exists(),
         "Hermes teardown started and closed stdin",
     );
+    let mut terminal_exit = false;
     match scenario {
         "error_cancel" => {
             let _ = stub.state.control.send(WsControl::Text(
@@ -3649,22 +3649,183 @@ time.sleep(10)
                 })
                 .to_string(),
             ));
+            // A new probe queued behind the cancelled request must not run or
+            // answer while the old process is still being torn down.
+            let second_id = format!("hermes_post_init_reuse_{scenario}");
+            let _ = stub.state.control.send(WsControl::Text(
+                json!({
+                    "type": "target_request",
+                    "request_id": second_id,
+                    "environment_id": "env-randomized",
+                    "action": "check_directory",
+                    "instance_id": "hermes-work",
+                    "directory": work.display().to_string(),
+                    "expected_system_account": account.clone(),
+                })
+                .to_string(),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                let old_alive = all_pids.iter().any(|pid| process_running(*pid));
+                let responded = stub
+                    .state
+                    .target_responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value["request_id"] == json!(second_id));
+                if responded {
+                    assert!(
+                        !old_alive,
+                        "next probe completed before old process was reaped"
+                    );
+                    break;
+                }
+                if old_alive {
+                    assert!(
+                        Instant::now() < deadline,
+                        "old process did not converge after cancel"
+                    );
+                } else {
+                    assert!(
+                        Instant::now() < deadline,
+                        "queued next probe never answered after old process reaped"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let second = stub
+                .state
+                .target_responses
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|value| value["request_id"] == json!(second_id))
+                .cloned()
+                .expect("second probe response");
+            assert_eq!(second["ok"], json!(false), "{second}");
+            assert_eq!(second["error"], json!("query_failed"), "{second}");
+            let mut refreshed = all_pids.clone();
+            if let Ok(agent_text) = std::fs::read_to_string(&agent_pid_file)
+                && let Ok(pid) = agent_text.trim().parse::<i32>()
+            {
+                refreshed.push(pid);
+            }
+            if let Ok(pids_text) = std::fs::read_to_string(&pids_file)
+                && let Ok(pids) = serde_json::from_str::<Vec<i32>>(&pids_text)
+            {
+                refreshed.extend(pids);
+            }
+            kill_guard.set(refreshed.clone());
+            wait_until(
+                Duration::from_secs(8),
+                || refreshed.iter().all(|pid| !process_running(*pid)),
+                "post-init Hermes shutdown converges after cancel",
+            );
         }
         "timeout_disconnect" => {
             let _ = stub.state.control.send(WsControl::Drop);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                stub.state.ws_subscribed.load(Ordering::SeqCst),
+                1,
+                "reconnect completed while old Hermes teardown process was alive"
+            );
+            assert!(
+                all_pids.iter().any(|pid| process_running(*pid)),
+                "teardown should still be inside its grace window before reconnect"
+            );
             wait_until(
                 Duration::from_secs(15),
                 || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
                 "reconnect after disconnect during post-init Hermes shutdown",
             );
+            assert!(
+                all_pids.iter().all(|pid| !process_running(*pid)),
+                "reconnect completed before old Hermes process was reaped"
+            );
+        }
+        "error_4403" | "error_4409" => {
+            let code = if scenario == "error_4403" { 4403 } else { 4409 };
+            let reason = if scenario == "error_4403" {
+                "environment_revoked"
+            } else {
+                "replaced"
+            };
+            let _ = stub.state.control.send(WsControl::Close(code, reason));
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{scenario}: daemon exited before old process was reaped"
+            );
+            assert!(
+                all_pids.iter().any(|pid| process_running(*pid)),
+                "{scenario}: teardown grace window not exercised"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        all_pids.iter().all(|pid| !process_running(*pid)),
+                        "{scenario}: daemon exited with live Hermes process"
+                    );
+                    assert_ne!(
+                        status.code(),
+                        Some(0),
+                        "{scenario}: revoked/replaced daemon should exit nonzero"
+                    );
+                    let _ = child.wait().unwrap();
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{scenario}: daemon did not exit after close"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            terminal_exit = true;
+        }
+        "error_sigterm" => {
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "SIGTERM exited daemon before old Hermes process was reaped"
+            );
+            assert!(
+                all_pids.iter().any(|pid| process_running(*pid)),
+                "SIGTERM teardown grace window not exercised"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        all_pids.iter().all(|pid| !process_running(*pid)),
+                        "SIGTERM daemon exited with live Hermes process"
+                    );
+                    assert_eq!(status.code(), Some(0), "SIGTERM exit status");
+                    let _ = child.wait().unwrap();
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "daemon did not exit after SIGTERM"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            terminal_exit = true;
         }
         other => panic!("unknown scenario {other}"),
     }
-    wait_until(
-        Duration::from_secs(15),
-        || all_pids.iter().all(|pid| !process_running(*pid)),
-        "post-init Hermes shutdown converges after abort/disconnect",
-    );
+    if !terminal_exit {
+        wait_until(
+            Duration::from_secs(15),
+            || all_pids.iter().all(|pid| !process_running(*pid)),
+            "post-init Hermes shutdown converges after abort/disconnect",
+        );
+    }
     assert!(
         clowder_daemon::acp::find_hermes_home_processes(&hermes_home).is_empty(),
         "{scenario}: no isolated HERMES_HOME process may remain"
@@ -3678,6 +3839,9 @@ time.sleep(10)
             .all(|value| value["request_id"] != json!(request_id)),
         "{scenario}: aborted/timed-out shutdown must not emit a stale response"
     );
+    if terminal_exit {
+        return;
+    }
     let list_id = format!("hermes_post_init_list_{scenario}");
     let _ = stub.state.control.send(WsControl::Text(
         json!({
@@ -3706,6 +3870,21 @@ async fn hermes_initialized_session_new_error_cancel_drains_teardown_and_gateway
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hermes_initialized_session_new_timeout_disconnect_drains_teardown_and_gateway() {
     run_post_init_hermes_shutdown_case("timeout_disconnect").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_4403_waits_teardown_and_leaves_no_residual() {
+    run_post_init_hermes_shutdown_case("error_4403").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_4409_waits_teardown_and_leaves_no_residual() {
+    run_post_init_hermes_shutdown_case("error_4409").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_sigterm_waits_teardown_and_leaves_no_residual() {
+    run_post_init_hermes_shutdown_case("error_sigterm").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

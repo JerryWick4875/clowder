@@ -834,6 +834,16 @@ impl CodexTransport for InteractionTransport {
         self.inner.send_with_policy(frame, policy)
     }
 
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<std::time::Instant>,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        self.inner
+            .send_with_policy_deadline(frame, policy, deadline)
+    }
+
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {
         loop {
             match self.inner.recv()? {

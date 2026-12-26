@@ -111,6 +111,7 @@ struct ClientState {
     ignored_responses: AtomicU64,
     server_requests_seen: AtomicU64,
     shutdown_done: AtomicBool,
+    shutdown_requested: AtomicBool,
     overflowed: AtomicBool,
     probe_mode: AtomicBool,
 }
@@ -133,13 +134,13 @@ impl std::fmt::Debug for CodexClient {
 impl Drop for CodexClient {
     fn drop(&mut self) {
         // Direct Drop must never block the single-threaded Daemon runtime on
-        // an in-flight shutdown grace window. The adapter's explicit Drop
-        // path still calls `shutdown_blocking` synchronously; an abandoned
-        // client (e.g. a cancelled launch) hands its bounded stop to a
-        // dedicated thread.
+        // an in-flight shutdown grace window. Any abandoned client (a
+        // cancelled launch or adapter drop) hands its bounded stop to a
+        // dedicated cleanup thread.
         if self.state.shutdown_done.load(Ordering::SeqCst) {
             return;
         }
+        self.state.shutdown_requested.store(true, Ordering::SeqCst);
         let state = Arc::clone(&self.state);
         let _ = std::thread::Builder::new()
             .name("clowder-codex-client-drop".to_owned())
@@ -178,6 +179,7 @@ impl CodexClient {
             ignored_responses: AtomicU64::new(0),
             server_requests_seen: AtomicU64::new(0),
             shutdown_done: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
             probe_mode: AtomicBool::new(probe_mode),
         });
@@ -234,7 +236,13 @@ impl CodexClient {
     }
 
     pub fn process_exited(&self) -> bool {
-        self.state.transport.is_exited()
+        self.state.shutdown_requested.load(Ordering::SeqCst)
+            || self.state.shutdown_done.load(Ordering::SeqCst)
+            || self.state.transport.is_exited()
+    }
+
+    pub(crate) fn mark_shutdown_requested(&self) {
+        self.state.shutdown_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -293,9 +301,10 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
+        let deadline = Instant::now() + self.request_timeout;
         self.state
             .transport
-            .send_with_policy(frame, self.write_policy())
+            .send_with_policy_deadline(frame, self.write_policy(), Some(deadline))
             .await
     }
 
@@ -314,6 +323,18 @@ impl CodexClient {
         &self,
         method: &str,
         params: Option<Value>,
+    ) -> Result<Value, CodexClientError> {
+        let deadline = Instant::now() + self.request_timeout;
+        self.request_until(method, params, deadline).await
+    }
+
+    /// Send one request with an absolute deadline covering queue wait, pipe
+    /// write and response wait.
+    pub(crate) async fn request_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
     ) -> Result<Value, CodexClientError> {
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -346,16 +367,20 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
+        if Instant::now() >= deadline {
+            guard.remove_with(CodexClientError::Timeout);
+            return Err(CodexClientError::Timeout);
+        }
         let send_result = self
             .state
             .transport
-            .send_with_policy(frame, self.write_policy())
+            .send_with_policy_deadline(frame, self.write_policy(), Some(deadline))
             .await;
         if let Err(error) = send_result {
             guard.remove_with(error);
             return Err(error);
         }
-        match tokio::time::timeout(self.request_timeout, rx).await {
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
             Ok(Ok(result)) => {
                 guard.disarm();
                 result
@@ -378,7 +403,17 @@ impl CodexClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, CodexClientError> {
-        let frame = self.request(method, params).await?;
+        let deadline = Instant::now() + self.request_timeout;
+        self.request_result_until(method, params, deadline).await
+    }
+
+    pub(crate) async fn request_result_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value, CodexClientError> {
+        let frame = self.request_until(method, params, deadline).await?;
         if frame.get("error").is_some() {
             return Err(CodexClientError::Protocol);
         }
@@ -401,6 +436,7 @@ impl CodexClient {
     /// set after transport shutdown, close_all and dispatcher abort complete,
     /// so a cancelled call is completed by the next caller.
     pub async fn shutdown(&self) {
+        self.state.shutdown_requested.store(true, Ordering::SeqCst);
         let _guard = self.state.shutdown_lock.lock().await;
         if self.state.shutdown_done.load(Ordering::SeqCst) {
             return;
@@ -441,6 +477,7 @@ impl CodexClient {
 }
 
 fn shutdown_state_blocking(state: &Arc<ClientState>) {
+    state.shutdown_requested.store(true, Ordering::SeqCst);
     state.transport.stop_blocking();
     close_all(state, CodexClientError::Closed);
     let dispatcher = state
@@ -771,19 +808,20 @@ impl StdioTransport {
         &self,
         frame: Value,
         policy: StdioWritePolicy,
+        deadline: Option<Instant>,
     ) -> Result<(), CodexClientError> {
         let bytes = Self::frame_bytes(frame)?;
         let process = self.writable_process()?;
         process
-            .write_async(bytes, policy)
+            .write_async_until(bytes, policy, deadline)
             .await
             .map_err(|error| match error.kind() {
                 StdioWriteErrorKind::Closed | StdioWriteErrorKind::CancelledBeforeWrite => {
                     CodexClientError::Closed
                 }
-                StdioWriteErrorKind::TimedOut | StdioWriteErrorKind::WriteFailed => {
-                    CodexClientError::WriteFailed
-                }
+                StdioWriteErrorKind::TimedOut
+                | StdioWriteErrorKind::WriteFailed
+                | StdioWriteErrorKind::CancelledAfterPartial => CodexClientError::WriteFailed,
             })
     }
 }
@@ -807,7 +845,16 @@ impl CodexTransport for StdioTransport {
         frame: Value,
         policy: StdioWritePolicy,
     ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
-        Box::pin(async move { self.write_frame_async(frame, policy).await })
+        self.send_with_policy_deadline(frame, policy, None)
+    }
+
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
+        Box::pin(async move { self.write_frame_async(frame, policy, deadline).await })
     }
 
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {

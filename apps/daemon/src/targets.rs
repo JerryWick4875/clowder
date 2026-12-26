@@ -2033,7 +2033,7 @@ async fn run_check_task(task: CheckTask) {
     };
     let outcome = {
         let run = with_cleanup_context(
-            cleanup_context,
+            cleanup_context.clone(),
             registry.run_launch_and_probe(&request, &check, canonical, canonical_text, &mut slot),
         );
         tokio::pin!(run);
@@ -2071,7 +2071,10 @@ async fn run_check_task(task: CheckTask) {
             let generation = registry.effective_generation();
             registry.clear_capabilities(generation, &check.instance_id);
             if let Some(adapter) = slot.adapter.take() {
-                adapter.shutdown().await;
+                with_cleanup_context(cleanup_context.clone(), async {
+                    adapter.shutdown().await;
+                })
+                .await;
             }
             // Keep the execution permit until this request's cancelled launch
             // cleanup converges; unrelated cleanups never extend the wait.
@@ -2093,7 +2096,10 @@ async fn run_check_task(task: CheckTask) {
             if adapter_dead_or_absent {
                 registry.clear_capabilities(generation, &check.instance_id);
                 if let Some(adapter) = slot.adapter.take() {
-                    adapter.shutdown().await;
+                    with_cleanup_context(cleanup_context.clone(), async {
+                        adapter.shutdown().await;
+                    })
+                    .await;
                 }
             }
             let outcomes = request_cleanup.wait_all().await;

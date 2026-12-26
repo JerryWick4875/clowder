@@ -113,6 +113,18 @@ pub trait CodexTransport: Send + Sync {
         let _ = policy;
         Box::pin(async move { self.send(frame) })
     }
+
+    /// Async send with an absolute request/turn deadline covering queue wait
+    /// and pipe write. Synthetic transports may ignore the deadline.
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<std::time::Instant>,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        let _ = deadline;
+        self.send_with_policy(frame, policy)
+    }
     /// Blocking read of the next JSON object frame. `Ok(None)` means EOF.
     fn recv(&self) -> Result<Option<Value>, CodexClientError>;
     fn is_exited(&self) -> bool;

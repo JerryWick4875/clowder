@@ -2,9 +2,15 @@
 #[allow(dead_code)]
 mod support;
 
+use clowder_daemon::adapter::AdapterCapabilities;
 use clowder_daemon::chat::{ChatService, ChatStoreError};
-use clowder_daemon::targets::{InstanceDef, current_system_account};
-use clowder_protocol::{CHAT_ACK_TYPE, CHAT_EVENT_TYPE, ChatEventData, ChatEventFrame, ChatSubmit};
+use clowder_daemon::targets::{
+    ConfigSource, ConfigSourceKind, InstanceDef, current_system_account,
+};
+use clowder_protocol::{
+    CHAT_ACK_TYPE, CHAT_EVENT_TYPE, CHAT_STOP_ACK_TYPE, ChatEventData, ChatEventFrame, ChatStop,
+    ChatSubmit,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -1834,4 +1840,506 @@ async fn running_status_send_failure_releases_active_turn_for_same_session() {
         }
     }
     assert_eq!(second_text.as_deref(), Some("第二轮成功"));
+}
+
+fn pid_reaped(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X"),
+    }
+}
+
+async fn wait_pid_reaped(pid: u32, what: &str) {
+    for _ in 0..400 {
+        if pid_reaped(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what}: pid {pid} was not reaped");
+}
+
+async fn wait_pid_file(path: &Path, what: &str) -> u32 {
+    for _ in 0..400 {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what}: pid file timeout");
+}
+
+async fn recv_terminal(rx: &mut UnboundedReceiver<Message>, request_id: &str) -> Value {
+    loop {
+        let frame = recv_event(rx).await;
+        if frame.request_id == request_id
+            && let ChatEventData::Terminal { status, error } = frame.event
+        {
+            return json!({"status": status, "error": error});
+        }
+    }
+}
+
+async fn recv_stop_acks_and_terminal(
+    rx: &mut UnboundedReceiver<Message>,
+    request_id: &str,
+    count: usize,
+) -> (Vec<Value>, Value) {
+    let mut acks = Vec::new();
+    let mut terminal = None;
+    while acks.len() < count || terminal.is_none() {
+        let value = recv_frame(rx).await;
+        if value["type"] == json!(CHAT_STOP_ACK_TYPE) {
+            acks.push(value);
+        } else if value["type"] == json!(CHAT_EVENT_TYPE)
+            && value["request_id"] == json!(request_id)
+            && let Ok(ChatEventData::Terminal { status, error }) =
+                serde_json::from_value(value["event"].clone())
+        {
+            terminal = Some(json!({"status": status, "error": error}));
+        }
+    }
+    (acks, terminal.expect("terminal"))
+}
+
+#[tokio::test]
+async fn codex_stopped_stdin_turn_start_chat_converges_stop_concurrent_and_next_session_recovers() {
+    let work = TempDir::new().unwrap();
+    let state_dir = work.path().join("codex-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = work.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = std::fs::canonicalize(&project).unwrap();
+    let root = work.path().join("codex-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let auth = work.path().join("auth.json");
+    std::fs::write(&auth, "{\"token\":\"fixture\"}").unwrap();
+    let auth = std::fs::canonicalize(&auth).unwrap();
+    let launch_log = work.path().join("codex-chat-launch.log");
+    let script = work.path().join("codex-chat-stopped.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/python3
+import fcntl, json, os, sys, time
+if '--version' in sys.argv:
+    print('codex-cli 0.179.0', flush=True)
+    sys.exit(0)
+try:
+    fcntl.fcntl(0, 1031, 4096)
+except Exception:
+    pass
+LOG = {log:?}
+with open(LOG, 'a', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()) + '\n')
+with open(LOG, encoding='utf-8') as handle:
+    launch = sum(1 for line in handle if line.strip())
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'codexHome': os.environ.get('CODEX_HOME', '')}}}})
+    elif method == 'initialized':
+        continue
+    elif method == 'model/list':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'data': [{{'id': 'gpt-5', 'displayName': 'GPT-5', 'isDefault': True, 'hidden': False, 'defaultReasoningEffort': 'high', 'supportedReasoningEfforts': [{{'reasoningEffort': 'high'}}]}}]}}}})
+    elif method == 'thread/start':
+        params = message.get('params', {{}})
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'thread': {{'id': 'thr_native_chat_stop', 'historyMode': 'paginated', 'ephemeral': False}}, 'model': params.get('model'), 'cwd': params.get('cwd'), 'approvalPolicy': 'on-request', 'sandbox': {{'type': 'readOnly', 'networkAccess': False}}}}}})
+        if launch == 1:
+            break
+    elif method == 'turn/start':
+        turn_id = 'turn_native_1'
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'turn': {{'id': turn_id}}}}}})
+        send({{'jsonrpc': '2.0', 'method': 'turn/started', 'params': {{'threadId': 'thr_native_chat_stop', 'turn': {{'id': turn_id}}}}}})
+        send({{'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {{'threadId': 'thr_native_chat_stop', 'turn': {{'id': turn_id, 'status': 'completed'}}}}}})
+    elif mid is not None:
+        send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'unknown'}}}})
+if launch == 1:
+    time.sleep(120)
+"#,
+            log = launch_log.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = std::fs::canonicalize(&script).unwrap();
+    let def = InstanceDef {
+        id: "codex-chat-stopped".into(),
+        tool: "codex".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: vec![ConfigSource {
+            kind: ConfigSourceKind::CodexAuthReadOnlyMount,
+            path: Some(auth),
+            endpoint: None,
+        }],
+        binary: script,
+        root,
+        allowed_directories: vec![std::fs::canonicalize(work.path()).unwrap()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(effective_account()),
+    };
+    let chat = Arc::new(
+        ChatService::new("env_pair", effective_account(), vec![def], &state_dir)
+            .unwrap()
+            .with_turn_timeout(Duration::from_millis(600)),
+    );
+    chat.set_instance_adapter_capabilities(
+        "codex-chat-stopped",
+        AdapterCapabilities {
+            supports_interrupt: true,
+            ..AdapterCapabilities::default()
+        },
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let req = "req_codex_chat_stop_1";
+    let session = "clw_ses_codex_stop";
+    let submit = ChatSubmit {
+        message_type: "chat_submit".into(),
+        request_id: req.into(),
+        session_id: session.into(),
+        environment_id: "env_pair".into(),
+        instance_id: "codex-chat-stopped".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(effective_account()),
+        allow_create_session: true,
+        provider_id: "codex".into(),
+        model_id: "gpt-5".into(),
+        variant: "default".into(),
+        text: "x".repeat(16384),
+        references: Vec::new(),
+    };
+    spawn_submit(&chat, &tx, submit);
+    let ack = recv_ack(&mut rx, req).await;
+    assert_eq!(ack["ok"], json!(true), "{ack}");
+    let pid = wait_pid_file(&launch_log, "codex chat launch pid").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!pid_reaped(pid));
+    let stop = ChatStop {
+        message_type: "chat_stop".into(),
+        request_id: req.into(),
+        session_id: session.into(),
+        environment_id: "env_pair".into(),
+        connection_generation: 1,
+        expected_system_account: effective_account(),
+    };
+    let stop_one = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        let replies = tx.clone();
+        let stop = stop.clone();
+        async move { chat.handle_stop(stop, replies).await }
+    });
+    let stop_two = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        let replies = tx.clone();
+        let stop = stop.clone();
+        async move { chat.handle_stop(stop, replies).await }
+    });
+    let (acks, terminal) = timeout(
+        Duration::from_secs(3),
+        recv_stop_acks_and_terminal(&mut rx, req, 2),
+    )
+    .await
+    .expect("concurrent stop acknowledgements and terminal must converge");
+    assert_eq!(acks.len(), 2);
+    for ack in &acks {
+        assert_eq!(ack["request_id"], json!(req));
+    }
+    assert_eq!(terminal["status"], json!("incomplete"), "{terminal}");
+    assert_eq!(terminal["error"], json!("timeout"), "{terminal}");
+    stop_one.await.unwrap();
+    stop_two.await.unwrap();
+    wait_pid_reaped(pid, "first codex chat stopped-reader process").await;
+
+    let second_req = "req_codex_chat_stop_2";
+    let second_session = "clw_ses_codex_recover";
+    let second = ChatSubmit {
+        message_type: "chat_submit".into(),
+        request_id: second_req.into(),
+        session_id: second_session.into(),
+        environment_id: "env_pair".into(),
+        instance_id: "codex-chat-stopped".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(effective_account()),
+        allow_create_session: true,
+        provider_id: "codex".into(),
+        model_id: "gpt-5".into(),
+        variant: "default".into(),
+        text: "second session".into(),
+        references: Vec::new(),
+    };
+    spawn_submit(&chat, &tx, second);
+    let second_ack = recv_ack(&mut rx, second_req).await;
+    assert_eq!(second_ack["ok"], json!(true), "{second_ack}");
+    let second_terminal = timeout(Duration::from_secs(5), recv_terminal(&mut rx, second_req))
+        .await
+        .expect("recovered second session terminal");
+    assert_eq!(
+        second_terminal["status"],
+        json!("succeeded"),
+        "{second_terminal}"
+    );
+    let launches = std::fs::read_to_string(&launch_log)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(launches, 2, "next session did not relaunch fresh adapter");
+    let latest_pid: u32 = std::fs::read_to_string(&launch_log)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    chat.shutdown().await;
+    wait_pid_reaped(latest_pid, "second codex chat process").await;
+}
+
+#[tokio::test]
+async fn hermes_stopped_stdin_prompt_chat_converges_stop_concurrent_and_next_session_recovers() {
+    let work = TempDir::new().unwrap();
+    let state_dir = work.path().join("hermes-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = work.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = std::fs::canonicalize(&project).unwrap();
+    let root = work.path().join("hermes-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let config_dir = work.path().join("config-source");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_source = config_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_dir = work.path().join("installs-source");
+    let installs_source = installs_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+    let launch_log = work.path().join("hermes-chat-launch.log");
+    let script = work.path().join("hermes-chat-stopped.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/python3
+import fcntl, json, os, sys, time
+try:
+    fcntl.fcntl(0, 1031, 4096)
+except Exception:
+    pass
+LOG = {log:?}
+with open(LOG, 'a', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()) + '\n')
+with open(LOG, encoding='utf-8') as handle:
+    launch = sum(1 for line in handle if line.strip())
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{
+            'protocolVersion': 1,
+            'agentInfo': {{'name': 'fake-hermes', 'version': '1.0.0'}},
+            'agentCapabilities': {{'loadSession': True}},
+            'authMethods': [],
+        }}}})
+    elif method == 'initialized':
+        continue
+    elif method == 'session/new':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{
+            'sessionId': 'fake-native-session',
+            'models': {{'currentModelId': 'fake-model', 'availableModels': [{{'modelId': 'fake-model', 'name': 'Fake'}}]}},
+            'configOptions': [],
+        }}}})
+    elif method == 'session/load':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'sessionId': 'fake-native-session'}}}})
+        if launch == 1:
+            break
+    elif method == 'session/prompt':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'stopReason': 'end_turn'}}}})
+    elif method == 'session/cancel':
+        continue
+    elif mid is not None:
+        send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'unknown'}}}})
+if launch == 1:
+    time.sleep(120)
+"#,
+            log = launch_log.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = std::fs::canonicalize(&script).unwrap();
+    let def = InstanceDef {
+        id: "hermes-chat-stopped".into(),
+        tool: "hermes".into(),
+        args: Vec::new(),
+        env_allowlist: Vec::new(),
+        config_sources: vec![
+            ConfigSource {
+                kind: ConfigSourceKind::HermesConfigReadOnly,
+                path: Some(config_source),
+                endpoint: None,
+            },
+            ConfigSource {
+                kind: ConfigSourceKind::HermesInstallsReadOnlyLink,
+                path: Some(installs_source),
+                endpoint: None,
+            },
+            ConfigSource {
+                kind: ConfigSourceKind::CredentialBrokerLoopback,
+                path: None,
+                endpoint: Some("http://127.0.0.1:9".into()),
+            },
+        ],
+        binary: script,
+        root,
+        allowed_directories: vec![std::fs::canonicalize(work.path()).unwrap()],
+        allowed_git_metadata_roots: Vec::new(),
+        system_account: Some(effective_account()),
+    };
+    let chat = Arc::new(
+        ChatService::new("env_pair", effective_account(), vec![def], &state_dir)
+            .unwrap()
+            .with_turn_timeout(Duration::from_millis(600)),
+    );
+    chat.set_instance_adapter_capabilities(
+        "hermes-chat-stopped",
+        AdapterCapabilities {
+            supports_interrupt: true,
+            ..AdapterCapabilities::default()
+        },
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let req = "req_hermes_chat_stop_1";
+    let session = "clw_ses_hermes_stop";
+    let submit = ChatSubmit {
+        message_type: "chat_submit".into(),
+        request_id: req.into(),
+        session_id: session.into(),
+        environment_id: "env_pair".into(),
+        instance_id: "hermes-chat-stopped".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(effective_account()),
+        allow_create_session: true,
+        provider_id: "hermes".into(),
+        model_id: "fake-model".into(),
+        variant: "default".into(),
+        text: "x".repeat(16384),
+        references: Vec::new(),
+    };
+    spawn_submit(&chat, &tx, submit);
+    let ack = recv_ack(&mut rx, req).await;
+    assert_eq!(ack["ok"], json!(true), "{ack}");
+    let pid = wait_pid_file(&launch_log, "hermes chat launch pid").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!pid_reaped(pid));
+    let stop = ChatStop {
+        message_type: "chat_stop".into(),
+        request_id: req.into(),
+        session_id: session.into(),
+        environment_id: "env_pair".into(),
+        connection_generation: 1,
+        expected_system_account: effective_account(),
+    };
+    let stop_one = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        let replies = tx.clone();
+        let stop = stop.clone();
+        async move { chat.handle_stop(stop, replies).await }
+    });
+    let stop_two = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        let replies = tx.clone();
+        let stop = stop.clone();
+        async move { chat.handle_stop(stop, replies).await }
+    });
+    let (acks, terminal) = timeout(
+        Duration::from_secs(3),
+        recv_stop_acks_and_terminal(&mut rx, req, 2),
+    )
+    .await
+    .expect("concurrent stop acknowledgements and terminal must converge");
+    assert_eq!(acks.len(), 2);
+    for ack in &acks {
+        assert_eq!(ack["request_id"], json!(req));
+    }
+    assert_eq!(terminal["status"], json!("incomplete"), "{terminal}");
+    assert_eq!(terminal["error"], json!("timeout"), "{terminal}");
+    stop_one.await.unwrap();
+    stop_two.await.unwrap();
+    wait_pid_reaped(pid, "first hermes chat stopped-reader process").await;
+
+    let second_req = "req_hermes_chat_stop_2";
+    let second_session = "clw_ses_hermes_recover";
+    let second = ChatSubmit {
+        message_type: "chat_submit".into(),
+        request_id: second_req.into(),
+        session_id: second_session.into(),
+        environment_id: "env_pair".into(),
+        instance_id: "hermes-chat-stopped".into(),
+        directory: project.to_string_lossy().into_owned(),
+        expected_system_account: Some(effective_account()),
+        allow_create_session: true,
+        provider_id: "hermes".into(),
+        model_id: "fake-model".into(),
+        variant: "default".into(),
+        text: "second session".into(),
+        references: Vec::new(),
+    };
+    spawn_submit(&chat, &tx, second);
+    let second_ack = recv_ack(&mut rx, second_req).await;
+    assert_eq!(second_ack["ok"], json!(true), "{second_ack}");
+    let second_terminal = timeout(Duration::from_secs(5), recv_terminal(&mut rx, second_req))
+        .await
+        .expect("recovered second Hermes session terminal");
+    assert_eq!(
+        second_terminal["status"],
+        json!("succeeded"),
+        "{second_terminal}"
+    );
+    let launches = std::fs::read_to_string(&launch_log)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        launches, 2,
+        "next Hermes session did not relaunch fresh adapter"
+    );
+    let latest_pid: u32 = std::fs::read_to_string(&launch_log)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    chat.shutdown().await;
+    wait_pid_reaped(latest_pid, "second hermes chat process").await;
 }

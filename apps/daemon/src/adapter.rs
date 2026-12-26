@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -1676,6 +1676,7 @@ pub struct CleanupHandle {
     done: AtomicBool,
     outcome: Mutex<Option<CleanupOutcome>>,
     notify: tokio::sync::Notify,
+    done_cv: Condvar,
 }
 
 impl std::fmt::Debug for CleanupHandle {
@@ -1692,18 +1693,27 @@ impl CleanupHandle {
             done: AtomicBool::new(false),
             outcome: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
+            done_cv: Condvar::new(),
         })
     }
 
+    /// Publish the terminal outcome before flipping `done`, so a waiter that
+    /// observes completion always sees the real result instead of a fallback
+    /// diagnostic.
     pub fn complete(&self, outcome: CleanupOutcome) {
-        if self.done.swap(true, Ordering::SeqCst) {
-            return;
+        {
+            let mut slot = self
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(outcome);
+            self.done.store(true, Ordering::SeqCst);
         }
-        *self
-            .outcome
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
         self.notify.notify_waiters();
+        self.done_cv.notify_all();
     }
 
     pub fn complete_if_pending(&self, outcome: CleanupOutcome) {
@@ -1729,15 +1739,28 @@ impl CleanupHandle {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.done.load(Ordering::SeqCst) {
-                return self
-                    .outcome
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-                    .unwrap_or_else(|| CleanupOutcome::failed("cleanup_completion"));
+            if let Some(outcome) = self.outcome_now() {
+                return outcome;
             }
             notified.await;
+        }
+    }
+
+    /// Blocking wait for dedicated cleanup/owner threads or bounded sync
+    /// teardown paths; never called from a cancelled probe runtime future.
+    pub fn wait_blocking(&self) -> CleanupOutcome {
+        let mut slot = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(outcome) = slot.clone() {
+                return outcome;
+            }
+            slot = self
+                .done_cv
+                .wait(slot)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 }
@@ -1874,8 +1897,10 @@ pub enum StdioWritePolicy {
     /// kills the child.
     Probe,
     /// Normal chat/execution write: queued on the same single writer boundary
-    /// with no short deadline or probe kill policy, preserving the existing
-    /// slow-reader chat contract.
+    /// under the caller's request/turn deadline (no short probe budget).
+    /// Cancellation before any byte is written is safe; cancellation after a
+    /// partial write is an explicit fail-closed connection teardown instead of
+    /// leaving a truncated JSON frame on a reusable pipe.
     Chat,
 }
 
@@ -1883,6 +1908,7 @@ pub enum StdioWritePolicy {
 pub enum StdioWriteErrorKind {
     Closed,
     CancelledBeforeWrite,
+    CancelledAfterPartial,
     TimedOut,
     WriteFailed,
 }
@@ -1907,6 +1933,9 @@ impl std::fmt::Display for StdioWriteError {
         let text = match self.kind {
             StdioWriteErrorKind::Closed => "stdio process is closed",
             StdioWriteErrorKind::CancelledBeforeWrite => "stdio write cancelled before any byte",
+            StdioWriteErrorKind::CancelledAfterPartial => {
+                "stdio write cancelled after partial bytes; connection must stop"
+            }
             StdioWriteErrorKind::TimedOut => "stdio write timed out or blocked",
             StdioWriteErrorKind::WriteFailed => "stdio write failed",
         };
@@ -1922,36 +1951,62 @@ const STDIO_WRITE_QUEUE_CAPACITY: usize = 32;
 const STDIO_ACTOR_POLL_SLICE: Duration = Duration::from_millis(4);
 const STDIO_WRITE_POLL_SLICE: Duration = Duration::from_millis(5);
 
-static FAIL_STDIN_NONBLOCK_FOR_TEST: AtomicBool = AtomicBool::new(false);
+/// Command-path-scoped failure injection: only the explicitly configured
+/// executable path gets the non-blocking setup failure, so concurrent tests
+/// and unrelated launches keep their normal conditions.
+static FAIL_STDIN_NONBLOCK_COMMANDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Test-only seam: force the non-blocking stdin setup to fail so launch
-/// failure handling can be verified deterministically.
-#[doc(hidden)]
-pub fn configure_stdin_nonblock_failure_for_test(fail: bool) {
-    FAIL_STDIN_NONBLOCK_FOR_TEST.store(fail, Ordering::SeqCst);
+fn canonical_command_program(program: &Path) -> PathBuf {
+    std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf())
 }
 
+/// Test-only seam: force non-blocking stdin setup to fail only for launches of
+/// this exact command path.
+#[doc(hidden)]
+pub fn configure_stdin_nonblock_failure_for_test(binary: &Path, fail: bool) {
+    let key = canonical_command_program(binary);
+    let mut entries = FAIL_STDIN_NONBLOCK_COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.retain(|entry| entry != &key);
+    if fail {
+        entries.push(key);
+    }
+}
+
+fn stdin_nonblock_failure_configured(cmd: &Command) -> bool {
+    let program = canonical_command_program(Path::new(cmd.get_program()));
+    FAIL_STDIN_NONBLOCK_COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&program)
+}
+
+/// Shared signal-audit recorder. `begin` returns a monotonic mark instead of
+/// clearing earlier records, so parallel tests never erase each other's
+/// evidence; each test reads only the suffix after its own mark.
 static PROCESS_SIGNAL_AUDIT: Mutex<Option<Vec<i32>>> = Mutex::new(None);
 
-/// Test-only seam: record every process-group/PID signal target issued by the
-/// managed process owner so tests can prove no signal is sent after reap.
+/// Test-only seam: mark the start of an audit slice and enable recording once.
 #[doc(hidden)]
-pub fn begin_process_signal_audit_for_test() {
-    *PROCESS_SIGNAL_AUDIT
+pub fn begin_process_signal_audit_for_test() -> usize {
+    let mut guard = PROCESS_SIGNAL_AUDIT
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get_or_insert_with(Vec::new).len()
 }
 
 #[doc(hidden)]
-pub fn take_process_signal_audit_for_test() -> Vec<i32> {
+pub fn take_process_signal_audit_for_test(start: usize) -> Vec<i32> {
     PROCESS_SIGNAL_AUDIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
+        .as_ref()
+        .map(|records| records[start.min(records.len())..].to_vec())
         .unwrap_or_default()
 }
 
-fn audit_managed_signal(target: i32) {
+pub(crate) fn audit_managed_signal(target: i32) {
     if let Some(records) = PROCESS_SIGNAL_AUDIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2182,6 +2237,7 @@ impl SyncWriteWait {
         &self,
         external_cancel: Option<&AtomicBool>,
         cancel_job: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> Result<(), StdioWriteError> {
         let mut state = self
             .state
@@ -2196,9 +2252,20 @@ impl SyncWriteWait {
             {
                 cancel_job.store(true, Ordering::SeqCst);
             }
+            let now = Instant::now();
+            if let Some(deadline) = deadline
+                && now >= deadline
+            {
+                cancel_job.store(true, Ordering::SeqCst);
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+            }
+            let mut slice = Duration::from_millis(3);
+            if let Some(deadline) = deadline {
+                slice = slice.min(deadline.saturating_duration_since(now));
+            }
             let (next, _) = self
                 .ready
-                .wait_timeout(state, Duration::from_millis(3))
+                .wait_timeout(state, slice.max(Duration::from_millis(1)))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
         }
@@ -2253,9 +2320,64 @@ impl ProcessInner {
         self.space_notify.notify_waiters();
     }
 
+    fn write_admission_closed(&self) -> bool {
+        self.stdin_closed.load(Ordering::SeqCst)
+            || self.shutdown_requested.load(Ordering::SeqCst)
+            || self.stop_actor.load(Ordering::SeqCst)
+            || self.force_terminate.load(Ordering::SeqCst)
+            || self.dead.load(Ordering::SeqCst)
+            || self.exited.load(Ordering::SeqCst)
+    }
+
+    /// Close write admission and fail every queued job with `Closed` (or a
+    /// caller-selected terminal kind). Idempotent: jobs are drained once.
+    fn close_write_admission(&self, error: StdioWriteErrorKind) {
+        let drained = {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.closed = true;
+            let drained: Vec<StdioWriteJob> = queue.jobs.drain(..).collect();
+            drained
+        };
+        if drained.is_empty() {
+            return;
+        }
+        for job in drained {
+            if job.policy == StdioWritePolicy::Probe {
+                let _ = self.unsettled_probe_writes.try_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |value| value.checked_sub(1),
+                );
+            }
+            job.reply.send(Err(StdioWriteError::new(error)));
+        }
+        self.space_cv.notify_all();
+        self.space_notify.notify_waiters();
+    }
+
     fn mark_failed_closed(&self) {
         self.dead.store(true, Ordering::SeqCst);
         self.exited.store(true, Ordering::SeqCst);
+        self.close_write_admission(StdioWriteErrorKind::Closed);
+    }
+
+    /// Reap a direct child that already exited and close all write admission.
+    /// Returns true once the child is known reaped/terminal.
+    fn reap_and_mark_exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) || self.dead.load(Ordering::SeqCst) {
+            self.close_write_admission(StdioWriteErrorKind::Closed);
+            return true;
+        }
+        if self.lifecycle.try_reap() {
+            self.exited.store(true, Ordering::SeqCst);
+            self.close_write_admission(StdioWriteErrorKind::Closed);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2316,7 +2438,7 @@ impl BoundedStdioProcess {
                     } else {
                         -1
                     };
-                    if flags < 0 || set < 0 || FAIL_STDIN_NONBLOCK_FOR_TEST.load(Ordering::SeqCst) {
+                    if flags < 0 || set < 0 || stdin_nonblock_failure_configured(&cmd) {
                         let pid = child.id() as i32;
                         if pid > 0 {
                             if process_group {
@@ -2433,6 +2555,17 @@ impl BoundedStdioProcess {
         bytes: Vec<u8>,
         policy: StdioWritePolicy,
     ) -> Result<(), StdioWriteError> {
+        self.write_async_until(bytes, policy, None).await
+    }
+
+    /// Async write with an absolute caller deadline covering both queue wait
+    /// and pipe write. `Probe` additionally caps at its own 250 ms budget.
+    pub async fn write_async_until(
+        &self,
+        bytes: Vec<u8>,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> Result<(), StdioWriteError> {
         struct CancelOnDrop {
             flag: Option<Arc<AtomicBool>>,
         }
@@ -2447,7 +2580,10 @@ impl BoundedStdioProcess {
         let mut guard = CancelOnDrop {
             flag: Some(Arc::clone(&cancel)),
         };
-        let result = self.inner.submit_async(bytes, policy, cancel).await;
+        let result = self
+            .inner
+            .submit_async(bytes, policy, cancel, deadline)
+            .await;
         guard.flag = None;
         result
     }
@@ -2458,8 +2594,8 @@ impl BoundedStdioProcess {
         self.inner.force_terminate.store(true, Ordering::SeqCst);
         self.inner.close_requested.store(true, Ordering::SeqCst);
         self.inner.lifecycle.terminate_and_reap();
-        self.inner.mark_failed_closed();
         self.inner.stdin_closed.store(true, Ordering::SeqCst);
+        self.inner.mark_failed_closed();
         self.inner.actor_cv.notify_all();
     }
 
@@ -2493,12 +2629,7 @@ impl BoundedStdioProcess {
         if self.inner.unsettled_probe_writes.load(Ordering::SeqCst) > 0 {
             return true;
         }
-        if self.inner.lifecycle.try_reap() {
-            self.inner.exited.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
+        self.inner.reap_and_mark_exited()
     }
 
     /// Close stdin (EOF), wait up to `eof_grace`, then send `SIGTERM` to the
@@ -2544,31 +2675,28 @@ impl ProcessInner {
         timeout: Option<Duration>,
         external_cancel: Option<&AtomicBool>,
     ) -> Result<(), StdioWriteError> {
-        if self.stdin_closed.load(Ordering::SeqCst)
-            || self.shutdown_requested.load(Ordering::SeqCst)
-            || self.stop_actor.load(Ordering::SeqCst)
-        {
+        if self.write_admission_closed() {
             return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
         }
+        let deadline = (policy == StdioWritePolicy::Probe)
+            .then(|| Instant::now() + timeout.unwrap_or(STDIN_WRITE_TIMEOUT));
         let cancel = Arc::new(AtomicBool::new(false));
         let wait = SyncWriteWait::new();
         let job = StdioWriteJob {
             bytes: bytes.to_vec(),
             policy,
-            deadline: (policy == StdioWritePolicy::Probe)
-                .then(|| Instant::now() + timeout.unwrap_or(STDIN_WRITE_TIMEOUT)),
+            deadline,
             cancel: Arc::clone(&cancel),
             reply: StdioWriteReply::Sync(Arc::clone(&wait)),
         };
-        // Acquire bounded queue space, checking external cancellation.
+        // Acquire bounded queue space using the absolute deadline created at
+        // submission, so queue wait counts against the same budget.
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if self.stdin_closed.load(Ordering::SeqCst)
-                || self.shutdown_requested.load(Ordering::SeqCst)
-            {
+            if self.write_admission_closed() || queue.closed {
                 return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
             }
             if let Some(flag) = external_cancel
@@ -2578,17 +2706,39 @@ impl ProcessInner {
                     StdioWriteErrorKind::CancelledBeforeWrite,
                 ));
             }
-            if queue.closed {
-                return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+            let now = Instant::now();
+            if let Some(deadline) = deadline
+                && now >= deadline
+            {
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
             }
             if queue.jobs.len() < STDIO_WRITE_QUEUE_CAPACITY {
                 break;
             }
+            let mut slice = Duration::from_millis(3);
+            if let Some(deadline) = deadline {
+                slice = slice.min(deadline.saturating_duration_since(now));
+            }
             let (next, _) = self
                 .space_cv
-                .wait_timeout(queue, Duration::from_millis(3))
+                .wait_timeout(queue, slice.max(Duration::from_millis(1)))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue = next;
+        }
+        if self.write_admission_closed() || queue.closed {
+            return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+        }
+        if let Some(flag) = external_cancel
+            && flag.load(Ordering::SeqCst)
+        {
+            return Err(StdioWriteError::new(
+                StdioWriteErrorKind::CancelledBeforeWrite,
+            ));
+        }
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
         }
         if policy == StdioWritePolicy::Probe {
             self.unsettled_probe_writes.fetch_add(1, Ordering::SeqCst);
@@ -2596,7 +2746,7 @@ impl ProcessInner {
         queue.jobs.push_back(job);
         drop(queue);
         self.actor_cv.notify_all();
-        wait.wait(external_cancel, &cancel)
+        wait.wait(external_cancel, &cancel, deadline)
     }
 
     async fn submit_async(
@@ -2604,15 +2754,35 @@ impl ProcessInner {
         bytes: Vec<u8>,
         policy: StdioWritePolicy,
         cancel: Arc<AtomicBool>,
+        deadline_hint: Option<Instant>,
     ) -> Result<(), StdioWriteError> {
+        let deadline = match policy {
+            StdioWritePolicy::Probe => {
+                let probe_deadline = Instant::now() + STDIN_WRITE_TIMEOUT;
+                Some(
+                    deadline_hint
+                        .map(|hint| hint.min(probe_deadline))
+                        .unwrap_or(probe_deadline),
+                )
+            }
+            StdioWritePolicy::Chat => deadline_hint,
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut pending_bytes = Some(bytes);
         let mut pending_tx = Some(tx);
         loop {
-            if self.stdin_closed.load(Ordering::SeqCst)
-                || self.shutdown_requested.load(Ordering::SeqCst)
+            if self.write_admission_closed() || cancel.load(Ordering::SeqCst) {
+                let kind = if cancel.load(Ordering::SeqCst) {
+                    StdioWriteErrorKind::CancelledBeforeWrite
+                } else {
+                    StdioWriteErrorKind::Closed
+                };
+                return Err(StdioWriteError::new(kind));
+            }
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
             {
-                return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
             }
             let notified = self.space_notify.notified();
             tokio::pin!(notified);
@@ -2622,15 +2792,23 @@ impl ProcessInner {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if queue.closed {
+                if queue.closed || self.write_admission_closed() {
                     return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(StdioWriteError::new(
+                        StdioWriteErrorKind::CancelledBeforeWrite,
+                    ));
+                }
+                if let Some(deadline) = deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
                 }
                 if queue.jobs.len() < STDIO_WRITE_QUEUE_CAPACITY {
                     if policy == StdioWritePolicy::Probe {
                         self.unsettled_probe_writes.fetch_add(1, Ordering::SeqCst);
                     }
-                    let deadline = (policy == StdioWritePolicy::Probe)
-                        .then(|| Instant::now() + STDIN_WRITE_TIMEOUT);
                     queue.jobs.push_back(StdioWriteJob {
                         bytes: pending_bytes.take().expect("bytes pushed once"),
                         policy,
@@ -2649,10 +2827,35 @@ impl ProcessInner {
                 self.actor_cv.notify_all();
                 break;
             }
-            notified.await;
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
-        rx.await
-            .unwrap_or_else(|_| Err(StdioWriteError::new(StdioWriteErrorKind::Closed)))
+        if let Some(deadline) = deadline {
+            let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(sleep);
+            tokio::select! {
+                result = rx => result.unwrap_or_else(|_| {
+                    Err(StdioWriteError::new(StdioWriteErrorKind::Closed))
+                }),
+                _ = &mut sleep => {
+                    cancel.store(true, Ordering::SeqCst);
+                    Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut))
+                }
+            }
+        } else {
+            rx.await
+                .unwrap_or_else(|_| Err(StdioWriteError::new(StdioWriteErrorKind::Closed)))
+        }
     }
 }
 
@@ -2661,6 +2864,7 @@ fn write_error_to_io(error: StdioWriteError) -> std::io::Error {
     let kind = match error.kind() {
         StdioWriteErrorKind::Closed => ErrorKind::BrokenPipe,
         StdioWriteErrorKind::CancelledBeforeWrite => ErrorKind::Interrupted,
+        StdioWriteErrorKind::CancelledAfterPartial => ErrorKind::BrokenPipe,
         StdioWriteErrorKind::TimedOut => ErrorKind::TimedOut,
         StdioWriteErrorKind::WriteFailed => ErrorKind::BrokenPipe,
     };
@@ -2693,8 +2897,6 @@ fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::Own
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report);
             inner.shutdown_notify.notify_waiters();
-            // Shutdown completes this process; drain/fail queued jobs and let
-            // the actor exit. Any later write immediately fails Closed.
             break;
         }
         if inner.force_terminate.swap(false, Ordering::SeqCst) {
@@ -2706,11 +2908,19 @@ fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::Own
             inner.mark_failed_closed();
         }
         if inner.close_requested.load(Ordering::SeqCst) && stdin.is_some() {
-            // Only drop stdin here when not inside a write job.
             if let Some(fd) = stdin.take() {
                 drop(fd);
             }
             inner.stdin_closed.store(true, Ordering::SeqCst);
+        }
+        // A direct child that already exited closes write admission and ends
+        // the actor: late/subsequent writes must fail Closed instead of
+        // landing on a pipe still held open by a descendant.
+        if inner.exited.load(Ordering::SeqCst)
+            || inner.dead.load(Ordering::SeqCst)
+            || inner.reap_and_mark_exited()
+        {
+            break;
         }
         let job = {
             let mut queue = inner
@@ -2734,21 +2944,33 @@ fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::Own
                     inner.space_notify.notify_waiters();
                     Some(job)
                 } else {
+                    drop(queue);
+                    if inner.exited.load(Ordering::SeqCst)
+                        || inner.dead.load(Ordering::SeqCst)
+                        || inner.reap_and_mark_exited()
+                    {
+                        break;
+                    }
                     None
                 }
             }
         };
         let Some(job) = job else {
-            if inner.lifecycle.try_reap() {
-                inner.exited.store(true, Ordering::SeqCst);
-            }
             continue;
         };
         let result = if inner.force_terminate.load(Ordering::SeqCst)
             || inner.dead.load(Ordering::SeqCst)
             || inner.shutdown_requested.load(Ordering::SeqCst)
+            || inner.exited.load(Ordering::SeqCst)
+            || inner.close_requested.load(Ordering::SeqCst)
         {
             Err(StdioWriteError::new(StdioWriteErrorKind::Closed))
+        } else if job.cancel.load(Ordering::SeqCst) {
+            // Cancellation of a queued, not-yet-attempted job is always safe
+            // and must be checked before any deadline kill.
+            Err(StdioWriteError::new(
+                StdioWriteErrorKind::CancelledBeforeWrite,
+            ))
         } else if job.policy == StdioWritePolicy::Probe
             && job
                 .deadline
@@ -2764,14 +2986,20 @@ fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::Own
             result,
             Err(error) if matches!(
                 error.kind(),
-                StdioWriteErrorKind::TimedOut | StdioWriteErrorKind::WriteFailed
+                StdioWriteErrorKind::TimedOut
+                    | StdioWriteErrorKind::WriteFailed
+                    | StdioWriteErrorKind::CancelledAfterPartial
             )
         ) {
             inner.lifecycle.terminate_and_reap();
             inner.mark_failed_closed();
         }
         if job.policy == StdioWritePolicy::Probe {
-            inner.unsettled_probe_writes.fetch_sub(1, Ordering::SeqCst);
+            let _ = inner.unsettled_probe_writes.try_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |value| value.checked_sub(1),
+            );
         }
         if inner.close_requested.load(Ordering::SeqCst) && stdin.is_some() {
             if let Some(fd) = stdin.take() {
@@ -2813,7 +3041,11 @@ fn run_stdio_write(
             if job.cancel.load(Ordering::SeqCst) {
                 let tainted = written > 0 || (job.policy == StdioWritePolicy::Probe && attempted);
                 if tainted {
-                    return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+                    // Partial/probed frame cannot be safely reused on the
+                    // connection: fail closed and let the actor stop/reap it.
+                    return Err(StdioWriteError::new(
+                        StdioWriteErrorKind::CancelledAfterPartial,
+                    ));
                 }
                 return Err(StdioWriteError::new(
                     StdioWriteErrorKind::CancelledBeforeWrite,
@@ -2823,6 +3055,8 @@ fn run_stdio_write(
                 || inner.close_requested.load(Ordering::SeqCst)
                 || inner.force_terminate.load(Ordering::SeqCst)
                 || inner.stop_actor.load(Ordering::SeqCst)
+                || inner.dead.load(Ordering::SeqCst)
+                || inner.exited.load(Ordering::SeqCst)
             {
                 return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
             }
@@ -2984,8 +3218,8 @@ impl Drop for BoundedStdioProcess {
         self.inner.stop_actor.store(true, Ordering::SeqCst);
         self.inner.close_requested.store(true, Ordering::SeqCst);
         self.inner.lifecycle.terminate_and_reap();
-        self.inner.mark_failed_closed();
         self.inner.stdin_closed.store(true, Ordering::SeqCst);
+        self.inner.mark_failed_closed();
         self.inner.actor_cv.notify_all();
     }
 }

@@ -5116,11 +5116,21 @@ mod probe_concurrency_tests {
 
     mod codex_probe_cancellation_tests {
         use super::*;
-        use clowder_daemon::adapter::{AdapterRegistry, AgentAdapter, ProcessLifecyclePolicy};
+        use clowder_daemon::adapter::{
+            AdapterDirectoryProbe, AdapterFactory, AdapterFuture, AdapterLaunchRequest,
+            AdapterRegistry, AdapterTurn, AgentAdapter, BoundedStdioProcess,
+            ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome,
+            SessionCreateRequest, StdioShutdownPolicy, StdioWritePolicy, TurnRequest,
+            begin_process_signal_audit_for_test, take_process_signal_audit_for_test,
+        };
         use clowder_daemon::codex::{
             CodexAdapter, CodexInstanceConfig, CodexStubFactory,
+            configure_version_check_cleanup_thread_failure_for_test,
             configure_version_check_publish_delay_for_test,
             configure_version_check_worker_delay_for_test,
+        };
+        use clowder_daemon::opencode::{
+            AdapterError, FormDetail, PermissionDecision, PermissionRequest, TurnResult,
         };
         use clowder_daemon::targets::{
             ConfigSource, ConfigSourceKind, InstanceDef, TargetProbeCoordinator, TargetRegistry,
@@ -5236,14 +5246,16 @@ mod probe_concurrency_tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn production_codex_version_cancel_during_pid_publish_window_holds_exec_budget_until_reaped()
          {
-            struct DelayReset;
+            struct DelayReset {
+                paths: Vec<std::path::PathBuf>,
+            }
             impl Drop for DelayReset {
                 fn drop(&mut self) {
-                    configure_version_check_publish_delay_for_test(0);
+                    for path in &self.paths {
+                        configure_version_check_publish_delay_for_test(path, 0);
+                    }
                 }
             }
-            configure_version_check_publish_delay_for_test(800);
-            let _reset = DelayReset;
             let work = TempDir::new().unwrap();
             let directory = std::fs::canonicalize(work.path())
                 .unwrap()
@@ -5267,6 +5279,11 @@ mod probe_concurrency_tests {
                     pid_b.display()
                 ),
             );
+            configure_version_check_publish_delay_for_test(&script_a, 800);
+            configure_version_check_publish_delay_for_test(&script_b, 800);
+            let _reset = DelayReset {
+                paths: vec![script_a.clone(), script_b.clone()],
+            };
             let (def_a, _) = codex_def(&work, "codex-a", &script_a);
             let (def_b, _) = codex_def(&work, "codex-b", &script_b);
             let registry = Arc::new(
@@ -5698,14 +5715,14 @@ time.sleep(120)
         #[tokio::test(flavor = "current_thread")]
         async fn single_thread_version_publish_cancel_keeps_list_and_independent_permit_instance_responsive()
          {
-            struct DelayReset;
+            struct DelayReset {
+                path: std::path::PathBuf,
+            }
             impl Drop for DelayReset {
                 fn drop(&mut self) {
-                    configure_version_check_publish_delay_for_test(0);
+                    configure_version_check_publish_delay_for_test(&self.path, 0);
                 }
             }
-            configure_version_check_publish_delay_for_test(900);
-            let _reset = DelayReset;
             let work = TempDir::new().unwrap();
             let fake = start_fake().await;
             let directory = std::fs::canonicalize(work.path())
@@ -5721,6 +5738,10 @@ time.sleep(120)
                     pid_a.display()
                 ),
             );
+            configure_version_check_publish_delay_for_test(&script_a, 900);
+            let _reset = DelayReset {
+                path: script_a.clone(),
+            };
             let fast_script = work.path().join("st-fast.sh");
             write_script(
                 &fast_script,
@@ -5846,14 +5867,14 @@ time.sleep(120)
         #[tokio::test(flavor = "current_thread")]
         async fn single_thread_version_publish_cancel_exec_cap_one_holds_next_probe_until_worker_reap()
          {
-            struct DelayReset;
+            struct DelayReset {
+                path: std::path::PathBuf,
+            }
             impl Drop for DelayReset {
                 fn drop(&mut self) {
-                    configure_version_check_publish_delay_for_test(0);
+                    configure_version_check_publish_delay_for_test(&self.path, 0);
                 }
             }
-            configure_version_check_publish_delay_for_test(900);
-            let _reset = DelayReset;
             let work = TempDir::new().unwrap();
             let directory = std::fs::canonicalize(work.path())
                 .unwrap()
@@ -5870,6 +5891,10 @@ time.sleep(120)
                     pid_a.display()
                 ),
             );
+            configure_version_check_publish_delay_for_test(&script_a, 900);
+            let _reset = DelayReset {
+                path: script_a.clone(),
+            };
             write_script(
                 &script_b,
                 &format!(
@@ -5983,14 +6008,14 @@ time.sleep(120)
         #[tokio::test(flavor = "current_thread")]
         async fn single_thread_cancelled_not_yet_started_version_worker_completes_without_late_result()
          {
-            struct DelayReset;
+            struct DelayReset {
+                path: std::path::PathBuf,
+            }
             impl Drop for DelayReset {
                 fn drop(&mut self) {
-                    configure_version_check_worker_delay_for_test(0);
+                    configure_version_check_worker_delay_for_test(&self.path, 0);
                 }
             }
-            configure_version_check_worker_delay_for_test(700);
-            let _reset = DelayReset;
             let work = TempDir::new().unwrap();
             let directory = std::fs::canonicalize(work.path())
                 .unwrap()
@@ -6016,6 +6041,10 @@ time.sleep(120)
                     pid_b.display()
                 ),
             );
+            configure_version_check_worker_delay_for_test(&script_a, 700);
+            let _reset = DelayReset {
+                path: script_a.clone(),
+            };
             let (def_a, _) = codex_def(&work, "codex-a", &script_a);
             let (def_b, _) = codex_def(&work, "codex-b", &script_b);
             let registry = Arc::new(
@@ -6418,6 +6447,1092 @@ for line in sys.stdin:
             adapter.shutdown().await;
             wait_process_gone(pid, "codex app-server after shutdown").await;
             assert_eq!(adapter.client().pending_len(), 0);
+        }
+
+        async fn wait_reader_thread_gone(name: &str, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let active = std::fs::read_dir("/proc/self/task")
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|entry| {
+                                std::fs::read_to_string(entry.path().join("comm"))
+                                    .map(|comm| comm.trim() == name)
+                                    .unwrap_or(false)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if active == 0 {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: version reader thread {name} still active ({active})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        fn live_process(pid: i32) -> bool {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => false,
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .is_some_and(|state| state != "Z" && state != "X"),
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn single_thread_initialized_model_list_protocol_error_cancel_holds_budget_without_blocking()
+         {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let pid_a = work.path().join("init-ok-model-list-a.pid");
+            let eof_marker = work.path().join("init-ok-model-list-eof");
+            let pid_b = work.path().join("init-ok-model-list-b.pid");
+            let script_a = work.path().join("init-ok-model-list-a.py");
+            write_script(
+                &script_a,
+                &format!(
+                    r#"#!/usr/bin/python3
+import json, os, signal, sys, time
+if '--version' in sys.argv:
+    print('codex-cli 0.179.0', flush=True)
+    sys.exit(0)
+with open({pid:?}, 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'codexHome': os.environ.get('CODEX_HOME', '')}}}})
+    elif method == 'initialized':
+        continue
+    elif method == 'model/list':
+        send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'blocked'}}}})
+        break
+    elif mid is not None:
+        send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'unknown'}}}})
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stdin.read()
+with open({marker:?}, 'w', encoding='utf-8') as handle:
+    handle.write('eof-seen')
+while True:
+    time.sleep(1)
+"#,
+                    pid = pid_a.display().to_string(),
+                    marker = eof_marker.display().to_string()
+                ),
+            );
+            let script_b = work.path().join("init-ok-model-list-b.py");
+            write_script(
+                &script_b,
+                &format!(
+                    r#"#!/usr/bin/python3
+import json, os, sys, time
+if '--version' in sys.argv:
+    print('codex-cli 0.179.0', flush=True)
+    sys.exit(0)
+with open({pid:?}, 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'codexHome': os.environ.get('CODEX_HOME', '')}}}})
+    elif method == 'initialized':
+        continue
+    elif method == 'model/list':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'data': [{{'id': 'gpt-5', 'displayName': 'GPT-5', 'supportedReasoningEfforts': [{{'reasoningEffort': 'high'}}]}}]}}}})
+    elif mid is not None:
+        send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'unknown'}}}})
+"#,
+                    pid = pid_b.display().to_string()
+                ),
+            );
+            let (def_a, _) = codex_def(&work, "codex-init-ok-a", &script_a);
+            let (def_b, _) = codex_def(&work, "codex-init-ok-b", &script_b);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def_a, def_b])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let limits = clowder_daemon::targets::TargetProbeLimits {
+                max_concurrent_checks: 1,
+                max_queued_checks: 2,
+                max_in_flight_per_instance: 4,
+                max_in_flight_list_instances: 4,
+            };
+            let coordinator = Arc::new(
+                clowder_daemon::targets::TargetProbeCoordinator::with_limits(
+                    registry.instance_count(),
+                    limits,
+                ),
+            );
+            let (outbound, mut rx) = mpsc::channel(32);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_init_ok_a", "codex-init-ok-a", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            let pid_a_value: i32 = wait_for_file(&pid_a, "init-ok pid")
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !eof_marker.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "initialized model/list error shutdown EOF marker timeout"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(live_process(pid_a_value));
+            let cancel_started = Instant::now();
+            assert!(coordinator.cancel_request("req_init_ok_a"));
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_init_ok_b", "codex-init-ok-b", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                list_request("req_init_ok_list"),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(5),
+                &mut tasks,
+            ));
+            let listed = recv_target_response(
+                &mut rx,
+                "req_init_ok_list",
+                "list during initialized model/list protocol-error cancel",
+                Duration::from_millis(500),
+            )
+            .await;
+            assert!(listed.ok, "{listed:?}");
+            assert!(
+                cancel_started.elapsed() < Duration::from_millis(500),
+                "initialized model/list cancel blocked the single-thread runtime: {:?}",
+                cancel_started.elapsed()
+            );
+            assert!(
+                live_process(pid_a_value),
+                "initialized model/list error shutdown should still be in grace"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                !pid_b.exists(),
+                "next probe started before initialized adapter shutdown reaped"
+            );
+            let pid_b_value: i32 = wait_for_file(&pid_b, "init-ok b pid")
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(live_process(pid_b_value));
+            assert!(!live_process(pid_a_value));
+            let response_b = recv_target_response(
+                &mut rx,
+                "req_init_ok_b",
+                "next probe after initialized adapter convergence",
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(response_b.ok, "{response_b:?}");
+            let responses = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+            for message in responses {
+                let response: TargetResponse = match message {
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        serde_json::from_str(text.as_str()).unwrap()
+                    }
+                    other => panic!("unexpected message {other:?}"),
+                };
+                assert_ne!(response.request_id, "req_init_ok_a");
+            }
+            join_tasks(&mut tasks).await;
+            registry.shutdown_shared().await;
+            wait_process_gone(pid_b_value, "init-ok b adapter").await;
+        }
+
+        #[test]
+        fn version_check_queued_cancel_on_saturated_blocking_pool_releases_budget_without_launch() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let work = TempDir::new().unwrap();
+                let directory = std::fs::canonicalize(work.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let version_marker = work.path().join("queued-version-ran");
+                let app_marker = work.path().join("queued-app-launched");
+                let script = work.path().join("queued-version.sh");
+                write_script(
+                    &script,
+                    &format!(
+                        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo ran > '{}'; echo 'codex-cli 0.179.0'; exit 0; fi\necho launched > '{}'\nexec sleep 30\n",
+                        version_marker.display(),
+                        app_marker.display()
+                    ),
+                );
+                let (def, _) = codex_def(&work, "codex-queued", &script);
+                let registry = Arc::new(
+                    TargetRegistry::new("env_pair", effective_account(), vec![def])
+                        .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+                );
+                let limits = clowder_daemon::targets::TargetProbeLimits {
+                    max_concurrent_checks: 1,
+                    max_queued_checks: 1,
+                    max_in_flight_per_instance: 4,
+                    max_in_flight_list_instances: 4,
+                };
+                let coordinator = Arc::new(
+                    clowder_daemon::targets::TargetProbeCoordinator::with_limits(
+                        registry.instance_count(),
+                        limits,
+                    ),
+                );
+                let (outbound, mut rx) = mpsc::channel(16);
+                let (_conn_tx, conn_rx) = watch::channel(false);
+                let mut tasks = JoinSet::new();
+
+                let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let blocker_gate = Arc::clone(&gate);
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let (lock, cv) = &*blocker_gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                });
+                entered_rx.await.unwrap();
+
+                assert!(coordinator.dispatch(
+                    Arc::clone(&registry),
+                    codex_request("req_queued_cancel", "codex-queued", &directory),
+                    outbound.clone(),
+                    conn_rx.clone(),
+                    Instant::now() + Duration::from_secs(5),
+                    &mut tasks,
+                ));
+                wait_metrics(&coordinator, |m| {
+                    m.active_requests == 1 && m.running_checks == 1
+                })
+                .await;
+                assert!(coordinator.cancel_request("req_queued_cancel"));
+                let cancel_started = Instant::now();
+                wait_metrics(&coordinator, |m| {
+                    m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+                })
+                .await;
+                assert!(
+                    cancel_started.elapsed() < Duration::from_millis(600),
+                    "queued version cancel waited for saturated blocking pool: {:?}",
+                    cancel_started.elapsed()
+                );
+                assert_eq!(coordinator.available_permits().check_exec_available, 1);
+                assert_eq!(coordinator.available_permits().check_admit_available, 2);
+                assert!(!version_marker.exists());
+                assert!(!app_marker.exists());
+                {
+                    let (lock, cv) = &*gate;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                blocker.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                assert!(
+                    !version_marker.exists(),
+                    "queued cancelled worker still started a version child"
+                );
+                assert!(!app_marker.exists());
+                join_tasks(&mut tasks).await;
+                assert!(rx.try_recv().is_err());
+                assert_eq!(coordinator.available_permits().check_exec_available, 1);
+                assert_eq!(coordinator.available_permits().check_admit_available, 2);
+            });
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn version_check_cleanup_thread_failure_holds_budget_until_worker_reaps() {
+            struct SeamsReset {
+                script: std::path::PathBuf,
+            }
+            impl Drop for SeamsReset {
+                fn drop(&mut self) {
+                    configure_version_check_publish_delay_for_test(&self.script, 0);
+                    configure_version_check_cleanup_thread_failure_for_test(&self.script, false);
+                }
+            }
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let pid_file = work.path().join("cleanup-fail-version.pid");
+            let app_marker = work.path().join("cleanup-fail-app-launched");
+            let script = work.path().join("cleanup-fail-version.sh");
+            write_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo $$ > '{}'; sleep 30; echo 'codex-cli 0.179.0'; exit 0; fi\necho launched > '{}'\nexec sleep 30\n",
+                    pid_file.display(),
+                    app_marker.display()
+                ),
+            );
+            configure_version_check_publish_delay_for_test(&script, 500);
+            configure_version_check_cleanup_thread_failure_for_test(&script, true);
+            let _reset = SeamsReset {
+                script: script.clone(),
+            };
+            let (def, _) = codex_def(&work, "codex-cleanup-fail", &script);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let limits = clowder_daemon::targets::TargetProbeLimits {
+                max_concurrent_checks: 1,
+                max_queued_checks: 1,
+                max_in_flight_per_instance: 4,
+                max_in_flight_list_instances: 4,
+            };
+            let coordinator = Arc::new(
+                clowder_daemon::targets::TargetProbeCoordinator::with_limits(
+                    registry.instance_count(),
+                    limits,
+                ),
+            );
+            let (outbound, mut rx) = mpsc::channel(16);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_cleanup_fail", "codex-cleanup-fail", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(6),
+                &mut tasks,
+            ));
+            let pid: i32 = wait_for_file(&pid_file, "cleanup-fail version pid")
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(live_process(pid));
+            assert!(coordinator.cancel_request("req_cleanup_fail"));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                live_process(pid),
+                "publish-delay worker should still own the version child"
+            );
+            let snapshot = coordinator.metrics();
+            assert_eq!(
+                (snapshot.active_requests, snapshot.active_checks),
+                (1, 1),
+                "cleanup-thread creation failure released request budget before worker reap: {snapshot:?}"
+            );
+            assert_eq!(
+                coordinator.available_permits().check_exec_available,
+                0,
+                "cleanup-thread creation failure released execution permit before worker reap"
+            );
+            wait_metrics(&coordinator, |m| {
+                m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+            })
+            .await;
+            join_tasks(&mut tasks).await;
+            wait_process_gone(pid, "cleanup-fail version child").await;
+            assert!(!app_marker.exists());
+            let permits = coordinator.available_permits();
+            assert_eq!(permits.check_exec_available, 1, "{permits:?}");
+            assert_eq!(permits.check_admit_available, 2, "{permits:?}");
+            assert!(rx.try_recv().is_err());
+        }
+
+        fn version_descendant_script(
+            path: &Path,
+            parent_pid_file: &Path,
+            child_pid_file: &Path,
+            app_marker: &Path,
+        ) {
+            let body = format!(
+                r#"#!/usr/bin/python3
+import os, subprocess, sys, time
+if '--version' in sys.argv:
+    with open({parent:?}, 'w', encoding='utf-8') as handle:
+        handle.write(str(os.getpid()))
+    subprocess.Popen(
+        [sys.executable, '-c', 'import os,sys,time\nopen(sys.argv[1], "w").write(str(os.getpid()))\ntime.sleep(120)\n', {child:?}],
+        start_new_session=True,
+    )
+    deadline = time.time() + 5
+    while not os.path.exists({child:?}) and time.time() < deadline:
+        time.sleep(0.01)
+    sys.stdout.write('codex-cli 0.179.0\n')
+    sys.stdout.flush()
+    sys.exit(0)
+with open({app:?}, 'w', encoding='utf-8') as handle:
+    handle.write('launched')
+time.sleep(120)
+"#,
+                parent = parent_pid_file.display().to_string(),
+                child = child_pid_file.display().to_string(),
+                app = app_marker.display().to_string()
+            );
+            write_script(path, &body);
+        }
+
+        async fn wait_file_text(path: &Path, what: &str) -> i32 {
+            wait_for_file(path, what).await.trim().parse().unwrap()
+        }
+
+        async fn kill_descendant(pid: i32) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while live_process(pid) {
+                if Instant::now() >= deadline {
+                    // Orphaned grandchild may already be reaped by init while
+                    // /proc still transiently lists it; do not hang the test.
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn version_check_reaped_child_with_stdout_descendant_cancel_never_signals_pgid_and_stops_reader()
+         {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let parent_pid_file = work.path().join("ver-cancel-parent.pid");
+            let child_pid_file = work.path().join("ver-cancel-child.pid");
+            let app_marker = work.path().join("ver-cancel-app");
+            let script = work.path().join("ver-cancel.py");
+            version_descendant_script(&script, &parent_pid_file, &child_pid_file, &app_marker);
+            let (def, _) = codex_def(&work, "codex-ver-cancel", &script);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let coordinator = Arc::new(clowder_daemon::targets::TargetProbeCoordinator::new(
+                registry.instance_count(),
+            ));
+            let (outbound, mut rx) = mpsc::channel(16);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+            let audit_start = begin_process_signal_audit_for_test();
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_ver_cancel", "codex-ver-cancel", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            let parent_pid = wait_file_text(&parent_pid_file, "version parent pid").await;
+            let descendant_pid = wait_file_text(&child_pid_file, "version descendant pid").await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while process_alive(parent_pid) {
+                assert!(
+                    Instant::now() < deadline,
+                    "version parent was not reaped before cancel"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(live_process(descendant_pid));
+            assert!(coordinator.cancel_request("req_ver_cancel"));
+            wait_metrics(&coordinator, |m| {
+                m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+            })
+            .await;
+            join_tasks(&mut tasks).await;
+            wait_reader_thread_gone(
+                &format!("clv-ver-{parent_pid}"),
+                "cancel after version child reap",
+            )
+            .await;
+            let audit = take_process_signal_audit_for_test(audit_start);
+            assert!(
+                audit
+                    .iter()
+                    .all(|target| *target != parent_pid && *target != -parent_pid),
+                "reaped version PID {parent_pid} was signalled after reap: {audit:?}"
+            );
+            assert!(
+                live_process(descendant_pid),
+                "independent-session descendant must not be killed by stale PGID signal"
+            );
+            kill_descendant(descendant_pid).await;
+            assert!(rx.try_recv().is_err());
+            registry.shutdown_shared().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn version_check_reaped_child_with_stdout_descendant_timeout_never_signals_pgid_and_stops_reader()
+         {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let parent_pid_file = work.path().join("ver-timeout-parent.pid");
+            let child_pid_file = work.path().join("ver-timeout-child.pid");
+            let app_marker = work.path().join("ver-timeout-app");
+            let script = work.path().join("ver-timeout.py");
+            version_descendant_script(&script, &parent_pid_file, &child_pid_file, &app_marker);
+            let (def, _) = codex_def(&work, "codex-ver-timeout", &script);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let coordinator = Arc::new(clowder_daemon::targets::TargetProbeCoordinator::new(
+                registry.instance_count(),
+            ));
+            let (outbound, mut rx) = mpsc::channel(16);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+            let audit_start = begin_process_signal_audit_for_test();
+            let started = Instant::now();
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_ver_timeout", "codex-ver-timeout", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            let parent_pid = wait_file_text(&parent_pid_file, "timeout parent pid").await;
+            let descendant_pid = wait_file_text(&child_pid_file, "timeout descendant pid").await;
+            let response = recv_target_response(
+                &mut rx,
+                "req_ver_timeout",
+                "version output timeout after direct child reap",
+                Duration::from_secs(7),
+            )
+            .await;
+            assert!(!response.ok, "{response:?}");
+            assert!(
+                started.elapsed() >= Duration::from_millis(4500),
+                "version output timeout returned before its deadline: {:?}",
+                started.elapsed()
+            );
+            join_tasks(&mut tasks).await;
+            wait_reader_thread_gone(
+                &format!("clv-ver-{parent_pid}"),
+                "timeout after version child reap",
+            )
+            .await;
+            let audit = take_process_signal_audit_for_test(audit_start);
+            assert!(
+                audit
+                    .iter()
+                    .all(|target| *target != parent_pid && *target != -parent_pid),
+                "timed-out reaped version PID {parent_pid} was signalled: {audit:?}"
+            );
+            assert!(
+                live_process(descendant_pid),
+                "independent-session descendant must not be killed on version output timeout"
+            );
+            kill_descendant(descendant_pid).await;
+            registry.shutdown_shared().await;
+        }
+
+        struct WriteProbeControl {
+            launch_calls: AtomicUsize,
+            scripts: Vec<std::path::PathBuf>,
+            clock: std::path::PathBuf,
+            hang_first_probe: bool,
+        }
+
+        struct WriteProbeAdapter {
+            process: Arc<BoundedStdioProcess>,
+            calls: AtomicUsize,
+            hang_first_probe: bool,
+        }
+
+        impl AgentAdapter for WriteProbeAdapter {
+            fn process_exited(&self) -> bool {
+                self.process.has_exited()
+            }
+
+            fn probe_directory<'a>(
+                &'a self,
+                _directory: &'a Path,
+            ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
+                Box::pin(async move {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    self.process
+                        .write_async(vec![b'p'; 16384], StdioWritePolicy::Probe)
+                        .await
+                        .map_err(|_| AdapterError::Protocol("probe write failed".into()))?;
+                    if call == 0 && self.hang_first_probe {
+                        // Healthy first probe: write completed cleanly, then the
+                        // probe waits for its response until cancellation.
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(AdapterDirectoryProbe {
+                        models: Vec::new(),
+                        capabilities: Some(clowder_daemon::adapter::AdapterCapabilities {
+                            supports_interrupt: false,
+                            ..clowder_daemon::adapter::AdapterCapabilities::default()
+                        }),
+                    })
+                })
+            }
+
+            fn create_session<'a>(
+                &'a self,
+                _request: SessionCreateRequest,
+            ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn adopt_session<'a>(
+                &'a self,
+                _request: SessionAdoptRequest,
+            ) -> AdapterFuture<
+                'a,
+                Result<Option<clowder_daemon::adapter::AdapterCapabilities>, AdapterError>,
+            > {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn open_turn<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _request: TurnRequest,
+            ) -> AdapterFuture<'a, Result<Box<dyn AdapterTurn>, AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn interrupt<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _turn_handle: &'a clowder_daemon::adapter::NativeTurnHandle,
+            ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn get_permission<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _request_id: &'a str,
+            ) -> AdapterFuture<'a, Result<PermissionRequest, AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn reply_permission<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _request_id: &'a str,
+                _decision: PermissionDecision,
+                _message: Option<&'a str>,
+            ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn get_form<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _form_id: &'a str,
+            ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn reply_form<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _form_id: &'a str,
+                _answer: serde_json::Map<String, serde_json::Value>,
+            ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn cancel_form<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _form_id: &'a str,
+                _message: Option<&'a str>,
+            ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn recover_turn<'a>(
+                &'a self,
+                _native_session_id: &'a str,
+                _turn_handle: &'a clowder_daemon::adapter::NativeTurnHandle,
+            ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
+                Box::pin(async { Err(AdapterError::Unsupported("unused".into())) })
+            }
+
+            fn shutdown(&self) -> AdapterFuture<'_, ()> {
+                Box::pin(async move {
+                    let _ = self.process.shutdown().await;
+                })
+            }
+        }
+
+        struct WriteProbeFactory {
+            control: Arc<WriteProbeControl>,
+        }
+
+        impl AdapterFactory for WriteProbeFactory {
+            fn tool_id(&self) -> &str {
+                "opencode"
+            }
+
+            fn tool_label(&self) -> &str {
+                "OpenCode"
+            }
+
+            fn process_policy(&self) -> ProcessLifecyclePolicy {
+                ProcessLifecyclePolicy::LongLivedShared
+            }
+
+            fn is_available(&self, _def: &InstanceDef) -> bool {
+                true
+            }
+
+            fn launch<'a>(
+                &'a self,
+                _request: AdapterLaunchRequest<'a>,
+            ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
+                let control = Arc::clone(&self.control);
+                Box::pin(async move {
+                    let call = control.launch_calls.fetch_add(1, Ordering::SeqCst);
+                    let script = control
+                        .scripts
+                        .get(call)
+                        .or_else(|| control.scripts.last())
+                        .expect("probe scripts")
+                        .clone();
+                    let ready = control.clock.join(format!("probe-ready-{call}"));
+                    let mut cmd = std::process::Command::new(&script);
+                    cmd.arg(&ready);
+                    let process = Arc::new(BoundedStdioProcess::spawn(
+                        cmd,
+                        StdioShutdownPolicy::default(),
+                    )?);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !ready.exists() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "write-probe ready marker timeout"
+                        );
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(Arc::new(WriteProbeAdapter {
+                        process,
+                        calls: AtomicUsize::new(0),
+                        hang_first_probe: control.hang_first_probe,
+                    }) as Arc<dyn AgentAdapter>)
+                })
+            }
+        }
+
+        fn write_probe_script(path: &Path, pid_file: &Path, stopped: bool) {
+            let body = if stopped {
+                format!(
+                    r#"#!/usr/bin/python3
+import fcntl, os, sys, time
+READY = sys.argv[1]
+try:
+    fcntl.fcntl(0, 1031, 4096)
+except Exception:
+    pass
+with open({pid:?}, 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))
+with open(READY, 'w', encoding='utf-8') as handle:
+    handle.write('ready')
+time.sleep(120)
+"#,
+                    pid = pid_file.display().to_string()
+                )
+            } else {
+                format!(
+                    r#"#!/usr/bin/python3
+import fcntl, os, sys, time
+READY = sys.argv[1]
+try:
+    fcntl.fcntl(0, 1031, 4096)
+except Exception:
+    pass
+with open({pid:?}, 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))
+with open(READY, 'w', encoding='utf-8') as handle:
+    handle.write('ready')
+while True:
+    chunk = sys.stdin.buffer.read(4096)
+    if not chunk:
+        time.sleep(0.05)
+"#,
+                    pid = pid_file.display().to_string()
+                )
+            };
+            write_script(path, &body);
+        }
+
+        fn write_probe_registry(
+            work: &TempDir,
+            stopped: bool,
+        ) -> (
+            Arc<TargetRegistry>,
+            Arc<WriteProbeControl>,
+            std::path::PathBuf,
+        ) {
+            let clock = work.path().join("probe-clock");
+            std::fs::create_dir_all(&clock).unwrap();
+            let pid_file = work.path().join("write-probe.pid");
+            let stopped_script = work.path().join("write-probe-stopped.py");
+            let healthy_script = work.path().join("write-probe-healthy.py");
+            write_probe_script(&stopped_script, &pid_file, true);
+            write_probe_script(&healthy_script, &pid_file, false);
+            let scripts = if stopped {
+                vec![stopped_script, healthy_script]
+            } else {
+                vec![healthy_script]
+            };
+            let control = Arc::new(WriteProbeControl {
+                launch_calls: AtomicUsize::new(0),
+                scripts,
+                clock,
+                hang_first_probe: !stopped,
+            });
+            let mut adapter_registry = AdapterRegistry::new();
+            assert!(adapter_registry.register(Arc::new(WriteProbeFactory {
+                control: Arc::clone(&control),
+            })));
+            let def = InstanceDef {
+                id: "write-probe".into(),
+                tool: "opencode".into(),
+                binary: work.path().join("write-probe-binary"),
+                args: Vec::new(),
+                env_allowlist: Vec::new(),
+                config_sources: Vec::new(),
+                root: work.path().join("write-probe-root"),
+                allowed_directories: vec![work.path().to_path_buf()],
+                allowed_git_metadata_roots: Vec::new(),
+                system_account: Some(effective_account()),
+            };
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(adapter_registry)),
+            );
+            (registry, control, pid_file)
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn coordinator_cancel_contaminated_probe_evicts_and_next_probe_launches_fresh() {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let (registry, control, pid_file) = write_probe_registry(&work, true);
+            let coordinator = Arc::new(clowder_daemon::targets::TargetProbeCoordinator::new(
+                registry.instance_count(),
+            ));
+            let (outbound, mut rx) = mpsc::channel(16);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_write_probe_a", "write-probe", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !pid_file.exists() {
+                assert!(Instant::now() < deadline, "write-probe pid timeout");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let old_pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(coordinator.cancel_request("req_write_probe_a"));
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_write_probe_b", "write-probe", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            let response = recv_target_response(
+                &mut rx,
+                "req_write_probe_b",
+                "fresh probe after contaminated cancellation",
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(response.ok, "{response:?}");
+            join_tasks(&mut tasks).await;
+            assert_eq!(control.launch_calls.load(Ordering::SeqCst), 2);
+            wait_process_gone(old_pid, "contaminated write-probe child").await;
+            let responses = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+            for message in responses {
+                let response: TargetResponse = match message {
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        serde_json::from_str(text.as_str()).unwrap()
+                    }
+                    other => panic!("unexpected message {other:?}"),
+                };
+                assert_ne!(response.request_id, "req_write_probe_a");
+            }
+            registry.shutdown_shared().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn coordinator_cancel_healthy_probe_immediately_reuses_adapter_for_next_probe() {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let launch_log = work.path().join("healthy-reuse-launch.log");
+            let seen_file = work.path().join("healthy-reuse-model-list-seen");
+            let release = work.path().join("healthy-reuse-release");
+            let script = work.path().join("healthy-reuse.py");
+            write_script(
+                &script,
+                &format!(
+                    r#"#!/usr/bin/python3
+import json, os, sys, time
+if '--version' in sys.argv:
+    print('codex-cli 0.179.0', flush=True)
+    sys.exit(0)
+with open({launch:?}, 'a', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()) + '\n')
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'codexHome': os.environ.get('CODEX_HOME', '')}}}})
+    elif method == 'initialized':
+        continue
+    elif method == 'model/list':
+        with open({seen:?}, 'a', encoding='utf-8') as handle:
+            handle.write('seen\n')
+        while not os.path.exists({release:?}):
+            time.sleep(0.01)
+        send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'data': [{{'id': 'gpt-5', 'displayName': 'GPT-5', 'supportedReasoningEfforts': [{{'reasoningEffort': 'high'}}]}}]}}}})
+    elif mid is not None:
+        send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'unknown'}}}})
+"#,
+                    launch = launch_log.display().to_string(),
+                    seen = seen_file.display().to_string(),
+                    release = release.display().to_string()
+                ),
+            );
+            let (def, _) = codex_def(&work, "codex-healthy-reuse", &script);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let coordinator = Arc::new(clowder_daemon::targets::TargetProbeCoordinator::new(
+                registry.instance_count(),
+            ));
+            let (outbound, mut rx) = mpsc::channel(16);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_healthy_a", "codex-healthy-reuse", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            wait_for_file(&seen_file, "healthy model/list write complete").await;
+            assert!(coordinator.cancel_request("req_healthy_a"));
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_healthy_b", "codex-healthy-reuse", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(8),
+                &mut tasks,
+            ));
+            std::fs::write(&release, "go").unwrap();
+            let response = recv_target_response(
+                &mut rx,
+                "req_healthy_b",
+                "immediate next probe on healthy adapter",
+                Duration::from_secs(4),
+            )
+            .await;
+            assert!(response.ok, "{response:?}");
+            join_tasks(&mut tasks).await;
+            let launches = std::fs::read_to_string(&launch_log)
+                .unwrap()
+                .lines()
+                .count();
+            assert_eq!(
+                launches, 1,
+                "healthy adapter was not reused after a completed-write cancel"
+            );
+            let responses = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+            for message in responses {
+                let response: TargetResponse = match message {
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        serde_json::from_str(text.as_str()).unwrap()
+                    }
+                    other => panic!("unexpected message {other:?}"),
+                };
+                assert_ne!(response.request_id, "req_healthy_a");
+            }
+            registry.shutdown_shared().await;
         }
     }
 }
@@ -7050,11 +8165,17 @@ while True:
                 .write_async(b"late-probe\n".to_vec(), StdioWritePolicy::Probe)
                 .await
         });
+        let probe_submitted = Instant::now();
         sleep(Duration::from_millis(40)).await;
         probe_write.abort();
         let _ = probe_write.await;
-        // Let the child drain so the Chat write completes, then the actor sees
-        // the cancelled queued probe before attempting any byte.
+        // Keep the cancelled probe queued past its 250 ms probe deadline, then
+        // let the actor dequeue it: cancellation before any write attempt must
+        // win over the expired-deadline kill path and leave the process usable.
+        let target_delay = Duration::from_millis(320);
+        if let Some(remaining) = target_delay.checked_sub(probe_submitted.elapsed()) {
+            sleep(remaining).await;
+        }
         std::fs::write(&release, "go").unwrap();
         let chat_result = timeout(Duration::from_secs(2), chat_write)
             .await
@@ -7083,15 +8204,208 @@ while True:
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn nonblocking_setup_failure_aborts_spawn_and_never_launches_adapter_without_budget() {
-        struct FailureReset;
-        impl Drop for FailureReset {
-            fn drop(&mut self) {
-                configure_stdin_nonblock_failure_for_test(false);
-            }
+    async fn probe_queue_wait_respects_absolute_deadline_for_sync_and_async() {
+        let work = TempDir::new().unwrap();
+        let ready = work.path().join("queue-full-ready.pid");
+        let script = work.path().join("queue-full.py");
+        blocking_ready_script(&script, &ready, "time.sleep(120)\n");
+        let process = Arc::new(
+            BoundedStdioProcess::spawn(Command::new(&script), StdioShutdownPolicy::default())
+                .unwrap(),
+        );
+        let pid = process.pid().unwrap() as i32;
+        wait_file(&ready, "queue-full fake ready").await;
+        // Occupy the writer actor with one Chat frame that partial-writes and
+        // blocks on the stopped-reader pipe, then fill the bounded queue.
+        let hold_process = Arc::clone(&process);
+        let hold = tokio::spawn(async move {
+            hold_process
+                .write_async(vec![b'c'; 8192], StdioWritePolicy::Chat)
+                .await
+        });
+        sleep(Duration::from_millis(80)).await;
+        let mut queued = Vec::new();
+        for _ in 0..32 {
+            let queued_process = Arc::clone(&process);
+            queued.push(tokio::spawn(async move {
+                queued_process
+                    .write_async(vec![b'q'; 64], StdioWritePolicy::Chat)
+                    .await
+            }));
         }
-        configure_stdin_nonblock_failure_for_test(true);
-        let _reset = FailureReset;
+        sleep(Duration::from_millis(120)).await;
+        assert!(!process.has_exited());
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let sync_started = Instant::now();
+        let sync_error =
+            process.write_stdin_bounded(b"sync-probe\n", Duration::from_millis(250), &never);
+        let sync_elapsed = sync_started.elapsed();
+        assert!(sync_error.is_err());
+        assert_eq!(sync_error.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            sync_elapsed >= Duration::from_millis(200) && sync_elapsed < Duration::from_millis(900),
+            "sync probe queue wait did not honor absolute budget: {sync_elapsed:?}"
+        );
+        let async_started = Instant::now();
+        let async_result = timeout(
+            Duration::from_secs(1),
+            process.write_async(b"async-probe\n".to_vec(), StdioWritePolicy::Probe),
+        )
+        .await
+        .expect("async probe queue wait exceeded outer bound");
+        let async_elapsed = async_started.elapsed();
+        let async_error = async_result.expect_err("async probe queue wait must time out");
+        assert_eq!(
+            async_error.kind(),
+            clowder_daemon::adapter::StdioWriteErrorKind::TimedOut
+        );
+        assert!(
+            async_elapsed >= Duration::from_millis(200)
+                && async_elapsed < Duration::from_millis(900),
+            "async probe queue wait did not honor absolute budget: {async_elapsed:?}"
+        );
+        process.terminate_now();
+        hold.abort();
+        for task in queued {
+            task.abort();
+        }
+        let _ = timeout(Duration::from_secs(2), process.shutdown()).await;
+        wait_reaped(pid, "queue-full fake child").await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reaped_child_with_stdin_holding_descendant_rejects_late_writes_without_signals() {
+        let work = TempDir::new().unwrap();
+        let parent_pid_file = work.path().join("late-parent.pid");
+        let child_pid_file = work.path().join("late-child.pid");
+        let script = work.path().join("late-descendant.py");
+        let body = format!(
+            r#"#!/usr/bin/python3
+import os, subprocess, sys, time
+with open({parent:?}, 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))
+subprocess.Popen(
+    [sys.executable, '-c', 'import os,sys,time\nopen(sys.argv[1], "w").write(str(os.getpid()))\ntime.sleep(120)\n', {child:?}],
+    start_new_session=True,
+)
+deadline = time.time() + 5
+while not os.path.exists({child:?}) and time.time() < deadline:
+    time.sleep(0.01)
+sys.exit(0)
+"#,
+            parent = parent_pid_file.display().to_string(),
+            child = child_pid_file.display().to_string()
+        );
+        write_script(&script, &body);
+        let audit_start = begin_process_signal_audit_for_test();
+        let process = Arc::new(
+            BoundedStdioProcess::spawn(Command::new(&script), StdioShutdownPolicy::default())
+                .unwrap(),
+        );
+        let pid = process.pid().unwrap() as i32;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !process.has_exited() {
+            assert!(Instant::now() < deadline, "reaped child was not noticed");
+            sleep(Duration::from_millis(5)).await;
+        }
+        let child_deadline = Instant::now() + Duration::from_secs(2);
+        while !child_pid_file.exists() {
+            assert!(
+                Instant::now() < child_deadline,
+                "late write descendant pid marker timeout"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+        let descendant_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process_dead(pid));
+        let chat_error = process
+            .write_async(b"late-chat\n".to_vec(), StdioWritePolicy::Chat)
+            .await
+            .expect_err("late Chat write after child reap must fail");
+        assert_eq!(
+            chat_error.kind(),
+            clowder_daemon::adapter::StdioWriteErrorKind::Closed
+        );
+        let probe_error = process
+            .write_async(b"late-probe\n".to_vec(), StdioWritePolicy::Probe)
+            .await
+            .expect_err("late Probe write after child reap must fail");
+        assert_eq!(
+            probe_error.kind(),
+            clowder_daemon::adapter::StdioWriteErrorKind::Closed
+        );
+        let never = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            process
+                .write_stdin_bounded(b"late-sync\n", Duration::from_millis(100), &never)
+                .is_err()
+        );
+        assert!(process.write_stdin(b"late-sync\n").is_err());
+        process.terminate_now();
+        let _ = timeout(Duration::from_secs(1), process.shutdown()).await;
+        drop(process);
+        let audit = take_process_signal_audit_for_test(audit_start);
+        assert!(
+            audit.iter().all(|target| *target != pid && *target != -pid),
+            "reaped PID {pid} was signalled on late write/stop: {audit:?}"
+        );
+        assert!(
+            !process_dead(descendant_pid),
+            "descendant holding stdin must still be alive after late writes"
+        );
+        unsafe {
+            libc::kill(descendant_pid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !process_dead(descendant_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "late-write descendant {descendant_pid} did not exit"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn partial_chat_write_cancel_fails_closed_and_reaps_connection() {
+        let work = TempDir::new().unwrap();
+        let ready = work.path().join("partial-chat-ready.pid");
+        let script = work.path().join("partial-chat.py");
+        blocking_ready_script(&script, &ready, "time.sleep(120)\n");
+        let process = Arc::new(
+            BoundedStdioProcess::spawn(Command::new(&script), StdioShutdownPolicy::default())
+                .unwrap(),
+        );
+        let pid = process.pid().unwrap() as i32;
+        wait_file(&ready, "partial-chat fake ready").await;
+        let writer_process = Arc::clone(&process);
+        let writing = tokio::spawn(async move {
+            writer_process
+                .write_async(vec![b'p'; 16384], StdioWritePolicy::Chat)
+                .await
+        });
+        sleep(Duration::from_millis(80)).await;
+        assert!(!process.has_exited());
+        writing.abort();
+        let _ = writing.await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !process.has_exited() {
+            assert!(
+                Instant::now() < deadline,
+                "partial Chat write cancel did not fail closed and stop connection"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+        wait_reaped(pid, "partial-chat killed child").await;
+        let _ = timeout(Duration::from_secs(1), process.shutdown()).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn nonblocking_setup_failure_aborts_spawn_and_never_launches_adapter_without_budget() {
         let work = TempDir::new().unwrap();
         let started = work.path().join("nonblock-started.pid");
         let script = work.path().join("nonblock.py");
@@ -7100,6 +8414,18 @@ while True:
             started.display().to_string()
         );
         write_script(&script, &body);
+        struct FailureReset {
+            script: std::path::PathBuf,
+        }
+        impl Drop for FailureReset {
+            fn drop(&mut self) {
+                configure_stdin_nonblock_failure_for_test(&self.script, false);
+            }
+        }
+        configure_stdin_nonblock_failure_for_test(&script, true);
+        let _reset = FailureReset {
+            script: script.clone(),
+        };
         let error =
             BoundedStdioProcess::spawn(Command::new(&script), StdioShutdownPolicy::default())
                 .expect_err("non-blocking setup failure must abort spawn");
@@ -7119,7 +8445,7 @@ while True:
                 sleep(Duration::from_millis(5)).await;
             }
         }
-        configure_stdin_nonblock_failure_for_test(false);
+        configure_stdin_nonblock_failure_for_test(&script, false);
         let process =
             BoundedStdioProcess::spawn(Command::new(&script), StdioShutdownPolicy::default())
                 .expect("spawn succeeds after failure injection is reset");
@@ -7131,8 +8457,6 @@ while True:
         // Factory-level proof: a Codex probe whose app-server spawn fails the
         // non-blocking setup returns tool_unavailable without launching an
         // adapter, then succeeds once the failure is removed.
-        configure_stdin_nonblock_failure_for_test(true);
-        let _reset_factory = FailureReset;
         let launch_log = work.path().join("factory-app-server.log");
         let factory_script = work.path().join("factory-codex.py");
         let factory_body = format!(
@@ -7165,6 +8489,18 @@ for line in sys.stdin:
             log = launch_log.display().to_string()
         );
         write_script(&factory_script, &factory_body);
+        configure_stdin_nonblock_failure_for_test(&factory_script, true);
+        struct FactoryFailureReset {
+            script: std::path::PathBuf,
+        }
+        impl Drop for FactoryFailureReset {
+            fn drop(&mut self) {
+                configure_stdin_nonblock_failure_for_test(&self.script, false);
+            }
+        }
+        let _factory_reset = FactoryFailureReset {
+            script: factory_script.clone(),
+        };
         let canonical_root = std::fs::canonicalize(work.path()).unwrap();
         let root = canonical_root.join("factory-codex-root");
         std::fs::create_dir_all(&root).unwrap();
@@ -7238,7 +8574,7 @@ for line in sys.stdin:
         while !tasks.is_empty() {
             tasks.join_next().await.unwrap().unwrap();
         }
-        configure_stdin_nonblock_failure_for_test(false);
+        configure_stdin_nonblock_failure_for_test(&factory_script, false);
         assert!(coordinator.dispatch(
             Arc::clone(&registry),
             request("req_nonblock_ok"),
@@ -7283,7 +8619,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn reaped_child_never_receives_late_write_failure_or_stop_signals() {
         let work = TempDir::new().unwrap();
-        begin_process_signal_audit_for_test();
+        let audit_start = begin_process_signal_audit_for_test();
         let exit_script = work.path().join("exit-now.sh");
         write_script(&exit_script, "#!/bin/sh\nexit 0\n");
         let process =
@@ -7306,7 +8642,7 @@ for line in sys.stdin:
         let _ = process.write_stdin(b"late-frame\n");
         process.terminate_now();
         let _ = timeout(Duration::from_secs(1), process.shutdown()).await;
-        let audit_after_process = take_process_signal_audit_for_test();
+        let audit_after_process = take_process_signal_audit_for_test(audit_start);
         assert!(
             audit_after_process
                 .iter()
@@ -7316,7 +8652,7 @@ for line in sys.stdin:
 
         // Same via StdioTransport.stop_blocking after the child already exited
         // and was reaped.
-        begin_process_signal_audit_for_test();
+        let transport_audit_start = begin_process_signal_audit_for_test();
         let transport =
             StdioTransport::spawn(Command::new(&exit_script), StdioShutdownPolicy::default())
                 .unwrap();
@@ -7327,7 +8663,7 @@ for line in sys.stdin:
             sleep(Duration::from_millis(5)).await;
         }
         transport.stop_blocking();
-        let audit_after_transport = take_process_signal_audit_for_test();
+        let audit_after_transport = take_process_signal_audit_for_test(transport_audit_start);
         assert!(
             audit_after_transport
                 .iter()
@@ -7473,7 +8809,7 @@ time.sleep(120)
 mod hermes_cleanup_ownership_tests {
     use super::*;
     use clowder_daemon::acp::{
-        HermesLaunchOptions, active_hermes_cleanup_records, launch_hermes_with,
+        HermesLaunchOptions, active_hermes_cleanup_records_for_home, launch_hermes_with,
     };
     use clowder_daemon::adapter::{
         AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose, AdapterRegistry,
@@ -7666,8 +9002,7 @@ for line in sys.stdin:
         let (outbound, mut rx) = mpsc::channel(32);
         let (_conn_tx, conn_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
-        let baseline = active_hermes_cleanup_records();
-        let mut max_observed = baseline;
+        let mut max_observed = 0usize;
         for round in 0..20 {
             let request_id = format!("req_normal_error_{round}");
             assert!(coordinator.dispatch(
@@ -7690,11 +9025,11 @@ for line in sys.stdin:
             .await
             .unwrap_or_else(|_| panic!("round {round}: normal error response timeout"));
             assert!(!response.ok, "{response:?}");
-            let observed = active_hermes_cleanup_records();
+            let observed = registry.cleanup_scope().record_count();
             max_observed = max_observed.max(observed);
             assert!(
-                observed <= baseline + 2,
-                "round {round}: cleanup records accumulated: baseline={baseline}, observed={observed}"
+                observed <= 2,
+                "round {round}: owner-scoped cleanup records accumulated: observed={observed}"
             );
         }
         while !tasks.is_empty() {
@@ -7703,12 +9038,7 @@ for line in sys.stdin:
                 .expect("task join timeout");
         }
         assert!(
-            active_hermes_cleanup_records() <= baseline,
-            "completed normal cleanups left records: baseline={baseline}, now={}",
-            active_hermes_cleanup_records()
-        );
-        assert!(
-            max_observed <= baseline + 2,
+            max_observed <= 2,
             "cleanup records grew unbounded: max={max_observed}"
         );
         registry.shutdown_shared().await;
@@ -7726,14 +9056,6 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn hermes_launch_early_exit_cleanup_is_owner_awaited_bounded_and_releases_permits() {
-        struct FailureReset;
-        impl Drop for FailureReset {
-            fn drop(&mut self) {
-                configure_stdin_nonblock_failure_for_test(false);
-            }
-        }
-        configure_stdin_nonblock_failure_for_test(true);
-        let _reset = FailureReset;
         let work = TempDir::new().unwrap();
         let (config_source, installs_source) = hermes_sources(&work);
         let script = work.path().join("hermes-early-exit.py");
@@ -7766,6 +9088,18 @@ for line in sys.stdin:
         send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': 'unknown'}})
 "#,
         );
+        struct FailureReset {
+            script: std::path::PathBuf,
+        }
+        impl Drop for FailureReset {
+            fn drop(&mut self) {
+                configure_stdin_nonblock_failure_for_test(&self.script, false);
+            }
+        }
+        configure_stdin_nonblock_failure_for_test(&script, true);
+        let _reset = FailureReset {
+            script: script.clone(),
+        };
         let (def, _root) = hermes_def(
             &work,
             "hermes-early-exit",
@@ -7782,7 +9116,6 @@ for line in sys.stdin:
         let (outbound, mut rx) = mpsc::channel(32);
         let (_conn_tx, conn_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
-        let baseline = active_hermes_cleanup_records();
         for round in 0..12 {
             let request_id = format!("req_early_exit_{round}");
             assert!(coordinator.dispatch(
@@ -7805,11 +9138,6 @@ for line in sys.stdin:
             .await
             .unwrap_or_else(|_| panic!("early exit round {round}: response timeout"));
             assert!(!response.ok, "{response:?}");
-            let observed = active_hermes_cleanup_records();
-            assert!(
-                observed <= baseline + 2,
-                "early exit round {round}: cleanup records accumulated: baseline={baseline}, observed={observed}"
-            );
             assert!(
                 registry.cleanup_scope().record_count() <= 2,
                 "early exit round {round}: connection cleanup records accumulated: {}",
@@ -7823,9 +9151,9 @@ for line in sys.stdin:
                 .await
                 .expect("early exit task join timeout");
         }
-        assert!(active_hermes_cleanup_records() <= baseline);
+        assert!(registry.cleanup_scope().record_count() <= 2);
 
-        configure_stdin_nonblock_failure_for_test(false);
+        configure_stdin_nonblock_failure_for_test(&_reset.script, false);
         let request_id = "req_early_exit_recovered";
         assert!(coordinator.dispatch(
             Arc::clone(&registry),
@@ -7852,7 +9180,7 @@ for line in sys.stdin:
                 .await
                 .expect("recovered task join timeout");
         }
-        assert!(active_hermes_cleanup_records() <= baseline);
+        assert!(registry.cleanup_scope().record_count() <= 2);
         let permits = coordinator.available_permits();
         assert_eq!(permits.check_exec_available, 4, "{permits:?}");
         registry.shutdown_shared().await;
@@ -7912,7 +9240,7 @@ for line in sys.stdin:
         )
         .replace("__MARKER__", &format!("{:?}", marker.display().to_string()));
         write_script(&chat_script, &chat_body);
-        let (def_chat, _chat_root) = hermes_def(
+        let (def_chat, chat_root) = hermes_def(
             &work,
             "hermes-chat-cleanup",
             &chat_script,
@@ -7955,9 +9283,18 @@ for line in sys.stdin:
             process_running(stubborn_pid),
             "unrelated chat cleanup should still be in its grace window"
         );
+        let chat_home = {
+            let sessions = chat_root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+            let entries: Vec<_> = std::fs::read_dir(&sessions)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .collect();
+            assert_eq!(entries.len(), 1, "expected one isolated chat session");
+            entries[0].path().join("home").join(".hermes")
+        };
         assert!(
-            active_hermes_cleanup_records() >= 1,
-            "chat teardown cleanup was not tracked while active"
+            active_hermes_cleanup_records_for_home(&chat_home) >= 1,
+            "chat teardown cleanup was not tracked while active for its own home"
         );
 
         // A probe on another Hermes instance whose launch is cancelled
