@@ -1982,9 +1982,17 @@ impl BoundedStdioProcess {
                 }
             };
             let result = std::io::Write::write_all(stdin, bytes);
-            if result.is_ok() && (self.stdin_closed.load(Ordering::Acquire) || cancelled()) {
+            if result.is_ok() {
+                if self.stdin_closed.load(Ordering::Acquire) || cancelled() {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin write cancelled"));
+                }
+                if Instant::now() >= deadline {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_timeout_error());
+                }
+            } else {
                 self.poison_stdin_locked(&mut guard);
-                return Err(stdin_closed_error("stdin write cancelled"));
             }
             return result;
         }

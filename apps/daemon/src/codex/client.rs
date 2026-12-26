@@ -27,11 +27,11 @@ use super::types::{
 };
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
-const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
-/// Bounded wait for the real reap result of an in-flight background shutdown.
-/// `BoundedStdioProcess::shutdown()` is bounded by `eof_grace + term_grace`
-/// (~2.2s); this leaves margin without the old 5s/10s Drop stalls.
-const BLOCKING_STOP_WAIT: Duration = Duration::from_secs(3);
+/// Bounded wait used by synchronous finish paths for an in-progress cleanup
+/// executor. Exhausting the budget never marks shutdown/reclamation complete;
+/// the dedicated cleanup executor keeps waiting for the real reap and removes
+/// the session directory only afterwards.
+pub(super) const BLOCKING_STOP_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 struct PendingResponse {
@@ -133,9 +133,25 @@ impl std::fmt::Debug for CodexClient {
 
 impl Drop for CodexClient {
     fn drop(&mut self) {
-        // Cancellation/drop path: stop and reap the child synchronously so no
-        // reader/dispatcher task can keep the process or directory alive.
-        self.shutdown_blocking();
+        // Cancellation/drop path: publish the stop state immediately and hand
+        // the potentially blocking stop/reap to a dedicated executor thread so
+        // dropping on a Tokio worker never waits for process exit.
+        close_all(&self.state, CodexClientError::Closed);
+        if self.state.shutdown_done.load(Ordering::SeqCst) {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let fallback_state = Arc::clone(&self.state);
+        let spawned = std::thread::Builder::new()
+            .name("clowder-codex-client-drop".to_owned())
+            .spawn(move || stop_and_finalize_state(&state));
+        if spawned.is_err() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || stop_and_finalize_state(&fallback_state)));
+            } else {
+                stop_and_finalize_state(&fallback_state);
+            }
+        }
     }
 }
 
@@ -386,8 +402,9 @@ impl CodexClient {
 
     /// Bounded shutdown: the transport performs EOF → SIGTERM → SIGKILL with
     /// deadlines, then pending requests fail closed. `shutdown_done` is only
-    /// set after transport shutdown, close_all and dispatcher abort complete,
-    /// so a cancelled call is completed by the next caller.
+    /// set after transport shutdown (confirmed stop/reap), close_all and
+    /// dispatcher abort complete, so a cancelled call is completed by the next
+    /// caller.
     pub async fn shutdown(&self) {
         let _guard = self.state.shutdown_lock.lock().await;
         if self.state.shutdown_done.load(Ordering::SeqCst) {
@@ -395,55 +412,49 @@ impl CodexClient {
         }
         let transport = Arc::clone(&self.state.transport);
         transport.shutdown().await;
-        close_all(&self.state, CodexClientError::Closed);
-        let dispatcher = self
-            .state
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.abort();
-        }
-        let reader = self
-            .state
-            .reader_thread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(reader) = reader {
-            let join = tokio::task::spawn_blocking(move || {
-                let _ = reader.join();
-            });
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, join).await;
-        }
-        self.state.shutdown_done.store(true, Ordering::SeqCst);
+        finalize_shutdown_state(&self.state);
     }
 
-    /// Synchronous bounded shutdown for Drop/cancellation/finish paths. The
-    /// transport stops and reaps the process before `close_all` wakes pending
-    /// requests and before callers remove the session directory.
-    pub fn shutdown_blocking(&self) {
-        self.state.transport.stop_blocking();
+    /// Publish the connection stop state synchronously without waiting for the
+    /// actual process stop/reap. Closes the send gate, fails pending requests
+    /// and closes notification streams so no new work can enter the transport.
+    pub(super) fn publish_stop(&self) {
         close_all(&self.state, CodexClientError::Closed);
-        let dispatcher = self
-            .state
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.abort();
-        }
-        let reader = self
-            .state
-            .reader_thread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        drop(reader);
-        self.state.shutdown_done.store(true, Ordering::SeqCst);
     }
+
+    /// Dedicated blocking cleanup executor path: stop and reap the child
+    /// before finalizing shutdown. Must only be called from a non-worker
+    /// cleanup thread (or explicit blocking test thread).
+    pub(super) fn stop_and_finalize_blocking(&self) {
+        stop_and_finalize_state(&self.state);
+    }
+}
+
+fn finalize_shutdown_state(state: &Arc<ClientState>) {
+    close_all(state, CodexClientError::Closed);
+    let dispatcher = state
+        .dispatcher
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(dispatcher) = dispatcher {
+        dispatcher.abort();
+    }
+    let reader = state
+        .reader_thread
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(reader);
+    state.shutdown_done.store(true, Ordering::SeqCst);
+}
+
+fn stop_and_finalize_state(state: &Arc<ClientState>) {
+    // Trait contract: `stop_blocking` only returns after the child is stopped
+    // and reaped, so `shutdown_done` and any following directory cleanup are
+    // ordered after process termination.
+    state.transport.stop_blocking();
+    finalize_shutdown_state(state);
 }
 
 fn close_all(state: &Arc<ClientState>, error: CodexClientError) {
@@ -474,7 +485,7 @@ fn close_all(state: &Arc<ClientState>, error: CodexClientError) {
         std::mem::take(&mut *pending)
     };
     for entry in pending.values() {
-        entry.complete(Err(error));
+        entry.complete(Err(reason));
     }
 }
 
@@ -510,6 +521,7 @@ struct SendState {
 struct SendGateState {
     closed: Option<CodexClientError>,
     active: Vec<Weak<SendControl>>,
+    stop_scheduled: bool,
 }
 
 struct SendGate {
@@ -522,6 +534,7 @@ impl SendGate {
             state: Mutex::new(SendGateState {
                 closed: None,
                 active: Vec::new(),
+                stop_scheduled: false,
             }),
         }
     }
@@ -567,6 +580,22 @@ impl SendGate {
             weak.upgrade()
                 .is_some_and(|active| !Arc::ptr_eq(&active, control))
         });
+    }
+
+    /// Claim the single connection-stop schedule for this gate. Multiple
+    /// cancelled sends on the same connection must not spawn duplicate stop
+    /// workers.
+    fn claim_stop_schedule(&self) -> bool {
+        let mut gate = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gate.stop_scheduled {
+            false
+        } else {
+            gate.stop_scheduled = true;
+            true
+        }
     }
 
     fn close(&self, error: CodexClientError) {
@@ -628,19 +657,32 @@ impl SendControl {
     }
 
     fn cancel(self: &Arc<Self>) {
-        let writing = {
+        // Do not hold control.state while acquiring the shared gate: keep the
+        // existing lock order gate -> control.state everywhere.
+        let poison_connection = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.cancelled {
-                return;
+            if !state.cancelled {
+                state.cancelled = true;
+                self.cancelled_flag.store(true, Ordering::Release);
             }
-            state.cancelled = true;
-            self.cancelled_flag.store(true, Ordering::Release);
+            // An in-flight write means the stream can contain a partial or
+            // cancelled frame, so the whole connection must stop accepting
+            // send permission synchronously before cancel returns. A queued
+            // send that never obtained the permit only cancels itself and
+            // leaves the healthy transport usable.
             state.writing
         };
-        if writing {
+        if !poison_connection {
+            return;
+        }
+        // Synchronously close the shared send gate so another sender cannot
+        // acquire permission while the stop worker is still pending.
+        self.gate.close(CodexClientError::Closed);
+        let schedule_stop = self.gate.claim_stop_schedule();
+        if schedule_stop {
             // Publish cancellation immediately, then move the potentially
             // blocking stop/reap into an independent blocking thread so the
             // Tokio worker never waits on stdin locks or process exit.
@@ -849,7 +891,6 @@ struct StdioProcessState {
     stopped: bool,
     shutdown_task: Option<std::thread::JoinHandle<()>>,
     notify: Arc<Notify>,
-    wait_exhausted: bool,
 }
 
 struct StdioShared {
@@ -873,7 +914,31 @@ impl std::fmt::Debug for StdioTransport {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        self.stop_blocking();
+        let shared = Arc::clone(&self.shared);
+        let should_spawn = {
+            let guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !guard.stopped && !guard.started
+        };
+        if !should_spawn {
+            // An already-started graceful/force stop worker owns the process
+            // and will mark stopped; never wait for another stop task here.
+            return;
+        }
+        let fallback = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("clowder-codex-transport-drop".to_owned())
+            .spawn(move || stop_stdio_blocking(&shared));
+        if spawned.is_err() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || stop_stdio_blocking(&fallback)));
+            } else {
+                stop_stdio_blocking(&fallback);
+            }
+        }
     }
 }
 
@@ -897,7 +962,6 @@ impl StdioTransport {
                     stopped: false,
                     shutdown_task: None,
                     notify: Arc::new(Notify::new()),
-                    wait_exhausted: false,
                 }),
                 ready: Condvar::new(),
             }),
@@ -1103,60 +1167,52 @@ impl CodexTransport for StdioTransport {
     }
 
     fn stop_blocking(&self) {
-        let deadline = Instant::now() + BLOCKING_STOP_WAIT;
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if guard.stopped {
-                return;
-            }
-            if !guard.started {
-                guard.started = true;
-                if let Some(process) = guard.process.take() {
-                    drop(guard);
-                    // Explicitly force-kill and reap synchronously so an
-                    // in-flight send holding an Arc clone cannot delay stop.
-                    process.force_kill_blocking();
-                    let notify = {
-                        let mut guard = self
-                            .shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.stopped = true;
-                        Arc::clone(&guard.notify)
-                    };
-                    self.shared.ready.notify_all();
-                    notify.notify_waiters();
-                    return;
-                }
-                guard.stopped = true;
-                let notify = Arc::clone(&guard.notify);
+        stop_stdio_blocking(&self.shared);
+    }
+}
+
+/// Stop/reap the stdio child before returning. If a graceful or force stop
+/// worker already owns the process, wait until it confirms the real reap;
+/// never return early while the process state is unconfirmed.
+fn stop_stdio_blocking(shared: &Arc<StdioShared>) {
+    let mut guard = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if guard.stopped {
+            return;
+        }
+        if !guard.started {
+            guard.started = true;
+            if let Some(process) = guard.process.take() {
                 drop(guard);
-                self.shared.ready.notify_all();
+                // Explicitly force-kill and reap synchronously so an
+                // in-flight send holding an Arc clone cannot delay stop.
+                process.force_kill_blocking();
+                let notify = {
+                    let mut guard = shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.stopped = true;
+                    Arc::clone(&guard.notify)
+                };
+                shared.ready.notify_all();
                 notify.notify_waiters();
                 return;
             }
-            if guard.wait_exhausted {
-                // A prior blocking caller already hit the bound; never make
-                // repeated Drop/shutdown calls wait again indefinitely.
-                return;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                guard.wait_exhausted = true;
-                return;
-            }
-            let (next, _) = self
-                .shared
-                .ready
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = next;
+            guard.stopped = true;
+            let notify = Arc::clone(&guard.notify);
+            drop(guard);
+            shared.ready.notify_all();
+            notify.notify_waiters();
+            return;
         }
+        guard = shared
+            .ready
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 

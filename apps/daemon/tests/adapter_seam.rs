@@ -1621,6 +1621,10 @@ elif mode == "full-pipe-then-stop":
         time.sleep(0.005)
     time.sleep(30)
 elif mode == "slow-reader":
+    if len(sys.argv) > 3:
+        with open(sys.argv[3], "w") as handle:
+            handle.write("ready")
+            handle.flush()
     with open(sys.argv[2], "wb") as handle:
         while True:
             chunk = os.read(0, 4096)
@@ -1629,6 +1633,20 @@ elif mode == "slow-reader":
             handle.write(chunk)
             handle.flush()
             time.sleep(0.01)
+elif mode == "cancel-full-pipe":
+    os.read(0, 1)
+    with open(sys.argv[2], "w") as handle:
+        handle.write("started")
+        handle.flush()
+    while not os.path.exists(sys.argv[3]):
+        time.sleep(0.005)
+    with open(sys.argv[4], "wb") as handle:
+        while True:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                break
+            handle.write(chunk)
+            handle.flush()
 "#,
     )
     .unwrap();
@@ -1806,6 +1824,77 @@ async fn bounded_stdio_process_write_stdin_timeout_on_non_reading_child_and_pois
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bounded_stdio_process_cancellation_predicate_preempts_full_pipe_writer() {
+    let work = TempDir::new().unwrap();
+    let started = work.path().join("cancel-full-pipe.started");
+    let release = work.path().join("cancel-full-pipe.release");
+    let received = work.path().join("cancel-full-pipe.bin");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("cancel-full-pipe")
+        .arg(&started)
+        .arg(&release)
+        .arg(&received);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let payload = vec![b'a'; 512 * 1024];
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let writer_process = Arc::clone(&process);
+    let writer_payload = payload.clone();
+    let writer_cancelled = Arc::clone(&cancelled);
+    let writer = std::thread::spawn(move || {
+        writer_process.write_stdin_until(
+            &writer_payload,
+            Instant::now() + Duration::from_secs(10),
+            || writer_cancelled.load(Ordering::Acquire),
+        )
+    });
+    wait_for_marker(&started, Duration::from_secs(2));
+    // Let the writer fill the pipe completely while the child stops reading.
+    std::thread::sleep(Duration::from_millis(100));
+    let cancel_started = Instant::now();
+    cancelled.store(true, Ordering::Release);
+    let writer_result = writer.join().expect("cancelled writer thread must finish");
+    assert_eq!(
+        writer_result
+            .expect_err("cancellation predicate must preempt the full-pipe writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(500),
+        "cancellation predicate must preempt a full-pipe writer promptly; elapsed={:?}",
+        cancel_started.elapsed()
+    );
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("cancelled full-pipe write must stay poison-closed");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+
+    std::fs::write(&release, "go").unwrap();
+    process.shutdown().await;
+    let bytes = std::fs::read(&received).expect("child-recorded stdin must be readable");
+    assert!(
+        !bytes.is_empty(),
+        "full-pipe writer must have written bytes"
+    );
+    assert!(
+        payload.starts_with(&bytes),
+        "cancelled writer must not have written extra bytes beyond the payload prefix"
+    );
+    assert!(
+        bytes.len() < payload.len(),
+        "cancellation must preempt before the entire payload is written"
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_stdin() {
     let work = TempDir::new().unwrap();
@@ -1987,6 +2076,7 @@ async fn bounded_stdio_process_concurrent_writers_share_absolute_deadlines() {
 async fn bounded_stdio_process_short_writer_deadline_holds_across_partial_writes() {
     let work = TempDir::new().unwrap();
     let received = work.path().join("slow-reader.bin");
+    let reader_ready = work.path().join("slow-reader.ready");
     let script = write_controlled_stdio_script(work.path());
     let policy = StdioShutdownPolicy {
         eof_grace: Duration::from_millis(40),
@@ -1994,8 +2084,9 @@ async fn bounded_stdio_process_short_writer_deadline_holds_across_partial_writes
         poll_interval: Duration::from_millis(10),
     };
     let mut cmd = Command::new(&script);
-    cmd.arg("slow-reader").arg(&received);
+    cmd.arg("slow-reader").arg(&received).arg(&reader_ready);
     let process = BoundedStdioProcess::spawn(cmd, policy).unwrap();
+    wait_for_marker(&reader_ready, Duration::from_secs(2));
     let payload = vec![b'a'; 1024 * 1024];
     let started = Instant::now();
     let error = process

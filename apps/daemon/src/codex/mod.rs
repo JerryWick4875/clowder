@@ -16,6 +16,7 @@ pub mod types;
 pub use client::{CodexClient, StdioTransport, configure_controlled_env};
 pub use types::*;
 
+use self::client::BLOCKING_STOP_WAIT;
 use self::interaction::{InteractionRegistry, InteractionTransport, form_unavailable};
 use self::interrupt::{
     AckFailureDecision, CleanupTrigger, InterruptCoordinator, InterruptDiagnostic, InterruptGate,
@@ -26,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -444,14 +445,167 @@ impl SessionLaunchGuard {
 
 impl Drop for SessionLaunchGuard {
     fn drop(&mut self) {
-        // Process first, directory second.
-        if let Some(transport) = self.transport.take() {
-            transport.stop_blocking();
-        }
-        if let Some(env) = self.env.take() {
-            env.cleanup_on_failure();
+        let transport = self.transport.take();
+        let env = self.env.take();
+        // Process first, directory second. The stop/reap and directory
+        // cleanup run on a dedicated executor so cancellation/drop on a Tokio
+        // worker never waits for process termination.
+        let Some(transport) = transport else {
+            if let Some(env) = env {
+                env.cleanup_on_failure();
+            }
+            return;
+        };
+        let fallback_transport = Arc::clone(&transport);
+        let fallback_env = env.clone();
+        let spawned = std::thread::Builder::new()
+            .name("clowder-codex-launch-cleanup".to_owned())
+            .spawn(move || {
+                transport.stop_blocking();
+                if let Some(env) = env {
+                    env.cleanup_on_failure();
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || {
+                    fallback_transport.stop_blocking();
+                    if let Some(env) = fallback_env {
+                        env.cleanup_on_failure();
+                    }
+                }));
+            } else {
+                fallback_transport.stop_blocking();
+                if let Some(env) = fallback_env {
+                    env.cleanup_on_failure();
+                }
+            }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum CleanupMode {
+    Graceful,
+    Force,
+}
+
+#[derive(Default)]
+struct CleanupStatus {
+    started: bool,
+    completed: bool,
+}
+
+/// One-shot cleanup coordination shared by cancellation/Drop and async
+/// fail-closed callers. Only the thread/task that claims `started` performs
+/// stop/reap + directory removal after confirmed reclamation; everyone else
+/// waits for `completed` only when they explicitly need the result.
+struct CleanupGate {
+    status: Mutex<CleanupStatus>,
+    condvar: Condvar,
+    notify: tokio::sync::Notify,
+}
+
+impl CleanupGate {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(CleanupStatus::default()),
+            condvar: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn claim(&self) -> bool {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.started {
+            false
+        } else {
+            status.started = true;
+            true
+        }
+    }
+
+    fn complete(&self) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.completed = true;
+        }
+        self.condvar.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_async(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .completed
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if status.completed {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .condvar
+                .wait_timeout(status, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status = next;
+        }
+    }
+}
+
+fn run_cleanup_executor(
+    client: Arc<CodexClient>,
+    env: CodexSessionEnvironment,
+    gate: Arc<CleanupGate>,
+    mode: CleanupMode,
+) {
+    match mode {
+        CleanupMode::Force => client.stop_and_finalize_blocking(),
+        CleanupMode::Graceful => {
+            let fallback = Arc::clone(&client);
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    runtime.block_on(async move {
+                        client.shutdown().await;
+                    });
+                }
+                Err(_) => fallback.stop_and_finalize_blocking(),
+            }
+        }
+    }
+    // Directory removal is strictly ordered after confirmed stop/reap.
+    env.cleanup_after_shutdown();
+    gate.complete();
 }
 
 struct FailClosedScope {
@@ -461,6 +615,7 @@ struct FailClosedScope {
     interactions: Arc<InteractionRegistry>,
     interrupts: Arc<InterruptCoordinator>,
     lock: tokio::sync::Mutex<()>,
+    cleanup_gate: Arc<CleanupGate>,
 }
 
 impl FailClosedScope {
@@ -492,17 +647,60 @@ impl FailClosedScope {
         }
     }
 
+    fn launch_cleanup_executor(&self, mode: CleanupMode) {
+        let client = Arc::clone(&self.client);
+        let env = self.env.clone();
+        let gate = Arc::clone(&self.cleanup_gate);
+        let fallback_client = Arc::clone(&self.client);
+        let fallback_env = self.env.clone();
+        let fallback_gate = Arc::clone(&self.cleanup_gate);
+        let spawned = std::thread::Builder::new()
+            .name("clowder-codex-cleanup".to_owned())
+            .spawn(move || run_cleanup_executor(client, env, gate, mode));
+        if spawned.is_err() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || {
+                    run_cleanup_executor(fallback_client, fallback_env, fallback_gate, mode);
+                }));
+            } else {
+                run_cleanup_executor(fallback_client, fallback_env, fallback_gate, mode);
+            }
+        }
+    }
+
     pub(super) async fn shutdown_and_cleanup(&self) {
         let _guard = self.lock.lock().await;
         self.mark_retired();
-        self.client.shutdown().await;
-        self.env.cleanup_after_shutdown();
+        // Publish the stop state immediately, then hand the actual
+        // stop/wait/reap/directory cleanup to the dedicated cleanup executor.
+        self.client.publish_stop();
+        if self.cleanup_gate.claim() {
+            self.launch_cleanup_executor(CleanupMode::Graceful);
+        }
+        self.cleanup_gate.wait_async().await;
     }
 
-    pub(super) fn shutdown_blocking(&self) {
+    /// Cancellation/Drop path: synchronously publish the stop state and run
+    /// stop/reap/cleanup on the dedicated executor without blocking the
+    /// calling Tokio worker.
+    pub(super) fn shutdown_nonblocking(&self) {
         self.mark_retired();
-        self.client.shutdown_blocking();
-        self.env.cleanup_after_shutdown();
+        self.client.publish_stop();
+        if self.cleanup_gate.claim() {
+            self.launch_cleanup_executor(CleanupMode::Force);
+        }
+    }
+
+    /// Synchronous finish path: bounded wait for the cleanup executor. If the
+    /// budget expires, cleanup state is preserved and the executor removes the
+    /// directory only after confirmed reclamation.
+    pub(super) fn shutdown_and_wait_bounded(&self, timeout: Duration) -> bool {
+        self.mark_retired();
+        self.client.publish_stop();
+        if self.cleanup_gate.claim() {
+            self.launch_cleanup_executor(CleanupMode::Force);
+        }
+        self.cleanup_gate.wait_timeout(timeout)
     }
 }
 
@@ -521,7 +719,7 @@ impl Drop for PendingTurnGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            self.cleanup.shutdown_blocking();
+            self.cleanup.shutdown_nonblocking();
         }
     }
 }
@@ -549,9 +747,10 @@ pub struct CodexAdapter {
 
 impl Drop for CodexAdapter {
     fn drop(&mut self) {
-        // Direct drop without shutdown must stop the child before deleting
-        // the controlled session directory.
-        self.cleanup.shutdown_blocking();
+        // Direct drop without shutdown must publish stop immediately and let
+        // the dedicated executor stop/reap the child before deleting the
+        // controlled session directory; never block a Tokio worker.
+        self.cleanup.shutdown_nonblocking();
     }
 }
 
@@ -640,6 +839,8 @@ impl CodexAdapter {
             Ok(result) => result,
             Err(error) => {
                 client.shutdown().await;
+                guard.disarm();
+                env.cleanup_on_failure();
                 return Err(error.into_adapter_error());
             }
         };
@@ -647,12 +848,16 @@ impl CodexAdapter {
         if let Some(value) = codex_home {
             if !same_isolated_home(value, &env.codex_home) {
                 client.shutdown().await;
+                guard.disarm();
+                env.cleanup_on_failure();
                 return Err(AdapterError::LoginUnavailable(
                     "codex did not acknowledge the isolated CODEX_HOME".into(),
                 ));
             }
         } else {
             client.shutdown().await;
+            guard.disarm();
+            env.cleanup_on_failure();
             return Err(AdapterError::Protocol(
                 "codex initialize omitted codexHome".into(),
             ));
@@ -662,6 +867,8 @@ impl CodexAdapter {
             .await
         {
             client.shutdown().await;
+            guard.disarm();
+            env.cleanup_on_failure();
             return Err(error.into_adapter_error());
         }
         let state = Arc::new(Mutex::new(AdapterState::default()));
@@ -676,6 +883,7 @@ impl CodexAdapter {
             interactions: Arc::clone(&interactions),
             interrupts: Arc::clone(&interrupts),
             lock: tokio::sync::Mutex::new(()),
+            cleanup_gate: Arc::new(CleanupGate::new()),
         });
         guard.disarm();
         Ok(Arc::new(Self {
@@ -2301,9 +2509,11 @@ impl CodexTurn {
         let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
         if missing_terminal {
             if !self.cleaned_up {
-                // Synchronous bounded cleanup covers ChatService outer
-                // timeouts that call finish(None) after publishing incomplete.
-                self.cleanup.shutdown_blocking();
+                // Synchronous bounded wait covers ChatService outer timeouts
+                // that call finish(None) after publishing incomplete. If the
+                // budget expires, the cleanup executor keeps awaiting the real
+                // reap and removes the directory only afterwards.
+                let _ = self.cleanup.shutdown_and_wait_bounded(BLOCKING_STOP_WAIT);
                 self.cleaned_up = true;
             }
         } else {
@@ -2347,7 +2557,7 @@ impl Drop for CodexTurn {
             .clear_turn(&self.native_session_id, &self.native_turn_id);
         if self.terminal.is_none() && !self.cleaned_up {
             self.cleaned_up = true;
-            self.cleanup.shutdown_blocking();
+            self.cleanup.shutdown_nonblocking();
         } else if self.terminal.is_some() {
             self.cleanup.clear_active_turn(&self.native_turn_id);
         }

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -122,9 +122,15 @@ for arg in sys.argv:
     elif arg.startswith("--fake-signal="):
         signal_path = arg.split("=", 1)[1]
 
-if behavior == "ignore-sigterm-silent-turn":
+if behavior in ("ignore-sigterm-silent-turn", "ignore-sigterm-hang-turn-start"):
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if behavior.startswith("ignore-sigterm") and signal_path:
+    try:
+        with open(signal_path + ".ready", "w") as handle:
+            handle.write("ready")
+    except Exception:
+        pass
 
 codex_home = os.environ.get("CODEX_HOME", "")
 if behavior == "hang-initialize":
@@ -238,6 +244,15 @@ for line in sys.stdin:
     elif method == "turn/start":
         if behavior == "hang-turn-start":
             continue
+        if behavior == "ignore-sigterm-hang-turn-start":
+            if signal_path:
+                try:
+                    with open(signal_path + ".turn-entered", "w") as handle:
+                        handle.write("entered")
+                except Exception:
+                    pass
+            while True:
+                time.sleep(1)
         turn_seq += 1
         turn_id = "turn_native_secret_" + str(turn_seq)
         turns.append({"id": turn_id, "status": "completed"})
@@ -2078,6 +2093,160 @@ impl Drop for GateOpenOnDrop {
     }
 }
 
+struct StopGateState {
+    entered: bool,
+    released: bool,
+    completed: bool,
+}
+
+struct StopGate {
+    state: Mutex<StopGateState>,
+    ready: Condvar,
+}
+
+impl StopGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StopGateState {
+                entered: false,
+                released: false,
+                completed: false,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn entered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entered
+    }
+
+    fn completed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .completed
+    }
+
+    fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .released = true;
+        self.ready.notify_all();
+    }
+}
+
+struct StopGateReleaseOnDrop {
+    gate: Arc<StopGate>,
+}
+
+impl Drop for StopGateReleaseOnDrop {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+/// Controlled stop gate around a GatedTransport: `stop_blocking` publishes
+/// entry and waits for explicit release before closing the inner transport.
+struct StopGatedTransport {
+    inner: Arc<GatedTransport>,
+    stop_gate: Arc<StopGate>,
+}
+
+impl CodexTransport for StopGatedTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        Box::pin(async move {
+            self.stop_blocking();
+        })
+    }
+
+    fn stop_blocking(&self) {
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.entered = true;
+            self.stop_gate.ready.notify_all();
+            while !state.released {
+                state = self
+                    .stop_gate
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        self.inner.stop_blocking();
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.completed = true;
+            self.stop_gate.ready.notify_all();
+        }
+    }
+}
+
+/// Tracks when the production shutdown future is first polled, so tests can
+/// interleave cancellation strictly after graceful reclamation has begun.
+struct ShutdownTrackingTransport {
+    inner: Arc<dyn CodexTransport>,
+    shutdown_started: Arc<AtomicBool>,
+}
+
+impl CodexTransport for ShutdownTrackingTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        let inner = Arc::clone(&self.inner);
+        let shutdown_started = Arc::clone(&self.shutdown_started);
+        Box::pin(async move {
+            shutdown_started.store(true, Ordering::SeqCst);
+            inner.shutdown().await;
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
 async fn wait_for_condition(timeout: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !condition() {
@@ -2753,6 +2922,7 @@ async fn codex_launch_cancel_and_direct_adapter_drop_cleanup() {
     let cancelled = launch_task.await;
     assert!(cancelled.is_err(), "launch task must be cancelled");
     wait_pid_gone(pid);
+    wait_for_condition(Duration::from_secs(2), || !session_root.exists()).await;
     assert!(
         !session_root.exists(),
         "cancelled launch must delete only its session directory"
@@ -2768,6 +2938,7 @@ async fn codex_launch_cancel_and_direct_adapter_drop_cleanup() {
     assert!(env.session_root.exists());
     drop(adapter);
     wait_pid_gone(pid);
+    wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
     assert!(
         !env.session_root.exists(),
         "direct adapter drop must delete its session directory"
@@ -2968,6 +3139,7 @@ async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
     assert!(cancelled.is_err(), "open_turn task must be cancelled");
     assert!(adapter.process_exited());
     wait_pid_gone(pid);
+    wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
     assert!(
         !env.session_root.exists(),
         "cancelled open_turn must delete session_root"
@@ -3012,6 +3184,7 @@ async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
     drop(turn);
     assert!(adapter.process_exited());
     wait_pid_gone(pid);
+    wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
     assert!(
         !env.session_root.exists(),
         "dropping unfinished CodexTurn must delete session_root"
@@ -3396,6 +3569,7 @@ fn codex_client_panicked_send_closes_stream_and_clears_pending() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn codex_client_expired_request_waiting_stdin_lock_writes_zero_bytes() {
     let work = TempDir::new().unwrap();
@@ -3482,8 +3656,10 @@ with open(output_path, "wb") as handle:
             "jsonrpc": "2.0",
             "id": 101,
             "method": "prime",
-            "params": {"blob": "a".repeat(128 * 1024)}
+            "params": {"blob": "a".repeat(512 * 1024)}
         });
+        let mut prime_bytes = serde_json::to_vec(&prime).unwrap();
+        prime_bytes.push(b'\n');
         let first_writer = std::thread::spawn(move || first_inner.send(prime));
         wait_for_condition(Duration::from_secs(2), || full.exists()).await;
 
@@ -3534,6 +3710,16 @@ with open(output_path, "wb") as handle:
             .expect("prime writer thread must finish");
         client.shutdown().await;
         let bytes = std::fs::read(&recorded).expect("recorded stdin must be readable");
+        assert!(
+            !bytes.is_empty(),
+            "prime writer must have written part of the full-pipe frame"
+        );
+        assert!(
+            prime_bytes.starts_with(&bytes),
+            "recorded stdin must be only a prefix of the prime frame; expired request wrote extra bytes: {} recorded vs {} prime bytes",
+            bytes.len(),
+            prime_bytes.len()
+        );
         let text = String::from_utf8_lossy(&bytes);
         assert!(
             !text.contains("\"method\":\"turn/start\""),
@@ -3624,17 +3810,20 @@ fn codex_client_close_invalidates_queued_send_before_stop_runs() {
 fn codex_client_inflight_cancel_keeps_timer_progress_during_production_stop() {
     let work = TempDir::new().unwrap();
     let script = work.path().join("ignore-term-stop-codex.py");
+    let ready = work.path().join("ignore-term-stop.ready");
     std::fs::write(
         &script,
-        "#!/usr/bin/python3\nimport signal\nimport time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True:\n    time.sleep(0.05)\n",
+        "#!/usr/bin/python3\nimport sys\nimport signal\nimport time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nwith open(sys.argv[1], \"w\") as handle:\n    handle.write(\"ready\")\n    handle.flush()\nwhile True:\n    time.sleep(0.05)\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let runtime = single_blocking_runtime();
     runtime.block_on(async {
+        let mut cmd = Command::new(&script);
+        cmd.arg(&ready);
         let inner = Arc::new(
             StdioTransport::spawn(
-                Command::new(&script),
+                cmd,
                 StdioShutdownPolicy {
                     eof_grace: Duration::from_millis(40),
                     term_grace: Duration::from_millis(700),
@@ -3643,6 +3832,7 @@ fn codex_client_inflight_cancel_keeps_timer_progress_during_production_stop() {
             )
             .unwrap(),
         );
+        wait_for_condition(Duration::from_secs(2), || ready.exists()).await;
         let pid = inner.pid().expect("spawned pid");
         let send_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let send_release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -4014,6 +4204,370 @@ async fn codex_registry_factory_registers_real_codex_with_per_session_policy() {
         allowed_git_metadata_roots: Vec::new(),
         system_account: None,
     }));
+}
+
+#[test]
+fn codex_client_inflight_cancel_join_error_closes_send_gate_before_stop_runs() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (inner, handle) = GatedTransport::new_panicking("turn/start");
+        let stop_gate = StopGate::new();
+        let transport: Arc<dyn CodexTransport> = Arc::new(StopGatedTransport {
+            inner: Arc::clone(&inner),
+            stop_gate: Arc::clone(&stop_gate),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let _release_guard = StopGateReleaseOnDrop {
+            gate: Arc::clone(&stop_gate),
+        };
+        let error = client
+            .request("turn/start", Some(json!({"input": "panicked"})))
+            .await
+            .expect_err("panicked in-flight send must fail closed");
+        assert_eq!(error, CodexClientError::Closed);
+        wait_for_condition(Duration::from_secs(2), || stop_gate.entered()).await;
+        assert!(
+            !stop_gate.completed(),
+            "controlled stop gate must still be pending after cancellation returned"
+        );
+
+        let second = client.send_notification("probe", None).await;
+        assert!(
+            matches!(second, Err(CodexClientError::Closed)),
+            "a second send submitted after cancel returned must be rejected before transport: {second:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "second sender must not write any frame after cancel returned"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+
+        stop_gate.release();
+        wait_for_condition(Duration::from_secs(2), || stop_gate.completed()).await;
+        assert!(
+            handle.is_closed(),
+            "releasing the stop gate must confirm transport closure"
+        );
+        assert!(handle.sent().is_empty());
+    });
+}
+
+#[test]
+fn codex_client_inflight_cancel_drop_closes_send_gate_before_stop_runs() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (inner, handle) = GatedTransport::new("turn/start");
+        let stop_gate = StopGate::new();
+        let transport: Arc<dyn CodexTransport> = Arc::new(StopGatedTransport {
+            inner: Arc::clone(&inner),
+            stop_gate: Arc::clone(&stop_gate),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let _release_guard = StopGateReleaseOnDrop {
+            gate: Arc::clone(&stop_gate),
+        };
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "dropped"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+
+        request.abort();
+        let cancelled = request.await;
+        assert!(cancelled.is_err(), "in-flight request future must be dropped");
+        wait_for_condition(Duration::from_secs(2), || stop_gate.entered()).await;
+        assert!(
+            !stop_gate.completed(),
+            "controlled stop gate must still be pending after future drop"
+        );
+
+        let second = client.send_notification("probe", None).await;
+        assert!(
+            matches!(second, Err(CodexClientError::Closed)),
+            "a second send submitted after future-drop cancel must be rejected before transport: {second:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "second sender must not write any frame after future-drop cancel"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+
+        stop_gate.release();
+        wait_for_condition(Duration::from_secs(2), || stop_gate.completed()).await;
+        assert!(
+            handle.is_closed(),
+            "releasing the stop gate must confirm transport closure and reap"
+        );
+        assert!(handle.sent().is_empty());
+    });
+}
+
+#[test]
+fn codex_adapter_open_turn_cancel_interleaved_with_shutdown_keeps_worker_timer_progress() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let signal = work.path().join("cancel-signal");
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.request_timeout = Duration::from_secs(5);
+    config.turn_timeout = Duration::from_secs(60);
+    let mut cmd = Command::new(&script);
+    cmd.arg("--fake-behavior=ignore-sigterm-hang-turn-start")
+        .arg(format!("--fake-signal={}", signal.display()))
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let inner_transport: Arc<dyn CodexTransport> = inner.clone();
+    let transport: Arc<dyn CodexTransport> = Arc::new(ShutdownTrackingTransport {
+        inner: inner_transport,
+        shutdown_started: Arc::clone(&shutdown_started),
+    });
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let adapter = CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap();
+        let env = adapter.session_environment().clone();
+        wait_for_condition(Duration::from_secs(2), || {
+            signal.with_extension("ready").exists()
+        })
+        .await;
+        adapter.probe_directory(&project).await.unwrap();
+        let session = adapter
+            .create_session(SessionCreateRequest {
+                directory: project.clone(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                config_options: Vec::new(),
+                mcp_injection: None,
+            })
+            .await
+            .unwrap();
+        let open_adapter = Arc::clone(&adapter);
+        let native_session_id = session.info.id.clone();
+        let open_task = tokio::spawn(async move {
+            open_adapter
+                .open_turn(
+                    &native_session_id,
+                    TurnRequest {
+                        text: "cancel with interleaved shutdown".into(),
+                        model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                        effort: Some("low".into()),
+                        config_options: Vec::new(),
+                    },
+                )
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            signal.with_extension("turn-entered").exists()
+        })
+        .await;
+
+        let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO)));
+        let timer_tick = Arc::clone(&timer_state);
+        let timer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = Instant::now();
+                let mut state = timer_tick.lock().unwrap();
+                let gap = now.saturating_duration_since(state.0);
+                state.0 = now;
+                if gap > state.1 {
+                    state.1 = gap;
+                }
+            }
+        });
+
+        let shutdown_adapter = Arc::clone(&adapter);
+        let shutdown_task = tokio::spawn(async move {
+            shutdown_adapter.shutdown().await;
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            shutdown_started.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(
+            pid_alive(pid) && !inner.is_exited(),
+            "graceful shutdown must still be in its controlled window before cancel"
+        );
+
+        let cancel_started = Instant::now();
+        open_task.abort();
+        let cancelled = open_task.await;
+        let cancel_elapsed = cancel_started.elapsed();
+        assert!(cancelled.is_err(), "open_turn task must be cancelled");
+        assert!(
+            cancel_elapsed < Duration::from_millis(250),
+            "production open_turn cancellation must not wait for worker/stop/reap; elapsed={cancel_elapsed:?}"
+        );
+        assert!(
+            pid_alive(pid) && !inner.is_exited(),
+            "cancellation must return while the background graceful stop/reap is still in progress"
+        );
+        assert!(
+            env.session_root.exists(),
+            "session_root must remain until the process is actually reclaimed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        timer.abort();
+        let max_gap = timer_state.lock().unwrap().1;
+        assert!(
+            max_gap < Duration::from_millis(250),
+            "production open_turn cancellation must keep the only Tokio worker free; max timer gap={max_gap:?}"
+        );
+
+        shutdown_task.await.unwrap();
+        wait_for_condition(Duration::from_secs(2), || !pid_alive(pid)).await;
+        wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
+        assert!(
+            !env.session_root.exists(),
+            "confirmed reclamation must delete session_root automatically"
+        );
+        assert!(inner.is_exited() && adapter.process_exited());
+    });
+}
+
+#[tokio::test]
+async fn codex_adapter_delayed_reap_past_wait_budget_keeps_session_root_until_reclaimed() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let signal = work.path().join("delayed-reap-signal");
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.request_timeout = Duration::from_secs(5);
+    config.turn_timeout = Duration::from_secs(60);
+    let mut cmd = Command::new(&script);
+    cmd.arg("--fake-behavior=ignore-sigterm-silent-turn")
+        .arg(format!("--fake-signal={}", signal.display()))
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(100),
+                term_grace: Duration::from_secs(4),
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let inner_transport: Arc<dyn CodexTransport> = inner.clone();
+    let transport: Arc<dyn CodexTransport> = Arc::new(ShutdownTrackingTransport {
+        inner: inner_transport,
+        shutdown_started: Arc::clone(&shutdown_started),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let env = adapter.session_environment().clone();
+    wait_for_condition(Duration::from_secs(2), || {
+        signal.with_extension("ready").exists()
+    })
+    .await;
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let turn = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "delayed reap".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                effort: Some("low".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let shutdown_adapter = Arc::clone(&adapter);
+    let shutdown_task = tokio::spawn(async move {
+        shutdown_adapter.shutdown().await;
+    });
+    wait_for_condition(Duration::from_secs(2), || {
+        shutdown_started.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(pid_alive(pid));
+
+    let finish_started = Instant::now();
+    let result = turn.finish(None);
+    let finish_elapsed = finish_started.elapsed();
+    assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+    assert!(
+        finish_elapsed < Duration::from_secs(5),
+        "bounded finish wait must return without waiting indefinitely; elapsed={finish_elapsed:?}"
+    );
+    assert!(
+        pid_alive(pid),
+        "controlled graceful reclamation must still be running past the wait budget"
+    );
+    assert!(
+        pid_alive(pid) && !inner.is_exited(),
+        "process must still be alive after the cleanup wait budget is exhausted"
+    );
+    assert!(
+        env.session_root.exists(),
+        "session_root must stay live while the process has not been reclaimed"
+    );
+
+    shutdown_task.await.unwrap();
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "the cleanup executor must delete session_root automatically after confirmed reclamation"
+    );
+    assert!(inner.is_exited() && adapter.process_exited());
+    adapter.shutdown().await;
 }
 
 // ---------- Real Codex 0.179.0 verification (ignored: requires local login) ----------
