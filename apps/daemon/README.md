@@ -2,6 +2,12 @@
 
 每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。工具接入通过统一 Adapter seam（`src/adapter.rs`）解耦，内置 OpenCode v2.5.1 原生适配器工厂（`src/opencode.rs`）；CLI `--instances` 配置当前仍只接受 `opencode`（后续工具白名单与受控启动由 S6-1b 接管）。
 
+Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `connect`，启用前先完成配对并准备实例配置。
+
+## 离线检查
+
+`clowder-daemon check-db --snapshot /mnt/cold/state/chat.sqlite` 只校验停写后隔离、只读挂载的聊天库，不建库或清理待处理请求。诊断脚本内部调用 `clowder-daemon check-instances`，从标准输入读取公开实例 JSON，检查格式、当前账号和路径元数据，不读取引用配置正文或启动实例。两个命令通过时退出 0，不通过或未检查退出 1，用法错误退出 2。完整用法和首次连接前的例外见[离线诊断](../../deploy/README.md)。
+
 ## 配对与接入
 
 在仓库根目录构建后运行；测试请始终使用独立的临时账号、数据库、状态目录和证书，不要把真实凭据写进脚本或日志。
@@ -78,6 +84,12 @@ cargo run --locked -p clowder-daemon -- connect \
 ### 委派子任务执行（#104，ADR-0006）
 
 `connect` 在每一条 Daemon WSS 连接上创建独立的 `DelegationService` 与有界 delegation 出站队列（不复用 `chat_outbox` 或无界队列），处理 Server 的 `delegation_submit` 并回传 `delegation_submit_ack` / `delegation_event`。第一段在不超过 3,149,824 B 的帧内严格拒绝未知字段、未知枚举、畸形 JSON、二进制帧、非法 references 结构及其他结构/字段/超限失败，保持连接存活且零 ACK/零事件/零 SQLite/adapter/outbox 副作用；整帧 >3,149,824 B 由传输层按 #100 冻结上限关闭并重连，不按“连接存活忽略帧”处理；仅结构合法的 submit 进入第二段，按白名单错误码返回失败 ACK（`ok=false`、`interactions=[]`、`supports_interrupt=false`、`supports_delegation=false`），覆盖 environment/account、Server `connection_generation`（缺失 fail-closed 且不清理 outbox）、本地目标/规范目录、能力交集、`allow_create_session` 本地映射、幂等指纹（`request_key_conflict`）、单连接活跃 child 上限 4（`limit_exceeded`）与内部故障（`query_failed`）。`supports_delegation` 独立于 `TargetCapabilityProjection`：OpenCode 仅在真实 probe 成功、非空有效模型目录且 `supports_interrupt=true` 时发布，Codex 仅在确认 probe 后发布，Hermes 在 #102 合入前恒为 false；成功 ACK 只在 `create_session`/`adopt_session`、`effective_for_session_current` 复核与 `finish_delegation_child_accepted` 均成功后发出一次。非空 `references` 由 Server 核对父状态，目标 Daemon 只做结构/规范化校验并把规范 JSON 作为不透明父绑定元数据保存，不调用普通 chat 的引用核对路径。
+
+OpenCode 委派保留模型目录的原始变体值。没有可选变体时，委派报文、幂等指纹和本地会话绑定中的 `variant` 均为空字符串。适配器在新建和接续会话时，按提供方和目录中的模型 `id` 精确匹配，不使用 `modelID` 别名。无可选变体的模型只在 OpenCode 原生会话中使用 `default`，不传思考强度。显式变体（含 `default`）必须在目录中列出，按原值执行。原生会话响应后再次核对目录，目录不可用、目标已变化或原生变体格式异常均不发送提示词。下一轮补充只能延续原有绑定，不能用空变体新建直聊会话。
+
+Rust 调用方仍可用原来的三个公开字段构造 `ModelSelection`。直接调用 OpenCode 的模型发现或会话创建接口时必须指定非空变体。只有 Daemon 核实来源后才通过 `AgentAdapter` 的委派方法传入内部构造的会话请求。原有适配器可沿用创建和接续方法的默认转发。
+
+同一 Daemon 进程记住已执行的委派子会话，补充时再次核对目录。重启后，空变体仍可由已保存的会话绑定识别。显式变体的普通 `chat_submit` 没有委派来源字段，本地保存的会话也不记录来源，此时沿用直聊续聊规则，不根据用户可填写的请求 ID 判断来源。
 
 child 执行复用 `ChatService` 的四个 child-only seam，不产生任何 `chat_ack` / `chat_event`；接受前先登记可取消 pending placeholder，再发 ACK 与 `Status(running)`，`run_delegation_child_turn` 采用同一登记并异步 `open_turn`，汇总安全的 `Progress` / `ResultSummary`，最终只发一个 `Terminal(succeeded|failed|incomplete)`；权限或提问到达时绝不自动答复、不进入普通交互等待：OpenCode（`LongLivedShared`）只做单会话 `interrupt` 并有界丢弃 `AdapterTurn`、不关闭共享进程，Codex（`PerSession`）摘除 child adapter 后 `shutdown` 并清理隔离目录。单 child 最多保留 512 行未确认事件（预留 Terminal 槽），event payload ≤16,896 B、progress ≤2,048 B、result summary ≤16,384 B；超限立即发紧凑 `Terminal(incomplete, limit_exceeded)` 并清理 child，`buffer_truncated` 仅作本地诊断，被拒绝或超限事件不消耗 `daemon_seq`。`delegation_event_ack` 只按完整六元组精确删除单行（重复、迟到、跨 child/代次 ACK 均 no-op）；duplicate submit 的有界 active/terminal 窗口重放原 ACK 且不重执行，窗口外、清理后或重启后确定性返回 `request_key_conflict`。断线立即丢弃 delegation sender、outbox 与未确认行，不持久化、不重发 submit/event。合法 `delegation_sync_request` 走保守恢复分支：请求 chunk 在连接读循环串行校验并累积 `0..final` 完整单轮（同连接仅一轮、不可复用，乱序/重复/超限 chunk、第二轮或过期上下文零响应且作废）；仅在收齐 final 后发送一次 `delegation_sync_done`，对每个 expected cursor 报告 `needs_verification`，reason 只使用 wire 六枚举（`daemon_restarted`/`buffer_truncated`/`history_incomplete`/`session_mapping_missing`/`session_binding_changed`/`snapshot_unavailable`），其中 `child_confirmed`/`supports_delegation` 只来自本地可证明的 request/session 映射事实，绝不信任 Server 回传的 cursor 标记；不发送 `delegation_sync_batch`、`authoritative_state`、result summary 或伪造 daemon seq/事件历史，也不把 `target_disconnected`/`server_restarted`/`result_delivery_unconfirmed` 等 Server DB 内部原因写进 done。未知或畸形 request 仍零响应零副作用；空 expected 不发空 done。delegation cursor 不影响 `daemon_ready.sync_required`（仅普通聊天 `sync_cursors` 决定）。cancel/ack 帧仍不消费/发射（取消由 #114 接管）。详见 [ADR-0006](../../docs/adr/0006-delegation-interfaces.md)。
 

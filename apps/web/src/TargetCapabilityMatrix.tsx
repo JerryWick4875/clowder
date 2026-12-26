@@ -103,7 +103,7 @@ type CapabilityKey =
   | 'supports_tool_injection'
   | 'supports_config_options'
 
-const CAPABILITY_LABEL: Record<CapabilityKey, string> = {
+export const CAPABILITY_LABEL: Record<CapabilityKey, string> = {
   permission: '权限审批',
   question: '提问',
   supports_interrupt: '主动停止',
@@ -114,7 +114,7 @@ const CAPABILITY_LABEL: Record<CapabilityKey, string> = {
   supports_config_options: '配置选项',
 }
 
-const STATE_LABEL: Record<CapabilityState, string> = {
+export const STATE_LABEL: Record<CapabilityState, string> = {
   supported: '支持',
   unsupported: '不支持',
   blocked: '不可用',

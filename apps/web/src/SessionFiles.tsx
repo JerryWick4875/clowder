@@ -21,6 +21,7 @@ import {
   type ReferenceRead,
   type ReferenceTargetEntry,
 } from './Chat'
+import { ExcerptRange, PreviewContent, type RenderExcerpt } from './Excerpt'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -126,6 +127,7 @@ export interface SessionFilesProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  renderExcerpt?: RenderExcerpt
   /** Adds a complete text preview as a draft reference; omitted hides the control. */
   onAddReference?: (reference: ChatReference) => void
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
@@ -600,6 +602,7 @@ export function SessionFiles({
   connectionGeneration,
   connection,
   onSessionExpired,
+  renderExcerpt,
   onAddReference,
   referenceStatus,
   onReferenceObserved,
@@ -1318,6 +1321,9 @@ export function SessionFiles({
                   </Button>
                 )}
               </div>
+              {referenceCandidate && renderExcerpt && preview.content && (
+                <ExcerptRange source={preview} reference={referenceCandidate} render={renderExcerpt} />
+              )}
               {preview.contentKind === 'text' && preview.truncated && (
                 <p role="status" className={styles.truncationNote}>
                   <Badge tone="warning">已截断</Badge>
@@ -1331,14 +1337,12 @@ export function SessionFiles({
                       文件内容为空。
                     </p>
                   ) : (
-                    <div
-                      className={styles.codeWrap}
-                      role="region"
-                      aria-label={`文件内容：${preview.path}`}
-                      tabIndex={0}
+                    <PreviewContent
+                      label={`文件内容：${preview.path}`}
+                      numberedText={referenceCandidate && renderExcerpt ? preview.content : undefined}
                     >
                       <CodeBlock>{preview.content}</CodeBlock>
-                    </div>
+                    </PreviewContent>
                   )
                 ) : (
                   <p role="alert" className={styles.errorText}>

@@ -3,6 +3,8 @@
 //! A submit is one HTTPS POST. Network failure is reported as uncertain and is
 //! never retried because the client cannot know whether the Daemon accepted it.
 
+mod start;
+
 use crate::args::parse_args;
 use crate::http::client;
 use crate::{EXIT_AUTH, EXIT_DEVICE, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, profile, query};
@@ -62,7 +64,21 @@ fn valid_label(value: &str, max: usize) -> bool {
 }
 
 fn invalid(flags: &BTreeMap<String, String>, command: &str, name: &str) -> bool {
-    let allowed: &[&str] = if command == "submit" {
+    let allowed: &[&str] = if command == "start" {
+        &[
+            "profile",
+            "profile-file",
+            "ca-cert",
+            "key",
+            "environment",
+            "instance",
+            "directory",
+            "provider",
+            "model",
+            "variant",
+            "text",
+        ]
+    } else if command == "submit" {
         &[
             "profile",
             "profile-file",
@@ -104,7 +120,7 @@ fn required<'a>(flags: &'a BTreeMap<String, String>, name: &str) -> Option<&'a s
 fn prepare(
     command: &str,
     flags: &BTreeMap<String, String>,
-) -> Result<(Value, String), &'static str> {
+) -> Result<(BTreeMap<String, Value>, String), &'static str> {
     let request_id = match flags.get("request-id") {
         Some(value) if valid_request_id(value) => value.to_owned(),
         Some(_) => return Err("invalid_request_id"),
@@ -125,13 +141,27 @@ fn prepare(
     {
         return Err("invalid_text");
     }
+    let mut body = BTreeMap::from([
+        ("request_id".into(), json!(request_id)),
+        ("text".into(), json!(text)),
+    ]);
+    if command == "start" {
+        start::validate(flags)?;
+    } else {
+        add_target(command, flags, &mut body)?;
+    }
+    Ok((body, key))
+}
+
+fn add_target(
+    command: &str,
+    flags: &BTreeMap<String, String>,
+    body: &mut BTreeMap<String, Value>,
+) -> Result<(), &'static str> {
     let generation = flags
         .get("generation")
         .and_then(|value| query::positive_u64(value))
         .ok_or("invalid_generation")?;
-    let mut body = BTreeMap::<String, Value>::new();
-    body.insert("request_id".into(), json!(request_id));
-    body.insert("text".into(), json!(text));
     body.insert("connection_generation".into(), json!(generation));
     if command == "submit" {
         for name in [
@@ -179,15 +209,16 @@ fn prepare(
         }
         body.insert("session_id".into(), json!(session));
     }
-    Ok((json!(body), key))
+    Ok(())
 }
 
 pub async fn run(args: &[String]) -> i32 {
-    let Ok((positionals, flags)) = parse_args(args, &FLAGS) else {
+    let Ok((positionals, mut flags)) = parse_args(args, &FLAGS) else {
         output(&json!({"error":"invalid_arguments"}), None);
         return EXIT_USAGE;
     };
-    if positionals.len() != 1 || !matches!(positionals[0].as_str(), "submit" | "continue") {
+    if positionals.len() != 1 || !matches!(positionals[0].as_str(), "submit" | "continue" | "start")
+    {
         output(&json!({"error":"invalid_arguments"}), None);
         return EXIT_USAGE;
     }
@@ -200,7 +231,7 @@ pub async fn run(args: &[String]) -> i32 {
         output(&json!({"error":"invalid_arguments"}), None);
         return EXIT_USAGE;
     }
-    let (body, key) = match prepare(command, &flags) {
+    let (mut body, key) = match prepare(command, &flags) {
         Ok(value) => value,
         Err(error) => {
             output(&json!({"error":error}), None);
@@ -222,34 +253,38 @@ pub async fn run(args: &[String]) -> i32 {
         output(&json!({"error":"client_init_failed"}), Some(&profile.token));
         return EXIT_NETWORK;
     };
+    if command == "start" {
+        if let Err(error) = start::resolve(&mut flags, &http, &profile).await {
+            output(&error.body, Some(&profile.token));
+            return error.exit_code;
+        }
+        if let Err(error) = add_target("submit", &flags, &mut body) {
+            output(&json!({"error":error}), Some(&profile.token));
+            return EXIT_DEVICE;
+        }
+    }
     let request_id = body["request_id"].as_str().unwrap_or_default().to_owned();
-    let response = match http
+    let request = http
         .post(format!(
             "{}/api/sessions",
             profile.server.trim_end_matches('/')
         ))
         .bearer_auth(&profile.token)
         .header("Idempotency-Key", &key)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(_) => {
-            output(
-                &json!({"error":"network","request_id":request_id,"state":"uncertain"}),
-                Some(&profile.token),
-            );
-            return EXIT_NETWORK;
-        }
-    };
-    let status = response.status();
-    let parsed = match response.bytes().await {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-        Err(_) => None,
+        .json(&body);
+    let Some((status, parsed)) = query::send_raw(request).await else {
+        output(
+            &json!({"error":"network","request_id":request_id,"state":"uncertain"}),
+            Some(&profile.token),
+        );
+        return EXIT_NETWORK;
     };
     let Some(body) = parsed else {
-        output(&json!({"error":"invalid_response"}), Some(&profile.token));
+        let mut error = json!({"error":"invalid_response"});
+        if command == "start" {
+            error["request_id"] = json!(request_id);
+        }
+        output(&error, Some(&profile.token));
         return EXIT_DEVICE;
     };
     output(&body, Some(&profile.token));

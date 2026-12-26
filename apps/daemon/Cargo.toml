@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+clowder-offline.workspace = true
 base64 = "0.22"
 clowder-protocol.workspace = true
 futures-util = "0.3"

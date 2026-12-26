@@ -238,26 +238,6 @@
   font-size: var(--size-caption);
 }
 
-.codeWrap {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-}
-
-.codeWrap:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-.codeWrap > pre {
-  flex: 1;
-  min-width: 0;
-  max-width: 100%;
-  overflow: auto;
-  white-space: pre;
-  border: 1px solid var(--divider);
-}
-
 @media (prefers-reduced-motion: reduce) {
   .treeItem {
     transition: none;

@@ -8,6 +8,7 @@ import {
   type ReferenceRead,
   type ReferenceTargetEntry,
 } from './Chat'
+import { ExcerptRange, PreviewContent, type RenderExcerpt } from './Excerpt'
 import styles from './SessionDiff.module.css'
 
 type DiffScope = 'unstaged' | 'staged'
@@ -134,6 +135,7 @@ export interface SessionDiffProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  renderExcerpt?: RenderExcerpt
   /** Adds a complete non-empty text diff as a draft reference; omitted hides the control. */
   onAddReference?: (reference: ChatReference) => void
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
@@ -701,6 +703,7 @@ export function SessionDiff({
   connectionGeneration,
   connection,
   onSessionExpired,
+  renderExcerpt,
   onAddReference,
   referenceStatus,
   onReferenceObserved,
@@ -1396,6 +1399,9 @@ export function SessionDiff({
                 </Button>
               )}
             </div>
+            {referenceCandidate && renderExcerpt && (
+              <ExcerptRange source={diff} reference={referenceCandidate} render={renderExcerpt} />
+            )}
             {diff.status === 'loading' && (
               <div className={styles.stateBox}>
                 <p role="status">
@@ -1471,16 +1477,14 @@ export function SessionDiff({
                     )}
                   </div>
                 ) : (
-                  <div
-                    className={styles.diffWrap}
-                    role="region"
-                    aria-label={`差异内容：${diff.path || '全部改动'}`}
-                    tabIndex={0}
+                  <PreviewContent
+                    label={`差异内容：${diff.path || '全部改动'}`}
+                    numberedText={referenceCandidate && renderExcerpt ? diff.content : undefined}
                   >
                     <pre className={styles.diffCode}>
                       <code>{renderDiffLines(diff.content)}</code>
                     </pre>
-                  </div>
+                  </PreviewContent>
                 )}
               </>
             )}

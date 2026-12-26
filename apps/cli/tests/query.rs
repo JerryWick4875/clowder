@@ -23,6 +23,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _send(self, status, payload):
+        if mode == "offline" and "schedulable" in payload:
+            payload.update(status="offline", schedulable=False)
+        if mode == "account" and "instances" in payload:
+            payload["instances"][0]["system_account"] = "other"
+        if mode == "missing_instance" and "instances" in payload:
+            payload["instances"] = []
+        if mode.startswith("target:") and "target" in payload:
+            payload["target"].update(json.loads(mode.split(":", 1)[1]))
+        if mode == "positional_model" and "models" in payload:
+            payload["models"] = [["p", "m", "Model", [], True]]
+        if mode == "mixed_models" and "models" in payload:
+            payload["models"].append(["p", "m", "Model", [], True])
+        if mode == "model_object" and "models" in payload:
+            payload["models"] = payload["models"][0]
+        if mode == "incomplete" and "models" in payload:
+            payload["models"].append({"id": "model-b", "provider_id": "fixture"})
+        if mode == "duplicate" and "models" in payload:
+            payload["models"] *= 2
+        if mode == "no_models" and "models" in payload:
+            payload["models"] = []
+        if mode.startswith("variants:") and "models" in payload:
+            payload["models"][0]["variants"] = json.loads(mode.split(":", 1)[1])
+        if mode == "stale" and "target" in payload:
+            payload["target"]["connection_generation"] = 8
+        if mode == "multiple_models" and "models" in payload:
+            payload["models"].append(dict(payload["models"][0], id="model-b"))
         data = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -53,6 +79,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "token_in_path": expected_token in self.path,
             "token_in_body": expected_token in raw.decode(errors="replace"),
             "body": body,
+            "has_key": "Idempotency-Key" in self.headers,
+            "same_key": self.headers.get_all("Idempotency-Key") == ["turn-1"],
         }
         with open(log_file, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
@@ -67,7 +95,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         if self.command == "POST" and path == "/api/sessions":
+            if mode in ("revoked", "forbidden", "conflict"):
+                status, payload = {
+                    "revoked": (401, {"error": "unauthenticated"}),
+                    "forbidden": (403, {"error": "forbidden"}),
+                    "conflict": (409, {"error": "idempotency_conflict", "state": "failed"}),
+                }[mode]
+                self._send(status, payload)
+                return
             if mode == "disconnect":
+                self.close_connection = True
+                return
+            if mode == "truncated":
+                self.send_response(202)
+                self.send_header("Content-Length", "20")
+                self.end_headers()
+                self.wfile.write(b"{")
                 self.close_connection = True
                 return
             if mode == "non_json":
@@ -202,7 +245,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.command == "POST" and path == "/api/environments/env_demo/target/check":
             directory = (body or {}).get("directory")
-            if directory != allowed_directory:
+            if directory != allowed_directory or mode == "denied":
                 self._send(422, {"error": "invalid_directory"})
                 return
             self._send(200, {
@@ -1556,4 +1599,247 @@ fn recovery_validates_arguments_locally_and_maps_unreachable_server_to_exit_3() 
     assert_eq!(second.status.code(), Some(3));
     assert_eq!(second.stdout, first.stdout);
     assert_eq!(second.stderr, first.stderr);
+}
+
+fn chat_start(mode: &str, extra: &[&str], code: i32) -> (Value, Vec<Value>) {
+    let dir = tempdir().unwrap();
+    let token = "clw_token_query_fixture";
+    let fixture = start_server(dir.path(), mode, token, "/workspace/project");
+    let profile = save_profile(
+        dir.path(),
+        &format!("https://localhost:{}", fixture.port),
+        token,
+    );
+    let mut args = vec![
+        "chat",
+        "start",
+        "--profile",
+        "work",
+        "--profile-file",
+        profile.to_str().unwrap(),
+        "--ca-cert",
+        fixture.ca_pem.to_str().unwrap(),
+        "--environment",
+        "env_demo",
+        "--instance",
+        "main",
+        "--directory",
+        "/workspace/project",
+        "--text",
+        "hello",
+    ];
+    args.extend_from_slice(extra);
+    let output = run_cli(&args);
+    let result = json_line(&output);
+    assert!(!result.to_string().contains(token));
+    assert_eq!(output.status.code(), Some(code), "{mode} {result}");
+    let log = requests(&fixture.log);
+    for (entry, (method, path)) in log.iter().zip([
+        ("GET", "/api/environments/env_demo/schedulability"),
+        ("GET", "/api/environments/env_demo/instances"),
+        ("POST", "/api/environments/env_demo/target/check"),
+        ("POST", "/api/sessions"),
+    ]) {
+        assert_eq!(entry["method"], method);
+        assert_eq!(entry["path"], path);
+        assert_eq!(entry["has_key"], path == "/api/sessions");
+    }
+    assert!(log.len() <= 4, "unexpected retry: {mode}");
+    (result, log)
+}
+
+#[test]
+fn chat_start_unique_model() {
+    let (result, log) = chat_start(r#"target:{"canonical_directory":"/resolved"}"#, &[], 0);
+    assert_eq!(result["state"], "accepted");
+    assert_eq!(log.len(), 4);
+    assert!(log.iter().all(|r| r["auth_ok"] == true
+        && r["token_in_path"] == false
+        && r["token_in_body"] == false));
+    assert_eq!(
+        log[2]["body"],
+        serde_json::json!({"instance_id":"main","directory":"/workspace/project","connection_generation":7})
+    );
+    assert_eq!(log[3]["path"], "/api/sessions");
+    let body = &log[3]["body"];
+    assert!(body["request_id"].as_str().unwrap().starts_with("req_"));
+    assert_eq!(
+        body,
+        &serde_json::json!({
+            "request_id": body["request_id"], "text":"hello", "environment_id":"env_demo",
+            "instance_id":"main", "directory":"/workspace/project", "canonical_directory":"/resolved",
+            "connection_generation":7, "model":{"provider_id":"fixture","id":"model-a","variant":"default"}
+        })
+    );
+}
+
+#[test]
+fn ambiguous_model_zero_submit() {
+    let (result, log) = chat_start("multiple_models", &[], 2);
+    assert_eq!(result["error"], "ambiguous_model");
+    assert_eq!(log.len(), 3);
+    let (_, log) = chat_start(
+        "multiple_models",
+        &["--provider", "fixture", "--model", "model-b"],
+        0,
+    );
+    assert_eq!(log[3]["body"]["model"]["id"], "model-b");
+    let (result, log) = chat_start("ok", &["--provider", "other", "--model", "model-a"], 5);
+    assert_eq!(result["error"], "model_unavailable");
+    assert_eq!(log.len(), 3);
+}
+
+#[test]
+fn changed_generation_no_retry() {
+    let (result, log) = chat_start("stale", &[], 5);
+    assert_eq!(result["error"], "target_generation_mismatch");
+    assert_eq!(log.len(), 3);
+    let (result, log) = chat_start("status_409", &[], 5);
+    assert_eq!(result["error"], "fixture_error");
+    assert_eq!(log.len(), 4);
+}
+
+#[test]
+fn response_loss_single_submit() {
+    let (result, log) = chat_start("disconnect", &[], 3);
+    assert_eq!(log.len(), 4);
+    assert_eq!(
+        result,
+        serde_json::json!({"error":"network", "state":"uncertain", "request_id":log[3]["body"]["request_id"]})
+    );
+}
+
+#[test]
+fn ambiguous_variant_zero_submit() {
+    let mode = r#"variants:["low","high"]"#;
+    let (result, log) = chat_start(mode, &[], 2);
+    assert_eq!(result["error"], "ambiguous_variant");
+    assert_eq!(log.len(), 3);
+    let (_, log) = chat_start(mode, &["--variant", "high"], 0);
+    assert_eq!(log[3]["body"]["model"]["variant"], "high");
+    let (_, log) = chat_start(mode, &["--variant", "default"], 5);
+    assert_eq!(log.len(), 3);
+}
+
+#[test]
+fn single_variant_selected() {
+    let (_, log) = chat_start(r#"variants:["high"]"#, &[], 0);
+    assert_eq!(log[3]["body"]["model"]["variant"], "high");
+}
+
+#[test]
+fn empty_variants_default() {
+    for extra in [&[][..], &["--variant", "default"]] {
+        let (_, log) = chat_start("variants:[]", extra, 0);
+        assert_eq!(log[3]["body"]["model"]["variant"], "default");
+    }
+    let (_, log) = chat_start("variants:[]", &["--variant", "high"], 5);
+    assert_eq!(log.len(), 3);
+}
+
+#[test]
+fn response_body_failed_keeps_request_id() {
+    for mode in ["non_json", "truncated"] {
+        let (result, log) = chat_start(mode, &[], 5);
+        assert_eq!(log.len(), 4);
+        assert_eq!(
+            result,
+            serde_json::json!({"error":"invalid_response", "request_id":log[3]["body"]["request_id"]})
+        );
+    }
+}
+
+#[test]
+fn chat_start_rejects_local_errors_before_profile_or_network() {
+    for extra in [
+        &["--provider", "fixture"][..],
+        &["--model", "model-a"],
+        &["--variant", ""],
+        &["--key", "invalid key"],
+        &["--generation", "7"],
+        &["--canonical-directory", "/project"],
+        &["--session", "ses_demo"],
+        &["--request-id", "req_fixture_00000001"],
+        &["--provider", " ", "--model", "model-a"],
+    ] {
+        let mut args = vec![
+            "chat",
+            "start",
+            "--profile",
+            "work",
+            "--profile-file",
+            "/missing/profile",
+            "--environment",
+            "env_demo",
+            "--instance",
+            "main",
+            "--directory",
+            "/project",
+            "--text",
+            "hello",
+        ];
+        args.extend_from_slice(extra);
+        let output = run_cli(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{extra:?} {}",
+            json_line(&output)
+        );
+    }
+}
+
+#[test]
+fn chat_start_rejects_unbound_or_incomplete_targets() {
+    for (mode, count) in [
+        ("denied", 3),
+        ("offline", 1),
+        ("account", 2),
+        ("missing_instance", 2),
+        (r#"target:{"instance_id":"elsewhere"}"#, 3),
+        (r#"target:{"environment_id":"other"}"#, 3),
+        (r#"target:{"directory":"/other"}"#, 3),
+        (r#"target:{"canonical_directory":"relative"}"#, 3),
+        ("incomplete", 3),
+        ("duplicate", 3),
+        ("no_models", 3),
+        (r#"variants:["high","high"]"#, 3),
+    ] {
+        let (_, log) = chat_start(mode, &["--provider", "fixture", "--model", "model-a"], 5);
+        assert_eq!(log.len(), count, "{mode}");
+        assert!(log.iter().all(|r| r["path"] != "/api/sessions"));
+    }
+}
+
+#[test]
+fn chat_start_preserves_idempotency_and_authorization_results() {
+    let (replay, log) = chat_start("ok", &["--key", "turn-1"], 0);
+    assert_eq!(log[3]["same_key"], true);
+    assert_eq!(replay["request"]["request_id"], "req_fixture_00000001");
+    for (mode, code, error) in [
+        ("revoked", 4, "unauthenticated"),
+        ("forbidden", 5, "forbidden"),
+        ("conflict", 5, "idempotency_conflict"),
+    ] {
+        let (result, log) = chat_start(mode, &["--key", "turn-1"], code);
+        assert_eq!(log[3]["same_key"], true);
+        assert_eq!(result["error"], error);
+    }
+}
+
+#[test]
+fn chat_start_requires_an_array_of_model_objects() {
+    for (mode, args) in [
+        ("positional_model", &[][..]),
+        (
+            "mixed_models",
+            &["--provider", "fixture", "--model", "model-a"],
+        ),
+        ("model_object", &[]),
+    ] {
+        let (result, log) = chat_start(mode, args, 5);
+        assert_eq!(result, serde_json::json!({"error":"invalid_response"}));
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().all(|r| r["path"] != "/api/sessions"));
+    }
 }

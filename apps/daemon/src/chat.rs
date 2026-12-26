@@ -35,9 +35,9 @@ use clowder_protocol::CapabilitySource;
 
 use crate::adapter::{
     AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
-    AdapterRegistry, AgentAdapter, CapabilitiesCache, ConfigOptionOverride, McpInjection,
-    NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest,
-    TurnRequest, project_capabilities,
+    AdapterRegistry, AgentAdapter, CapabilitiesCache, ConfigOptionOverride,
+    DelegationSessionRequest, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy,
+    SessionAdoptRequest, SessionCreateRequest, TurnRequest, project_capabilities,
 };
 use crate::git::{ReferenceVerificationEngine, ReferenceVerifyError};
 use crate::opencode::{
@@ -121,6 +121,13 @@ fn valid_model_label(value: &str, max_chars: usize) -> bool {
         && value.trim() == value
         && value.chars().count() <= max_chars
         && !value.chars().any(char::is_control)
+}
+
+fn model_effort(variant: &str) -> Option<String> {
+    match variant {
+        "" | "default" => None,
+        value => Some(value.to_owned()),
+    }
 }
 
 async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -717,6 +724,15 @@ fn validate_outbound_indexes(conn: &Connection) -> Result<(), ChatStoreError> {
         return Err(ChatStoreError::InvalidSchema);
     }
     Ok(())
+}
+
+pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
+    clowder_offline::check(path, "chat.sqlite", |conn| {
+        validate_schema(conn).map_err(|e| match e {
+            ChatStoreError::UnsupportedSchema => clowder_offline::VERSION,
+            _ => clowder_offline::STRUCTURE,
+        })
+    })
 }
 
 fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
@@ -2123,6 +2139,8 @@ pub struct ChatService {
     adapter_registry: std::sync::Arc<AdapterRegistry>,
     instance_capabilities: InstanceCapabilitiesCache,
     store: ChatStore,
+    // Verified child mappings remain available across adapter relaunches.
+    delegation_sessions: Mutex<HashMap<String, String>>,
     outbound: Mutex<OutboundChannel>,
     sync_lock: tokio::sync::Mutex<()>,
     adapters: tokio::sync::Mutex<HashMap<String, std::sync::Arc<dyn AgentAdapter>>>,
@@ -2165,6 +2183,7 @@ impl ChatService {
             definitions,
             adapter_registry: std::sync::Arc::new(AdapterRegistry::with_builtin_tools()),
             instance_capabilities: CapabilitiesCache::new(),
+            delegation_sessions: Mutex::new(HashMap::new()),
             store: ChatStore::open(state_dir)?,
             outbound: Mutex::new(OutboundChannel {
                 generation: 0,
@@ -2403,7 +2422,7 @@ impl ChatService {
             || !valid_directory(&submit.directory)
             || !valid_model_label(&submit.provider_id, 256)
             || !valid_model_label(&submit.model_id, 256)
-            || !valid_model_label(&submit.variant, 128)
+            || (!submit.variant.is_empty() && !valid_model_label(&submit.variant, 128))
             || submit.task_text.trim().is_empty()
             || submit.task_text.len() > MAX_DELEGATION_TASK_TEXT_BYTES
             || submit.task_text.contains('\0')
@@ -2424,6 +2443,11 @@ impl ChatService {
             .is_some_and(|account| account != actual)
         {
             return Err(ChatError::ExecutionAccountMismatch);
+        }
+        // Only OpenCode verifies a delegation's empty catalog variant against
+        // its live model before translating it to the native default.
+        if submit.variant.is_empty() && def.tool != crate::opencode::TOOL_OPENCODE {
+            return Err(ChatError::InvalidRequest);
         }
         let Some(factory) = self.adapter_registry.get(&def.tool) else {
             return Err(ChatError::TargetUnavailable);
@@ -2589,13 +2613,13 @@ impl ChatService {
             }
             let adopt_generation = self.instance_capabilities.current_generation();
             match adapter
-                .adopt_session(SessionAdoptRequest {
+                .adopt_delegation_session(DelegationSessionRequest(SessionAdoptRequest {
                     native_session_id: session.native_session_id.clone(),
                     directory: target.canonical_directory.clone(),
                     model: target.model.clone(),
                     config_options: Vec::new(),
                     mcp_injection: None,
-                })
+                }))
                 .await
             {
                 Ok(Some(caps)) => {
@@ -2650,12 +2674,12 @@ impl ChatService {
             }
             let create_generation = self.instance_capabilities.current_generation();
             let outcome = match adapter
-                .create_session(SessionCreateRequest {
+                .create_delegation_session(DelegationSessionRequest(SessionCreateRequest {
                     directory: target.canonical_directory.clone(),
                     model: target.model.clone(),
                     config_options: Vec::new(),
                     mcp_injection: None,
-                })
+                }))
                 .await
             {
                 Ok(outcome) => outcome,
@@ -3042,11 +3066,7 @@ impl ChatService {
             active_guard.disarm();
             return Err(ChatError::Cancelled);
         }
-        let effort = if child.variant.is_empty() || child.variant == "default" {
-            None
-        } else {
-            Some(child.variant.clone())
-        };
+        let effort = model_effort(&child.variant);
         let mut turn = match adapter
             .open_turn(
                 &child.native_session_id,
@@ -3083,6 +3103,13 @@ impl ChatService {
                 return Err(ChatError::QueryFailed);
             }
         };
+        self.delegation_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                child.child_session_id.clone(),
+                child.native_session_id.clone(),
+            );
         let turn_handle = turn.turn_handle().clone();
         let _ = ready_tx.send(Some(Some(ActiveTurnHandle {
             adapter: adapter.clone(),
@@ -3960,14 +3987,18 @@ impl ChatService {
                 }
             }
             let adopt_generation = self.instance_capabilities.current_generation();
-            let adopt_caps = adapter
-                .adopt_session(SessionAdoptRequest {
-                    native_session_id: session.native_session_id.clone(),
-                    directory: canonical.clone(),
-                    model: model.clone(),
-                    config_options: Vec::new(),
-                    mcp_injection: None,
-                })
+            let adopt_caps = self
+                .adopt_bound_session(
+                    adapter.as_ref(),
+                    &session.clowder_session_id,
+                    SessionAdoptRequest {
+                        native_session_id: session.native_session_id.clone(),
+                        directory: canonical.clone(),
+                        model: model.clone(),
+                        config_options: Vec::new(),
+                        mcp_injection: None,
+                    },
+                )
                 .await
                 .map_err(|error| match error {
                     AdapterError::SessionBindingChanged(_) => "session_binding_changed",
@@ -5019,16 +5050,51 @@ impl ChatService {
         Ok(())
     }
 
+    fn adopt_bound_session<'a>(
+        &self,
+        adapter: &'a dyn AgentAdapter,
+        session_id: &str,
+        request: SessionAdoptRequest,
+    ) -> crate::adapter::AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
+        // A chat_submit request ID is caller-controlled. Only a proven child
+        // mapping or a persisted empty variant establishes delegation here.
+        let delegated = request.model.variant.is_empty()
+            || self
+                .delegation_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(session_id)
+                .is_some_and(|id| id == &request.native_session_id);
+        if delegated {
+            adapter.adopt_delegation_session(DelegationSessionRequest(request))
+        } else {
+            adapter.adopt_session(request)
+        }
+    }
+
     fn validate_binding_fields(&self, submit: &ChatSubmit) -> Result<(), &'static str> {
         if !clowder_protocol::is_valid_instance_id(&submit.instance_id)
             || !valid_directory(&submit.directory)
             || !valid_model_label(&submit.provider_id, 256)
             || !valid_model_label(&submit.model_id, 256)
-            || !valid_model_label(&submit.variant, 128)
             || submit.text.trim().is_empty()
             || submit.text.len() > MAX_TEXT_BYTES
             || submit.text.contains('\0')
         {
+            return Err("invalid_request");
+        }
+        // Materialized supplements carry the original child binding. Only
+        // delegation can create an empty-variant session. The full binding
+        // is checked again under the session lock before adoption.
+        if submit.variant.is_empty() && !submit.allow_create_session {
+            let session = self
+                .store
+                .find_session(&submit.session_id)
+                .map_err(|_| "query_failed")?;
+            if !session.is_some_and(|row| row.variant.is_empty()) {
+                return Err("invalid_request");
+            }
+        } else if !valid_model_label(&submit.variant, 128) {
             return Err("invalid_request");
         }
         Ok(())
@@ -6160,14 +6226,18 @@ impl ChatService {
                     }
                 }
                 let adopt_generation = self.instance_capabilities.current_generation();
-                match adapter
-                    .adopt_session(SessionAdoptRequest {
-                        native_session_id: session.native_session_id.clone(),
-                        directory: canonical.clone(),
-                        model: model.clone(),
-                        config_options: options.config_options.clone(),
-                        mcp_injection: options.mcp_injection.clone(),
-                    })
+                match self
+                    .adopt_bound_session(
+                        adapter.as_ref(),
+                        &submit.session_id,
+                        SessionAdoptRequest {
+                            native_session_id: session.native_session_id.clone(),
+                            directory: canonical.clone(),
+                            model: model.clone(),
+                            config_options: options.config_options.clone(),
+                            mcp_injection: options.mcp_injection.clone(),
+                        },
+                    )
                     .await
                 {
                     Ok(Some(caps)) => {
@@ -6546,14 +6616,18 @@ impl ChatService {
         // including after a Daemon restart when the adapter has no in-memory
         // ownership entry yet.
         let adopt_generation = self.instance_capabilities.current_generation();
-        match adapter
-            .adopt_session(SessionAdoptRequest {
-                native_session_id: native_session_id.to_owned(),
-                directory: canonical.to_path_buf(),
-                model: model.clone(),
-                config_options: options.config_options.clone(),
-                mcp_injection: options.mcp_injection.clone(),
-            })
+        match self
+            .adopt_bound_session(
+                adapter.as_ref(),
+                &submit.session_id,
+                SessionAdoptRequest {
+                    native_session_id: native_session_id.to_owned(),
+                    directory: canonical.to_path_buf(),
+                    model: model.clone(),
+                    config_options: options.config_options.clone(),
+                    mcp_injection: options.mcp_injection.clone(),
+                },
+            )
             .await
         {
             Ok(Some(caps)) => {
@@ -6583,7 +6657,7 @@ impl ChatService {
         let effort = options
             .effort
             .clone()
-            .or_else(|| (submit.variant != "default").then(|| submit.variant.clone()));
+            .or_else(|| model_effort(&submit.variant));
         let turn_request = TurnRequest {
             text: submit.text.clone(),
             model: model.clone(),
