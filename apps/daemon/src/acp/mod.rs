@@ -27,7 +27,8 @@ pub mod transport;
 pub use hermes::{
     BrokerRecord, HERMES_DISABLE_LAZY_INSTALLS_ENV, HERMES_DUMMY_API_KEY, HERMES_PROVIDER_ID,
     HERMES_SESSIONS_DIR, HermesBroker, HermesCleanupReport, HermesForkRequest, HermesLaunchOptions,
-    cleanup_hermes_home_processes, find_hermes_home_processes, launch_hermes, launch_hermes_with,
+    active_hermes_cleanup_records_for_home, cleanup_hermes_home_processes,
+    find_hermes_home_processes, launch_hermes, launch_hermes_with,
 };
 pub use jsonrpc::{
     ACP_MAX_FRAME_BYTES, ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError,
@@ -70,5 +71,19 @@ impl AdapterFactory for HermesStubFactory {
         request: AdapterLaunchRequest<'a>,
     ) -> AdapterFuture<'a, Result<Arc<dyn crate::adapter::AgentAdapter>, AdapterError>> {
         Box::pin(launch_hermes(request))
+    }
+
+    fn flush_pending_cleanups(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async {
+            let outcomes = hermes::wait_pending_hermes_cleanups().await;
+            for (context, residual, failed) in outcomes {
+                if residual > 0 || failed {
+                    eprintln!(
+                        "Hermes 清理汇总未收敛：{} 残留进程 {} 个，失败={}。",
+                        context, residual, failed
+                    );
+                }
+            }
+        })
     }
 }

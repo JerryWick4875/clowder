@@ -1441,6 +1441,7 @@ async fn hermes_session_load_missing_or_mismatched_session_id_is_safe() {
         .open_turn(
             &session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "hello".into(),
                 model: fixture.model.clone(),
                 effort: None,
@@ -1501,6 +1502,7 @@ async fn hermes_session_load_missing_or_mismatched_session_id_is_safe() {
         .open_turn(
             &outcome.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "after mismatch".into(),
                 model: fixture.model.clone(),
                 effort: None,
@@ -1544,6 +1546,7 @@ async fn hermes_session_load_missing_or_mismatched_session_id_is_safe() {
         .open_turn(
             &outcome.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "turn".into(),
                 model: fixture.model.clone(),
                 effort: None,
@@ -2055,6 +2058,7 @@ async fn hermes_relaunch_reuses_placeholder_and_keeps_existing_session_usable() 
         .open_turn(
             &native_session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "hello before restart".into(),
                 model: fixture.model.clone(),
                 effort: None,
@@ -2104,6 +2108,7 @@ async fn hermes_relaunch_reuses_placeholder_and_keeps_existing_session_usable() 
         .open_turn(
             &native_session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "continue after restart".into(),
                 model: fixture.model.clone(),
                 effort: None,
@@ -3192,6 +3197,7 @@ async fn hermes_real_two_turns_emit_end_turn_in_order() {
         .open_turn(
             &session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "Reply with exactly the single word alpha.".into(),
                 model: model.clone(),
                 effort: None,
@@ -3235,6 +3241,7 @@ async fn hermes_real_two_turns_emit_end_turn_in_order() {
         .open_turn(
             &session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "In my previous message I asked you to reply with a single word. Reply with just that word.".into(),
                 model: model.clone(),
                 effort: None,
@@ -3418,6 +3425,7 @@ async fn hermes_real_restart_reuses_placeholder_and_resumes_session() {
         .open_turn(
             &session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "Reply with exactly the single word alpha.".into(),
                 model: model.clone(),
                 effort: None,
@@ -3483,6 +3491,7 @@ async fn hermes_real_restart_reuses_placeholder_and_resumes_session() {
         .open_turn(
             &session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: "In my previous message I asked you to reply with a single word. Reply with just that word.".into(),
                 model: model.clone(),
                 effort: None,

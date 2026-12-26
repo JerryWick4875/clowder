@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use clowder_protocol::{
-    DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
+    ChatStopAck, DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
     DelegationCancelScope, DelegationEventAck, DelegationEventData, DelegationEventFrame,
     DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState, DelegationSyncBatch,
     DelegationSyncCursor, DelegationSyncDone, DelegationSyncState, DelegationTerminalState,
@@ -15,9 +15,9 @@ use clowder_protocol::{
     is_valid_delegation_event_identity, is_valid_delegation_id, is_valid_delegation_label,
     is_valid_delegation_task_text, is_valid_delegation_variant, is_valid_environment_id,
     is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex, is_valid_system_account,
-    parse_chat_references_json, validate_delegation_cancel_ack, validate_delegation_event_data,
-    validate_delegation_result_summary, validate_delegation_sync_batch,
-    validate_delegation_sync_done,
+    parse_chat_references_json, validate_chat_stop_ack, validate_delegation_cancel_ack,
+    validate_delegation_event_data, validate_delegation_result_summary,
+    validate_delegation_sync_batch, validate_delegation_sync_done,
 };
 use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
@@ -1628,6 +1628,10 @@ pub(crate) enum CancelTransportFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CancelTargetSettlementInput {
     ChatStopAck(StopOutcome),
+    /// Late same-generation `chat_stop_ack` consumed only after timeout
+    /// settlement. Rejections from a late ACK always converge to `failed`; the
+    /// in-flight `NotActive` lifecycle-derived branches must never be reused.
+    LateChatStopAck(StopOutcome),
     ChatStopTransportError(CancelTransportFailure),
     DelegationCancelAck {
         outcome: DelegationCancelAckOutcome,
@@ -1641,6 +1645,10 @@ pub(crate) struct SettleCancelTargetResult {
     pub(crate) updated: bool,
     pub(crate) stop_failed_event: Option<(i64, ChatEventRecord)>,
 }
+
+/// `(delegation_id, optional exclusive stop_failed event)` returned after a
+/// same-generation late `chat_stop_ack` converges a `current_turn` target.
+pub(crate) type LateChatStopAckConvergence = (String, Option<(i64, ChatEventRecord)>);
 
 /// Delegation target / cancel_outcome error code whitelist (S5-100 §5.4).
 pub(crate) fn validate_cancel_target_error_code(
@@ -3210,6 +3218,23 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Store {
+    /// Read-only upper bound of persisted delegation connection generations.
+    /// Returns 0 when no delegations exist so an empty database still starts at
+    /// connection generation 1.
+    pub fn max_target_connection_generation(&self) -> Result<u64, DelegationDbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let max: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(target_connection_generation), 0) FROM delegations",
+            [],
+            |row| row.get(0),
+        )?;
+        u64::try_from(max).map_err(|_| {
+            DelegationDbError::Internal(format!(
+                "negative target_connection_generation maximum: {max}"
+            ))
+        })
+    }
+
     pub(crate) fn create_delegation_with_controller(
         &self,
         new: NewDelegation<'_>,
@@ -3542,6 +3567,50 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub(crate) fn lookup_browser_delegation(
+        &self,
+        account_id: i64,
+        login_id: i64,
+        csrf_token: &str,
+        caller_id: &str,
+        parent_session_id: &str,
+        request_key: &str,
+    ) -> Result<(String, DelegationState), DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        // The login may have expired or been replaced while reading the request body.
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM login_sessions
+                WHERE id = ?1 AND account_id = ?2 AND csrf_token = ?3 AND expires_at > ?4)",
+            params![
+                login_id,
+                account_id,
+                csrf_token,
+                crate::auth::now_unix_secs()
+            ],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(DelegationDbError::Unauthenticated);
+        }
+        check_owner_has_capability_tx(&tx, account_id, Capability::Delegation)?;
+        let (id, state): (String, String) = tx.query_row(
+            "SELECT d.id, d.state FROM delegations d
+             JOIN chat_sessions p ON p.id = d.parent_session_id AND p.account_id = d.account_id
+             WHERE d.account_id = ?1 AND d.caller_kind = 'http_browser'
+               AND d.caller_id = ?2 AND d.parent_session_id = ?3 AND d.request_key = ?4
+               AND d.parent_delegation_id IS NULL AND d.depth = 1
+               AND NOT EXISTS (SELECT 1 FROM delegations outer_d WHERE outer_d.child_session_id = p.id)",
+            params![account_id, caller_id, parent_session_id, request_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or(DelegationDbError::NotFound)?;
+        tx.commit()?;
+        Ok((
+            id,
+            DelegationState::from_db_str(&state).ok_or(StoreError::InvalidSchema)?,
+        ))
     }
 
     /// Dedicated atomic, read-only authorization + lookup for parent Daemon WSS
@@ -5255,6 +5324,12 @@ impl Store {
             let Some(reason) = status.reason else {
                 continue;
             };
+            // A replacement can finish sync before the old connection tears
+            // down. Seal its outstanding stops before advancing the fence,
+            // including on delegations that were already uncertain.
+            if generation > delegation.target_connection_generation {
+                converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
+            }
             if delegation.state == DelegationState::Uncertain {
                 // Preserve a more specific existing uncertain reason and never
                 // append a duplicate verification_required event; only advance
@@ -6484,6 +6559,29 @@ impl Store {
                 Some("query_failed".to_owned()),
                 Some("stop_failed"),
             ),
+            CancelTargetSettlementInput::LateChatStopAck(outcome) => match outcome {
+                StopOutcome::Accepted => (CancelTargetOutcome::Cancelling, None, None),
+                StopOutcome::Unauthorized => (
+                    CancelTargetOutcome::Failed,
+                    Some("binding_mismatch".to_owned()),
+                    Some("unauthorized"),
+                ),
+                StopOutcome::Conflict => (
+                    CancelTargetOutcome::Failed,
+                    Some("invalid_state_transition".to_owned()),
+                    Some("conflict"),
+                ),
+                StopOutcome::Failed => (
+                    CancelTargetOutcome::Failed,
+                    Some("query_failed".to_owned()),
+                    Some("stop_failed"),
+                ),
+                StopOutcome::NotActive => (
+                    CancelTargetOutcome::Failed,
+                    Some("invalid_state_transition".to_owned()),
+                    Some("not_active"),
+                ),
+            },
             CancelTargetSettlementInput::ChatStopTransportError(failure) => match failure {
                 CancelTransportFailure::Timeout => (
                     CancelTargetOutcome::Unconfirmed,
@@ -6678,6 +6776,90 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(settled.updated)
+    }
+
+    /// Monotonic late `chat_stop_ack` convergence for `#114` `current_turn`
+    /// cancellations after a same-generation transport timeout. ONLY touches a
+    /// single matching `scope = 'current_turn'` target in
+    /// `unconfirmed(cancel_unconfirmed)` whose delegation, request, account and
+    /// exclusive `cancel:{cancel_id}:stop_requested` marker are still current and
+    /// active. Ordinary ADR-0018 `event_id IS NULL` stop markers are never
+    /// written or converged.
+    pub(crate) fn apply_late_chat_stop_ack(
+        &self,
+        ack: &ChatStopAck,
+        owner: Option<(&str, &str)>,
+        now: i64,
+    ) -> Result<Option<LateChatStopAckConvergence>, DelegationDbError> {
+        if !validate_chat_stop_ack(ack) {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let delegation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![ack.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(delegation_id) = delegation_id else {
+            return Ok(None);
+        };
+        let Some(delegation) = read_delegation_tx(&tx, &delegation_id)? else {
+            return Ok(None);
+        };
+        if delegation.child_session_id.as_deref() != Some(ack.session_id.as_str())
+            || delegation.target_environment_id != ack.environment_id
+            || delegation.target_connection_generation != ack.connection_generation
+            || delegation.target_system_account != ack.expected_system_account
+        {
+            return Ok(None);
+        }
+        let cancel_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT t.cancel_id
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.delegation_id = ?1
+                   AND c.scope = 'current_turn'
+                   AND t.outcome = 'unconfirmed'
+                   AND t.error_code = 'cancel_unconfirmed'
+                 ORDER BY c.created_at ASC, t.cancel_id ASC",
+            )?;
+            stmt.query_map(params![delegation.id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if cancel_ids.len() != 1 {
+            return Ok(None);
+        }
+        let cancel_id = &cancel_ids[0];
+        // A handoff is bound to its original operation, even if a later
+        // retry now owns the only timed-out target for this same turn.
+        if let Some((expected_cancel, expected_target)) = owner
+            && (cancel_id != expected_cancel || delegation.id != expected_target)
+        {
+            return Ok(None);
+        }
+        let Some(binding) = lookup_current_turn_binding_tx(&tx, &delegation, cancel_id, false)?
+        else {
+            return Ok(None);
+        };
+        if binding.request_id != ack.request_id || !binding.is_marker_still_active {
+            return Ok(None);
+        }
+        let settled = Self::settle_cancel_operation_target_tx(
+            &tx,
+            cancel_id,
+            &delegation.id,
+            CancelTargetSettlementInput::LateChatStopAck(ack.outcome),
+            now,
+        )?;
+        if !settled.updated {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some((delegation.id, settled.stop_failed_event)))
     }
 
     /// Converge an unsettled continuation-turn `current_turn` cancel operation
@@ -7888,6 +8070,7 @@ mod tests {
             ControlHookResetGuard, HOOK_ENTER_TIMEOUT, HOOK_RELEASE_TIMEOUT, HookWaitOutcome,
         },
     };
+    use crate::presence::Presence;
 
     fn seed_env(store: &Store, account_id: i64, env_id: &str, sys_acc: &str) {
         let conn = store.conn.lock().unwrap();
@@ -8276,10 +8459,12 @@ mod tests {
             let join = thread::spawn(move || {
                 let _mark = mark;
                 ws.claim_chat_retry_with_controller(
-                    s1_id,
-                    "req_race_base_0123456789abc",
+                    &ws.find_chat_session_for_account(s1_id, 1).unwrap().unwrap(),
+                    &ws.find_chat_request_for_account("req_race_base_0123456789abc", 1)
+                        .unwrap()
+                        .unwrap(),
                     1,
-                    "att_retry_stale",
+                    Some("att_retry_stale"),
                     None,
                     19,
                     browser_exp(5),
@@ -9772,6 +9957,355 @@ mod tests {
             .unwrap()
             .expect("claim succeeds once target_connection_generation == live_generation");
         assert_eq!(claimed.live_generation, 2);
+    }
+
+    /// #202 (DB restart regression): a persisted target generation 2 must make
+    /// the restarted Server's first connection generation 3. Valid
+    /// `chat_sync_done(Synced)` reconciles the succeeded delegation exactly once
+    /// and unlocks exactly one claim/materialization of q2, while stale
+    /// generations remain strictly fenced and startup never rewrites unrelated
+    /// succeeded delegations.
+    #[test]
+    fn startup_generation_floor_unblocks_succeeded_queued_supplement_after_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("t.db");
+        let store = open_test_store(&path);
+        let dlg_id = "dlg_q202_db_0123456789abcdef0";
+        let parent_sid = "ses_q202_par_0123456789abcdef";
+        let child_sid = "ses_q202_chd_0123456789abcdef";
+        let creq_id = "creq_q202_0123456789abcdef012";
+        let env_id = "env_q202";
+        seed_running_delegation_for_queue(&store, dlg_id, parent_sid, child_sid, creq_id, env_id);
+
+        for (queue_id, key, text, now) in [
+            (
+                "qsup_q202_1_0123456789abcdef0",
+                "idem-q202-1",
+                "first supplement",
+                12,
+            ),
+            (
+                "qsup_q202_2_0123456789abcdef0",
+                "idem-q202-2",
+                "second supplement",
+                13,
+            ),
+        ] {
+            store
+                .enqueue_delegation_supplement_with_controller(
+                    EnqueueSupplementParams {
+                        queue_id,
+                        account_id: 1,
+                        delegation_id: dlg_id,
+                        expectation: ControllerExpectation {
+                            identity: ControllerIdentity {
+                                kind: DelegationPrincipalKind::ParentSession,
+                                id: parent_sid,
+                            },
+                            expected_epoch: Some(1),
+                            bearer_token_id: None,
+                        },
+                        expected_controller_epoch: 1,
+                        idempotency_key: key,
+                        text,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        // Seed an unrelated succeeded/delivered delegation with no queued
+        // supplements; startup floor discovery must not rewrite or touch it.
+        let noqueue_dlg_id = "dlg_q202_noq_0123456789abcdef";
+        let noqueue_child_sid = "ses_q202_noq_0123456789abcdef";
+        let noqueue_creq_id = "creq_q202_noq_0123456789abcdef";
+        let noqueue_fp = "b".repeat(64);
+        assert!(matches!(
+            store
+                .create_delegation_with_controller(
+                    make_new_delegation(
+                        noqueue_dlg_id,
+                        parent_sid,
+                        DelegationPrincipalKind::ParentSession,
+                        parent_sid,
+                        Some(env_id),
+                        "rk-q202-noqueue",
+                        &noqueue_fp,
+                        env_id,
+                        noqueue_creq_id,
+                        noqueue_child_sid,
+                    ),
+                    None,
+                    None,
+                    14,
+                )
+                .unwrap(),
+            StartDelegationResult::Created(_)
+        ));
+        store
+            .confirm_delegation_child_session(
+                noqueue_dlg_id,
+                noqueue_creq_id,
+                noqueue_child_sid,
+                1,
+                15,
+            )
+            .unwrap();
+
+        complete_initial_turn_succeeded_delivered(&store, dlg_id, creq_id, child_sid, env_id);
+        complete_initial_turn_succeeded_delivered(
+            &store,
+            noqueue_dlg_id,
+            noqueue_creq_id,
+            noqueue_child_sid,
+            env_id,
+        );
+
+        // Drive both delegations to persisted target generation 2 (daemon had
+        // reconnected before restart).
+        assert_eq!(
+            store
+                .reconcile_succeeded_delegation_generation_on_chat_sync(
+                    env_id, "alice_os", 2, child_sid, 20,
+                )
+                .unwrap()
+                .as_deref(),
+            Some(dlg_id)
+        );
+        assert_eq!(
+            store
+                .reconcile_succeeded_delegation_generation_on_chat_sync(
+                    env_id,
+                    "alice_os",
+                    2,
+                    noqueue_child_sid,
+                    20,
+                )
+                .unwrap()
+                .as_deref(),
+            Some(noqueue_dlg_id)
+        );
+
+        // q1 was already materialized before the server restart.
+        let q1 = store
+            .claim_next_queued_supplement(dlg_id, 2, "att_q202_1_0123456789abcdef", 21)
+            .unwrap()
+            .expect("q1 claim at target generation 2");
+        assert_eq!(q1.queue_id, "qsup_q202_1_0123456789abcdef0");
+        assert!(
+            store
+                .settle_dispatching_supplement_materialized(
+                    &q1.queue_id,
+                    &q1.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &q1.attempt_id,
+                    22,
+                )
+                .unwrap()
+        );
+        store
+            .append_chat_event(crate::db::NewChatEvent {
+                session_id: child_sid.into(),
+                request_id: q1.materialized_request_id.clone(),
+                daemon_seq: Some(1),
+                event_id: Some(format!("{}:1", q1.materialized_request_id)),
+                kind: "terminal".into(),
+                payload: serde_json::json!({"kind":"terminal","status":"succeeded"}).to_string(),
+                interaction: None,
+                expire_interactions: true,
+                now: 23,
+            })
+            .unwrap();
+
+        let noqueue_events_before = count_rows(
+            &store,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = 'dlg_q202_noq_0123456789abcdef'",
+        );
+        let noqueue_requests_before = count_rows(
+            &store,
+            "SELECT COUNT(*) FROM chat_requests WHERE session_id = 'ses_q202_noq_0123456789abcdef'",
+        );
+
+        // Restart: read the persisted floor and initialize Presence above it.
+        let floor = store.max_target_connection_generation().unwrap();
+        assert_eq!(floor, 2);
+        let presence = Presence::with_initial_floor(floor).unwrap();
+        assert_eq!(presence.register(env_id), 3);
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(noqueue_dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            2,
+            "startup floor must not rewrite a succeeded delegation without queued items"
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = 'dlg_q202_noq_0123456789abcdef'",
+            ),
+            noqueue_events_before
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM chat_requests WHERE session_id = 'ses_q202_noq_0123456789abcdef'",
+            ),
+            noqueue_requests_before
+        );
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            2
+        );
+
+        // A generation below the persisted target cannot claim under strict G4
+        // equality, and a lower generation sync cannot reconcile target 2.
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 1, "att_q202_old1_0123456789abcd", 24)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .reconcile_succeeded_delegation_generation_on_chat_sync(
+                    env_id, "alice_os", 1, child_sid, 25,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            2
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM chat_requests WHERE request_id = 'req_qsup_q202_2_0123456789abcdef0'",
+            ),
+            0,
+            "stale generation claims must not materialize q2"
+        );
+
+        // Valid restart generation 3 reconciles target 2 -> 3 exactly once.
+        let reconciled = store
+            .reconcile_succeeded_delegation_generation_on_chat_sync(
+                env_id, "alice_os", 3, child_sid, 26,
+            )
+            .unwrap();
+        assert_eq!(reconciled.as_deref(), Some(dlg_id));
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            3
+        );
+        assert!(
+            store
+                .reconcile_succeeded_delegation_generation_on_chat_sync(
+                    env_id, "alice_os", 1, child_sid, 27,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .find_delegation_by_id_internal(dlg_id)
+                .unwrap()
+                .unwrap()
+                .target_connection_generation,
+            3
+        );
+
+        // Strict G4 equality still rejects old generations after reconciliation.
+        for (attempt, generation) in [
+            ("att_q202_post1_0123456789abc", 1),
+            ("att_q202_post2_0123456789abc", 2),
+        ] {
+            assert!(
+                store
+                    .claim_next_queued_supplement(dlg_id, generation, attempt, 28)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Generation 3 unlocks q2 exactly once.
+        let q2 = store
+            .claim_next_queued_supplement(dlg_id, 3, "att_q202_2_0123456789abcdef", 29)
+            .unwrap()
+            .expect("q2 claim once target generation equals live generation 3");
+        assert_eq!(q2.queue_id, "qsup_q202_2_0123456789abcdef0");
+        assert_eq!(
+            q2.materialized_request_id,
+            "req_qsup_q202_2_0123456789abcdef0"
+        );
+        assert!(
+            store
+                .settle_dispatching_supplement_materialized(
+                    &q2.queue_id,
+                    &q2.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &q2.attempt_id,
+                    30,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .settle_dispatching_supplement_materialized(
+                    &q2.queue_id,
+                    &q2.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &q2.attempt_id,
+                    31,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 3, "att_q202_3_0123456789abcdef", 32)
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = 'dlg_q202_db_0123456789abcdef0' AND kind = 'supplement_materialized'",
+            ),
+            2,
+            "q1 and q2 each materialize strictly once"
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM chat_requests WHERE session_id = 'ses_q202_chd_0123456789abcdef'",
+            ),
+            2,
+            "only q1 and q2 requests exist; no duplicate materialization"
+        );
+        assert_eq!(
+            count_rows(
+                &store,
+                "SELECT COUNT(*) FROM queued_supplements WHERE delegation_id = 'dlg_q202_db_0123456789abcdef0' AND state = 'materialized'",
+            ),
+            2
+        );
     }
 
     /// #116 Group #21: Startup recovery call order & idempotency align with #108.

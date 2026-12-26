@@ -1622,3 +1622,501 @@ async fn server_interaction_capability_missing_is_rejected_without_unknown_daemo
         json!([])
     );
 }
+
+async fn session_activity(setup: &Setup) -> Value {
+    let response = setup
+        .client
+        .get(setup.server.url("/api/session-activity"))
+        .header("Cookie", &setup.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn session_activity_pending_only() {
+    let mut setup = setup(&["permission"]).await;
+    send_event(&mut setup, permission_event("per_activity")).await;
+    let snapshot = wait_interaction_state(&setup, "permission:per_activity", "pending").await;
+    let expected = json!({"items":[{
+        "session_id":setup.session_id,
+        "updated_at":snapshot["interactions"][0]["updated_at"],
+        "phase":"waiting",
+        "pending":[{"interaction_id":"permission:per_activity","kind":"permission"}],
+        "processing_count":0,
+        "needs_verification":false
+    }]});
+    assert_eq!(session_activity(&setup).await, expected);
+}
+
+async fn claim_activity(setup: &mut Setup) {
+    send_event(setup, permission_event("claim")).await;
+    wait_interaction_state(setup, "permission:claim", "pending").await;
+    let response = reply(
+        setup,
+        &setup.cookie,
+        &setup.csrf,
+        "permission:claim",
+        json!({"decision":"once"}),
+    )
+    .await;
+    assert_eq!(response.status(), 202);
+    next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+}
+
+#[tokio::test]
+async fn session_activity_claimed_not_actionable() {
+    let mut setup = setup(&["permission"]).await;
+    claim_activity(&mut setup).await;
+    let item = &session_activity(&setup).await["items"][0];
+    assert_eq!(item["processing_count"], 1);
+    assert_eq!(item["pending"], json!([]));
+    assert_eq!(item["phase"], "running");
+}
+
+#[tokio::test]
+async fn session_activity_uncertain_is_not_failed() {
+    let mut setup = setup(&["permission"]).await;
+    claim_activity(&mut setup).await;
+    setup.daemon.close(None).await.unwrap();
+    wait_interaction_state(&setup, "permission:claim", "uncertain").await;
+    let item = &session_activity(&setup).await["items"][0];
+    assert_eq!(item["needs_verification"], true);
+    assert_eq!(item["processing_count"], 0);
+    assert_eq!(item["pending"], json!([]));
+    assert_eq!(item["phase"], "running");
+}
+
+#[tokio::test]
+async fn session_activity_owner_snapshot_isolated() {
+    let setup = setup(&[]).await;
+    let get = || setup.client.get(setup.server.url("/api/session-activity"));
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    conn.execute(
+        "INSERT INTO accounts (username,password_hash,created_at)
+                  SELECT 'bob',password_hash,created_at FROM accounts",
+        [],
+    )
+    .unwrap();
+    let (bob, _, _) = login_ok(&setup.server, &setup.client, "bob", &setup.fixture.password).await;
+    let empty = get().header("Cookie", bob).send().await.unwrap();
+    assert_eq!(empty.json::<Value>().await.unwrap(), json!({"items":[]}));
+    let token = setup
+        .client
+        .post(setup.server.url("/api/tokens"))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"name":"summary","scopes":["read_targets","write_sessions"]}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    for (request, status) in [
+        (get(), 401),
+        (get().bearer_auth(token["secret"].as_str().unwrap()), 403),
+        (
+            get()
+                .header("Cookie", &setup.cookie)
+                .header("Origin", "https://other.invalid"),
+            403,
+        ),
+        (
+            get()
+                .header("Cookie", &setup.cookie)
+                .header("Sec-Fetch-Site", "cross-site"),
+            403,
+        ),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert!(
+            response
+                .json::<Value>()
+                .await
+                .unwrap()
+                .get("items")
+                .is_none()
+        );
+    }
+    conn.execute("ALTER TABLE chat_interactions RENAME TO unavailable", [])
+        .unwrap();
+    let failed = get().header("Cookie", &setup.cookie).send().await.unwrap();
+    assert_eq!(failed.status(), 500);
+    assert_eq!(
+        failed.json::<Value>().await.unwrap(),
+        json!({"error":"internal_error"})
+    );
+}
+
+async fn current_activity(setup: &Setup) -> Value {
+    session_activity(setup).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["session_id"] == setup.session_id)
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn session_activity_only_current_controller_gets_child_pending() {
+    let mut setup = setup(&["permission"]).await;
+    let parent = create_additional_session(&mut setup, "req_activity_parent").await;
+    send_event(&mut setup, permission_event("child")).await;
+    wait_interaction_state(&setup, "permission:child", "pending").await;
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    conn.execute(
+        "INSERT INTO delegations (
+            id,account_id,parent_session_id,root_delegation_id,depth,caller_kind,caller_id,
+            parent_environment_id,request_key,fingerprint,target_environment_id,
+            target_instance_id,target_system_account,target_directory,target_canonical_directory,
+            target_provider_id,target_model_id,target_variant,task_text,child_request_id,
+            reserved_child_session_id,child_session_id,child_confirmed_at,target_connection_generation,
+            state,controller_id,created_at,updated_at)
+        SELECT 'delegation_activity',account_id,?1,'delegation_activity',1,'parent_session',?1,
+            environment_id,'activity',lower(hex(zeroblob(32))),environment_id,
+            instance_id,'alice',directory,canonical_directory,provider_id,model_id,variant,
+            'activity',?2,id,id,created_at,?3,'waiting',?1,created_at,updated_at
+        FROM chat_sessions WHERE id = ?4",
+        rusqlite::params![parent, setup.request_id, i64::try_from(setup.generation).unwrap(), setup.session_id],
+    ).unwrap();
+    assert_eq!(current_activity(&setup).await["pending"], json!([]));
+    let takeover = setup
+        .client
+        .post(
+            setup
+                .server
+                .url("/api/delegations/delegation_activity/takeover"),
+        )
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"expected_controller_epoch":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(takeover.status(), 200);
+    assert_eq!(
+        current_activity(&setup).await["pending"],
+        json!([{
+            "interaction_id":"permission:child","kind":"permission",
+            "delegation_id":"delegation_activity","parent_session_id":parent,"controller_epoch":2
+        }])
+    );
+    conn.execute(
+        "UPDATE delegations SET target_connection_generation=target_connection_generation+1",
+        [],
+    )
+    .unwrap();
+    assert_eq!(current_activity(&setup).await["pending"], json!([]));
+    conn.execute(
+        "UPDATE delegations SET target_connection_generation=target_connection_generation-1",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE accounts SET capabilities = '[]'", [])
+        .unwrap();
+    assert_eq!(current_activity(&setup).await["pending"], json!([]));
+    conn.execute_batch(
+        "UPDATE accounts SET capabilities = '[\"delegation\"]';
+        UPDATE delegations SET target_model_id = 'other';",
+    )
+    .unwrap();
+    assert_eq!(current_activity(&setup).await["pending"], json!([]));
+}
+
+#[tokio::test]
+async fn session_activity_late_terminal_cannot_hide_current_turn() {
+    let setup = setup(&[]).await;
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    conn.execute_batch(
+        "UPDATE chat_sessions SET updated_at=1;
+         UPDATE chat_requests SET updated_at=2;
+         INSERT INTO chat_requests SELECT 'second_activity_turn',session_id,account_id,
+            environment_id,instance_id,directory,canonical_directory,provider_id,model_id,variant,
+            text,references_json,state,error,attempt_id,created_at,updated_at FROM chat_requests;
+         INSERT INTO chat_events(session_id,request_id,seq,kind,payload,created_at)
+            SELECT id,'second_activity_turn',1,'status','{\"kind\":\"status\",\"status\":\"running\"}',2000000000
+            FROM chat_sessions;"
+    ).unwrap();
+    // Two accepted turns without a terminal: the first one has no progress.
+    assert_eq!(current_activity(&setup).await["phase"], "unknown");
+    conn.execute(
+        "INSERT INTO chat_events(session_id,request_id,seq,kind,payload,created_at)
+            SELECT id,?1,2,'terminal','{\"kind\":\"terminal\",\"status\":\"succeeded\"}',2000000001
+            FROM chat_sessions",
+        [&setup.request_id],
+    )
+    .unwrap();
+    let current = current_activity(&setup).await;
+    assert_eq!(current["phase"], "running");
+    assert_eq!(current["updated_at"], 2000000001);
+}
+
+#[tokio::test]
+async fn session_activity_offline_pending_not_actionable() {
+    let mut setup = setup(&["permission"]).await;
+    send_event(&mut setup, permission_event("offline")).await;
+    wait_interaction_state(&setup, "permission:offline", "pending").await;
+    assert_eq!(current_activity(&setup).await["phase"], "waiting");
+    setup.daemon.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !detail(&setup).await["target_capabilities"]["interactions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let item = current_activity(&setup).await;
+    assert_eq!(item["pending"], json!([]));
+    assert_eq!(item["phase"], "running");
+}
+
+#[tokio::test]
+async fn session_activity_turn_outcomes() {
+    let setup = setup(&[]).await;
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    for (state, phase, verify) in [
+        ("submitting", "unknown", false),
+        ("uncertain", "unknown", true),
+        ("accepted", "unknown", false),
+    ] {
+        conn.execute("UPDATE chat_requests SET state=?1", [state])
+            .unwrap();
+        let item = current_activity(&setup).await;
+        assert_eq!(item["phase"], phase);
+        assert_eq!(item["needs_verification"], verify);
+    }
+    for (status, phase, verify) in [
+        ("succeeded", "completed", false),
+        ("failed", "failed", false),
+        ("interrupted", "interrupted", false),
+        ("incomplete", "failed", true),
+        ("unexpected", "unknown", false),
+    ] {
+        let terminal = json!({"kind":"terminal","status":status});
+        conn.execute(
+            "INSERT OR REPLACE INTO chat_events(session_id,request_id,seq,kind,payload,created_at)
+            SELECT session_id,request_id,1,'terminal',?1,updated_at FROM chat_requests",
+            [terminal.to_string()],
+        )
+        .unwrap();
+        let item = current_activity(&setup).await;
+        assert_eq!(item["phase"], phase);
+        assert_eq!(item["needs_verification"], verify);
+    }
+    conn.execute_batch(
+        "INSERT INTO chat_session_recovery(session_id,needs_verification,updated_at)
+            SELECT id,1,updated_at FROM chat_sessions;
+         INSERT INTO chat_requests SELECT 'latest_submit_failed',session_id,account_id,
+            environment_id,instance_id,directory,canonical_directory,provider_id,model_id,variant,
+            text,references_json,'failed',error,attempt_id,created_at,updated_at+10 FROM chat_requests;"
+    ).unwrap();
+    let item = current_activity(&setup).await;
+    assert_eq!(item["phase"], "failed");
+    assert_eq!(item["needs_verification"], true);
+    conn.execute("UPDATE chat_requests SET state='failed'", [])
+        .unwrap();
+    assert_eq!(session_activity(&setup).await, json!({"items":[]}));
+}
+
+#[tokio::test]
+async fn session_activity_ordering_and_read_only() {
+    let mut setup = setup(&["question", "permission"]).await;
+    let mut others = [
+        create_additional_session(&mut setup, "req_activity_other_1").await,
+        create_additional_session(&mut setup, "req_activity_other_2").await,
+    ];
+    others.sort();
+    send_event(&mut setup, permission_event("last")).await;
+    send_event(&mut setup, json!({
+        "kind":"question","form_id":"first","cancellable":true,
+        "fields":[{"key":"color","kind":"string","title":"Color","required":true,"custom":true,"options":[]}]
+    })).await;
+    send_event(&mut setup, permission_event("earlier")).await;
+    wait_interaction_state(&setup, "permission:earlier", "pending").await;
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    conn.execute_batch(
+        "UPDATE chat_sessions SET updated_at=3;
+        UPDATE chat_requests SET updated_at=4;
+        UPDATE chat_events SET created_at=5;
+        UPDATE chat_interactions SET created_at=CASE WHEN kind='question' THEN 1 ELSE 2 END,
+            updated_at=6;",
+    )
+    .unwrap();
+    let version = || {
+        conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    let response = session_activity(&setup).await;
+    assert_eq!(session_activity(&setup).await, response);
+    assert_eq!(version(), before);
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["updated_at"], 6);
+    assert_eq!(items[0]["session_id"], setup.session_id);
+    assert_eq!(
+        items[0]["pending"],
+        json!([
+            {"interaction_id":"question:first","kind":"question"},
+            {"interaction_id":"permission:earlier","kind":"permission"},
+            {"interaction_id":"permission:last","kind":"permission"}
+        ])
+    );
+    assert_eq!(items[1]["updated_at"], 4);
+    assert_eq!(items[1]["session_id"], others[0]);
+    assert_eq!(items[2]["session_id"], others[1]);
+}
+
+#[tokio::test]
+async fn session_activity_unavailable_interactions_are_filtered() {
+    let mut setup = setup(&["question"]).await;
+    send_event(&mut setup, permission_event("unsupported")).await;
+    for (id, cancellable, unsupported) in [
+        ("locked", false, true),
+        ("cancel", true, true),
+        ("stale", true, false),
+    ] {
+        send_event(&mut setup, json!({
+            "kind":"question","form_id":id,"cancellable":cancellable,"unsupported":unsupported,
+            "fields":[{"key":"color","kind":"string","title":"Color","required":true,"custom":true,"options":[]}]
+        })).await;
+    }
+    wait_interaction_state(&setup, "question:stale", "pending").await;
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    conn.execute(
+        "UPDATE chat_interactions SET connection_generation=connection_generation+1
+                  WHERE interaction_id='question:stale'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        current_activity(&setup).await["pending"],
+        json!([{
+            "interaction_id":"question:cancel","kind":"question"
+        }])
+    );
+    send_event(&mut setup, json!({"kind":"terminal","status":"succeeded"})).await;
+    wait_interaction_state(&setup, "question:cancel", "expired").await;
+    let item = current_activity(&setup).await;
+    assert_eq!(item["pending"], json!([]));
+    assert_eq!(item["phase"], "completed");
+}
+
+#[tokio::test]
+async fn session_activity_questions_require_a_possible_decision() {
+    let mut setup = setup(&["question"]).await;
+    let required = json!({"key":"color","kind":"string","required":true,"options":[]});
+    let custom = json!({"key":"name","kind":"string","required":true,"custom":true});
+    let multiple = json!({"key":"tags","kind":"multiselect","required":true,"custom":true});
+    let blank = json!([{"value":"","label":"Blank"}]);
+    let choices = json!([{"value":"red","label":"Red"}]);
+    for (id, fields) in [
+        ("locked", json!([required])),
+        (
+            "blank",
+            json!([{"key":"color","kind":"string","required":true,"options":blank}]),
+        ),
+        ("multi", json!([multiple])),
+        ("mixed", json!([custom, multiple])),
+    ] {
+        send_event(
+            &mut setup,
+            json!({
+                "kind":"question","form_id":id,"cancellable":false,"fields":fields
+            }),
+        )
+        .await;
+        wait_interaction_state(&setup, &format!("question:{id}"), "pending").await;
+    }
+    for (body, error) in [
+        (json!({"decision":"cancel"}), "not_cancellable"),
+        (
+            json!({"decision":"reply","answer":{}}),
+            "missing_required_answer",
+        ),
+        (
+            json!({"decision":"reply","answer":{"color":"red"}}),
+            "invalid_answer",
+        ),
+    ] {
+        let rejected = reply(&setup, &setup.cookie, &setup.csrf, "question:locked", body).await;
+        assert_eq!(rejected.status(), 422);
+        assert_eq!(rejected.json::<Value>().await.unwrap()["error"], error);
+    }
+    let item = current_activity(&setup).await;
+    assert_eq!(item["pending"], json!([]));
+    assert_eq!(item["phase"], "running");
+
+    let optional = json!({"key":"color","kind":"string","required":false});
+    let tags = json!({"key":"tags","kind":"multiselect","required":true,"options":choices});
+    for (id, cancellable, fields, decision) in [
+        (
+            "cancel_only",
+            true,
+            json!([required]),
+            json!({"decision":"cancel"}),
+        ),
+        (
+            "optional",
+            false,
+            json!([optional]),
+            json!({"decision":"reply","answer":{}}),
+        ),
+        (
+            "free",
+            false,
+            json!([custom]),
+            json!({"decision":"reply","answer":{"name":"Sky"}}),
+        ),
+        (
+            "choice",
+            false,
+            json!([{"key":"color","kind":"string","required":true,"options":choices}]),
+            json!({"decision":"reply","answer":{"color":"red"}}),
+        ),
+        (
+            "mixed_ok",
+            false,
+            json!([custom, optional, tags]),
+            json!({"decision":"reply","answer":{"name":"Sky","tags":["red"]}}),
+        ),
+        (
+            "blank_tag",
+            false,
+            json!([{"key":"tags","kind":"multiselect","required":true,"options":blank}]),
+            json!({"decision":"reply","answer":{"tags":[""]}}),
+        ),
+    ] {
+        let interaction = format!("question:{id}");
+        send_event(
+            &mut setup,
+            json!({
+                "kind":"question","form_id":id,"cancellable":cancellable,"fields":fields
+            }),
+        )
+        .await;
+        wait_interaction_state(&setup, &interaction, "pending").await;
+        let item = current_activity(&setup).await;
+        assert_eq!(item["phase"], "waiting");
+        assert_eq!(
+            item["pending"],
+            json!([{"kind":"question","interaction_id":interaction}])
+        );
+        let accepted = reply(&setup, &setup.cookie, &setup.csrf, &interaction, decision).await;
+        assert_eq!(accepted.status(), 202);
+        let outbound = next_daemon_type(&mut setup.daemon, "chat_interaction_reply").await;
+        assert_eq!(outbound["interaction_id"], interaction);
+    }
+}

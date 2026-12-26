@@ -23,9 +23,9 @@ use clowder_protocol::{
     DelegationVerificationReason, MAX_ACTIVE_CHILDREN_PER_PARENT,
     MAX_DELEGATION_EVENT_PAYLOAD_BYTES, MAX_DELEGATION_EVENTS_PER_DELEGATION,
     MAX_DELEGATION_PROGRESS_SUMMARY_BYTES, MAX_DELEGATION_RESULT_SUMMARY_BYTES,
-    MAX_DELEGATION_SYNC_CURSORS, canonical_delegation_references, is_valid_delegation_error_code,
-    validate_delegation_cancel, validate_delegation_cancel_ack, validate_delegation_event_ack,
-    validate_delegation_event_data, validate_delegation_event_frame,
+    MAX_DELEGATION_SYNC_CURSORS, StrictValue, canonical_delegation_references,
+    is_valid_delegation_error_code, validate_delegation_cancel, validate_delegation_cancel_ack,
+    validate_delegation_event_ack, validate_delegation_event_data, validate_delegation_event_frame,
     validate_delegation_result_summary, validate_delegation_submit, validate_delegation_submit_ack,
     validate_delegation_sync_done, validate_delegation_sync_request,
 };
@@ -64,12 +64,14 @@ pub enum DelegationInbound {
 }
 
 pub fn parse_delegation_inbound_text(text: &str) -> DelegationInbound {
-    if text.trim() == "ping" {
-        return DelegationInbound::Ignore;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return DelegationInbound::Ignore;
-    };
+    serde_json::from_str(text)
+        .map(parse_delegation_inbound)
+        .unwrap_or(DelegationInbound::Ignore)
+}
+
+/// Dispatch only a frame that passed the connection-wide duplicate key check.
+pub fn parse_delegation_inbound(value: StrictValue) -> DelegationInbound {
+    let value = value.into_inner();
     let Some(frame_type) = value.get("type").and_then(serde_json::Value::as_str) else {
         return DelegationInbound::Ignore;
     };
@@ -1673,6 +1675,25 @@ fn compact_limit_terminal() -> DelegationEventData {
 mod tests {
     use super::*;
     use crate::targets::current_system_account;
+
+    #[test]
+    fn delegation_cancel_rejects_duplicate_keys_before_dispatch() {
+        let cancel = r#"{"type":"delegation_cancel","cancel_id":"can_d14_0123456789abcdef0123",
+            "delegation_id":"dlg_0123456789abcdef01234567","child_request_id":"creq_0123456789abcdef0123456",
+            "child_session_id":"ses_child0123456789abcdef012","environment_id":"env_delegation_test",
+            "connection_generation":1,"expected_system_account":"alice","scope":"child"}"#;
+        assert!(matches!(
+            parse_delegation_inbound_text(cancel),
+            DelegationInbound::Cancel(_)
+        ));
+        for field in [r#""type":"unknown""#, r#""connection_\u0067eneration":0"#] {
+            let text = format!("{{{field},{}", &cancel[1..]);
+            assert!(matches!(
+                parse_delegation_inbound_text(&text),
+                DelegationInbound::Ignore
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn emit_terminal_concurrent_calls_emit_at_most_one_frame() {

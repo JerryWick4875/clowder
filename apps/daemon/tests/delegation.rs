@@ -2655,6 +2655,7 @@ async fn recv_chat_frame(
 async fn ordinary_chat_completes(h: &mut CleanupHarness, request_id: &str, session_id: &str) {
     let expected_open = h.fake.lock().unwrap().open_count + 1;
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),
         session_id: session_id.into(),
@@ -4816,6 +4817,7 @@ async fn wait_for_controlled_interrupt_entered(behavior: &Arc<ControlledBehavior
 
 fn make_ordinary_submit(h: &Harness, request_id: &str, session_id: &str) -> ChatSubmit {
     ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),
         session_id: session_id.into(),
@@ -5443,6 +5445,7 @@ async fn delegation_child_consumes_materialized_chat_submit_with_dedup_and_no_st
     // 2. Dispatch materialized supplement `ChatSubmit` with `allow_create_session = false`.
     let materialized_req_id = "req_qsup_0123456789abcdef0123456".to_owned();
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.to_owned(),
         request_id: materialized_req_id.clone(),
         session_id: CSES_A.to_owned(),
@@ -5855,6 +5858,7 @@ async fn daemon_current_turn_chat_stop_waits_across_native_turn_lock_for_continu
     //    ChatAck(ok=true).
     let cont_req_id = "req_cont_lock_0123456789abcdef01".to_owned();
     let cont_submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.to_owned(),
         request_id: cont_req_id.clone(),
         session_id: CSES_A.to_owned(),

@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/server", "apps/daemon", "apps/cli", "packages/protocol"]
+members = ["apps/server", "apps/daemon", "apps/cli", "packages/protocol", "packages/offline"]
 resolver = "3"
 
 [workspace.package]
@@ -9,4 +9,5 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+clowder-offline = { path = "packages/offline" }
 clowder-protocol = { path = "packages/protocol" }

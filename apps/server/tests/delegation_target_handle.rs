@@ -402,6 +402,7 @@ fn spawn_target_daemon(mut ws: DaemonWs, behavior: TargetBehavior) -> TargetDaem
                                     .unwrap_or("OpenCode")
                                     .to_owned();
                                 vec![TargetInstanceView {
+                                    supports_bot_prompt: false,
                                     id: b.instance_id.clone(),
                                     tool: b.list_instances_tool.clone(),
                                     tool_label: label,
@@ -1922,6 +1923,61 @@ async fn group7_nested_parent_resolve_takeover_create_rejected_and_post_create_n
     let nested_parent_ses = outer_body["child_session_id"].as_str().unwrap().to_owned();
     assert_eq!(outer_body["controller_epoch"], 1);
 
+    // Browser detail distinguishes a confirmed child before opening any tree.
+    for (session_id, is_child) in [(root_ses, false), (nested_parent_ses.as_str(), true)] {
+        let detail = client
+            .get(server.url(&format!("/api/sessions/{session_id}")))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), 200);
+        assert_eq!(
+            detail.json::<Value>().await.unwrap()["is_delegation_child"],
+            is_child
+        );
+    }
+    let missing = client
+        .get(server.url("/api/sessions/ses_missing_0123456789abcdef"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    assert!(
+        missing
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("is_delegation_child")
+            .is_none()
+    );
+
+    let (_, token) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "reader",
+        json!(["read_targets"]),
+    )
+    .await;
+    let external = client
+        .get(server.url(&format!("/api/sessions/{root_ses}")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(external.status(), 200);
+    assert!(
+        external
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("is_delegation_child")
+            .is_none()
+    );
+
     // Initial controller of a newly created delegation is ParentSession (epoch 1);
     // browser takes over (1 -> 2) to become the active controller of the nested parent.
     let take_init = client
@@ -2475,15 +2531,17 @@ async fn group9_used_tampered_concurrent_double_redeem_and_restart_invalidation(
         "target_handle_used"
     );
 
-    // 3. Server restart invalidation: stop Server, start fresh Server on SAME SQLite DB,
-    // reconnect Daemon on SAME generation = 1 -> H_restart returns 404 not_found!
+    // 3. Server restart invalidation: stop Server, start fresh Server on SAME SQLite DB.
+    // #202: the persisted target generation 1 raises the restarted Server's first
+    // connection generation to 2, so H_restart still returns 404 not_found!
     target.task.abort();
     drop(server);
 
     let server2 = fixture.start();
     let (cookie2, csrf2) = login_ok(&server2, &client, &fixture.username, &fixture.password).await;
     let (ws2, ready2) = connect_daemon(&server2, &fixture, &cred).await;
-    assert_eq!(ready2.connection_generation, ready.connection_generation);
+    assert_eq!(ready.connection_generation, Some(1));
+    assert_eq!(ready2.connection_generation, Some(2));
     let target2 = spawn_target_daemon(
         ws2,
         TargetBehavior::new(&env_id, "dev_os", ready2.connection_generation.unwrap()),
@@ -3442,4 +3500,148 @@ async fn group13_h01_ok_false_present_invalid_and_m03_model_unavailable_http_and
     assert_eq!(db_rows, 0);
     assert_eq!(target.submit_count.load(Ordering::SeqCst), 0);
     target.task.abort();
+}
+
+struct LookupFixture {
+    _server: TestServer,
+    fixture: Fixture,
+    target: TargetDaemonHarness,
+    create: reqwest::RequestBuilder,
+    lookup: reqwest::RequestBuilder,
+}
+
+async fn lookup_fixture() -> LookupFixture {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env, cred) = pair_daemon(&server, &client, &cookie, &csrf, "lookup", "dev_os").await;
+    let parent = "ses_lookup_parent_0123456789abcd";
+    seed_parent_session(
+        &fixture.db,
+        parent,
+        1,
+        &env,
+        "opencode-work",
+        "/workspace/repo",
+    );
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let target = spawn_target_daemon(
+        ws,
+        TargetBehavior::new(&env, "dev_os", ready.connection_generation.unwrap()),
+    );
+    let post = |path| {
+        client
+            .post(server.url(path))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+    };
+    let resolved: Value = post("/api/delegations/target/resolve")
+        .json(&json!({"parent_session_id": parent, "target": target_spec_json(&env)}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let create = post("/api/delegations")
+        .header("Idempotency-Key", "lost-response")
+        .json(
+            &json!({"parent_session_id": parent, "target_handle": resolved["target_handle"],
+            "task_text":"Run checks", "wait_timeout_secs":0}),
+        );
+    let lookup = post("/api/delegations/lookup")
+        .header("Idempotency-Key", "lost-response")
+        .json(&json!({"parent_session_id":parent}));
+    LookupFixture {
+        _server: server,
+        fixture,
+        target,
+        create,
+        lookup,
+    }
+}
+
+#[tokio::test]
+async fn browser_lookup_after_response_loss() {
+    let f = lookup_fixture().await;
+    let created = f.create.send().await.unwrap();
+    assert_eq!(created.status(), 202);
+    drop(created);
+    let response = f.lookup.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let id = f.target.behavior.lock().unwrap().received_submits[0]
+        .delegation_id
+        .clone();
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"delegation_id":id,"state":"running"})
+    );
+    f.target.task.abort();
+}
+
+#[tokio::test]
+async fn lookup_creation_race() {
+    let f = lookup_fixture().await;
+    let (entered, release) = {
+        let mut target = f.target.behavior.lock().unwrap();
+        target.hold_next_check = true;
+        (target.check_entered.clone(), target.check_release.clone())
+    };
+    let creating = tokio::spawn(f.create.send());
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let pending = f.lookup.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(pending.status(), 404);
+    assert_eq!(
+        pending.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+    assert_eq!(f.target.submit_count.load(Ordering::SeqCst), 0);
+    release.notify_one();
+    let created = creating.await.unwrap().unwrap();
+    assert_eq!(created.status(), 202);
+    let id = created.json::<Value>().await.unwrap()["delegation_id"].clone();
+    let committed = f.lookup.send().await.unwrap();
+    assert_eq!(committed.status(), 200);
+    assert_eq!(
+        committed.json::<Value>().await.unwrap(),
+        json!({"delegation_id": id, "state":"running"})
+    );
+    assert_eq!(f.target.submit_count.load(Ordering::SeqCst), 1);
+    f.target.task.abort();
+}
+
+#[tokio::test]
+async fn lookup_no_dispatch() {
+    let f = lookup_fixture().await;
+    let db = Connection::open(&f.fixture.db).unwrap();
+    let version = || {
+        db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    for expected in [404, 200] {
+        let before = version();
+        let probes = f.target.probe_count.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            let response = f.lookup.try_clone().unwrap().send().await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(version(), before);
+        assert_eq!(
+            f.target.submit_count.load(Ordering::SeqCst),
+            usize::from(expected == 200)
+        );
+        assert_eq!(f.target.probe_count.load(Ordering::SeqCst), probes);
+        if expected == 404 {
+            assert_eq!(
+                f.create.try_clone().unwrap().send().await.unwrap().status(),
+                202
+            );
+        }
+    }
+    f.target.task.abort();
 }

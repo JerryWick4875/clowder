@@ -30,6 +30,24 @@ v6 严格 schema 创建 `bots` 表，包含稳定 `id`、`account_id`、`name`�
 - `DELETE /api/bots/{id}` 携带 `expected_version`，只写 `status = 'deleted'`、`deleted_at` 并递增版本，不物理删除行、不级联删除 session/request。Bot ID 永不复用；`idx_bots_account_name` 覆盖全量行，软删除后的名称继续占用且不可复用（同 owner 新建同名 `409 name_taken`），其他 owner 仍可用同名。已删除 Bot 对 owner 保持只读可见（列表、单条、Bot 会话列表与历史会话可读，DTO 暴露 `status: "deleted"` 与 `deleted_at`），但编辑/禁用/启用/再次删除均返回 `409 bot_deleted`；删除后新提交返回 `409 bot_deleted` 且 `state: "failed"`。跨 owner 或未知 Bot 一律 `404 not_found`。
 - 生命周期接口沿用既有错误码，不新增第二套错误名：`409 bot_version_conflict`、`409 bot_disabled`、`409 bot_deleted`、`409 name_taken`、`404 not_found`、`403 forbidden`、`401 unauthenticated`、`400 invalid_bot`、`422 invalid_name`/`invalid_prompt` 及 target check 既有错误映射。禁用和软删除只影响新提交与生命周期变更，既有 `accepted` 轮次和历史读取不受影响。
 
+### Bot 会话提交时的目标复核（#240）
+
+快照中的连接代次记录会话创建时的连接。Bot 新建会话仍拒绝指定目标或代次。新建按已保存的 Bot 配置，续聊按原会话和快照，均通过稳定的环境 ID 找到配对账号。只有 Bot 入口省略代次时，Server 才为新请求取当前在线代次。显式续聊代次必须与在线代次一致。即使重启后代次数值相同，每个新请求也要重新检查原实例、目录、规范目录、模型与思考强度。无法核对时停止提交，用户需重新确认目标。
+
+在线探测结束后，在同一连接代次门内以 `IMMEDIATE` 事务复核授权、控制权、配对身份与启用状态。新建另核对 Bot 版本并在快照记录本次代次。续聊核对原快照，保留创建时的配置与代次。提交后失联沿用不确定状态。同一请求的幂等返回与用户主动重试仍走原有核对流程，不自动重发。
+
+### 职责说明的来源和兼容窗口（#238）
+
+Server 只在执行新的轮次时下发职责说明。新建使用已核对版本并在同一事务保存的快照，最近会话和指定会话均使用原快照。职责说明最多 4096 个 UTF-8 字节，禁止 NUL。它作为普通上下文随 `ChatSubmit.bot_prompt` 传递，不能授予任何权限。用户原文始终独立保存在 `text`，上限仍为 6000 字节。浏览器和外部调用方不能在会话请求里指定 `bot_prompt`。职责原文不进入事件、诊断或普通日志。
+
+非空职责需要两个条件同时成立。当前连接按 [ADR-0028](0028-chat-references-wire-and-schema.md) 的 Upgrade 头声明 `bot_prompt`，本次成功的 `check_directory` 独立返回 `supports_bot_prompt: true`。实例列表只供展示，不能代替已授权的目录检查。两处缺省均为不支持，换代后重新核对。连接已知不支持时不探测。缺少支持时返回 `422 capability_unsupported`，不创建会话、不下发执行帧。未接入的适配器默认拒绝，不改变 [ADR-0030](0030-delegation-target-handle.md) 的八项能力。
+
+新建和续聊在探测结束后按 [ADR-0026](0026-cli-chat-submit-idempotency.md) 复核并发提交。先查账号内的 `Idempotency-Key`，再查 `request_id`。探测成功时在写事务内判重，只有未命中才验证用于新写入的 Bot 版本和生命周期。探测失败或换代时也在事务内查重。命中后须复核有效权限、会话控制权和请求内容，复用已有结果，不重复派发。未命中时保留本次错误。
+
+用户显式重试不确定请求时仍按原绑定复核，非空职责在领取重试前重新检查目录，事务内复核授权、生命周期和快照。探测成功也只能领取探测前的同一次尝试，事务中复核原文、规范化引用和目标绑定。探测失败时同样复核权限和控制权，再核对当前状态。如果其他提交已改变尝试 ID 或状态，返回当前结果，不再领取。原尝试未变时，快照损坏、能力缺失或目标变化均保留 `uncertain`，不将可能已执行的轮次改成失败。
+
+协议版本和数据库版本保持不变。先升级 Daemon，再升级 Server。旧 Server 不会下发职责说明，升级完成前仅使用空职责。新 Server 遇旧 Daemon 时拒绝非空职责。回退前停用非空职责提交，空职责和普通直聊省略新增字段。
+
 ### Schema 兼容
 
 `bots` 表、列、外键和全部索引纳入 v6 严格校验。`idx_bots_account_name` 必须唯一且非 partial，`idx_bots_account` 必须非唯一且非 partial，禁止表达式、多余或 partial 索引。缺表、缺列或索引不匹配的旧库拒绝启动，检查使用只读连接并保持文件字节不变。当前没有迁移路径，需备份后以匹配版本重新初始化数据库。

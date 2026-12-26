@@ -6,6 +6,37 @@
 
 全仓检查需要 Node.js 24.15 或更高的 24.x 版本、npm 11、Rust 稳定版（支持 2024 edition）、Clippy 和 rustfmt。使用 rustup 时可运行 `rustup toolchain install stable --component clippy,rustfmt`。如果当前终端尚未识别新安装的 Cargo，在 Linux 或 macOS 上可运行 `. "$HOME/.cargo/env"`。在根目录运行 `just setup` 安装项目依赖与钩子，`just check` 检查所有应用和共享包。
 
+推送前，Lefthook 并行检查 Rust 和其余单元。每组逐个单元执行类型检查和测试，避免两个 Cargo 进程争用同一构建目录。任一检查失败都会阻止推送。可用 `lefthook run pre-push` 在本地复现。合并前仍须通过完整 CI。
+
+### 多工作树共用 Cargo 缓存（可选）
+
+同一用户在可信的本机工作树之间串行开发时，可在启动 Agent 或推送队列的终端中运行 `export CLOWDER_CARGO_CACHE=1`（脚本不读取 `.env`）。需要支持目录锁的本地文件系统、Linux 的 `flock` 和支持 `cargo clean --workspace` 的 Cargo。未设置或设为 `0` 时保留原有行为。
+
+- `just check`、`lint`、`typecheck`、`test` 及对应钩子共用 `${XDG_CACHE_HOME:-$HOME/.cache}/clowder-cargo-v1/<仓库标识>/target`。标识由 Git 公共目录的绝对路径生成。也可以把 `CLOWDER_CARGO_CACHE` 设为仓库外的私有绝对目录，替换缓存根目录。并发队列要独立运行时，每队列指定不同目录。
+- 检查从首次 Rust 构建到脚本退出一直持锁，其他使用者排队。切换工作树路径、分支名或游离 HEAD 时，先清理当前工作区成员的构建产物，保留第三方依赖。同一分支内仍按 Cargo 的文件时间戳等规则判断是否重编译，恢复旧时间戳的源码后应先清理缓存。
+- CI 或已有 `CARGO_TARGET_DIR`、`CARGO_BUILD_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 时沿用原设置。直接运行 `cargo` 不会使用此机制。请勿将其他工具的输出指向托管目录，也不要从该目录启动长期服务。
+
+**磁盘维护**。缓存没有硬上限。定期用 `df -h` 和 `du -sh` 检查，空间紧张时暂停新任务。确认没有其他使用者后，在仓库根目录将下方 `slot` 设为日志里 `Locking Cargo cache` 打印的路径，先预览，再去掉 `--dry-run` 执行。锁被占用时命令会失败，等队列空闲后再试。保留锁所在目录。
+
+```bash
+slot=/absolute/cache/root/clowder-cargo-v1/repository-id
+flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-dir "$slot/target" --dry-run
+```
+
+旧工作树的 `target/` 不会自动迁移或删除。逐个确认分支已合并、工作树干净、Agent 和队列已释放且没有进程使用产物。核对目录是该树独有的普通目录、未跟踪且没有符号链接或挂载重定向后，才在该树根目录用上面的清理命令替换为本树路径（`slot="$PWD"`）。旧工具不参与目录锁，无法确认空闲时保留。
+
+## Linux 自用安装
+
+在干净的 Git 检出中，用普通用户运行：
+
+```bash
+deploy/install.sh --prefix "$HOME/clowder-$(git rev-parse HEAD)"
+```
+
+安装器从当前提交用 `cargo build --locked --release` 和 `npm ci` 构建，在同一文件系统校验后一次发布 `bin/`、`web/`、`manifest.json` 和 `SHA256SUMS`。可指定空目录或尚不存在的目录，父目录须已存在。相同产物可复用，冲突会退出。当前协议为 1，Server 数据库为 v8，Daemon 聊天库为 v4。
+
+按[自用启动说明](docs/self-hosting.md)准备可信 HTTPS、在安装目录外初始化、登录并配对。升级时另装新目录，回退前停机并选回原程序和匹配的状态备份。安装器不注册服务或迁移数据库。需要常驻时可分别启用 Server 和 Daemon 的 [systemd 用户服务](docs/self-hosting.md#systemd-用户服务)。
+
 ## Rust 后端
 
 [Server](apps/server/README.md) 和 [Daemon](apps/daemon/README.md) 分开构建，共用[协议版本](packages/protocol/README.md)。Server 支持本机初始化账号、HTTPS 服务、配对邀请与运行环境目录；Daemon 通过一次性邀请完成配对后，用独立可撤销凭据主动连接 WSS。当前不包含工具发现、执行命令或文件操作。命令、环境变量和 HTTPS 证书配置见 [Server 说明](apps/server/README.md) 与 [Daemon 说明](apps/daemon/README.md)。
@@ -26,9 +57,15 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
   --ca-cert ./ca.pem
 ```
 
-`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v7，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话/消息状态与引用；`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。当前只支持默认回滚日志模式；检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。当前不提供迁移或回滚流程。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
+`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v8，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话/消息状态与引用；`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。当前只支持默认回滚日志模式；检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。当前不提供迁移或回滚流程。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
 
 根目录的 `Cargo.lock` 由整个工作区共用。用 `cargo fmt --all` 格式化 Rust 代码，`cargo clippy --workspace --all-targets -- -D warnings` 检查所有目标。工具链和依赖的分工见 [ADR-0012](docs/adr/0012-rust-workspace.md)。
+
+## Linux 离线诊断
+
+从源码目录运行 [deploy/doctor.sh](deploy/README.md)，分别核对安装产物、角色配置和冷备。两个程序共用 [packages/offline](docs/adr/0033-offline-snapshot.md) 的只读检查入口。开发环境自检仍用 `just doctor`。
+
+按[双系统重启与同版本恢复](docs/self-hosting.md#双系统重启与同版本恢复)验证原配对、历史和真实续聊。只备份 Server 无法找回 Daemon 的原生会话映射和工具数据。
 
 ## Web 前端
 
