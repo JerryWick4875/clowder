@@ -1,3 +1,5 @@
+mod session_activity;
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
@@ -276,6 +278,7 @@ pub fn build_router(state: AppState) -> Router {
             get(list_chat_sessions)
                 .post(send_chat.layer(DefaultBodyLimit::max(SEND_CHAT_BODY_LIMIT))),
         )
+        .route("/api/session-activity", get(session_activity::list))
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/requests/{id}", get(get_chat_request_state))
         .route("/api/sessions/{id}/events", get(get_chat_session_events))
