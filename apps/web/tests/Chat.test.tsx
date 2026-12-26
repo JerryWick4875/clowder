@@ -7361,3 +7361,43 @@ test('移除草稿引用后切换到其他会话观察 64 个目标，「恢复�
   await waitFor(() => expect(posts).toHaveLength(2))
   expectFreshRequest(posts, 1, [fileReference('a.txt', DIGEST_C)])
 }, 30_000)
+
+test('回到前台后，调用树等会话与控制权均核对完才允许操作', async () => {
+  const user = userEvent.setup()
+  const auth = deferred<boolean>()
+  const tree = deferred<Response>()
+  const page = chatDelegationPage(sessionA.id, CHAT_ROOT, sessionB.id)
+  page.roots[0]!.controller_id = 'account:1'
+  let treeReads = 0
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (init?.method === 'POST') writes.push(input)
+    if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (input === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (input.includes('/events?')) return json(200, { events: [], latest_seq: 4, last_seq: 0 })
+    if (input.includes('/delegations?')) return ++treeReads === 1 ? json(200, page) : tree.promise
+    throw new Error(input)
+  })
+  render(<Chat {...props} revalidate={() => auth.promise} />)
+  const panel = await openParentTreeSnapshot(user)
+  await user.click(within(panel).getByRole('treeitem', { name: new RegExp(CHAT_ROOT) }))
+  await user.type(within(panel).getByLabelText('补充到下一轮'), '保留补充')
+  const takeover = within(panel).getByRole('button', { name: /接管控制权/ })
+  const cancel = within(panel).getByRole('button', { name: /取消控制/ })
+  expect(takeover).toHaveProperty('disabled', false)
+  expect(cancel).toHaveProperty('disabled', false)
+  act(() => window.dispatchEvent(new Event('pagehide')))
+  act(() => document.dispatchEvent(new Event('visibilitychange')))
+  expect(takeover).toHaveProperty('disabled', true)
+  expect(cancel).toHaveProperty('disabled', true)
+  expect(treeReads).toBe(1)
+  await act(async () => auth.resolve(true))
+  expect(treeReads).toBe(2)
+  expect(takeover).toHaveProperty('disabled', true)
+  expect(cancel).toHaveProperty('disabled', true)
+  await act(async () => tree.resolve(json(200, page)))
+  expect(takeover).toHaveProperty('disabled', false)
+  expect(cancel).toHaveProperty('disabled', false)
+  expect(within(panel).getByLabelText('补充到下一轮')).toHaveProperty('value', '保留补充')
+  expect(writes).toEqual([])
+})
