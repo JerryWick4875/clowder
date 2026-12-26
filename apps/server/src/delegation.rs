@@ -4237,6 +4237,13 @@ async fn resolve_authoritative_target(
             invalidation_guard.disarm();
             return Err(DelegationProbeError::EnvironmentOffline);
         }
+        Err(TargetError::ConcurrencyLimit) => {
+            state.targets.publish_directory_catalog_invalid(&key);
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::LimitExceeded {
+                retry_after_secs: 1,
+            });
+        }
         Err(_) => {
             state
                 .targets
@@ -4306,6 +4313,13 @@ async fn resolve_authoritative_target(
 
     if !response.ok {
         let code = classify_target_error(response.error.as_deref());
+        if code == "concurrency_limit_exceeded" {
+            state.targets.publish_directory_catalog_invalid(&key);
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::LimitExceeded {
+                retry_after_secs: 1,
+            });
+        }
         if code != "invalid_directory" {
             state
                 .targets
@@ -4877,8 +4891,30 @@ async fn dispatch_and_maybe_wait(
 
     let mut updates = state.delegation_updates.subscribe();
     let now = auth::now_unix_secs();
-    let mut current = match state.targets.send_delegation_submit(submit).await {
-        Ok(ack) if ack.ok => {
+    let result = state
+        .targets
+        .send_delegation_submit_and_settle(submit, |ack| {
+            if ack.ok {
+                state.store.confirm_delegation_child_session(
+                    &delegation.id,
+                    &delegation.child_request_id,
+                    &delegation.reserved_child_session_id,
+                    delegation.target_connection_generation,
+                    now,
+                )
+            } else {
+                state.store.fail_delegation_submit(
+                    &delegation.id,
+                    &delegation.child_request_id,
+                    delegation.target_connection_generation,
+                    ack.error.as_deref().unwrap_or("target_unavailable"),
+                    now,
+                )
+            }
+        })
+        .await;
+    let mut current = match result {
+        Ok((ack, settled)) if ack.ok => {
             state.targets.set_capabilities(
                 &delegation.target_environment_id,
                 delegation.target_connection_generation,
@@ -4892,13 +4928,7 @@ async fn dispatch_and_maybe_wait(
                 &delegation.target_instance_id,
                 ack.supports_delegation,
             );
-            match state.store.confirm_delegation_child_session(
-                &delegation.id,
-                &delegation.child_request_id,
-                &delegation.reserved_child_session_id,
-                delegation.target_connection_generation,
-                now,
-            ) {
+            match settled {
                 Ok(updated) => updated,
                 Err(_) => state
                     .store
@@ -4912,18 +4942,8 @@ async fn dispatch_and_maybe_wait(
                     .unwrap_or(delegation),
             }
         }
-        Ok(ack) => {
-            let err_code = ack.error.as_deref().unwrap_or("target_unavailable");
-            let updated = state
-                .store
-                .fail_delegation_submit(
-                    &delegation.id,
-                    &delegation.child_request_id,
-                    delegation.target_connection_generation,
-                    err_code,
-                    now,
-                )
-                .unwrap_or(delegation);
+        Ok((_, settled)) => {
+            let updated = settled.unwrap_or(delegation);
             if let Ok(Some((delivered, chat_event))) = state
                 .store
                 .project_delegation_result_to_parent(&updated.id, now)
@@ -8932,6 +8952,60 @@ mod target_handle_unit_tests {
         }
     }
 
+    #[tokio::test]
+    async fn delegation_http_rejects_duplicate_keys_including_reference_bindings() {
+        let h = ProductionHarness::new(1_800_000_000);
+        let body = json!({
+            "parent_session_id": "ses_missing_0123456789abcdef",
+            "target_handle": format!("th_{}", "a".repeat(43)),
+            "task_text": "hello",
+            "references": [{
+                "kind": "file", "path": "a.txt", "digest": "a".repeat(64),
+                "binding": {
+                    "account": "alice", "session_id": "ses_missing_0123456789abcdef",
+                    "environment_id": h.env_id, "instance_id": "opencode-work",
+                    "system_account": "alice", "connection_generation": 1, "root": "/work"
+                }
+            }]
+        })
+        .to_string();
+        let send = |body: String| {
+            create_delegation_http(
+                State(h.state.clone()),
+                Extension(h.browser_ctx()),
+                h.headers(Some("idem-duplicate-keys"), None),
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(body),
+            )
+        };
+        // A unique body at the byte limit reaches the missing-parent lookup.
+        let padded = body.clone() + &" ".repeat(MAX_DELEGATION_HTTP_BODY_BYTES - body.len());
+        assert_eq!(send(padded.clone()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            send(padded + " ").await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for (key, first) in [
+            ("parent_session_id", r#""ses_other_0123456789abcdef""#),
+            ("target_handle", "null"),
+            ("path", r#""b.txt""#),
+            ("connection_generation", "2"),
+        ] {
+            let member = format!(r#""{key}":"#);
+            let duplicate = body.replacen(&member, &format!("{member}{first},{member}"), 1);
+            let response = send(duplicate).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(h.delegation_row_count(), 0);
+    }
+
     /// B1 + B5 #9: Real production HTTP & WSS handlers verify:
     /// 1. API-level `target_handle_expired` (120s) and tombstone purge -> `not_found` (420s)
     ///    with injected clock on BOTH HTTP and WSS handlers.
@@ -12332,5 +12406,37 @@ mod target_handle_unit_tests {
             );
             assert!(ctrl_rx.try_recv().is_err());
         }
+    }
+    #[tokio::test]
+    async fn concurrency_limit_returns_429_and_preserves_confirmed_instance_capabilities() {
+        let h = ProductionHarness::new(1_900_000_000);
+        h.state.targets.set_instance_capabilities(
+            &h.env_id,
+            h.generation,
+            "opencode-work",
+            vec!["permission".to_owned()],
+            true,
+            None,
+        );
+        {
+            let mut cfg = h.target_cfg.lock().unwrap();
+            cfg.reply_mode = ProdCheckReplyMode::Failed("concurrency_limit_exceeded");
+        }
+        let (status, headers, body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(body["error"], "limit_exceeded");
+        let view =
+            h.state
+                .targets
+                .target_capabilities_view(&h.env_id, h.generation, "opencode-work");
+        assert_eq!(view.interactions, vec!["permission".to_owned()]);
+        assert!(view.supports_interrupt);
+        assert_eq!(view.interrupt_capability, "supported");
     }
 }

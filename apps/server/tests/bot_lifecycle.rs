@@ -271,6 +271,18 @@ async fn create_bot(
     response["bot"].clone()
 }
 
+fn create_body(environment_id: &str, generation: u64, name: &str, prompt: &str) -> Value {
+    json!({
+        "name": name,
+        "environment_id": environment_id,
+        "instance_id": "opencode-work",
+        "directory": "/work",
+        "connection_generation": generation,
+        "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"},
+        "prompt": prompt
+    })
+}
+
 fn edit_body(
     environment_id: &str,
     generation: u64,
@@ -469,6 +481,17 @@ fn set_owner_capabilities(db: &Path, capabilities: &[&str]) {
     .unwrap();
 }
 
+fn insert_account(db: &Path, username: &str, password: &str) {
+    let hash = clowder_server::auth::hash_password(password).unwrap();
+    let now = clowder_server::auth::now_unix_secs();
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT INTO accounts (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![username, hash, now],
+    )
+    .unwrap();
+}
+
 const DEFAULT_CAPABILITIES: [&str; 7] = [
     "read_targets",
     "write_sessions",
@@ -528,6 +551,14 @@ fn stored_bot(db: &Path, id: &str) -> StoredBot {
 fn table_count(db: &Path, table: &str) -> i64 {
     let conn = Connection::open(db).unwrap();
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+fn bot_count_by_name(db: &Path, name: &str) -> i64 {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM bots WHERE name = ?1", [name], |row| {
         row.get(0)
     })
     .unwrap()
@@ -2454,6 +2485,336 @@ async fn bot_lifecycle_tokens_require_bot_scope_and_reject_revoked_or_expired() 
         json!({"error":"cross_origin"})
     );
     assert_eq!(stored_bot(&fixture.db, &second_id).version, 1);
+}
+
+#[tokio::test]
+async fn bot_create_http_hardening_covers_auth_prompt_and_target_races() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (environment_id, credential) = pair_with_daemon(&server, &client, &cookie, &csrf).await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    let ready = receive(&mut daemon).await;
+    assert_eq!(ready["type"], "daemon_ready");
+    let generation = ready["connection_generation"].as_u64().unwrap();
+    let mut bot_count = table_count(&fixture.db, "bots");
+
+    let no_csrf = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("Origin", server.origin())
+        .json(&create_body(
+            &environment_id,
+            generation,
+            "csrf-missing",
+            "prompt",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), 403);
+    assert_eq!(
+        no_csrf.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_csrf"})
+    );
+    assert!(
+        timeout(Duration::from_millis(150), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    let wrong_origin = client
+        .post(server.url("/api/bots"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", "https://evil.example")
+        .json(&create_body(
+            &environment_id,
+            generation,
+            "wrong-origin",
+            "prompt",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_origin.status(), 403);
+    assert_eq!(
+        wrong_origin.json::<Value>().await.unwrap(),
+        json!({"error":"cross_origin"})
+    );
+    assert!(
+        timeout(Duration::from_millis(150), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    let (_token_id, bot_secret) =
+        create_bot_token(&server, &client, &cookie, &csrf, json!(["bot"])).await;
+    let conflict = client
+        .post(server.url("/api/bots"))
+        .bearer_auth(&bot_secret)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&create_body(
+            &environment_id,
+            generation,
+            "bearer-cookie",
+            "prompt",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 401);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap(),
+        json!({"error":"bearer_cookie_conflict"})
+    );
+    assert!(
+        timeout(Duration::from_millis(150), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    let multiline_prompt = "line one\r\nline two\tend\n";
+    let pending = spawn_json(
+        &server,
+        &client,
+        Caller::bearer(&bot_secret),
+        Method::POST,
+        "/api/bots".to_owned(),
+        create_body(&environment_id, generation, "multiline", multiline_prompt),
+    );
+    let target = next_target(&mut daemon).await;
+    answer_target_ok(&mut daemon, &target, &environment_id, default_models()).await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 201);
+    let created: Value = response.json().await.unwrap();
+    let multiline_id = created["bot"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["bot"]["prompt"], json!(multiline_prompt));
+    assert_eq!(
+        stored_bot(&fixture.db, &multiline_id).prompt,
+        multiline_prompt
+    );
+    bot_count += 1;
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    let max_prompt = "m".repeat(4096);
+    let pending = spawn_json(
+        &server,
+        &client,
+        Caller::browser(&server, &cookie, &csrf),
+        Method::POST,
+        "/api/bots".to_owned(),
+        create_body(&environment_id, generation, "max-prompt", &max_prompt),
+    );
+    let target = next_target(&mut daemon).await;
+    answer_target_ok(&mut daemon, &target, &environment_id, default_models()).await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 201);
+    let created: Value = response.json().await.unwrap();
+    assert_eq!(created["bot"]["prompt"], json!(max_prompt));
+    bot_count += 1;
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    let overlong_prompt = "x".repeat(4097);
+    let overlong = json_response(
+        &server,
+        &client,
+        Caller::browser(&server, &cookie, &csrf),
+        Method::POST,
+        "/api/bots",
+        create_body(&environment_id, generation, "overlong", &overlong_prompt),
+    )
+    .await;
+    assert_eq!(overlong.status(), 422);
+    assert_eq!(
+        overlong.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_prompt"})
+    );
+    assert!(
+        timeout(Duration::from_millis(150), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    let nul = json_response(
+        &server,
+        &client,
+        Caller::browser(&server, &cookie, &csrf),
+        Method::POST,
+        "/api/bots",
+        create_body(&environment_id, generation, "nul-prompt", "safe\u{0000}bad"),
+    )
+    .await;
+    assert_eq!(nul.status(), 422);
+    assert_eq!(
+        nul.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_prompt"})
+    );
+    assert!(
+        timeout(Duration::from_millis(150), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    let (revoked_token_id, revoked_secret) =
+        create_bot_token(&server, &client, &cookie, &csrf, json!(["bot"])).await;
+    let pending = spawn_json(
+        &server,
+        &client,
+        Caller::bearer(&revoked_secret),
+        Method::POST,
+        "/api/bots".to_owned(),
+        create_body(&environment_id, generation, "revoked-in-probe", "prompt"),
+    );
+    let target = next_target(&mut daemon).await;
+    let revoked = client
+        .post(server.url(&format!("/api/tokens/{revoked_token_id}/revoke")))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 204);
+    answer_target_ok(&mut daemon, &target, &environment_id, default_models()).await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"unauthenticated"})
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+    assert_eq!(bot_count_by_name(&fixture.db, "revoked-in-probe"), 0);
+
+    drop(daemon);
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    let ready = receive(&mut daemon).await;
+    assert_eq!(ready["type"], "daemon_ready");
+    let new_generation = ready["connection_generation"].as_u64().unwrap();
+    assert!(new_generation > generation);
+    let stale = json_response(
+        &server,
+        &client,
+        Caller::browser(&server, &cookie, &csrf),
+        Method::POST,
+        "/api/bots",
+        create_body(&environment_id, generation, "stale-generation", "prompt"),
+    )
+    .await;
+    assert_eq!(stale.status(), 409);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap(),
+        json!({"error":"target_generation_mismatch"})
+    );
+    assert!(
+        timeout(Duration::from_millis(200), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+
+    drop(daemon);
+    wait_for_environment_status(&server, &client, &cookie, &environment_id, "offline").await;
+    let offline = json_response(
+        &server,
+        &client,
+        Caller::browser(&server, &cookie, &csrf),
+        Method::POST,
+        "/api/bots",
+        create_body(&environment_id, new_generation, "offline-create", "prompt"),
+    )
+    .await;
+    assert_eq!(offline.status(), 409);
+    assert_eq!(
+        offline.json::<Value>().await.unwrap(),
+        json!({"error":"environment_offline"})
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+    assert_eq!(bot_count_by_name(&fixture.db, "offline-create"), 0);
+}
+
+#[tokio::test]
+async fn bot_cross_owner_get_and_foreign_environment_create_are_not_found() {
+    let fixture = Fixture::new();
+    insert_account(&fixture.db, "bob", "bob correct horse battery");
+    let server = fixture.start();
+    let client = fixture.client();
+    let (alice_cookie, alice_csrf, _) =
+        login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (bob_cookie, bob_csrf, _) =
+        login_ok(&server, &client, "bob", "bob correct horse battery").await;
+    let (environment_id, credential) =
+        pair_with_daemon(&server, &client, &alice_cookie, &alice_csrf).await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    let ready = receive(&mut daemon).await;
+    assert_eq!(ready["type"], "daemon_ready");
+    let generation = ready["connection_generation"].as_u64().unwrap();
+    let created = create_bot(
+        &server,
+        &client,
+        &alice_cookie,
+        &alice_csrf,
+        &mut daemon,
+        &environment_id,
+        generation,
+        "alice-bot",
+    )
+    .await;
+    let bot_id = created["id"].as_str().unwrap().to_owned();
+    let bot_count = table_count(&fixture.db, "bots");
+
+    let foreign_get = client
+        .get(server.url(&format!("/api/bots/{bot_id}")))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_get.status(), 404);
+    assert_eq!(
+        foreign_get.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+    assert!(
+        timeout(Duration::from_millis(150), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+
+    let foreign_create = json_response(
+        &server,
+        &client,
+        Caller::browser(&server, &bob_cookie, &bob_csrf),
+        Method::POST,
+        "/api/bots",
+        create_body(&environment_id, generation, "bob-steal", "prompt"),
+    )
+    .await;
+    assert_eq!(foreign_create.status(), 404);
+    assert_eq!(
+        foreign_create.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+    assert!(
+        timeout(Duration::from_millis(200), next_target(&mut daemon))
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&fixture.db, "bots"), bot_count);
+    assert_eq!(bot_count_by_name(&fixture.db, "bob-steal"), 0);
+    let bob_list = client
+        .get(server.url("/api/bots"))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_list.status(), 200);
+    assert_eq!(bob_list.json::<Value>().await.unwrap()["bots"], json!([]));
 }
 
 fn execute_sql(db: &Path, sql: &str) {

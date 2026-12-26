@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterFuture, MAX_MODEL_LABEL_CHARS, MAX_MODEL_VARIANT_CHARS,
+    StdioWritePolicy,
 };
 use crate::opencode::{AdapterError, ModelOption};
 
@@ -93,6 +94,48 @@ impl CodexClientError {
 /// include credentials, stderr or raw frames in errors.
 pub trait CodexTransport: Send + Sync {
     fn send(&self, frame: Value) -> Result<(), CodexClientError>;
+    /// Synchronous rejection from the independent approval reader. Real
+    /// transports must bound both queue admission and the pipe write.
+    fn send_until(
+        &self,
+        frame: Value,
+        _deadline: std::time::Instant,
+    ) -> Result<(), CodexClientError> {
+        self.send(frame)
+    }
+    /// Cancellable bounded send used by probe RPC paths. Implementations may
+    /// abort the write and kill the unusable transport when `cancelled` is
+    /// raised; the default forwards to `send` for test/synthetic transports.
+    fn send_cancellable(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        let _ = cancelled;
+        self.send(frame)
+    }
+    /// Async send through the transport's single bounded writer boundary.
+    /// Default forwards to the synchronous seam for synthetic transports.
+    fn send_with_policy<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        let _ = policy;
+        Box::pin(async move { self.send(frame) })
+    }
+
+    /// Async send with an absolute request/turn deadline covering queue wait
+    /// and pipe write. Synthetic transports may ignore the deadline.
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<std::time::Instant>,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        let _ = deadline;
+        self.send_with_policy(frame, policy)
+    }
     /// Blocking read of the next JSON object frame. `Ok(None)` means EOF.
     fn recv(&self) -> Result<Option<Value>, CodexClientError>;
     fn is_exited(&self) -> bool;
@@ -154,11 +197,17 @@ pub struct CodexInstanceConfig {
     pub approval_policy: String,
     pub server_request_policy: ApprovalFailClosedPolicy,
     pub request_timeout: Duration,
+    /// Idle interval for an active turn (#165): each non-terminal progress
+    /// event actually delivered to the caller renews it while the turn is
+    /// active. Zero means immediate expiry with the same bounded cleanup.
     pub turn_timeout: Duration,
     /// Chat sessions use a deterministic per-(instance, session) controlled
     /// directory that survives shutdown for cross-process recovery (#101).
     /// Direct construction and Probe launches keep temporary cleanup.
     pub persistent_session: bool,
+    /// True only for `AdapterPurpose::Probe`: selects the bounded 250 ms
+    /// probe write policy. Chat launches keep the normal execution contract.
+    pub probe: bool,
 }
 
 impl CodexInstanceConfig {
@@ -183,6 +232,7 @@ impl CodexInstanceConfig {
             request_timeout: Duration::from_secs(30),
             turn_timeout: Duration::from_secs(180),
             persistent_session: false,
+            probe: false,
         }
     }
 }
@@ -210,6 +260,7 @@ pub struct CodexSessionEnvironment {
 struct SessionOwnershipTable {
     next_generation: u64,
     current: HashMap<PathBuf, u64>,
+    detached: HashMap<u64, PathBuf>,
 }
 
 static SESSION_OWNERSHIP: OnceLock<Mutex<SessionOwnershipTable>> = OnceLock::new();
@@ -219,6 +270,7 @@ fn ownership_table() -> &'static Mutex<SessionOwnershipTable> {
         Mutex::new(SessionOwnershipTable {
             next_generation: 1,
             current: HashMap::new(),
+            detached: HashMap::new(),
         })
     })
 }
@@ -808,11 +860,47 @@ impl CodexSessionEnvironment {
         }
     }
 
+    /// The leader has exited but still pins its PID. Retire the public
+    /// temporary path before wait, without deleting anything until wait
+    /// confirms our reap. Never replace an existing destination.
+    pub(super) fn detach_temporary_root(&self) {
+        if self.persistent {
+            return;
+        }
+        let mut table = ownership_table().lock().unwrap_or_else(|e| e.into_inner());
+        if table.current.get(&self.session_root) != Some(&self.ownership_generation)
+            || std::fs::canonicalize(&self.session_root).as_ref().ok() != Some(&self.session_root)
+            || !self.session_root.starts_with(&self.base_root)
+            || self.session_root == self.base_root
+        {
+            return;
+        }
+        let retired = self.base_root.join(format!(
+            ".clowder-retired-{}-{}",
+            std::process::id(),
+            self.ownership_generation
+        ));
+        if set_private_dir(&retired).is_err() {
+            return;
+        }
+        if std::fs::rename(&self.session_root, &retired).is_err() {
+            let _ = std::fs::remove_dir(retired);
+            return;
+        }
+        table.detached.insert(self.ownership_generation, retired);
+    }
+
     /// Identity loss ends retries but does not authorize directory deletion.
     pub(super) fn preserve_after_identity_loss(&self) {
         let mut table = ownership_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(path) = table.detached.remove(&self.ownership_generation)
+            && table.current.get(&self.session_root) == Some(&self.ownership_generation)
+            && set_private_dir(&self.session_root).is_ok()
+        {
+            let _ = std::fs::rename(path, &self.session_root);
+        }
         self.release_ownership_if_current_locked(&mut table);
     }
 
@@ -875,6 +963,14 @@ impl CodexSessionEnvironment {
         let mut table = ownership_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(path) = table.detached.get(&self.ownership_generation) {
+            let outcome = remove_session_tree(&self.base_root, path);
+            if outcome.is_done() {
+                table.detached.remove(&self.ownership_generation);
+                self.release_ownership_if_current_locked(&mut table);
+            }
+            return outcome;
+        }
         if table.current.get(&self.session_root).copied() != Some(self.ownership_generation) {
             return CleanupOutcome::HandedOff;
         }
@@ -1093,6 +1189,42 @@ mod prepare_rollback_tests {
             vec![work.to_path_buf()],
             Some(auth),
         )
+    }
+
+    #[test]
+    fn detached_temporary_root_is_preserved_on_identity_loss() {
+        let work = tempfile::tempdir().unwrap();
+        let config = temp_config(work.path());
+        let env = CodexSessionEnvironment::prepare(&config).unwrap();
+        let marker = env.session_root.join("marker");
+        std::fs::write(&marker, "retain").unwrap();
+        env.detach_temporary_root();
+        assert!(!env.session_root.exists());
+        env.preserve_after_identity_loss();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "retain");
+        assert_eq!(
+            env.cleanup_after_shutdown_status(),
+            CleanupOutcome::HandedOff
+        );
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn detached_cleanup_does_not_remove_replacement_launch() {
+        let work = tempfile::tempdir().unwrap();
+        let config = temp_config(work.path());
+        let old = CodexSessionEnvironment::prepare(&config).unwrap();
+        old.detach_temporary_root();
+        let new = CodexSessionEnvironment::prepare(&config).unwrap();
+        assert_eq!(old.cleanup_after_shutdown_status(), CleanupOutcome::Removed);
+        assert!(new.codex_home.exists());
+        assert_eq!(new.cleanup_after_shutdown_status(), CleanupOutcome::Removed);
+        assert!(std::fs::read_dir(&new.base_root).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".clowder-retired-")
+        }));
     }
 
     #[test]

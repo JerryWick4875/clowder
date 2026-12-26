@@ -19,7 +19,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::adapter::{
     BoundedFrameReader, BoundedStdioProcess, MAX_STDIO_RPC_FRAME_BYTES, ReclaimStatus,
-    StdioShutdownPolicy,
+    StdioShutdownPolicy, StdioWriteErrorKind, StdioWritePolicy,
 };
 
 use super::types::{
@@ -34,8 +34,15 @@ const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
 /// the session directory only afterwards.
 pub(super) const BLOCKING_STOP_WAIT: Duration = Duration::from_secs(3);
 
+/// Anchor the timer before queueing or writing so both consume the wait
+/// budget. A paused Tokio clock may have advanced independently of std time.
+pub(super) fn rpc_wait_deadline(deadline: Instant) -> tokio::time::Instant {
+    tokio::time::Instant::now() + deadline.saturating_duration_since(Instant::now())
+}
+
 #[derive(Debug)]
 struct PendingResponse {
+    deadline: Instant,
     tx: Mutex<Option<oneshot::Sender<Result<Value, CodexClientError>>>>,
 }
 
@@ -101,6 +108,8 @@ impl Drop for PendingRegistration {
 }
 
 struct ClientState {
+    shutdown_requested: AtomicBool,
+    probe_mode: bool,
     transport: Arc<dyn CodexTransport>,
     request_timeout: Duration,
     pending: Mutex<HashMap<u64, Arc<PendingResponse>>>,
@@ -162,12 +171,27 @@ impl CodexClient {
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
     ) -> Self {
-        match Self::try_new(transport, request_timeout, server_request_policy) {
+        Self::new_with_probe_mode(transport, request_timeout, server_request_policy, false)
+    }
+
+    pub fn new_with_probe_mode(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+        probe_mode: bool,
+    ) -> Self {
+        match Self::try_start(
+            transport,
+            request_timeout,
+            server_request_policy,
+            probe_mode,
+        ) {
             Ok(client) => client,
             Err(transport) => {
                 // The legacy constructor cannot return ownership. Reject the
                 // connection before starting its reader or dispatcher.
-                let state = Self::unstarted(transport, request_timeout, new_send_gate());
+                let state =
+                    Self::unstarted(transport, request_timeout, new_send_gate(), probe_mode);
                 close_all(&state, CodexClientError::Closed);
                 // No executor exists to retry a conditional stop. Require
                 // the transport's synchronous stop-and-reap contract here.
@@ -194,6 +218,15 @@ impl CodexClient {
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
     ) -> Result<Self, Arc<dyn CodexTransport>> {
+        Self::try_start(transport, request_timeout, server_request_policy, false)
+    }
+
+    fn try_start(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+        probe_mode: bool,
+    ) -> Result<Self, Arc<dyn CodexTransport>> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(transport);
         }
@@ -208,6 +241,7 @@ impl CodexClient {
             request_timeout,
             server_request_policy,
             new_send_gate(),
+            probe_mode,
         ))
     }
 
@@ -215,9 +249,12 @@ impl CodexClient {
         transport: Arc<dyn CodexTransport>,
         request_timeout: Duration,
         send_gate: Arc<SendGate>,
+        probe_mode: bool,
     ) -> Arc<ClientState> {
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         Arc::new(ClientState {
+            shutdown_requested: AtomicBool::new(false),
+            probe_mode,
             transport,
             request_timeout,
             pending: Mutex::new(HashMap::new()),
@@ -244,13 +281,17 @@ impl CodexClient {
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
         send_gate: Arc<SendGate>,
+        probe_mode: bool,
     ) -> Self {
         let (raw_tx, raw_rx) =
             mpsc::channel::<Result<Value, CodexClientError>>(MAX_INCOMING_FRAMES);
-        let state = Self::unstarted(transport, request_timeout, send_gate);
+        let state = Self::unstarted(transport, request_timeout, send_gate, probe_mode);
         let reader_state = Arc::clone(&state);
         let reader = std::thread::Builder::new()
-            .name("clowder-codex-reader".to_owned())
+            .name(format!(
+                "clv-r-{}",
+                state.transport.pid().unwrap_or_default()
+            ))
             .spawn(move || {
                 loop {
                     match reader_state.transport.recv() {
@@ -340,6 +381,10 @@ impl CodexClient {
     /// and timeout cleanup tests.
     #[doc(hidden)]
     pub fn pending_request_count(&self) -> usize {
+        self.pending_len()
+    }
+
+    pub fn pending_len(&self) -> usize {
         self.state
             .pending
             .lock()
@@ -371,6 +416,7 @@ impl CodexClient {
             frame,
             deadline,
             Arc::clone(&self.state.send_gate),
+            self.state.probe_mode,
         )
         .await
     }
@@ -383,9 +429,24 @@ impl CodexClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, CodexClientError> {
+        let deadline = Instant::now() + self.request_timeout;
+        self.request_until(method, params, deadline).await
+    }
+
+    /// Send one request with an absolute deadline covering queue wait, pipe
+    /// write and response wait.
+    pub(crate) async fn request_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value, CodexClientError> {
+        let deadline = deadline.min(Instant::now() + self.request_timeout);
+        let wait_until = rpc_wait_deadline(deadline);
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let pending = Arc::new(PendingResponse {
+            deadline,
             tx: Mutex::new(Some(tx)),
         });
         let mut pending_guard =
@@ -416,13 +477,13 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
-        let deadline = Instant::now() + self.request_timeout;
         let transport = Arc::clone(&self.state.transport);
         if let Err(error) = send_transport_blocking(
             transport,
             frame,
             deadline,
             Arc::clone(&self.state.send_gate),
+            self.state.probe_mode,
         )
         .await
         {
@@ -433,7 +494,7 @@ impl CodexClient {
         let outcome = if remaining.is_zero() {
             None
         } else {
-            tokio::time::timeout(remaining, rx).await.ok()
+            tokio::time::timeout_at(wait_until, rx).await.ok()
         };
         match outcome {
             Some(Ok(result)) => result,
@@ -452,7 +513,17 @@ impl CodexClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, CodexClientError> {
-        let frame = self.request(method, params).await?;
+        let deadline = Instant::now() + self.request_timeout;
+        self.request_result_until(method, params, deadline).await
+    }
+
+    pub(crate) async fn request_result_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value, CodexClientError> {
+        let frame = self.request_until(method, params, deadline).await?;
         if frame.get("error").is_some() {
             return Err(CodexClientError::Protocol);
         }
@@ -496,6 +567,9 @@ impl CodexClient {
     /// actual process stop/reap. Closes the send gate, fails pending requests
     /// and closes notification streams so no new work can enter the transport.
     pub(super) fn publish_stop(&self) {
+        // Stop ownership has transferred to the adapter. A reader EOF
+        // during reap must not enqueue a second blocking stop on Tokio.
+        self.state.shutdown_requested.store(true, Ordering::Release);
         close_all(&self.state, CodexClientError::Closed);
     }
 
@@ -508,6 +582,10 @@ impl CodexClient {
         self.record_stop(self.state.transport.stop_blocking_confirmed_until(deadline))
     }
 
+    pub fn shutdown_blocking(&self) {
+        self.publish_stop();
+        stop_and_finalize_state(&self.state);
+    }
     fn record_stop(&self, confirmed: bool) -> bool {
         if confirmed {
             finalize_shutdown_state(&self.state);
@@ -625,7 +703,7 @@ pub(super) struct SendGate {
     /// Serializes connection close/cancellation against the final single
     /// nonblocking stdin write syscall. Never held while waiting for pipe
     /// writability; only the immediate decision+syscall section takes it.
-    write_commit: Mutex<()>,
+    write_commit: crate::adapter::StdioWriteGate,
     closed_flag: AtomicBool,
 }
 
@@ -641,7 +719,7 @@ impl SendGate {
                 active: Vec::new(),
                 stop_scheduled: false,
             }),
-            write_commit: Mutex::new(()),
+            write_commit: Arc::new(Mutex::new(false)),
             closed_flag: AtomicBool::new(false),
         }
     }
@@ -711,10 +789,11 @@ impl SendGate {
         // its single nonblocking syscall before this lock (linearized before
         // cancel returns) or observes the closed/cancelled state before it can
         // start another syscall.
-        let _commit = self
+        let mut commit = self
             .write_commit
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *commit = true;
         self.closed_flag.store(true, Ordering::SeqCst);
         let active = {
             let mut gate = self
@@ -1100,18 +1179,37 @@ pub(super) fn send_direct_blocking(
         armed: true,
     };
     let _context = SendContextGuard::enter(Arc::clone(&control));
-    let result = control.transport.send(frame);
+    let result = control.transport.send_until(frame, deadline);
     control.gate.finish(&control);
     attempt.disarm();
     result
 }
 
-async fn send_transport_blocking(
+tokio::task_local! {
+    // Propagate the admission gate through transport wrappers to queued jobs.
+    static PROBE_GATE: crate::adapter::StdioWriteGate;
+}
+
+pub(super) async fn send_transport_blocking(
     transport: Arc<dyn CodexTransport>,
     frame: Value,
     deadline: Instant,
     gate: Arc<SendGate>,
+    probe_mode: bool,
 ) -> Result<(), CodexClientError> {
+    if probe_mode {
+        if gate.closed_flag.load(Ordering::Acquire) {
+            return Err(CodexClientError::Closed);
+        }
+        let deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+        return PROBE_GATE
+            .scope(
+                gate.write_commit.clone(),
+                transport.send_with_policy_deadline(frame, StdioWritePolicy::Probe, Some(deadline)),
+            )
+            .await;
+    }
+    let wait_until = rpc_wait_deadline(deadline);
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(CodexClientError::Timeout);
@@ -1152,7 +1250,13 @@ async fn send_transport_blocking(
             // original deadline atomically before the actual transport write.
             closure_control.gate.begin(&closure_control)?;
             let _context = SendContextGuard::enter(Arc::clone(&closure_control));
-            let result = closure_control.transport.send(frame);
+            let result = tokio::runtime::Handle::current().block_on(
+                closure_control.transport.send_with_policy_deadline(
+                    frame,
+                    StdioWritePolicy::Chat,
+                    Some(closure_control.deadline),
+                ),
+            );
             closure_control.gate.finish(&closure_control);
             result
         })
@@ -1173,7 +1277,7 @@ async fn send_transport_blocking(
             return Err(CodexClientError::Closed);
         }
     };
-    match tokio::time::timeout(remaining, task).await {
+    match tokio::time::timeout_at(wait_until, task).await {
         Ok(Ok(result)) => {
             attempt.disarm();
             result
@@ -1195,6 +1299,9 @@ async fn send_transport_blocking(
 
 async fn close_connection(state: &Arc<ClientState>, error: CodexClientError) {
     close_all(state, error);
+    if state.shutdown_requested.load(Ordering::Acquire) {
+        return;
+    }
     let transport = Arc::clone(&state.transport);
     // Share a single idempotent `StopSlot` across the first Tokio blocking
     // submission, fallback scheduling, and recovery retries so a late closure
@@ -1250,10 +1357,24 @@ async fn dispatcher_loop(
             state.server_requests_seen.fetch_add(1, Ordering::SeqCst);
             let response = fail_closed_server_request(&frame, server_request_policy);
             let transport = Arc::clone(&state.transport);
-            let deadline = Instant::now() + state.request_timeout;
-            if send_transport_blocking(transport, response, deadline, Arc::clone(&state.send_gate))
-                .await
-                .is_err()
+            let deadline = state
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|p| p.deadline)
+                .min()
+                .unwrap_or_else(|| Instant::now() + state.request_timeout);
+
+            if send_transport_blocking(
+                transport,
+                response,
+                deadline,
+                Arc::clone(&state.send_gate),
+                state.probe_mode,
+            )
+            .await
+            .is_err()
             {
                 close_connection(&state, CodexClientError::WriteFailed).await;
                 return;
@@ -1313,6 +1434,7 @@ struct StdioProcessState {
 }
 
 struct StdioShared {
+    stop_reader: Arc<AtomicBool>,
     state: Mutex<StdioProcessState>,
     ready: Condvar,
 }
@@ -1341,6 +1463,7 @@ fn finalize_stdio_stop_state(
     status: ReclaimStatus,
     process: Option<Arc<BoundedStdioProcess>>,
 ) -> Arc<Notify> {
+    shared.stop_reader.store(true, Ordering::Release);
     let mut guard = shared
         .state
         .lock()
@@ -1400,6 +1523,7 @@ impl Drop for StdioStopThreadGuard {
 /// Real bounded stdio transport for `codex app-server --stdio`.
 pub struct StdioTransport {
     shared: Arc<StdioShared>,
+    probe_mode: AtomicBool,
     reader: Mutex<BoundedFrameReader>,
 }
 
@@ -1413,6 +1537,7 @@ impl std::fmt::Debug for StdioTransport {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
+        self.shared.stop_reader.store(true, Ordering::Release);
         let shared = Arc::clone(&self.shared);
         let should_spawn = {
             let guard = self
@@ -1504,8 +1629,9 @@ impl StdioTransport {
 
     pub(crate) fn spawn_for_launch(
         cmd: Command,
+        policy: StdioShutdownPolicy,
     ) -> Result<Self, crate::adapter::StdioSpawnFailure> {
-        Self::spawn_recoverable_with(cmd, StdioShutdownPolicy::default())
+        Self::spawn_recoverable_with(cmd, policy)
     }
 
     fn spawn_recoverable_with(
@@ -1526,8 +1652,11 @@ impl StdioTransport {
             ));
         };
         let process = Arc::new(process);
+        let stop_reader = Arc::new(AtomicBool::new(false));
         Ok(Self {
+            probe_mode: AtomicBool::new(false),
             shared: Arc::new(StdioShared {
+                stop_reader: stop_reader.clone(),
                 state: Mutex::new(StdioProcessState {
                     process: Some(process),
                     phase: StopPhase::Running,
@@ -1536,7 +1665,9 @@ impl StdioTransport {
                 }),
                 ready: Condvar::new(),
             }),
-            reader: Mutex::new(BoundedFrameReader::new(stdout, MAX_STDIO_RPC_FRAME_BYTES)),
+            reader: Mutex::new(
+                BoundedFrameReader::new(stdout, MAX_STDIO_RPC_FRAME_BYTES).with_stop(stop_reader),
+            ),
         })
     }
 
@@ -1635,6 +1766,11 @@ impl StdioTransport {
     }
 
     async fn shutdown_confirmed_inner(&self) -> bool {
+        // A standalone transport can still be draining replies during its
+        // EOF grace. Do not synthesize a peer EOF before the stop completes.
+        if self.probe_mode.load(Ordering::Acquire) {
+            self.shared.stop_reader.store(true, Ordering::Release);
+        }
         let mut waiting_for_attempt = false;
         let mut fallback: Option<Arc<StopSlot>> = None;
         loop {
@@ -1698,34 +1834,121 @@ impl StdioTransport {
     }
 }
 
-impl CodexTransport for StdioTransport {
-    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+impl StdioTransport {
+    fn running_process(&self) -> Result<Arc<BoundedStdioProcess>, CodexClientError> {
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.phase != StopPhase::Running {
+            return Err(CodexClientError::Closed);
+        }
+        guard.process.clone().ok_or(CodexClientError::Closed)
+    }
+    pub(super) fn own_temporary_environment(&self, env: CodexSessionEnvironment) {
+        if let Ok(process) = self.running_process() {
+            process.before_reap(move || env.detach_temporary_root());
+        }
+    }
+    pub fn set_probe_mode(&mut self, probe_mode: bool) {
+        self.probe_mode.store(probe_mode, Ordering::SeqCst);
+    }
+
+    fn frame_bytes(frame: Value) -> Result<Vec<u8>, CodexClientError> {
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| CodexClientError::Malformed)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_STDIO_RPC_FRAME_BYTES {
             return Err(CodexClientError::Malformed);
         }
-        let process = {
-            let guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.phase != StopPhase::Running {
-                return Err(CodexClientError::Closed);
-            }
-            Arc::clone(guard.process.as_ref().ok_or(CodexClientError::Closed)?)
-        };
+        Ok(bytes)
+    }
+
+    fn write_frame(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = self.running_process()?;
+        if self.probe_mode.load(Ordering::SeqCst) {
+            process
+                .write_stdin_bounded(&bytes, Duration::from_millis(250), cancelled)
+                .map_err(|_| CodexClientError::WriteFailed)
+        } else {
+            process
+                .write_stdin(&bytes)
+                .map_err(|_| CodexClientError::WriteFailed)
+        }
+    }
+
+    async fn write_frame_async(
+        &self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = self.running_process()?;
+        process
+            .write_async_guarded(
+                bytes,
+                policy,
+                deadline,
+                PROBE_GATE.try_with(Arc::clone).ok(),
+            )
+            .await
+            .map_err(|error| match error.kind() {
+                StdioWriteErrorKind::Closed | StdioWriteErrorKind::CancelledBeforeWrite => {
+                    CodexClientError::Closed
+                }
+                StdioWriteErrorKind::TimedOut
+                | StdioWriteErrorKind::WriteFailed
+                | StdioWriteErrorKind::CancelledAfterPartial => CodexClientError::WriteFailed,
+            })
+    }
+}
+
+impl CodexTransport for StdioTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.send_until(
+            frame,
+            Instant::now() + crate::adapter::DEFAULT_STDIN_WRITE_TIMEOUT,
+        )
+    }
+
+    fn send_until(&self, frame: Value, deadline: Instant) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = self.running_process()?;
         let send_control = active_send_control();
+        if self.probe_mode.load(Ordering::SeqCst) {
+            let deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+            let never = AtomicBool::new(false);
+            let cancelled = send_control
+                .as_ref()
+                .map_or(&never, |control| &control.cancelled_flag);
+            let gate = send_control
+                .as_ref()
+                .map(|control| control.gate.write_commit.clone());
+            return process
+                .write_probe_until(&bytes, deadline, cancelled, gate)
+                .map_err(|_| CodexClientError::WriteFailed);
+        }
         let write_result = match send_control.as_ref() {
             Some(control) => process.write_stdin_until_ordered(
                 &bytes,
-                control.deadline,
+                control.deadline.min(deadline),
                 || control.is_cancelled(),
                 |stdin, data| control.write_ordered(stdin, data),
             ),
-            None => process.write_stdin(&bytes),
+            None => process.write_stdin_until(&bytes, deadline, || false),
         };
+        if write_result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            && send_control.is_none()
+        {
+            let shared = self.shared.clone();
+            schedule_blocking_stop_task(move || {
+                stop_stdio_blocking_checked(&shared);
+            });
+        }
         write_result.map_err(|err| {
             if let Some(control) = send_control.as_ref()
                 && let Some(error) = control.failure_reason()
@@ -1737,6 +1960,45 @@ impl CodexTransport for StdioTransport {
             } else {
                 CodexClientError::WriteFailed
             }
+        })
+    }
+
+    fn send_cancellable(
+        &self,
+        frame: Value,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        self.write_frame(frame, cancelled)
+    }
+
+    fn send_with_policy<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
+        self.send_with_policy_deadline(
+            frame,
+            policy,
+            Some(Instant::now() + Duration::from_secs(30)),
+        )
+    }
+
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
+        Box::pin(async move {
+            if policy == StdioWritePolicy::Chat && active_send_control().is_some() {
+                return self.send_until(
+                    frame,
+                    deadline.unwrap_or_else(|| {
+                        Instant::now() + crate::adapter::DEFAULT_STDIN_WRITE_TIMEOUT
+                    }),
+                );
+            }
+            self.write_frame_async(frame, policy, deadline).await
         })
     }
 
@@ -1821,6 +2083,7 @@ fn stop_stdio_blocking_checked_until(
     shared: &Arc<StdioShared>,
     deadline: Option<Instant>,
 ) -> ReclaimStatus {
+    shared.stop_reader.store(true, Ordering::Release);
     let mut guard = shared
         .state
         .lock()
@@ -1923,5 +2186,58 @@ mod tests {
         assert!(!owner.is_exited());
         drop(returned);
         assert_eq!(Arc::strong_count(&owner), 1);
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[tokio::test]
+    async fn probe_writer_rechecks_connection_after_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("frames");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", r#"cat > "$1""#, "record"]).arg(&out);
+        let mut transport = StdioTransport::spawn(cmd, StdioShutdownPolicy::default()).unwrap();
+        transport.set_probe_mode(true);
+        let gate = new_send_gate();
+        let frame = json!({"id":1,"result":{}});
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // Model a queued frame whose connection is closed after admission.
+        let pending = PROBE_GATE.scope(
+            gate.write_commit.clone(),
+            transport.send_with_policy_deadline(frame, StdioWritePolicy::Probe, Some(deadline)),
+        );
+        gate.close(CodexClientError::Closed);
+        assert_eq!(pending.await, Err(CodexClientError::Closed));
+        assert!(!transport.is_exited());
+        let next = json!({"id":2,"result":{}});
+        transport.send_until(next.clone(), deadline).unwrap();
+        transport.shutdown().await;
+        assert!(transport.is_exited());
+        assert_eq!(std::fs::read_to_string(out).unwrap(), format!("{next}\n"));
+    }
+
+    #[tokio::test]
+    async fn turn_start_keeps_short_request_timeout_under_long_turn_deadline() {
+        let (transport, handle) = crate::codex::fake_transport::FakeTransport::new();
+        let client = CodexClient::new(
+            transport,
+            Duration::from_millis(100),
+            ApprovalFailClosedPolicy::MethodNotFound,
+        );
+        let start = Instant::now();
+        let result = client
+            .request_result_until("turn/start", None, start + Duration::from_secs(2))
+            .await;
+        assert!(matches!(result, Err(CodexClientError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "request timeout lost: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(handle.sent_frames().len(), 1);
+        assert_eq!(client.pending_len(), 0);
+        client.shutdown().await;
     }
 }

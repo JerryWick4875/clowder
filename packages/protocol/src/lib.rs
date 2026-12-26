@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod strict_json;
+pub use strict_json::{StrictJson, StrictValue};
+
 pub mod delegation;
 pub use delegation::*;
 
@@ -127,6 +130,7 @@ pub fn is_known_tool(tool: &str) -> bool {
 /// response can only satisfy the exact target it was bound to.
 pub const TARGET_REQUEST_TYPE: &str = "target_request";
 pub const TARGET_RESPONSE_TYPE: &str = "target_response";
+pub const TARGET_CANCEL_TYPE: &str = "target_cancel";
 pub const TARGET_ACTION_LIST_INSTANCES: &str = "list_instances";
 pub const TARGET_ACTION_CHECK_DIRECTORY: &str = "check_directory";
 
@@ -147,6 +151,19 @@ pub struct TargetRequest {
     /// it against its local pairing and effective OS account before any probe.
     #[serde(default)]
     pub expected_system_account: Option<String>,
+}
+
+/// Server -> Daemon cancellation for a started target probe. Additive on
+/// `PROTOCOL_VERSION = 1`: older Daemons ignore unknown frame types and newer
+/// Daemons ignore cancels for unknown requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetCancel {
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub request_id: String,
+    pub environment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,8 +677,7 @@ pub fn parse_target_response_value(
 
 /// Parse a `TargetResponse` JSON string while preserving tri-state `capabilities`.
 pub fn parse_target_response(text: &str) -> Result<TargetResponseWire, serde_json::Error> {
-    let value: serde_json::Value = serde_json::from_str(text)?;
-    parse_target_response_value(value)
+    parse_target_response_value(serde_json::from_str::<StrictValue>(text)?.into_inner())
 }
 
 /// Deserialize the optional projection field tolerantly on standalone
@@ -958,7 +974,10 @@ pub fn canonical_chat_references(
 pub fn parse_chat_references_json(
     references_json: &str,
 ) -> Result<Vec<ChatReference>, &'static str> {
-    let parsed: Vec<ChatReference> =
+    if references_json.len() > MAX_CHAT_REFERENCES_JSON_BYTES {
+        return Err("invalid_request");
+    }
+    let StrictJson(parsed): StrictJson<Vec<ChatReference>> =
         serde_json::from_str(references_json).map_err(|_| "invalid_request")?;
     let (canonical, json) = canonical_chat_references(&parsed)?;
     if json != references_json {
@@ -4547,6 +4566,22 @@ mod chat_reference_tests {
     }
 
     #[test]
+    fn target_response_rejects_duplicate_keys_before_capability_fallback() {
+        let base = r#"{"type":"target_response","request_id":"req","environment_id":"env","action":"check_directory","ok":true}"#;
+        assert!(parse_target_response(base).is_ok());
+        for fields in [
+            r#""type":"target_response""#,
+            r#""\u0074ype":"target_response""#,
+            r#""capabilities":null,"capabilities":{}"#,
+            r#""capabilities":{"connection_generation":1,"connection_generation":2}"#,
+            r#""extra":[{"outer":{"🚀":0,"\ud83d\ude80":1}}]"#,
+        ] {
+            let text = format!("{},{fields}}}", &base[..base.len() - 1]);
+            assert!(parse_target_response(&text).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
     fn target_response_wire_preserves_tristate_capabilities_without_raw_payload() {
         let base_json = serde_json::json!({
             "type": TARGET_RESPONSE_TYPE,
@@ -4665,5 +4700,55 @@ mod chat_reference_tests {
             assert!(!debug_repr.contains("secret_raw_payload"));
             assert!(!debug_repr.contains("secret_value"));
         }
+    }
+}
+
+#[cfg(test)]
+mod target_cancel_tests {
+    use super::*;
+
+    #[test]
+    fn target_cancel_wire_roundtrip_and_unknown_field_tolerance() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(TARGET_CANCEL_TYPE, "target_cancel");
+
+        let full = TargetCancel {
+            message_type: TARGET_CANCEL_TYPE.to_owned(),
+            request_id: "tgt_cancel_0001".to_owned(),
+            environment_id: "env_demo".to_owned(),
+            connection_generation: Some(7),
+        };
+        let wire = serde_json::to_value(&full).unwrap();
+        assert_eq!(wire["type"], "target_cancel");
+        assert_eq!(wire["request_id"], "tgt_cancel_0001");
+        assert_eq!(wire["environment_id"], "env_demo");
+        assert_eq!(wire["connection_generation"], 7);
+        assert_eq!(serde_json::from_value::<TargetCancel>(wire).unwrap(), full);
+
+        let legacy = TargetCancel {
+            message_type: TARGET_CANCEL_TYPE.to_owned(),
+            request_id: "tgt_cancel_0002".to_owned(),
+            environment_id: "env_demo".to_owned(),
+            connection_generation: None,
+        };
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert!(wire.get("connection_generation").is_none());
+        assert_eq!(
+            serde_json::from_value::<TargetCancel>(wire).unwrap(),
+            legacy
+        );
+
+        // Unknown fields are tolerated on decode (forward compatible additive frame).
+        let tolerant: TargetCancel = serde_json::from_value(serde_json::json!({
+            "type": "target_cancel",
+            "request_id": "tgt_cancel_0003",
+            "environment_id": "env_demo",
+            "connection_generation": 9,
+            "future_field": {"ignored": true}
+        }))
+        .unwrap();
+        assert_eq!(tolerant.message_type, TARGET_CANCEL_TYPE);
+        assert_eq!(tolerant.request_id, "tgt_cancel_0003");
+        assert_eq!(tolerant.connection_generation, Some(9));
     }
 }

@@ -896,7 +896,13 @@ mod linux_fd {
         max_nodes: usize,
         cancelled: &AtomicBool,
     ) -> Result<TreeOutcome, FileOpError> {
-        let start_fd = open_sub_dir(root_fd, start_components, cancelled)?;
+        let start_fd = if start_components.is_empty() {
+            // A dup can share the pinned allow-root's directory offset across requests.
+            // Open "." relative to the verified FD for an independent directory stream.
+            openat_dir(root_fd, c".")?
+        } else {
+            open_sub_dir(root_fd, start_components, cancelled)?
+        };
         let mut state = WalkState {
             nodes: Vec::new(),
             max_depth,

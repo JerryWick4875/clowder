@@ -22,7 +22,9 @@ use std::process::ChildStdout;
 use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::adapter::{BoundedStdioProcess, ProcessShutdownReport};
+use crate::adapter::{
+    BoundedStdioProcess, ProcessShutdownReport, StdioWriteErrorKind, StdioWritePolicy,
+};
 
 use super::jsonrpc::{
     ACP_MAX_FRAME_PAYLOAD_BYTES, ACP_PROTOCOL_VERSION, AcpError, AcpIncompleteReason,
@@ -139,7 +141,8 @@ enum FrameEvent {
 }
 
 struct AcpClientInner {
-    process: BoundedStdioProcess,
+    turn_deadline: std::sync::Mutex<Option<Instant>>,
+    process: Arc<BoundedStdioProcess>,
     frames: Mutex<Receiver<FrameEvent>>,
     request_gate: Arc<Mutex<()>>,
     initialized: AtomicBool,
@@ -147,6 +150,7 @@ struct AcpClientInner {
     next_id: AtomicU64,
     closed: AtomicBool,
     rejected_server_requests: AtomicU64,
+    probe_mode: bool,
 }
 
 /// Cloneable handle over one ACP connection generation.
@@ -284,11 +288,36 @@ impl AcpClient {
         Self::with_frame_channel_capacity(process, stdout, ACP_FRAME_CHANNEL_CAPACITY)
     }
 
+    /// Wrap a process with an explicit probe/chat write policy. Probe launches
+    /// use the bounded 250 ms cancellable write policy; chat keeps the normal
+    /// execution contract.
+    pub fn with_probe_mode(
+        process: BoundedStdioProcess,
+        stdout: ChildStdout,
+        probe_mode: bool,
+    ) -> Self {
+        Self::with_frame_channel_capacity_and_mode(
+            process,
+            stdout,
+            ACP_FRAME_CHANNEL_CAPACITY,
+            probe_mode,
+        )
+    }
+
     /// Test seam: wrap a process with an explicit bounded frame queue depth.
     pub fn with_frame_channel_capacity(
         process: BoundedStdioProcess,
         stdout: ChildStdout,
         capacity: usize,
+    ) -> Self {
+        Self::with_frame_channel_capacity_and_mode(process, stdout, capacity, false)
+    }
+
+    fn with_frame_channel_capacity_and_mode(
+        process: BoundedStdioProcess,
+        stdout: ChildStdout,
+        capacity: usize,
+        probe_mode: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<FrameEvent>(capacity.max(1));
         std::thread::spawn(move || {
@@ -313,7 +342,8 @@ impl AcpClient {
         });
         Self {
             inner: Arc::new(AcpClientInner {
-                process,
+                turn_deadline: std::sync::Mutex::new(None),
+                process: Arc::new(process),
                 frames: Mutex::new(rx),
                 request_gate: Arc::new(Mutex::new(())),
                 initialized: AtomicBool::new(false),
@@ -321,6 +351,7 @@ impl AcpClient {
                 next_id: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
                 rejected_server_requests: AtomicU64::new(0),
+                probe_mode,
             }),
         }
     }
@@ -367,16 +398,87 @@ impl AcpClient {
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(AcpError::Closed);
         }
-        self.inner.process.write_stdin(bytes).map_err(|_| {
+        let result = if self.inner.probe_mode {
+            static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+            self.inner.process.write_stdin_bounded(
+                bytes,
+                Duration::from_millis(250),
+                &NEVER_CANCELLED,
+            )
+        } else {
+            self.inner.process.write_stdin(bytes)
+        };
+        result.map_err(|_| {
             self.mark_closed();
             AcpError::Closed
         })
     }
 
-    async fn send_request_bytes(&self, method: &str, params: Value) -> Result<u64, AcpError> {
+    /// Async write through the process's single bounded writer boundary.
+    /// Dropping this future cancels the write at the boundary: a probe write
+    /// cancelled before any byte is safe, while a partial/blocked probe write
+    /// fails the adapter closed.
+    async fn write_bytes_async(&self, bytes: Vec<u8>) -> Result<(), AcpError> {
+        self.write_bytes_async_until(bytes, None).await
+    }
+
+    async fn write_bytes_async_until(
+        &self,
+        bytes: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> Result<(), AcpError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::Closed);
+        }
+        let policy = if self.inner.probe_mode {
+            StdioWritePolicy::Probe
+        } else {
+            StdioWritePolicy::Chat
+        };
+        let turn = *self
+            .inner
+            .turn_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = deadline
+            .into_iter()
+            .chain(turn)
+            .min()
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+        match self
+            .inner
+            .process
+            .write_async_until(bytes, policy, Some(deadline))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    StdioWriteErrorKind::TimedOut
+                        | StdioWriteErrorKind::WriteFailed
+                        | StdioWriteErrorKind::CancelledAfterPartial
+                ) {
+                    self.mark_closed();
+                }
+                Err(if error.kind() == StdioWriteErrorKind::TimedOut {
+                    AcpError::Timeout
+                } else {
+                    AcpError::Closed
+                })
+            }
+        }
+    }
+
+    async fn send_request_bytes_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<u64, AcpError> {
         let id = self.allocate_id()?;
         let bytes = request_frame(id, method, Some(params))?;
-        self.write_bytes(&bytes)?;
+        self.write_bytes_async_until(bytes, deadline).await?;
         Ok(id)
     }
 
@@ -425,9 +527,9 @@ impl AcpClient {
     /// still in flight (`initialized` is not yet set), so it deliberately does
     /// not go through the public `reply_error`, which keeps its
     /// `ensure_initialized` gate.
-    async fn reject_server_request(&self, id: &Value) -> Result<(), AcpError> {
+    async fn reject_server_request(&self, id: &Value, deadline: Instant) -> Result<(), AcpError> {
         let frame = error_response_frame(id, RPC_METHOD_NOT_FOUND, "Method not found")?;
-        self.write_bytes(&frame)?;
+        self.write_bytes_async_until(frame, Some(deadline)).await?;
         self.inner
             .rejected_server_requests
             .fetch_add(1, Ordering::SeqCst);
@@ -443,6 +545,12 @@ impl AcpClient {
         self.write_bytes(&frame)
     }
 
+    pub async fn reply_result_async(&self, id: &Value, result: Value) -> Result<(), AcpError> {
+        self.ensure_initialized()?;
+        let frame = result_response_frame(id, result)?;
+        self.write_bytes_async(frame).await
+    }
+
     /// Answer a surfaced server request with a JSON-RPC error (#102), e.g. a
     /// fail-closed `-32601` for a request shape the adapter cannot handle.
     pub fn reply_error(
@@ -454,6 +562,17 @@ impl AcpClient {
         self.ensure_initialized()?;
         let frame = error_response_frame(id, code, message)?;
         self.write_bytes(&frame)
+    }
+
+    pub async fn reply_error_async(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &'static str,
+    ) -> Result<(), AcpError> {
+        self.ensure_initialized()?;
+        let frame = error_response_frame(id, code, message)?;
+        self.write_bytes_async(frame).await
     }
 
     /// Perform the ACP v1 handshake with the default client capabilities
@@ -474,7 +593,19 @@ impl AcpClient {
         if self.inner.initialized.load(Ordering::SeqCst) {
             return Err(AcpError::Protocol("already initialized"));
         }
-        let _gate = self.inner.request_gate.clone().lock_owned().await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let _gate = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.inner.request_gate.clone().lock_owned(),
+        )
+        .await
+        {
+            Ok(gate) => gate,
+            Err(_) => {
+                self.mark_closed();
+                return Err(AcpError::Timeout);
+            }
+        };
         if self.inner.initialized.load(Ordering::SeqCst) {
             return Err(AcpError::Protocol("already initialized"));
         }
@@ -497,8 +628,7 @@ impl AcpClient {
             }
         });
         let bytes = request_frame(id, "initialize", Some(params))?;
-        self.write_bytes(&bytes)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        self.write_bytes_async_until(bytes, Some(deadline)).await?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -508,7 +638,7 @@ impl AcpClient {
             match self.read_message(remaining).await? {
                 RpcMessage::Request { id: request_id, .. } => {
                     // No client-side interactions are supported in #97.
-                    self.reject_server_request(&request_id).await?;
+                    self.reject_server_request(&request_id, deadline).await?;
                 }
                 RpcMessage::Notification { .. } => {
                     // Unknown notifications before the handshake response are
@@ -550,7 +680,8 @@ impl AcpClient {
                         .load_session
                         .store(load_session, Ordering::SeqCst);
                     let initialized = notification_frame("initialized", None)?;
-                    self.write_bytes(&initialized)?;
+                    self.write_bytes_async_until(initialized, Some(deadline))
+                        .await?;
                     self.inner.initialized.store(true, Ordering::SeqCst);
                     return Ok(AcpInitialize {
                         protocol_version: ACP_PROTOCOL_VERSION,
@@ -584,9 +715,22 @@ impl AcpClient {
         if !ALLOWED_REQUEST_METHODS.contains(&method) {
             return Err(AcpError::UnknownMethod);
         }
-        let _gate = self.inner.request_gate.clone().lock_owned().await;
-        let id = self.send_request_bytes(method, params).await?;
         let deadline = Instant::now() + timeout;
+        let _gate = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.inner.request_gate.clone().lock_owned(),
+        )
+        .await
+        {
+            Ok(gate) => gate,
+            Err(_) => {
+                self.mark_closed();
+                return Err(AcpError::Timeout);
+            }
+        };
+        let id = self
+            .send_request_bytes_until(method, params, Some(deadline))
+            .await?;
         let mut reply = AcpReply {
             result: Value::Null,
             replay_updates: 0,
@@ -602,7 +746,7 @@ impl AcpClient {
             }
             match self.read_message(remaining).await? {
                 RpcMessage::Request { id: request_id, .. } => {
-                    self.reject_server_request(&request_id).await?;
+                    self.reject_server_request(&request_id, deadline).await?;
                 }
                 RpcMessage::Notification { method, params } => {
                     if method == "session/update"
@@ -640,12 +784,21 @@ impl AcpClient {
     /// Send a notification. `session/cancel` is a no-response notification;
     /// #97 never waits for a cancel ACK.
     pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), AcpError> {
+        self.notify_until(method, params, None).await
+    }
+
+    pub async fn notify_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Option<Instant>,
+    ) -> Result<(), AcpError> {
         self.ensure_initialized()?;
         if !ALLOWED_NOTIFICATION_METHODS.contains(&method) {
             return Err(AcpError::UnknownMethod);
         }
         let bytes = notification_frame(method, params)?;
-        self.write_bytes(&bytes)
+        self.write_bytes_async_until(bytes, deadline).await
     }
 
     /// Begin a turn request while keeping exclusive ownership of the request
@@ -653,12 +806,44 @@ impl AcpClient {
     /// stream notifications before the terminal response without allowing an
     /// overlapping request to steal its response id.
     pub async fn begin_turn(&self, method: &str, params: Value) -> Result<AcpTurnHandle, AcpError> {
+        self.begin_turn_until(method, params, None).await
+    }
+
+    /// Begin a turn request with an absolute turn deadline covering gate wait
+    /// and the `session/prompt` pipe write.
+    pub async fn begin_turn_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<AcpTurnHandle, AcpError> {
         self.ensure_initialized()?;
         if method != "session/prompt" {
             return Err(AcpError::UnknownMethod);
         }
-        let guard = self.inner.request_gate.clone().lock_owned().await;
-        let id = self.send_request_bytes(method, params).await?;
+        let guard = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.inner.request_gate.clone().lock_owned(),
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.mark_closed();
+                    return Err(AcpError::Timeout);
+                }
+            },
+            None => self.inner.request_gate.clone().lock_owned().await,
+        };
+        let id = self
+            .send_request_bytes_until(method, params, deadline)
+            .await?;
+        *self
+            .inner
+            .turn_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = deadline;
         Ok(AcpTurnHandle {
             client: self.clone(),
             response_id: id,
@@ -674,6 +859,18 @@ pub struct AcpTurnHandle {
     _gate: OwnedMutexGuard<()>,
 }
 
+impl Drop for AcpTurnHandle {
+    fn drop(&mut self) {
+        // Clear before releasing the exclusive request gate.
+        *self
+            .client
+            .inner
+            .turn_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 impl AcpTurnHandle {
     pub fn response_id(&self) -> u64 {
         self.response_id
@@ -684,6 +881,10 @@ impl AcpTurnHandle {
         self.client.reply_result(id, result)
     }
 
+    pub async fn reply_result_async(&self, id: &Value, result: Value) -> Result<(), AcpError> {
+        self.client.reply_result_async(id, result).await
+    }
+
     /// Answer a surfaced server request with a JSON-RPC error (#102).
     pub fn reply_error(
         &self,
@@ -692,6 +893,15 @@ impl AcpTurnHandle {
         message: &'static str,
     ) -> Result<(), AcpError> {
         self.client.reply_error(id, code, message)
+    }
+
+    pub async fn reply_error_async(
+        &self,
+        id: &Value,
+        code: i64,
+        message: &'static str,
+    ) -> Result<(), AcpError> {
+        self.client.reply_error_async(id, code, message).await
     }
 
     /// Read the next turn frame. Unknown notifications and mismatched
@@ -712,7 +922,7 @@ impl AcpTurnHandle {
                     if SURFACED_SERVER_REQUEST_METHODS.contains(&method.as_str()) {
                         return Ok(AcpTurnFrame::ServerRequest { id, method, params });
                     }
-                    self.client.reject_server_request(&id).await?;
+                    self.client.reject_server_request(&id, deadline).await?;
                     return Ok(AcpTurnFrame::ServerRequestRejected { method });
                 }
                 RpcMessage::Notification { method, params } => {

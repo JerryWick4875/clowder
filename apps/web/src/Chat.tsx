@@ -38,6 +38,7 @@ import { DelegationTree, readPendingChild } from './DelegationTree'
 import { DelegationDispatch } from './DelegationDispatch'
 import { SessionDiff } from './SessionDiff'
 import { AgentReply } from './AgentReply'
+import { ExcerptConfirmation, type ExcerptSelection, type RenderExcerpt } from './Excerpt'
 import { SessionFiles } from './SessionFiles'
 import { useSessionFilter } from './SessionFilter'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
@@ -456,6 +457,7 @@ interface RetryRecord {
   requestId: string
   text: string
   kind: 'uncertain' | 'submitting'
+  excerpt?: boolean
   bindingKey: string
   /** Exact references of the attempt; a retry must replay them unchanged. */
   references: ChatReference[]
@@ -3844,7 +3846,6 @@ export function Chat({
     publishedTables.current = { observations: ledger.observations, rejections: ledger.rejections }
     setReferenceTables(publishedTables.current)
   }, [])
-  const { observations: referenceObservations, rejections: referenceRejections } = referenceTables
   const [sendingKeys, setSendingKeys] = useState<Record<string, boolean>>({})
   const [feedback, setFeedback] = useState<Record<string, SubmissionFeedback>>({})
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
@@ -3991,13 +3992,15 @@ export function Chat({
   const currentRetryBinding = activeSessionId ?? bindingKey
   // The retry promise ("same draft, same request ID") covers the normalized
   // references too: editing the reference list is a draft change.
-  const retryForDraft =
-    activeRetry &&
-    activeRetry.text === draft &&
-    activeRetry.bindingKey === currentRetryBinding &&
-    sameReferences(activeRetry.references, draftReferences)
+  function matchingRetry(text: string, references: ChatReference[]) {
+    return activeRetry &&
+      activeRetry.text === text &&
+      activeRetry.bindingKey === currentRetryBinding &&
+      sameReferences(activeRetry.references, references)
       ? activeRetry
       : null
+  }
+  const retryForDraft = matchingRetry(draft, draftReferences)
   const staleRetry = activeRetry && !retryForDraft ? activeRetry : null
   const sending = Boolean(sendingKeys[submissionKey])
   const visibleDetail =
@@ -4012,23 +4015,21 @@ export function Chat({
   const activeInteractionCapabilities = visibleDetail
     ? detailInteractionCapabilities(visibleDetail, activeEnvironment)
     : null
-  const draftReferenceStates = draftReferences.map((reference) => {
+  function stalenessOf(reference: ChatReference, tables = referenceTables) {
     const key = observationKey(
       reference.binding.session_id,
       reference.kind,
       reference.path,
       reference.diff_scope,
     )
-    return {
-      reference,
-      staleness: referenceStaleness(reference, {
-        sessionId: activeSessionId,
-        environment: activeEnvironment,
-        observation: referenceObservations[key],
-        rejections: referenceRejections[key],
-      }),
-    }
-  })
+    return referenceStaleness(reference, {
+      sessionId: activeSessionId,
+      environment: activeEnvironment,
+      observation: tables.observations[key],
+      rejections: tables.rejections[key],
+    })
+  }
+  const draftReferenceStates = draftReferences.map(reference => ({ reference, staleness: stalenessOf(reference) }))
   const staleReferenceStates = draftReferenceStates.filter((item) => item.staleness.stale)
   const delegationResults = useMemo(
     () => parentResults(visibleDetail?.events ?? []),
@@ -5155,11 +5156,10 @@ export function Chat({
     setDetailReload((value) => value + 1)
   }
 
-  const canSend =
+  const canSubmit =
     !checking &&
     !sending &&
     !continuationUnavailable &&
-    draft.trim().length > 0 &&
     // A stale reference is never sent: the Server would reject it, and the
     // user must re-add it from a fresh panel result instead.
     staleReferenceStates.length === 0 &&
@@ -5176,6 +5176,43 @@ export function Chat({
         ? botSelection !== null
         : Boolean(target))
 
+  const canSend = canSubmit && draft.trim().length > 0
+
+  const renderExcerpt: RenderExcerpt = (range, cancel, reference) =>
+    renderConfirmation({ ...range, device: activeSession?.device_name ?? '' }, cancel, reference)
+
+  // A child workspace passes only its selection and close callback. Never transfer its binding.
+  function renderConfirmation(selection: ExcerptSelection, cancel: () => void, reference?: ChatReference) {
+    if (!activeSession || !activeEnvironment?.connection_generation) return null
+    const sameSession = selection.source.binding?.session_id === activeSession.id
+    if (sameSession !== Boolean(reference)) return null
+    const device = activeSession.device_name
+    const status = reference && draftReferenceStatus(reference)
+    const references = reference && status === 'absent' ? [...draftReferences, reference] : draftReferences
+    const error = reference && (stalenessOf(reference).stale || status === 'changed' ||
+      reference.binding.root !== (activeSession.canonical_directory || activeSession.directory))
+      ? '引用已失效或版本不同，请重新读取后更新草稿引用。'
+      : references.length > MAX_DRAFT_REFERENCES
+        ? `最多加入 ${MAX_DRAFT_REFERENCES} 条引用，请先移除不再需要的引用。`
+        : !canSubmit ? sendHint() : ''
+    return (
+      <ExcerptConfirmation
+        input={{
+          selection,
+          draft: { text: draft, version: drafts[draftKey]?.version ?? 0 },
+          target: {
+            sessionId: activeSession.id, device, systemAccount: activeSession.system_account,
+            instanceId: activeSession.instance_id, environmentId: activeSession.environment_id,
+            generation: activeEnvironment.connection_generation,
+          },
+        }}
+        error={error}
+        cancel={cancel}
+        send={text => { void submitMessage(undefined, { text, references }) }}
+      />
+    )
+  }
+
   async function submitMessage(manualRetry?: {
     requestId: string
     text: string
@@ -5185,8 +5222,13 @@ export function Chat({
      * unknown. A manual retry replays exactly these and never the draft's.
      */
     references: ChatReference[] | null
-  }) {
+  }, excerpt?: { text: string; references: ChatReference[] }) {
     if (checking || recovery.blocked.current) return
+    // A refusal can reach the ledger before React renders the updated table.
+    if (excerpt && excerpt.references.some(ref => stalenessOf(ref, ledgerRef.current).stale)) {
+      setNotice('引用已失效，请重新读取后预览。')
+      return
+    }
     if (manualRetry) {
       if (!canManualRetry || activeSessionId !== manualRetry.sessionId || composing.current) return
       if (
@@ -5201,27 +5243,28 @@ export function Chat({
         setNotice(MANUAL_RETRY_GENERATION_REASON)
         return
       }
-    } else if (!canSend || composing.current) {
+    } else if (!(excerpt ? canSubmit : canSend) || composing.current) {
       return
     }
     const startSessionId = manualRetry?.sessionId ?? activeSessionId
     const startDraftKey = startSessionId ?? draftKey
     // Manual retry must preserve whatever draft the user currently has.
-    const startDraftVersion = manualRetry ? -1 : (drafts[startDraftKey]?.version ?? 0)
+    const startDraftVersion = manualRetry ? -1
+      : excerpt ? ++draftVersionSeq.current : (drafts[startDraftKey]?.version ?? 0)
     const startSubmissionKey = startSessionId ? `session:${startSessionId}` : submissionKey
     const startBindingKey = startSessionId ?? bindingKey
     // A newer first send supersedes the previous auto-open intent, even on
     // the same target. Both requests can still appear in the list.
     if (!startSessionId) selectionEpoch.current += 1
     const startEpoch = selectionEpoch.current
-    const text = manualRetry?.text ?? draft
+    const text = manualRetry?.text ?? excerpt?.text ?? draft
     if (!text.trim()) return
     // Only an existing session may carry references (ADR-0028): new sessions
     // and Bot new_session get a 409 from the Server, so the Web never offers
     // that path and never sends references there.
     const references: ChatReference[] =
-      startSessionId === null ? [] : manualRetry ? (manualRetry.references ?? []) : draftReferences
-    const requestId = manualRetry?.requestId ?? retryForDraft?.requestId ?? newRequestId()
+      startSessionId === null ? [] : manualRetry ? (manualRetry.references ?? []) : excerpt?.references ?? draftReferences
+    const requestId = manualRetry?.requestId ?? matchingRetry(text, references)?.requestId ?? newRequestId()
     const pending = {
       requestId,
       text,
@@ -5244,7 +5287,7 @@ export function Chat({
         return
       }
       const retry = kind
-        ? { requestId, text, kind, bindingKey: startBindingKey, references }
+        ? { requestId, text, kind, bindingKey: startBindingKey, references, excerpt: Boolean(excerpt) }
         : undefined
       setFeedback((current) => ({
         ...current,
@@ -5309,6 +5352,13 @@ export function Chat({
     // this response; a concurrent submission on another target takes ownership.
     setDrafts((current) => {
       const entry = current[startDraftKey]
+      // Keep the question editable and the selected version protected through a refusal.
+      if (excerpt) {
+        return {
+          ...current,
+          [startDraftKey]: { text: draft, references, targetKey: startBindingKey, version: startDraftVersion },
+        }
+      }
       if (
         !entry ||
         entry.version !== startDraftVersion ||
@@ -5517,6 +5567,7 @@ export function Chat({
       }
     } catch {
       report('提交结果不确定：无法连接服务器，消息可能已提交。', 'uncertain')
+      if (excerpt && activeSessionIdRef.current === startSessionId) setDetailReload(value => value + 1)
     } finally {
       activity.refresh()
       setSendingKeys((current) => {
@@ -6871,7 +6922,9 @@ export function Chat({
           {staleRetry && (
             <div role="status" className={styles.notice}>
               <span>
-                {`上一次提交（请求 ID ${staleRetry.requestId}）${staleRetry.kind === 'uncertain' ? '结果不确定' : '仍在提交中'}；当前草稿已修改，再次发送会使用新的请求 ID。`}
+                {staleRetry.excerpt
+                  ? `上一次片段提交（请求 ID ${staleRetry.requestId}）尚未确认。相同正文和引用将复用原请求 ID。`
+                  : `上一次提交（请求 ID ${staleRetry.requestId}）${staleRetry.kind === 'uncertain' ? '结果不确定' : '仍在提交中'}；当前草稿已修改，再次发送会使用新的请求 ID。`}
               </span>{' '}
               <Button
                 onClick={() => {
@@ -6924,6 +6977,7 @@ export function Chat({
           connectionGeneration={activeEnvironment?.connection_generation ?? null}
           connection={connection}
           onSessionExpired={onSessionExpired}
+          renderExcerpt={renderExcerpt}
           onAddReference={addDraftReference}
           referenceStatus={draftReferenceStatus}
           onReferenceObserved={observeReference}
@@ -6946,6 +7000,7 @@ export function Chat({
           onReferenceObserved={observeReference}
           beginReferenceRead={beginReferenceRead}
           onReferenceCandidateChange={noteDiffCandidate}
+          renderExcerpt={renderExcerpt}
         />
       )}
       {delegationsPanelOpen && activeSessionId && (
@@ -6971,12 +7026,17 @@ export function Chat({
                 key={JSON.stringify([
                   node.delegation_id, node.parent_session_id, node.parent_delegation_id, node.child_session_id,
                   node.target_snapshot, node.controller_kind, node.controller_id, node.controller_epoch,
-                  environment.status, environment.connection_generation, connection,
+                  environment.device_name, environment.status, environment.connection_generation, connection,
+                  activeEnvironment?.status, activeEnvironment?.connection_generation,
                 ])}
                 node={node}
                 environment={environment}
                 status={status}
+                connection={connection}
                 refreshing={refreshing}
+                renderCopy={activeSession && activeEnvironment?.status === 'online' &&
+                  activeEnvironment.connection_generation && activeEnvironment.connection_generation > 0
+                  ? renderConfirmation : undefined}
                 readHistory={readChildHistory}
                 onSessionExpired={expireSession}
               />

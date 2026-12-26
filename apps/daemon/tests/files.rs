@@ -293,12 +293,16 @@ impl DaemonFileFixture {
     }
 
     fn new_with_temp(temp: tempfile::TempDir) -> Self {
+        Self::with_workspace(temp, "workspace")
+    }
+
+    fn with_workspace(temp: tempfile::TempDir, relative: &str) -> Self {
         let state_dir = temp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let allowed_dir = temp.path().join("allowed");
-        let workspace = allowed_dir.join("workspace");
+        let workspace = allowed_dir.join(relative);
         let outside = temp.path().join("outside");
         let instance_root = temp.path().join("instance-root");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -940,6 +944,46 @@ async fn expected_generation_mismatch_is_forbidden() {
         .await;
     assert!(exact.ok);
     assert_eq!(exact.connection_generation, 3);
+}
+
+#[tokio::test]
+async fn repeated_tree_requests_list_files_at_the_allowed_root() {
+    let fx = DaemonFileFixture::with_workspace(tempfile::tempdir().unwrap(), "");
+    std::fs::write(fx.workspace.join("sample.txt"), "sample").unwrap();
+
+    for i in 1..=3 {
+        let req = fx.tree_req(&format!("fil_repeat_root_{i:08}"), "", None, 1);
+        let tree = fx.files.handle(req, Some(1)).await;
+        assert!(tree.ok && tree.complete && validate_file_response(&tree));
+        assert_eq!(tree.nodes.len(), 1, "request {i}");
+        assert_eq!(tree.nodes[0].path.as_deref(), Some("sample.txt"));
+        assert_eq!(tree.nodes[0].kind, FileTreeNodeKind::File);
+        assert!(tree.nodes[0].readable);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_tree_requests_list_the_allowed_root_and_subdirectory_independently() {
+    let fx = DaemonFileFixture::with_workspace(tempfile::tempdir().unwrap(), "");
+    let sub = fx.workspace.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("nested.txt"), "nested").unwrap();
+
+    let list = |id, path| fx.files.handle(fx.tree_req(id, path, None, 1), Some(1));
+    let (first, nested, second) = tokio::join!(
+        list("fil_concurrent_root_a", ""),
+        list("fil_concurrent_subdir", "sub"),
+        list("fil_concurrent_root_b", ""),
+    );
+    for tree in [first, second] {
+        assert!(tree.ok && tree.complete && validate_file_response(&tree));
+        assert_eq!(tree.nodes.len(), 2);
+        assert_eq!(tree.nodes[0].path.as_deref(), Some("sub"));
+        assert_eq!(tree.nodes[1].path.as_deref(), Some("sub/nested.txt"));
+    }
+    assert!(nested.ok && nested.complete && validate_file_response(&nested));
+    assert_eq!(nested.nodes.len(), 1);
+    assert_eq!(nested.nodes[0].path.as_deref(), Some("sub/nested.txt"));
 }
 
 #[tokio::test]

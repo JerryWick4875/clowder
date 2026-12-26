@@ -29,6 +29,11 @@ export interface PreviewInput {
   } | null
 }
 
+// Split after LF so CRLF stays intact and terminal LF adds no extra line.
+export function excerptLines(content: string) {
+  return content === '' ? [] : content.split(/(?<=\n)/)
+}
+
 function readSelection(
   selection: NonNullable<PreviewInput['selection']>,
   target: PreviewInput['target'],
@@ -64,8 +69,7 @@ function readSelection(
   )
     return { ok: false, reason: 'stale' } as const
 
-  // Split after LF so CRLF stays intact and terminal LF adds no extra line.
-  const lines = content === '' ? [] : content.split(/(?<=\n)/)
+  const lines = excerptLines(content)
   if (
     !Number.isInteger(startLine) ||
     !Number.isInteger(endLine) ||

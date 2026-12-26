@@ -6,6 +6,25 @@
 
 全仓检查需要 Node.js 24.15 或更高的 24.x 版本、npm 11、Rust 稳定版（支持 2024 edition）、Clippy 和 rustfmt。使用 rustup 时可运行 `rustup toolchain install stable --component clippy,rustfmt`。如果当前终端尚未识别新安装的 Cargo，在 Linux 或 macOS 上可运行 `. "$HOME/.cargo/env"`。在根目录运行 `just setup` 安装项目依赖与钩子，`just check` 检查所有应用和共享包。
 
+推送前，Lefthook 并行检查 Rust 和其余单元。每组逐个单元执行类型检查和测试，避免两个 Cargo 进程争用同一构建目录。任一检查失败都会阻止推送。可用 `lefthook run pre-push` 在本地复现。合并前仍须通过完整 CI。
+
+### 多工作树共用 Cargo 缓存（可选）
+
+同一用户在可信的本机工作树之间串行开发时，可在启动 Agent 或推送队列的终端中运行 `export CLOWDER_CARGO_CACHE=1`（脚本不读取 `.env`）。需要支持目录锁的本地文件系统、Linux 的 `flock` 和支持 `cargo clean --workspace` 的 Cargo。未设置或设为 `0` 时保留原有行为。
+
+- `just check`、`lint`、`typecheck`、`test` 及对应钩子共用 `${XDG_CACHE_HOME:-$HOME/.cache}/clowder-cargo-v1/<仓库标识>/target`。标识由 Git 公共目录的绝对路径生成。也可以把 `CLOWDER_CARGO_CACHE` 设为仓库外的私有绝对目录，替换缓存根目录。并发队列要独立运行时，每队列指定不同目录。
+- 检查从首次 Rust 构建到脚本退出一直持锁，其他使用者排队。切换工作树路径、分支名或游离 HEAD 时，先清理当前工作区成员的构建产物，保留第三方依赖。同一分支内仍按 Cargo 的文件时间戳等规则判断是否重编译，恢复旧时间戳的源码后应先清理缓存。
+- CI 或已有 `CARGO_TARGET_DIR`、`CARGO_BUILD_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 时沿用原设置。直接运行 `cargo` 不会使用此机制。请勿将其他工具的输出指向托管目录，也不要从该目录启动长期服务。
+
+**磁盘维护**。缓存没有硬上限。定期用 `df -h` 和 `du -sh` 检查，空间紧张时暂停新任务。确认没有其他使用者后，在仓库根目录将下方 `slot` 设为日志里 `Locking Cargo cache` 打印的路径，先预览，再去掉 `--dry-run` 执行。锁被占用时命令会失败，等队列空闲后再试。保留锁所在目录。
+
+```bash
+slot=/absolute/cache/root/clowder-cargo-v1/repository-id
+flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-dir "$slot/target" --dry-run
+```
+
+旧工作树的 `target/` 不会自动迁移或删除。逐个确认分支已合并、工作树干净、Agent 和队列已释放且没有进程使用产物。核对目录是该树独有的普通目录、未跟踪且没有符号链接或挂载重定向后，才在该树根目录用上面的清理命令替换为本树路径（`slot="$PWD"`）。旧工具不参与目录锁，无法确认空闲时保留。
+
 ## Linux 自用安装
 
 在干净的 Git 检出中，用普通用户运行：
@@ -45,6 +64,8 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
 ## Linux 离线诊断
 
 从源码目录运行 [deploy/doctor.sh](deploy/README.md)，分别核对安装产物、角色配置和冷备。两个程序共用 [packages/offline](docs/adr/0033-offline-snapshot.md) 的只读检查入口。开发环境自检仍用 `just doctor`。
+
+按[双系统重启与同版本恢复](docs/self-hosting.md#双系统重启与同版本恢复)验证原配对、历史和真实续聊。只备份 Server 无法找回 Daemon 的原生会话映射和工具数据。
 
 ## Web 前端
 

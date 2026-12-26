@@ -8,6 +8,7 @@ import {
   type ReferenceRead,
   type ReferenceTargetEntry,
 } from './Chat'
+import { ExcerptRange, PreviewContent, type CopyExcerpt, type RenderExcerpt } from './Excerpt'
 import styles from './SessionDiff.module.css'
 
 type DiffScope = 'unstaged' | 'staged'
@@ -110,6 +111,7 @@ interface DiffState {
 }
 
 interface ExpectedEnvelope {
+  childTarget?: SessionDiffProps['childTarget']
   action: 'git_status' | 'git_diff'
   sessionId: string
   environmentId: string
@@ -134,6 +136,9 @@ export interface SessionDiffProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  childTarget?: Pick<ChatReference['binding'], 'instance_id' | 'system_account'>
+  onCopy?: CopyExcerpt
+  renderExcerpt?: RenderExcerpt
   /** Adds a complete non-empty text diff as a draft reference; omitted hides the control. */
   onAddReference?: (reference: ChatReference) => void
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
@@ -442,6 +447,9 @@ function parseGitEnvelope(value: unknown): GitEnvelope | null {
 
 function bindingMatches(binding: GitBinding | null, expected: ExpectedEnvelope): boolean {
   if (!binding) return false
+  const target = expected.childTarget
+  if (target && (!binding.account.trim() || binding.instance_id !== target.instance_id ||
+      binding.system_account !== target.system_account)) return false
   if (binding.session_id !== expected.sessionId) return false
   if (binding.environment_id !== expected.environmentId) return false
   if (binding.connection_generation !== expected.generation) return false
@@ -475,7 +483,7 @@ async function fetchGitEnvelope(
 ): Promise<FetchResult> {
   let response: Response
   try {
-    response = await fetch(url, { credentials: 'same-origin', signal })
+    response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal })
   } catch (error) {
     if (signal.aborted || isAbortError(error)) return { kind: 'cancelled' }
     return { kind: 'error', code: 'network_error' }
@@ -701,6 +709,9 @@ export function SessionDiff({
   connectionGeneration,
   connection,
   onSessionExpired,
+  childTarget,
+  onCopy,
+  renderExcerpt,
   onAddReference,
   referenceStatus,
   onReferenceObserved,
@@ -862,6 +873,7 @@ export function SessionDiff({
           action: 'git_status',
           sessionId,
           environmentId,
+          childTarget,
           root: directory,
           generation: generationAtRequest,
           path: '',
@@ -898,6 +910,7 @@ export function SessionDiff({
     sessionId,
     environmentId,
     directory,
+    childTarget,
     generation,
     environmentStatus,
     connection,
@@ -906,7 +919,10 @@ export function SessionDiff({
     onSessionExpired,
   ])
 
+  // A rejected status read must not leave a concurrent child diff available for copying.
+  const awaitingStatus = Boolean(childTarget) && status.status !== 'ready'
   useEffect(() => {
+    if (awaitingStatus) return
     diffController.current?.abort()
     diffRead.current?.end()
     const epoch = ++diffEpoch.current
@@ -944,6 +960,7 @@ export function SessionDiff({
           action: 'git_diff',
           sessionId,
           environmentId,
+          childTarget,
           root: directory,
           generation: generationAtRequest,
           path: pathAtRequest,
@@ -1091,6 +1108,7 @@ export function SessionDiff({
     sessionId,
     environmentId,
     directory,
+    childTarget,
     generation,
     environmentStatus,
     connection,
@@ -1098,6 +1116,7 @@ export function SessionDiff({
     selectedPath,
     reloadToken,
     diffReload,
+    awaitingStatus,
     blocker,
     onSessionExpired,
   ])
@@ -1118,6 +1137,10 @@ export function SessionDiff({
   }
 
   function retryStatus() {
+    if (childTarget) {
+      setStatus(emptyStatus({ status: 'loading' }))
+      setDiff(emptyDiff({ status: 'idle', scope: activeScope, path: selectedPath }))
+    }
     pendingFocus.current = 'status-cancel'
     setReloadToken((value) => value + 1)
   }
@@ -1172,6 +1195,15 @@ export function SessionDiff({
   }, [onReferenceCandidateChange, referenceCandidate])
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
+
+  if (childTarget && !awaitingStatus && diff.status === 'error') {
+    return (
+      <div>
+        <p role="alert">{errorMessage(diff.errorCode ?? 'query_failed')}</p>
+        <Button onClick={retryStatus}>重新读取子工作区</Button>
+      </div>
+    )
+  }
 
   return (
     <aside id="session-diff-panel" className={styles.panel} aria-label="Git 差异面板">
@@ -1396,6 +1428,9 @@ export function SessionDiff({
                 </Button>
               )}
             </div>
+            {referenceCandidate && (onCopy || renderExcerpt) && (
+              <ExcerptRange source={diff} reference={referenceCandidate} render={renderExcerpt} onCopy={onCopy} />
+            )}
             {diff.status === 'loading' && (
               <div className={styles.stateBox}>
                 <p role="status">
@@ -1471,16 +1506,14 @@ export function SessionDiff({
                     )}
                   </div>
                 ) : (
-                  <div
-                    className={styles.diffWrap}
-                    role="region"
-                    aria-label={`差异内容：${diff.path || '全部改动'}`}
-                    tabIndex={0}
+                  <PreviewContent
+                    label={`差异内容：${diff.path || '全部改动'}`}
+                    numberedText={referenceCandidate && (onCopy || renderExcerpt) ? diff.content : undefined}
                   >
                     <pre className={styles.diffCode}>
                       <code>{renderDiffLines(diff.content)}</code>
                     </pre>
-                  </div>
+                  </PreviewContent>
                 )}
               </>
             )}
