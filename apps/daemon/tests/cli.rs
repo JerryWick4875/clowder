@@ -206,3 +206,32 @@ fn cli_mcp_bridge_help_and_invalid_args() {
         assert!(!stderr.contains("CANARY"));
     }
 }
+
+#[test]
+fn check_db_refuses_writable_state_without_creating_chat_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("chat.sqlite");
+    for args in [
+        &["check-db"][..],
+        &["check-db", "--snapshot", "chat.sqlite"],
+        &[
+            "check-db",
+            "--snapshot",
+            "/snapshot",
+            "--before-first-connect",
+        ],
+    ] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+    let output = Command::new(BIN)
+        .args(["check-db", "--snapshot"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("未检查"));
+    assert!(!message.contains(db.to_str().unwrap()));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
