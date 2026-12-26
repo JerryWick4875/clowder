@@ -5325,6 +5325,7 @@ async fn codex_adapter_stalled_large_turn_cleans_production_session_root() {
             .open_turn(
                 &native_session_id,
                 TurnRequest {
+                    bot_prompt: None,
                     text: "a".repeat(512 * 1024),
                     model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                     effort: Some("low".into()),
@@ -7112,6 +7113,7 @@ fn codex_adapter_open_turn_cancel_interleaved_with_shutdown_keeps_worker_timer_p
                 .open_turn(
                     &native_session_id,
                     TurnRequest {
+                        bot_prompt: None,
                         text: "cancel with interleaved shutdown".into(),
                         model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                         effort: Some("low".into()),
@@ -7256,6 +7258,7 @@ async fn codex_adapter_delayed_reap_past_wait_budget_keeps_session_root_until_re
         .open_turn(
             &session.info.id,
             TurnRequest {
+                bot_prompt: None,
                 text: "delayed reap".into(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".into()),
