@@ -234,6 +234,32 @@ fn seed_ghost_session(
     .unwrap();
 }
 
+async fn answer_bot_probe(daemon: &mut WsStream, target_request: &Value, root: &str) {
+    send_daemon(
+        daemon,
+        json!({
+            "type": "target_response",
+            "request_id": target_request["request_id"],
+            "environment_id": target_request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "opencode-work",
+            "directory": root,
+            "canonical_directory": root,
+            "models": [{
+                "provider_id": "litellm",
+                "id": "glm--glm-5.4",
+                "name": "GLM",
+                "variants": ["default"],
+                "tools": true
+            }],
+            "interactions": [],
+            "supports_interrupt": false
+        }),
+    )
+    .await;
+}
+
 fn seed_bot_session(
     db: &Path,
     bot_id: &str,
@@ -1697,6 +1723,9 @@ async fn chat_reference_session_eligibility_new_bot_ghost_and_valid_continuation
         "references": [http_reference(&bot_ref)]
     });
     let pending = spawn_post_bearer(&server, &client, &three_capability, bot_body, None);
+    let probe = next_daemon_type(&mut daemon, "target_request").await;
+    assert_eq!(probe["action"], "check_directory");
+    answer_bot_probe(&mut daemon, &probe, root).await;
     let file_request = next_daemon_type(&mut daemon, "file_request").await;
     assert_eq!(file_request["session_id"], json!(bot_session));
     send_daemon(&mut daemon, file_response_ok(&file_request, content)).await;
@@ -2048,29 +2077,7 @@ async fn chat_reference_idempotency_hit_rechecks_files_and_bot_scope_before_conf
     // Let the attacker finish its Bot probe; the store must reject the existing
     // reference-bearing mapping's scope before comparing fingerprints (403
     // forbidden, never 409 idempotency_conflict).
-    send_daemon(
-        &mut daemon,
-        json!({
-            "type": "target_response",
-            "request_id": target_request["request_id"],
-            "environment_id": target_request["environment_id"],
-            "action": "check_directory",
-            "ok": true,
-            "instance_id": "opencode-work",
-            "directory": root,
-            "canonical_directory": root,
-            "models": [{
-                "provider_id": "litellm",
-                "id": "glm--glm-5.4",
-                "name": "GLM",
-                "variants": ["default"],
-                "tools": true
-            }],
-            "interactions": [],
-            "supports_interrupt": false
-        }),
-    )
-    .await;
+    answer_bot_probe(&mut daemon, &target_request, root).await;
     let attacker_response = attacker_pending.await.unwrap();
     assert_eq!(attacker_response.status(), 403);
     assert_eq!(

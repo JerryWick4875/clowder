@@ -970,13 +970,6 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        crate::delegation_db::ensure_session_controller_tx(
-            &tx,
-            &session.id,
-            request.account_id,
-            expectation,
-            request.updated_at,
-        )?;
         let result = Self::start_chat_request_tx(
             &tx,
             session,
@@ -988,6 +981,18 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(result)
+    }
+
+    // Binding a key, recovering and retrying each acquire their own writer.
+    // Recheck the Bot Bearer's lifetime at that boundary as well.
+    fn existing_chat_control_time(authorization: Option<&BearerControlAuth<'_>>, now: i64) -> i64 {
+        if authorization
+            .is_some_and(|auth| auth.capabilities.contains(&crate::token::Capability::Bot))
+        {
+            crate::auth::now_unix_secs()
+        } else {
+            now
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1011,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -1052,6 +1058,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -1086,6 +1093,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -4306,32 +4314,37 @@ impl Store {
         let owned_active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM environments e
              JOIN environment_identities i ON i.environment_id = e.id
-             WHERE e.id = ?1 AND i.status = 'active'
+             WHERE e.id = ?1 AND i.status = 'active' AND i.system_account = ?3
                AND EXISTS (SELECT 1 FROM pairing_invitations p
                            WHERE p.environment_id = e.id
                              AND p.created_by_account_id = ?2
+                             AND p.system_account = i.system_account
                              AND p.status = 'consumed')",
-            params![session.environment_id, session.account_id],
+            params![
+                session.environment_id,
+                session.account_id,
+                session.system_account
+            ],
             |row| row.get(0),
         )?;
         if owned_active == 0 {
             return Err(StoreError::EnvironmentNotFound);
         }
         if !create_session {
-            let existing: Option<(Option<String>, Option<String>)> = tx
-                .query_row(
-                    "SELECT bot_id, bot_snapshot FROM chat_sessions
-                     WHERE id = ?1 AND account_id = ?2",
-                    params![session.id, session.account_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if existing.as_ref().and_then(|value| value.0.as_deref()) != Some(bot_id)
-                || existing
-                    .as_ref()
-                    .and_then(|value| value.1.as_deref())
-                    .is_none()
-            {
+            let unchanged: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chat_sessions
+                  WHERE id = ?1 AND account_id = ?2 AND bot_id = ?3
+                    AND bot_snapshot = ?4 AND directory = ?5)",
+                params![
+                    session.id,
+                    session.account_id,
+                    bot_id,
+                    snapshot,
+                    session.directory
+                ],
+                |row| row.get(0),
+            )?;
+            if !unchanged {
                 return Err(StoreError::BotSessionInvalid);
             }
         }
@@ -4377,13 +4390,25 @@ impl Store {
         idempotency: Option<(&str, &str)>,
         enforce_controller: Option<Option<crate::delegation_db::ControllerExpectation<'_>>>,
     ) -> Result<StartChatRequestResult, ControlWriteError> {
+        // The Bot probe, generation gate and SQLite writer can all delay a
+        // submit. Check both the requested and any matched session as of this
+        // transaction, independently of the request's creation timestamp.
+        let now = if enforce_controller.is_some() && session.bot_id.is_some() {
+            crate::auth::now_unix_secs()
+        } else {
+            request.updated_at
+        };
+        if let Some(expectation) = enforce_controller {
+            crate::delegation_db::ensure_session_controller_tx(
+                tx,
+                &session.id,
+                request.account_id,
+                expectation,
+                now,
+            )?;
+        }
         let token_id = authorization.as_ref().map(|auth| auth.token_id);
-        Self::authorize_bearer_control_tx(
-            tx,
-            request.account_id,
-            authorization,
-            request.updated_at,
-        )?;
+        Self::authorize_bearer_control_tx(tx, request.account_id, authorization, now)?;
         Self::validate_bot_session_tx(tx, session, create_session)?;
         if let Some((client_key, fingerprint)) = idempotency {
             let mapped = tx
@@ -4403,7 +4428,7 @@ impl Store {
                     request.account_id,
                     token_id,
                     &existing,
-                    request.updated_at,
+                    now,
                 )?;
                 if let Some(expectation) = enforce_controller {
                     crate::delegation_db::ensure_session_controller_tx(
@@ -4411,7 +4436,7 @@ impl Store {
                         &existing.session_id,
                         request.account_id,
                         expectation,
-                        request.updated_at,
+                        now,
                     )?;
                 }
                 if stored_fingerprint != fingerprint {
@@ -4429,7 +4454,7 @@ impl Store {
                 request.account_id,
                 token_id,
                 &existing,
-                request.updated_at,
+                now,
             )?;
             if let Some(expectation) = enforce_controller {
                 crate::delegation_db::ensure_session_controller_tx(
@@ -4437,7 +4462,7 @@ impl Store {
                     &existing.session_id,
                     request.account_id,
                     expectation,
-                    request.updated_at,
+                    now,
                 )?;
             }
             return Ok(StartChatRequestResult::RequestIdHit(existing));
@@ -6609,10 +6634,10 @@ mod chat_state_tests {
                     ('env_b', 'bob-device', 'bob-os', 'active', X'02', 1, 1);
                  INSERT INTO pairing_invitations
                     (id, token_hash, created_by_account_id, created_at, expires_at,
-                     status, environment_id, consumed_at)
+                     status, environment_id, consumed_at, system_account)
                  VALUES
-                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1),
-                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1);",
+                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1, 'alice-os'),
+                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1, 'bob-os');",
             )
             .unwrap();
         }
