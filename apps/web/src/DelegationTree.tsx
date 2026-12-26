@@ -134,6 +134,7 @@ export interface DelegationTreeProps {
   environmentStatuses?: Record<string, 'online' | 'offline' | 'revoked'>
   csrfToken?: string
   refreshNonce?: number
+  suspended?: boolean
   onSnapshotUpdate?: (update: {
     sourceSessionId: string
     snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>
@@ -752,9 +753,12 @@ export function DelegationTree({
   onSnapshotUpdate,
   onTakeoverRefresh,
   refreshNonce = 0,
+  suspended,
   controllerSnapshots = {},
   tombstonedChildSessionIds = [],
 }: DelegationTreeProps) {
+  const [awaitingSnapshot, setAwaitingSnapshot] = useState(false)
+  const checking = suspended || awaitingSnapshot
   const [roots, setRoots] = useState<DelegationNode[]>([])
   const [takeoverUnavailable, setTakeoverUnavailable] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -866,10 +870,10 @@ export function DelegationTree({
   useEffect(() => {
     const previous = previousConnectionRef.current
     previousConnectionRef.current = connection
-    if (connection === 'connected' && previous !== 'connected') {
+    if (suspended === undefined && connection === 'connected' && previous !== 'connected') {
       void refreshTree()
     }
-  }, [connection, refreshTree])
+  }, [connection, refreshTree, suspended])
   const finishRefresh = useCallback((ok: boolean) => {
     const waiters = refreshWaitersRef.current.splice(0)
     waiters.forEach((notify) => notify(ok))
@@ -881,7 +885,7 @@ export function DelegationTree({
       refreshTree()
     }
     window.addEventListener('focus', refresh)
-    document.addEventListener('visibilitychange', refresh)
+    if (suspended === undefined) document.addEventListener('visibilitychange', refresh)
     let channel: BroadcastChannel | null = null
     if (typeof BroadcastChannel !== 'undefined') {
       channel = new BroadcastChannel('clowder-delegations')
@@ -903,7 +907,7 @@ export function DelegationTree({
       document.removeEventListener('visibilitychange', refresh)
       channel?.close()
     }
-  }, [refreshTree, sessionId])
+  }, [refreshTree, sessionId, suspended])
 
   const clearLoaded = useCallback(() => {
     setRoots([])
@@ -916,6 +920,10 @@ export function DelegationTree({
   }, [])
 
   useEffect(() => {
+    if (suspended) {
+      setAwaitingSnapshot(true)
+      return
+    }
     if (sessionRef.current !== sessionId) {
       sessionRef.current = sessionId
       staleControllerRefs.current.clear()
@@ -961,6 +969,7 @@ export function DelegationTree({
         finishRefresh(false)
         return
       }
+      setAwaitingSnapshot(false)
       setRoots(outcome.page.roots)
       setHasMore(outcome.page.has_more)
       setNextCursor(outcome.page.next_cursor)
@@ -978,11 +987,11 @@ export function DelegationTree({
       }
       if (epoch === epochRef.current) epochRef.current += 1
     }
-  }, [sessionId, loadNonce, clearLoaded, refreshNonce, finishRefresh, reportProjection])
+  }, [sessionId, loadNonce, clearLoaded, refreshNonce, finishRefresh, reportProjection, suspended])
 
   const requestMore = useCallback(
     async (cursor: string): Promise<void> => {
-      if (loadMoreInFlightRef.current) return
+      if (checking || loadMoreInFlightRef.current) return
       const epoch = epochRef.current
       const controller = new AbortController()
       loadMoreControllerRef.current?.abort()
@@ -1030,7 +1039,7 @@ export function DelegationTree({
         }
       }
     },
-    [clearLoaded, reportProjection, sessionId, onSnapshotUpdate],
+    [checking, clearLoaded, reportProjection, sessionId, onSnapshotUpdate],
   )
 
   const rows = useMemo(() => buildTreeRows(roots, collapsed), [roots, collapsed])
@@ -1433,6 +1442,7 @@ export function DelegationTree({
                   node={selectedNode}
                   childSessionId={selectedNode.child_session_id}
                   csrfToken={csrfToken}
+                  checking={checking}
                   connection={connection}
                   targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id]}
                   pageDisabledBy404={takeoverUnavailable}
@@ -1453,6 +1463,7 @@ export function DelegationTree({
                   node={selectedNode}
                   isRoot={selectedNode.parent_delegation_id === null}
                   targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id] ?? null}
+                  checking={checking}
                   connection={connection}
                   csrfToken={csrfToken}
                   childSnapshot={selectedNode.child_session_id ? controllerSnapshots[selectedNode.child_session_id] ?? null : null}
@@ -1489,6 +1500,7 @@ export function DelegationTree({
                   node={selectedNode}
                   targetEnvironmentId={selectedNode.target_snapshot.environment_id || null}
                   environmentStatuses={environmentStatuses}
+                  checking={checking}
                   connection={connection}
                   csrfToken={csrfToken}
                   childSnapshot={selectedNode.child_session_id ? controllerSnapshots[selectedNode.child_session_id] ?? null : null}
