@@ -2543,11 +2543,28 @@ async fn broker_client_request_inner(
     body: &[u8],
     policy: BrokerResponsePolicy,
 ) -> Result<BrokerResponse, String> {
+    broker_client_request_line(
+        base_url,
+        &format!("{method} {path} HTTP/1.1"),
+        headers,
+        body,
+        policy,
+    )
+    .await
+}
+
+async fn broker_client_request_line(
+    base_url: &str,
+    request_line: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    policy: BrokerResponsePolicy,
+) -> Result<BrokerResponse, String> {
     let authority = base_url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(authority)
         .await
         .map_err(|error| format!("broker connect to {authority} failed: {error}"))?;
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
+    let mut request = format!("{request_line}\r\nHost: {authority}\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -3002,6 +3019,110 @@ async fn hermes_loopback_broker_replaces_authorization_and_redacts_logs() {
     broker.stop().await;
     let connect = TcpStream::connect(base_url.trim_start_matches("http://")).await;
     assert!(connect.is_err(), "broker listener must close on stop");
+}
+
+#[tokio::test]
+async fn hermes_loopback_broker_rejects_invalid_request_lines_before_forwarding() {
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", upstream.local_addr().unwrap());
+    let broker = HermesBroker::start(&origin, "fixture-upstream", "fixture-session")
+        .await
+        .unwrap();
+    for (case, line, expected) in [
+        ("lowercase", "get /models HTTP/1.1", 403),
+        ("mixed case", "Post /models HTTP/1.1", 403),
+        ("unknown method", "DELETE /models HTTP/1.1", 403),
+        ("extra token", "GET /models fixture-private HTTP/1.1", 400),
+        ("missing version", "GET /models", 400),
+        ("wrong version", "GET /models HTTP/1.0", 400),
+        ("malformed version", "GET /models http/1.1", 400),
+        ("tab separator", "GET\t/models HTTP/1.1", 400),
+        ("Unicode separator", "GET\u{a0}/models HTTP/1.1", 400),
+        ("extra space", "GET  /models HTTP/1.1", 400),
+        ("leading space", " GET /models HTTP/1.1", 400),
+        ("trailing space", "GET /models HTTP/1.1 ", 400),
+        ("bare newline", "GET\n/models HTTP/1.1", 400),
+        ("bad method token", "G@T /models HTTP/1.1", 400),
+        ("missing target", "GET  HTTP/1.1", 400),
+    ] {
+        let (status, _, body) = tokio::select! {
+            biased;
+            _ = upstream.accept() => panic!("{case}: rejected request reached upstream"),
+            response = broker_client_request_line(
+                broker.base_url(),
+                line,
+                &[("Authorization", "Bearer fixture-session"), ("Expect", "100-continue")],
+                b"",
+                BrokerResponsePolicy::ExpectEarlyReject,
+            ) => unwrap_broker_response(response),
+        };
+        assert_eq!(status, expected, "{case}");
+        assert_eq!(body, b"{}", "{case}");
+    }
+    let records = broker.records();
+    assert_eq!(records.len(), 3, "malformed request lines are not recorded");
+    assert!(records.iter().all(|record| {
+        record.status == Some(403)
+            && record.path == "/models"
+            && record.error == Some("forbidden_method")
+    }));
+    let rendered = format!("{records:?}");
+    for marker in ["fixture-session", "fixture-upstream", "fixture-private"] {
+        assert!(
+            !rendered.contains(marker),
+            "broker observation leaked test data"
+        );
+    }
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn hermes_loopback_broker_strips_queries_from_rejected_request_records() {
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", upstream.local_addr().unwrap());
+    let broker = HermesBroker::start(&origin, "fixture-upstream", "fixture-session")
+        .await
+        .unwrap();
+    for (auth, status, error) in [
+        (&[][..], 401, "unauthorized"),
+        (
+            &[("Authorization", "Bearer fixture-session")][..],
+            403,
+            "forbidden_path",
+        ),
+    ] {
+        let (actual, _, body) = tokio::select! {
+            biased;
+            _ = upstream.accept() => panic!("rejected query reached upstream"),
+            response = broker_client_request_expecting_early_reject(
+                broker.base_url(),
+                "GET",
+                "/models?api_key=fixture-session&other=fixture-upstream",
+                auth,
+                b"",
+            ) => response,
+        };
+        assert_eq!(actual, status);
+        assert_eq!(body, b"{}");
+        let records = broker.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.status, Some(status));
+        assert_eq!(record.error, Some(error));
+        assert!(
+            record.path == "/models",
+            "rejected path must omit the query ({status})"
+        );
+    }
+    let records = broker.records();
+    assert_eq!(records.len(), 2);
+    let rendered = format!("{records:?}");
+    for marker in ["?", "api_key", "fixture-session", "fixture-upstream"] {
+        assert!(
+            !rendered.contains(marker),
+            "broker observation leaked query data"
+        );
+    }
+    broker.stop().await;
 }
 
 #[tokio::test]
