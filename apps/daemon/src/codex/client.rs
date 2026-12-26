@@ -114,6 +114,7 @@ struct ClientState {
     ignored_responses: AtomicU64,
     server_requests_seen: AtomicU64,
     shutdown_done: AtomicBool,
+    identity_lost: AtomicBool,
     overflowed: AtomicBool,
 }
 
@@ -139,7 +140,9 @@ impl Drop for CodexClient {
         // dropping on a Tokio worker or without a runtime never waits for
         // process exit or another stop task.
         close_all(&self.state, CodexClientError::Closed);
-        if self.state.shutdown_done.load(Ordering::SeqCst) {
+        if self.state.shutdown_done.load(Ordering::SeqCst)
+            || self.state.identity_lost.load(Ordering::SeqCst)
+        {
             return;
         }
         let state = Arc::clone(&self.state);
@@ -151,42 +154,70 @@ impl Drop for CodexClient {
 
 impl CodexClient {
     /// Start the reader/dispatcher pair. Must be called from a Tokio runtime.
+    /// If both independent executors are unavailable, reject the connection
+    /// and synchronously stop the supplied transport. Use `try_new` to get
+    /// ownership back without invoking the transport on the calling thread.
     pub fn new(
         transport: Arc<dyn CodexTransport>,
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
     ) -> Self {
-        Self::new_with_send_gate(
+        match Self::try_new(transport, request_timeout, server_request_policy) {
+            Ok(client) => client,
+            Err(transport) => {
+                // The legacy constructor cannot return ownership. Reject the
+                // connection before starting its reader or dispatcher.
+                let state = Self::unstarted(transport, request_timeout, new_send_gate());
+                close_all(&state, CodexClientError::Closed);
+                // No executor exists to retry a conditional stop. Require
+                // the transport's synchronous stop-and-reap contract here.
+                if !state.transport.identity_lost() {
+                    state.transport.stop_blocking();
+                }
+                if state.transport.identity_lost() {
+                    state.identity_lost.store(true, Ordering::SeqCst);
+                } else {
+                    finalize_shutdown_state(&state);
+                }
+                Self {
+                    state,
+                    request_timeout,
+                }
+            }
+        }
+    }
+
+    /// Return the untouched transport outside a Tokio runtime or if neither
+    /// independent executor can start. A retry future on the caller runtime is not a durable owner.
+    pub fn try_new(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+    ) -> Result<Self, Arc<dyn CodexTransport>> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(transport);
+        }
+        crate::adapter::register_orphan_fallback_hook(
+            retry_pending_stop_tasks_when_recovery_absent,
+        );
+        if !super::ensure_recovery_driver() && !crate::adapter::ensure_orphan_recovery_driver() {
+            return Err(transport);
+        }
+        Ok(Self::new_with_send_gate(
             transport,
             request_timeout,
             server_request_policy,
             new_send_gate(),
-        )
+        ))
     }
 
-    /// Shared-boundary constructor used by the adapter so every production send
-    /// entry (client requests/notifications and direct approval responses)
-    /// observes the same connection send gate.
-    pub(super) fn new_with_send_gate(
+    fn unstarted(
         transport: Arc<dyn CodexTransport>,
         request_timeout: Duration,
-        server_request_policy: ApprovalFailClosedPolicy,
         send_gate: Arc<SendGate>,
-    ) -> Self {
-        // Establish the independent recovery/stop-dispatch executor before a
-        // client can retain any stop responsibility. Failure only leaves the
-        // retry task scheduled; standalone real-process entries additionally
-        // guarantee the orphan recovery driver (which carries the fallback
-        // stop-slot hook when `clw-recovery` is absent), and adapter launches
-        // establish `clw-recovery` synchronously before accepting environments.
-        crate::adapter::register_orphan_fallback_hook(
-            retry_pending_stop_tasks_when_recovery_absent,
-        );
-        let _ = super::ensure_recovery_driver();
+    ) -> Arc<ClientState> {
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
-        let (raw_tx, raw_rx) =
-            mpsc::channel::<Result<Value, CodexClientError>>(MAX_INCOMING_FRAMES);
-        let state = Arc::new(ClientState {
+        Arc::new(ClientState {
             transport,
             request_timeout,
             pending: Mutex::new(HashMap::new()),
@@ -200,9 +231,23 @@ impl CodexClient {
             ignored_responses: AtomicU64::new(0),
             server_requests_seen: AtomicU64::new(0),
             shutdown_done: AtomicBool::new(false),
+            identity_lost: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
-        });
+        })
+    }
 
+    /// Shared-boundary constructor used by the adapter so every production send
+    /// entry (client requests/notifications and direct approval responses)
+    /// observes the same connection send gate.
+    pub(super) fn new_with_send_gate(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+        send_gate: Arc<SendGate>,
+    ) -> Self {
+        let (raw_tx, raw_rx) =
+            mpsc::channel::<Result<Value, CodexClientError>>(MAX_INCOMING_FRAMES);
+        let state = Self::unstarted(transport, request_timeout, send_gate);
         let reader_state = Arc::clone(&state);
         let reader = std::thread::Builder::new()
             .name("clowder-codex-reader".to_owned())
@@ -252,6 +297,10 @@ impl CodexClient {
             state,
             request_timeout,
         }
+    }
+
+    pub(super) fn identity_lost(&self) -> bool {
+        self.state.identity_lost.load(Ordering::SeqCst)
     }
 
     pub fn process_exited(&self) -> bool {
@@ -435,16 +484,12 @@ impl CodexClient {
         if self.state.shutdown_done.load(Ordering::SeqCst) {
             return true;
         }
+        if self.identity_lost() {
+            return false;
+        }
         let transport = Arc::clone(&self.state.transport);
         let confirmed = transport.shutdown_confirmed().await;
-        if confirmed {
-            finalize_shutdown_state(&self.state);
-        } else {
-            // Publish the fail-closed connection state but never convert an
-            // unconfirmed reclamation into shutdown_done.
-            close_all(&self.state, CodexClientError::Closed);
-        }
-        confirmed
+        self.record_stop(confirmed)
     }
 
     /// Publish the connection stop state synchronously without waiting for the
@@ -454,22 +499,22 @@ impl CodexClient {
         close_all(&self.state, CodexClientError::Closed);
     }
 
-    /// Dedicated blocking cleanup executor path: stop and reap the child
-    /// before finalizing shutdown. Returns true only for confirmed reclamation.
-    /// Must only be called from a non-worker cleanup thread (or explicit
-    /// blocking test thread).
-    pub(super) fn stop_and_finalize_blocking(&self) -> bool {
-        stop_and_finalize_state(&self.state)
+    /// Only called on independent cleanup/reap threads. The transport
+    /// deadline bounds contention with another stop, not a kernel wait.
+    pub(super) fn stop_and_finalize_blocking_until(&self, deadline: Instant) -> bool {
+        if self.identity_lost() {
+            return false;
+        }
+        self.record_stop(self.state.transport.stop_blocking_confirmed_until(deadline))
     }
 
-    /// Bounded blocking-worker fallback path: never wait indefinitely for an
-    /// in-progress or queued stop executor. Returns false on deadline expiry
-    /// without finalizing shutdown so ownership stays with the durable driver.
-    pub(super) fn stop_and_finalize_blocking_until(&self, deadline: Instant) -> bool {
-        let confirmed = self.state.transport.stop_blocking_confirmed_until(deadline);
+    fn record_stop(&self, confirmed: bool) -> bool {
         if confirmed {
             finalize_shutdown_state(&self.state);
         } else {
+            if self.state.transport.identity_lost() {
+                self.state.identity_lost.store(true, Ordering::SeqCst);
+            }
             close_all(&self.state, CodexClientError::Closed);
         }
         confirmed
@@ -933,10 +978,10 @@ where
 }
 
 fn run_client_drop_stop(state: Arc<ClientState>) {
-    if stop_and_finalize_state(&state) {
+    if state.transport.identity_lost() || stop_and_finalize_state(&state) {
         return;
     }
-    if !state.transport.is_exited() {
+    if !state.transport.identity_lost() && !state.transport.is_exited() {
         schedule_delayed_stop_task(Duration::from_millis(50), move || {
             run_client_drop_stop(state);
         });
@@ -1508,7 +1553,10 @@ impl StdioTransport {
         cmd
     }
 
-    fn spawn_background_shutdown(&self, process: Option<Arc<BoundedStdioProcess>>) {
+    fn spawn_background_shutdown(
+        &self,
+        process: Option<Arc<BoundedStdioProcess>>,
+    ) -> Option<Arc<StopSlot>> {
         let shared = Arc::clone(&self.shared);
         let thread_shared = Arc::clone(&shared);
         let fallback_process = process.clone();
@@ -1551,6 +1599,7 @@ impl StdioTransport {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.shutdown_task = Some(handle);
+                None
             }
             Err(_) => {
                 // Thread creation failed: hand the bounded force-kill to the
@@ -1558,29 +1607,36 @@ impl StdioTransport {
                 // worker never blocks on process reclamation. The guard keeps
                 // the retained process ownership recoverable.
                 let shared = Arc::clone(&self.shared);
-                schedule_blocking_stop_task(move || {
-                    let guard = StdioStopThreadGuard {
-                        shared: Arc::clone(&shared),
-                        process: fallback_process,
-                        armed: true,
-                    };
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        match guard.process.as_ref() {
-                            Some(process) => process.force_kill_blocking_checked(),
-                            None => ReclaimStatus::Reclaimed,
-                        }
-                    }));
-                    match outcome {
-                        Ok(status) => guard.complete(status),
-                        Err(_) => drop(guard),
-                    }
-                });
+                let slot =
+                    StopSlot::new(
+                        move || {
+                            let guard = StdioStopThreadGuard {
+                                shared: Arc::clone(&shared),
+                                process: fallback_process,
+                                armed: true,
+                            };
+                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || match guard.process.as_ref() {
+                                    Some(process) => process.force_kill_blocking_checked(),
+                                    None => ReclaimStatus::Reclaimed,
+                                },
+                            ));
+                            match outcome {
+                                Ok(status) => guard.complete(status),
+                                Err(_) => drop(guard),
+                            }
+                        },
+                        None,
+                    );
+                schedule_existing_stop_slot(Arc::clone(&slot));
+                Some(slot)
             }
         }
     }
 
     async fn shutdown_confirmed_inner(&self) -> bool {
         let mut waiting_for_attempt = false;
+        let mut fallback: Option<Arc<StopSlot>> = None;
         loop {
             let notify = {
                 let mut guard = self
@@ -1603,7 +1659,7 @@ impl StdioTransport {
                         let process = guard.process.take();
                         let notify = Arc::clone(&guard.notify);
                         drop(guard);
-                        self.spawn_background_shutdown(process);
+                        fallback = self.spawn_background_shutdown(process);
                         waiting_for_attempt = true;
                         notify
                     }
@@ -1624,7 +1680,20 @@ impl StdioTransport {
                     StopPhase::Running | StopPhase::Stopping => {}
                 }
             }
-            notified.await;
+            if let Some(slot) = fallback.take() {
+                // A submitted stop may still be queued on a runtime without
+                // workers. Leave it registered and release the waiter if no
+                // executor has claimed it within the fallback budget.
+                if tokio::time::timeout(super::BLOCKING_FALLBACK_STOP_BUDGET, &mut notified)
+                    .await
+                    .is_err()
+                    && !slot.is_done()
+                {
+                    return false;
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 }
@@ -1680,6 +1749,15 @@ impl CodexTransport for StdioTransport {
             Ok(frame) => Ok(frame),
             Err(_) => Err(CodexClientError::Malformed),
         }
+    }
+
+    fn identity_lost(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phase
+            == StopPhase::IdentityLost
     }
 
     fn is_exited(&self) -> bool {
@@ -1824,5 +1902,26 @@ pub fn configure_controlled_env(cmd: &mut Command, binary: &Path, env: &CodexSes
         if let Some(value) = std::env::var_os(name) {
             cmd.env(name, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_new_without_runtime_returns_untouched_transport() {
+        let (transport, _) = crate::codex::fake_transport::FakeTransport::new();
+        let owner: Arc<dyn CodexTransport> = transport;
+        let returned = CodexClient::try_new(
+            Arc::clone(&owner),
+            Duration::from_secs(1),
+            ApprovalFailClosedPolicy::Decline,
+        )
+        .unwrap_err();
+        assert!(Arc::ptr_eq(&returned, &owner));
+        assert!(!owner.is_exited());
+        drop(returned);
+        assert_eq!(Arc::strong_count(&owner), 1);
     }
 }

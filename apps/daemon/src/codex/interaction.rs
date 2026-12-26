@@ -687,6 +687,10 @@ impl CodexTransport for InteractionTransport {
         }
     }
 
+    fn identity_lost(&self) -> bool {
+        self.inner.identity_lost()
+    }
+
     fn is_exited(&self) -> bool {
         self.inner.is_exited()
     }

@@ -5415,7 +5415,7 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                    void *(*start_routine)(void *), void *arg) {
     pthread_once(&resolve_once, resolve_real);
     if (maybe_fail_pthread_rule("") || maybe_fail_pthread_rule("_2") ||
-        maybe_fail_pthread_rule("_3")) {
+        maybe_fail_pthread_rule("_3") || maybe_fail_pthread_rule("_4")) {
         errno = EAGAIN;
         return EAGAIN;
     }
@@ -5523,10 +5523,12 @@ static int waitpid_should_fail(pid_t pid) {
     return 1;
 }
 
-static void maybe_hold_waitpid(pid_t pid) {
+static void maybe_hold_waitpid(pid_t pid, int options) {
+    if ((options & WNOHANG) && getenv("CLOWDER_TEST_WAITPID_BLOCKING_ONLY")) return;
     const char *dir = getenv("CLOWDER_TEST_WAITPID_HOLD_DIR");
     if (dir == NULL) return;
-    if (!thread_matches_prefix("CLOWDER_TEST_WAITPID_HOLD_PREFIX", NULL)) return;
+    if (!thread_matches_prefix("CLOWDER_TEST_WAITPID_HOLD_PREFIX", NULL) &&
+        !thread_matches_prefix("CLOWDER_TEST_WAITPID_HOLD_PREFIX_2", NULL)) return;
     const char *target_file = getenv("CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE");
     if (target_file != NULL) {
         int fd = open(target_file, O_RDONLY);
@@ -5549,7 +5551,7 @@ static void maybe_hold_waitpid(pid_t pid) {
 
 pid_t waitpid(pid_t pid, int *status, int options) {
     pthread_once(&resolve_once, resolve_real);
-    maybe_hold_waitpid(pid);
+    maybe_hold_waitpid(pid, options);
     if (waitpid_should_fail(pid)) {
         errno = ECHILD;
         return -1;
@@ -5559,7 +5561,7 @@ pid_t waitpid(pid_t pid, int *status, int options) {
 
 pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage) {
     pthread_once(&resolve_once, resolve_real);
-    maybe_hold_waitpid(pid);
+    maybe_hold_waitpid(pid, options);
     if (waitpid_should_fail(pid)) {
         errno = ECHILD;
         return -1;
@@ -9496,11 +9498,11 @@ async fn codex_adapter_launch_initialize_send_submission_failure_reaps_and_clean
             evidence.path(),
             &[
                 ("CLOWDER_TEST_PTHREAD_HOLD_PREFIX", "clw-b5l".to_owned()),
-                // Call sequence on `clw-b5l`: 1=clowder-stdio-orphan,
-                // 2=clowder-codex-stderr-drain, 3=clw-recovery,
-                // 4=clw-prepare, 5=clowder-codex-reader -> hold after #5 so
-                // #6 is the Tokio blocking worker creation for `initialize`.
-                ("CLOWDER_TEST_PTHREAD_HOLD_INDEX", "5".to_owned()),
+                // Call sequence on `clw-b5l`: 1–2=clowder-stdio-orphan,
+                // 3=clowder-codex-stderr-drain, 4=clw-recovery,
+                // 5=clw-prepare, 6=clowder-codex-reader -> hold after #6 so
+                // #7 is the Tokio blocking worker creation for `initialize`.
+                ("CLOWDER_TEST_PTHREAD_HOLD_INDEX", "6".to_owned()),
                 (
                     "CLOWDER_TEST_PTHREAD_HOLD_DIR",
                     evidence.path().to_string_lossy().to_string(),
@@ -11434,6 +11436,23 @@ fn codex_transport_last_drop_unconfirmed_wait_failure_retains_and_reaps_without_
 
 #[tokio::test(flavor = "current_thread")]
 async fn codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or_heartbeat() {
+    check_hung_orphan(
+        "codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or_heartbeat",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_hung_orphan_allows_other_reaps_and_stop_slots_before_release() {
+    check_hung_orphan(
+        "codex_hung_orphan_allows_other_reaps_and_stop_slots_before_release",
+        true,
+    )
+    .await;
+}
+
+async fn check_hung_orphan(name: &str, independent: bool) {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
         let evidence = TempDir::new().unwrap();
         let fcntl_fail = evidence.path().join("fail-n2a-fcntl");
@@ -11443,9 +11462,14 @@ async fn codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or
         std::fs::write(&fcntl_fail, b"2\n").unwrap();
         std::fs::write(&waitpid_fail, b"100000\n").unwrap();
         run_injected_child_test(
-            "codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or_heartbeat",
+            name,
             evidence.path(),
             &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("custom").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-custom".into()),
                 (
                     "CLOWDER_TEST_FCNTL_FAIL_FILE",
                     fcntl_fail.to_string_lossy().to_string(),
@@ -11572,6 +11596,9 @@ async fn codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or
         pid_file_value(&pid_b_path).is_some()
     })
     .await;
+    if independent {
+        std::fs::copy(&pid_b_path, &target).unwrap();
+    }
     let reg_started = Instant::now();
     std::fs::write(&fcntl_trigger, b"go").unwrap();
     let b_failed = rx_b
@@ -11603,7 +11630,25 @@ async fn codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or
     }
 
     // 3. Release orphan A's waitpid hold and waitpid fault; verify convergence.
+    if independent {
+        assert!(pid_alive(pid_b), "B must be registered unreaped");
+    }
     std::fs::remove_file(&waitpid_fail).unwrap();
+    if independent {
+        let (guard, weak) = drop_custom_without_runtime(&evidence.join("custom"));
+        let progressed = condition_within(Duration::from_secs(2), || {
+            !pid_alive(pid_b) && weak.upgrade().is_none()
+        })
+        .await;
+        assert!(
+            progressed,
+            "blocked behind A: B alive={}, stop pending={}",
+            pid_alive(pid_b),
+            weak.upgrade().is_some()
+        );
+        assert!(child_waitpid_reaped(pid_b) && child_waitpid_reaped(guard.pid));
+        assert!(!evidence.join("waitpid-hold-done").exists());
+    }
     std::fs::write(&hold_release, b"go").unwrap();
     healthy.shutdown().await;
     drop(healthy);
@@ -11777,6 +11822,12 @@ async fn codex_adapter_blocking_fallback_process_stop_scheduling_failure_is_boun
                     worker_fail.to_string_lossy().to_string(),
                 ),
                 ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-n3b".to_owned()),
+                // Cover both the Tokio worker and its independent reap worker.
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_4",
+                    worker_fail.display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_4", "clw-reap".to_owned()),
                 (
                     "CLOWDER_TEST_PTHREAD_FAIL_FILE_3",
                     recovery_fail.to_string_lossy().to_string(),
@@ -13062,4 +13113,586 @@ async fn codex_real_read_only_sandbox_denial_has_no_marker_side_effect() {
     );
     adapter.shutdown().await;
     assert_eq!(metadata_fingerprint(&auth), before);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReapCase {
+    VersionLost,
+    VersionWaitLost,
+    Version,
+    Raw,
+    RawLost,
+    Force,
+    Custom,
+}
+
+fn check_paused_reap(name: &str, case: ReapCase) {
+    let identity_lost = matches!(
+        case,
+        ReapCase::VersionLost | ReapCase::VersionWaitLost | ReapCase::RawLost
+    );
+    let raw = matches!(case, ReapCase::Raw | ReapCase::RawLost);
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let path = |file: &str| evidence.path().join(file).display().to_string();
+        let mut faults = vec![
+            ("CLOWDER_TEST_PTHREAD_FAIL_FILE", path("fail")),
+            ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-budget".into()),
+            ("CLOWDER_TEST_PTHREAD_FAIL_FILE_2", path("fail-retry")),
+            ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-recovery".into()),
+            ("CLOWDER_TEST_WAITPID_HOLD_DIR", path("")),
+            (
+                "CLOWDER_TEST_WAITPID_HOLD_PREFIX",
+                if case == ReapCase::RawLost {
+                    "clw-budget"
+                } else {
+                    "tokio-rt-worke"
+                }
+                .into(),
+            ),
+            ("CLOWDER_TEST_WAITPID_HOLD_PREFIX_2", "clw-reap".into()),
+            ("CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE", path("pid")),
+            ("CLOWDER_TEST_KILL_LOG_FILE", path("signals")),
+            ("CLOWDER_TEST_KILL_TARGET_PID_FILE", path("lost")),
+            ("CLOWDER_TEST_FCNTL_FAIL_FILE", path("fcntl")),
+            ("CLOWDER_TEST_FCNTL_FAIL_PREFIX", "clw-budget".into()),
+            ("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE", path("fail")),
+            ("CLOWDER_TEST_WAITPID_FAIL_FILE", path("first-wait")),
+            ("CLOWDER_TEST_WAITPID_TARGET_FILE", path("pid")),
+        ];
+        if case == ReapCase::VersionWaitLost {
+            faults.push(("CLOWDER_TEST_WAITPID_BLOCKING_ONLY", "1".into()));
+        }
+        run_injected_child_test(name, evidence.path(), &faults);
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let target = dir.join("pid");
+    let script = match case {
+        ReapCase::Version | ReapCase::VersionLost | ReapCase::VersionWaitLost => {
+            write_hanging_version_script(work.path(), &target)
+        }
+        ReapCase::Raw | ReapCase::RawLost => {
+            std::fs::write(dir.join("fcntl"), b"1").unwrap();
+            write_r3_spawn_script(work.path(), &target, None, None)
+        }
+        _ => write_fake_codex_script(work.path(), "codex-cli 0.179.0"),
+    };
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let root = config.session_root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let entered = dir.join("waitpid-hold-entered");
+    let runner = std::thread::Builder::new()
+        .name("clw-budget".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let weak = rt.block_on(async move {
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                if !matches!(case, ReapCase::Force | ReapCase::Custom) {
+                    let launch = tokio::spawn(CodexAdapter::launch(config));
+                    if raw {
+                        assert!(launch.await.unwrap().is_err());
+                    } else {
+                        wait_for_condition(Duration::from_secs(2), || {
+                            target.with_file_name("fail").exists()
+                        })
+                        .await;
+                        launch.abort();
+                        assert!(launch.await.unwrap_err().is_cancelled());
+                    }
+                    None
+                } else {
+                    let mut cmd = Command::new(script);
+                    cmd.env("CODEX_HOME", config.session_root.join("codex-home"));
+                    let inner = Arc::new(
+                        StdioTransport::spawn(cmd, StdioShutdownPolicy::default()).unwrap(),
+                    );
+                    let pid = inner.pid().unwrap();
+                    let transport: Arc<dyn CodexTransport> = if case == ReapCase::Custom {
+                        Arc::new(SustainedFailureTransport {
+                            inner,
+                            confirm: Arc::new(AtomicBool::new(true)),
+                            attempts: Arc::default(),
+                            active: Arc::default(),
+                            max_active: Arc::default(),
+                            threads: Arc::default(),
+                        })
+                    } else {
+                        inner
+                    };
+                    let adapter = CodexAdapter::with_transport(config, transport)
+                        .await
+                        .unwrap();
+                    let weak = Arc::downgrade(&adapter.client());
+                    std::fs::write(&target, pid.to_string()).unwrap();
+                    wait_for_condition(Duration::from_secs(2), || {
+                        target.with_file_name("fail").exists()
+                    })
+                    .await;
+                    drop(adapter);
+                    Some(weak)
+                }
+            });
+            // Exercise an active blocking fallback. Dropping the runtime
+            // earlier can discard a queued task before it ever starts.
+            rt.block_on(wait_for_condition(Duration::from_secs(3), || {
+                entered.exists()
+            }));
+            let started = Instant::now();
+            drop(rt);
+            tx.send((started.elapsed(), weak)).unwrap();
+        })
+        .unwrap();
+    let wait = |file: &str| {
+        let start = Instant::now();
+        while !dir.join(file).exists()
+            || (file == "pid" && pid_file_value(&dir.join(file)).is_none())
+        {
+            assert!(start.elapsed() < Duration::from_secs(3), "missing {file}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait("pid");
+    let pid = std::fs::read_to_string(dir.join("pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let _kill = KillPidOnDrop { pid };
+    if case == ReapCase::Raw {
+        std::fs::write(dir.join("first-wait"), b"1").unwrap();
+    }
+    std::fs::write(dir.join("fail-retry"), b"100000").unwrap();
+    std::fs::write(dir.join("fail"), b"1").unwrap();
+    wait("waitpid-hold-entered");
+    assert!(root.exists());
+    if identity_lost {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+            assert_eq!(
+                libc::waitpid(pid as i32, std::ptr::null_mut(), 0),
+                pid as i32
+            );
+        }
+        assert!(!pid_alive(pid));
+        std::fs::write(dir.join("lost"), pid.to_string()).unwrap();
+    }
+    let early = (!identity_lost)
+        .then(|| rx.recv_timeout(Duration::from_millis(2250)).ok())
+        .flatten();
+    assert!(root.exists());
+    std::fs::write(dir.join("waitpid-hold-release"), b"go").unwrap();
+    wait("waitpid-hold-done");
+    let exited_while_paused = early.is_some();
+    let (elapsed, weak) = early.unwrap_or_else(|| rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    runner.join().unwrap();
+    std::fs::remove_file(dir.join("fail-retry")).unwrap();
+    if identity_lost {
+        std::thread::sleep(Duration::from_millis(800));
+        let signals = std::fs::read_to_string(dir.join("signals")).unwrap_or_default();
+        assert!(signals.is_empty(), "stale signals: {signals}");
+        assert!(!named_thread_present("clowder-codex-l"));
+        assert!(!named_thread_present("clowder-vcheck"));
+        assert!(root.exists());
+    } else {
+        assert!(
+            exited_while_paused && elapsed < Duration::from_millis(1500),
+            "runtime exit during waitpid pause took {elapsed:?}"
+        );
+        let start = Instant::now();
+        while root.exists()
+            || weak
+                .as_ref()
+                .is_some_and(|client| client.upgrade().is_some())
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "recovery did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pid_alive(pid) && child_waitpid_reaped(pid));
+    }
+}
+
+#[test]
+fn codex_version_real_echild_ends_rollback_without_stale_signals() {
+    check_paused_reap(
+        "codex_version_real_echild_ends_rollback_without_stale_signals",
+        ReapCase::VersionLost,
+    );
+}
+
+#[test]
+fn codex_version_echild_during_blocking_wait_never_resignals() {
+    check_paused_reap(
+        "codex_version_echild_during_blocking_wait_never_resignals",
+        ReapCase::VersionWaitLost,
+    );
+}
+
+#[test]
+fn codex_spawn_config_real_echild_preserves_session_directory() {
+    check_paused_reap(
+        "codex_spawn_config_real_echild_preserves_session_directory",
+        ReapCase::RawLost,
+    );
+}
+
+#[test]
+fn codex_version_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_version_paused_reap_releases_blocking_runtime",
+        ReapCase::Version,
+    );
+}
+
+#[test]
+fn codex_raw_stdio_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_raw_stdio_paused_reap_releases_blocking_runtime",
+        ReapCase::Raw,
+    );
+}
+
+#[test]
+fn codex_force_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_force_paused_reap_releases_blocking_runtime",
+        ReapCase::Force,
+    );
+}
+
+#[test]
+fn codex_custom_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_custom_paused_reap_releases_blocking_runtime",
+        ReapCase::Custom,
+    );
+}
+
+async fn check_lost_transport(name: &str, initialize: bool, shutdown: bool) {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            name,
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_KILL_LOG_FILE",
+                    evidence.path().join("signals").display().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_KILL_TARGET_PID_FILE",
+                    evidence.path().join("lost").display().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = if initialize {
+        write_hang_initialize_script(work.path(), &dir.join("running"))
+    } else {
+        write_fake_codex_script(work.path(), "codex-cli 0.179.0")
+    };
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let root = config.session_root.clone();
+    let mut cmd = Command::new(script);
+    cmd.env("CODEX_HOME", root.join("codex-home"));
+    let transport = Arc::new(StdioTransport::spawn(cmd, StdioShutdownPolicy::default()).unwrap());
+    let weak = Arc::downgrade(&transport);
+    let pid = transport.pid().unwrap();
+    let _guard = KillPidOnDrop { pid };
+    let mut launch = tokio::spawn(CodexAdapter::with_transport(config, transport));
+    let mut adapter = None;
+    if initialize {
+        wait_for_condition(Duration::from_secs(2), || {
+            dir.join("running").exists() && root.exists()
+        })
+        .await;
+    } else {
+        adapter = Some((&mut launch).await.unwrap().unwrap());
+    }
+    unsafe {
+        assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
+        assert_eq!(
+            libc::waitpid(pid as i32, std::ptr::null_mut(), 0),
+            pid as i32
+        );
+    }
+    std::fs::write(dir.join("lost"), pid.to_string()).unwrap();
+    if let Some(adapter) = adapter {
+        let client = Arc::downgrade(&adapter.client());
+        if shutdown {
+            adapter.shutdown().await;
+            assert!(!adapter.shutdown_and_wait_bounded_for_test(Duration::from_millis(100)));
+        }
+        drop(adapter);
+        assert!(
+            condition_within(Duration::from_secs(2), || client.upgrade().is_none()).await,
+            "cleanup retained client"
+        );
+    } else {
+        assert!(launch.await.unwrap().is_err());
+    }
+    assert!(
+        condition_within(Duration::from_secs(2), || weak.upgrade().is_none()).await,
+        "rollback retained transport"
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(root.exists());
+    assert!(!dir.join("signals").exists());
+    assert!(!named_thread_present("clowder-codex-l"));
+    assert!(!named_thread_present("clowder-codex-c"));
+}
+
+#[tokio::test]
+async fn codex_shutdown_identity_lost_preserves_directory_and_releases_client() {
+    check_lost_transport(
+        "codex_shutdown_identity_lost_preserves_directory_and_releases_client",
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_drop_identity_lost_preserves_directory_and_releases_client() {
+    check_lost_transport(
+        "codex_drop_identity_lost_preserves_directory_and_releases_client",
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_initialize_identity_lost_preserves_directory_and_releases_transport() {
+    check_lost_transport(
+        "codex_initialize_identity_lost_preserves_directory_and_releases_transport",
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_started_cleanup_unavailable_stop_does_not_block_later_shutdown() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_started_cleanup_unavailable_stop_does_not_block_later_shutdown",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("stop").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clowder-codex-c".into()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    evidence.path().join("retry").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-recovery".into()),
+            ],
+        );
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let first = CodexAdapter::launch(base_config(&work, script.clone(), auth.clone(), Vec::new()))
+        .await
+        .unwrap();
+    let later = CodexAdapter::launch(base_config(&work, script, auth, Vec::new()))
+        .await
+        .unwrap();
+    let first_pid = first.client().pid().unwrap();
+    let later_pid = later.client().pid().unwrap();
+    let _guards = [
+        KillPidOnDrop { pid: first_pid },
+        KillPidOnDrop { pid: later_pid },
+    ];
+    let root = first.session_environment().session_root.clone();
+    let weak = Arc::downgrade(&first.client());
+    std::fs::write(dir.join("stop"), b"100000").unwrap();
+    std::fs::write(dir.join("retry"), b"100000").unwrap();
+    tokio::time::timeout(Duration::from_millis(5500), first.shutdown())
+        .await
+        .expect("started cleanup blocked shutdown");
+    assert!(fail_file_count(&dir.join("stop")) <= 99997);
+    assert!(root.exists() && pid_alive(first_pid));
+    drop(first);
+    std::fs::remove_file(dir.join("stop")).unwrap();
+    later.shutdown().await;
+    assert!(child_waitpid_reaped(later_pid));
+    std::fs::remove_file(dir.join("retry")).unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        !root.exists() && weak.upgrade().is_none()
+    })
+    .await;
+    assert!(child_waitpid_reaped(first_pid));
+}
+
+struct CustomChild {
+    fail_once: AtomicBool,
+    child: Mutex<std::process::Child>,
+    io: Arc<TrackingSendTransport>,
+}
+
+impl CodexTransport for CustomChild {
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.io.recv()
+    }
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.io.send(frame)
+    }
+    fn is_exited(&self) -> bool {
+        self.io.is_exited()
+    }
+    fn shutdown(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async { self.stop_blocking() })
+    }
+    fn stop_blocking_confirmed(&self) -> bool {
+        if self.fail_once.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.stop_blocking();
+        true
+    }
+
+    fn stop_blocking(&self) {
+        let mut child = self.child.lock().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        self.io.close();
+    }
+}
+
+fn drop_custom_without_runtime(fail: &Path) -> (KillPidOnDrop, std::sync::Weak<CustomChild>) {
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let guard = KillPidOnDrop { pid: child.id() };
+    let transport = Arc::new(CustomChild {
+        fail_once: AtomicBool::new(true),
+        child: Mutex::new(child),
+        io: TrackingSendTransport::new(Arc::default()),
+    });
+    let weak = Arc::downgrade(&transport);
+    let fail = fail.to_owned();
+    std::thread::Builder::new()
+        .name("clw-custom".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            std::fs::write(&fail, b"1").unwrap();
+            let client = rt.block_on(async {
+                CodexClient::new(
+                    transport,
+                    Duration::from_secs(1),
+                    ApprovalFailClosedPolicy::Decline,
+                )
+            });
+            assert!(!fail.exists());
+            drop(rt);
+            std::fs::write(&fail, b"100000").unwrap();
+            drop(client);
+            assert!(fail_file_count(&fail) <= 99998);
+            std::fs::remove_file(fail).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    (guard, weak)
+}
+
+#[tokio::test]
+async fn codex_custom_child_last_drop_recovers_without_runtime_or_stdio_spawn() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_custom_child_last_drop_recovers_without_runtime_or_stdio_spawn",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("fail").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-custom".into()),
+            ],
+        );
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let (guard, weak) = drop_custom_without_runtime(&dir.join("fail"));
+    assert!(
+        condition_within(Duration::from_secs(2), || weak.upgrade().is_none()).await,
+        "custom child stranded"
+    );
+    assert!(!pid_alive(guard.pid) && child_waitpid_reaped(guard.pid));
+}
+
+#[test]
+fn codex_custom_child_rejected_when_both_drivers_unavailable() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        std::fs::write(evidence.path().join("fail"), b"100000").unwrap();
+        run_injected_child_test(
+            "codex_custom_child_rejected_when_both_drivers_unavailable",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("fail").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-reject".into()),
+            ],
+        );
+        return;
+    }
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let guard = KillPidOnDrop { pid: child.id() };
+    let transport = Arc::new(CustomChild {
+        fail_once: AtomicBool::new(true),
+        child: Mutex::new(child),
+        io: TrackingSendTransport::new(Arc::default()),
+    });
+    let weak = Arc::downgrade(&transport);
+    std::thread::Builder::new()
+        .name("clw-reject".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = rt.block_on(async {
+                CodexClient::new(
+                    transport,
+                    Duration::from_secs(1),
+                    ApprovalFailClosedPolicy::Decline,
+                )
+            });
+            drop(rt);
+            assert!(
+                client.process_exited(),
+                "rejected transport must be stopped before returning"
+            );
+            drop(client);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(weak.upgrade().is_none());
+    assert!(!pid_alive(guard.pid) && child_waitpid_reaped(guard.pid));
 }

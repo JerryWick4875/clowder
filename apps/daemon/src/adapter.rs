@@ -1876,6 +1876,7 @@ fn empty_shutdown_report() -> ProcessShutdownReport {
 }
 
 pub(crate) struct StdioSpawnFailure {
+    pub(crate) identity_lost: bool,
     pub(crate) error: AdapterError,
     /// Process ownership retained when post-spawn configuration/thread
     /// creation failed without confirmed reclamation. Callers must hand this
@@ -1888,6 +1889,7 @@ impl StdioSpawnFailure {
         Self {
             error,
             retained: None,
+            identity_lost: false,
         }
     }
 
@@ -1895,6 +1897,7 @@ impl StdioSpawnFailure {
         Self {
             error,
             retained: Some(process),
+            identity_lost: false,
         }
     }
 
@@ -1929,62 +1932,38 @@ pub(crate) fn register_orphan_fallback_hook(hook: fn()) {
     let _ = ORPHAN_FALLBACK_HOOK.set(hook);
 }
 
-struct OrphanBatchGuard {
-    remaining: std::collections::VecDeque<OrphanedStdioEntry>,
-    requeue: Vec<OrphanedStdioEntry>,
-}
-
-impl Drop for OrphanBatchGuard {
-    fn drop(&mut self) {
-        if self.remaining.is_empty() && self.requeue.is_empty() {
-            return;
-        }
-        let mut pending = orphaned_stdio_processes()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.extend(self.requeue.drain(..));
-        pending.extend(self.remaining.drain(..));
-    }
-}
-
-/// Claim pending orphan entries under a brief lock, then perform kill/wait
-/// outside the global lock so a stalled reclamation never blocks new spawns,
-/// registrations, or Tokio workers.
+/// Two independent consumers each claim only one entry at a time. A blocked
+/// wait cannot reserve another child's turn or silence the stop-slot hook.
 fn retry_orphaned_stdio_processes() {
-    let remaining = {
-        let mut pending = orphaned_stdio_processes()
+    let entry = orphaned_stdio_processes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop_front();
+    let Some(entry) = entry else { return };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        force_kill_lifecycle(
+            &entry.lifecycle,
+            Some(&entry.stdin),
+            Instant::now(),
+            ReclaimStatus::Reclaimed,
+        )
+        .1
+    }));
+    if !matches!(result, Ok(status) if status.is_terminal()) {
+        orphaned_stdio_processes()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *pending)
-    };
-    let mut batch = OrphanBatchGuard {
-        remaining,
-        requeue: Vec::new(),
-    };
-    while let Some(entry) = batch.remaining.pop_front() {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            force_kill_lifecycle(
-                &entry.lifecycle,
-                Some(&entry.stdin),
-                Instant::now(),
-                ReclaimStatus::Reclaimed,
-            )
-            .1
-        }));
-        match outcome {
-            Ok(status) if status.is_terminal() => {
-                // Reclaimed or confirmed identity-lost: release entry and its
-                // retained process reference.
-                drop(entry);
-            }
-            _ => {
-                batch.requeue.push(entry);
-            }
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(entry);
     }
 }
 
-static ORPHAN_RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
+const ORPHAN_WORKERS: u64 = 2;
+static ORPHAN_WORKERS_STARTED: AtomicU64 = AtomicU64::new(0);
+
+fn orphan_workers_ready() -> bool {
+    ORPHAN_WORKERS_STARTED.load(Ordering::SeqCst) == ORPHAN_WORKERS
+}
+
 static ORPHAN_RECOVERY_LEASE: AtomicU64 = AtomicU64::new(0);
 static ORPHAN_RECOVERY_NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -2014,28 +1993,29 @@ fn orphan_recovery_loop() {
     }
 }
 
+// Called under orphan_recovery_lock. A partial start is retained on retry.
 fn try_start_orphan_recovery_thread() -> bool {
-    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
-        return true;
+    while !orphan_workers_ready() {
+        if std::thread::Builder::new()
+            .name("clowder-stdio-orphan".to_owned())
+            .spawn(orphan_recovery_loop)
+            .is_err()
+        {
+            return false;
+        }
+        ORPHAN_WORKERS_STARTED.fetch_add(1, Ordering::SeqCst);
     }
-    let spawned = std::thread::Builder::new()
-        .name("clowder-stdio-orphan".to_owned())
-        .spawn(orphan_recovery_loop);
-    if spawned.is_ok() {
-        ORPHAN_RECOVERY_STARTED.store(true, Ordering::SeqCst);
-        return true;
-    }
-    false
+    true
 }
 
 pub(crate) fn ensure_orphan_recovery_driver() -> bool {
-    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+    if orphan_workers_ready() {
         return true;
     }
     let guard = orphan_recovery_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+    if orphan_workers_ready() {
         return true;
     }
     if try_start_orphan_recovery_thread() {
@@ -2047,13 +2027,13 @@ pub(crate) fn ensure_orphan_recovery_driver() -> bool {
 }
 
 fn schedule_orphan_recovery_retry() -> bool {
-    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+    if orphan_workers_ready() {
         return true;
     }
     let _guard = orphan_recovery_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+    if orphan_workers_ready() {
         return true;
     }
     if ORPHAN_RECOVERY_LEASE.load(Ordering::SeqCst) != 0 {
@@ -2075,7 +2055,7 @@ fn schedule_orphan_recovery_retry() -> bool {
         drop(handle.spawn(async move {
             let _lease = task_lease;
             loop {
-                if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
+                if orphan_workers_ready() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2195,7 +2175,11 @@ impl BoundedStdioProcess {
                 Err(wait_err)
                     if is_identity_lost_after_wait_error(&wait_err, pid, start_time_ticks) =>
                 {
-                    Err(StdioSpawnFailure::confirmed(error))
+                    Err(StdioSpawnFailure {
+                        error,
+                        retained: None,
+                        identity_lost: true,
+                    })
                 }
                 Err(_) => {
                     let retained = Arc::new(Self {
@@ -2235,7 +2219,11 @@ impl BoundedStdioProcess {
                 Err(wait_err)
                     if is_identity_lost_after_wait_error(&wait_err, pid, start_time_ticks) =>
                 {
-                    Err(StdioSpawnFailure::confirmed(error))
+                    Err(StdioSpawnFailure {
+                        error,
+                        retained: None,
+                        identity_lost: true,
+                    })
                 }
                 Err(_) => {
                     let retained = Arc::new(Self {
@@ -2841,7 +2829,7 @@ fn read_proc_ppid_and_starttime(pid: u32) -> Option<(u32, u64)> {
     Some((ppid, starttime))
 }
 
-fn read_child_start_time_ticks(pid: u32) -> Option<u64> {
+pub(crate) fn read_child_start_time_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         read_proc_ppid_and_starttime(pid).map(|(_, starttime)| starttime)
@@ -2853,7 +2841,7 @@ fn read_child_start_time_ticks(pid: u32) -> Option<u64> {
     }
 }
 
-fn is_identity_lost_after_wait_error(
+pub(crate) fn is_identity_lost_after_wait_error(
     err: &std::io::Error,
     pid: u32,
     expected_start_time: Option<u64>,

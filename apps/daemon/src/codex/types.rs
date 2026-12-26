@@ -96,6 +96,11 @@ pub trait CodexTransport: Send + Sync {
     /// Blocking read of the next JSON object frame. `Ok(None)` means EOF.
     fn recv(&self) -> Result<Option<Value>, CodexClientError>;
     fn is_exited(&self) -> bool;
+    /// Terminal loss of child identity, distinct from a confirmed self-reap.
+    /// Wrappers around a process transport must forward this classification.
+    fn identity_lost(&self) -> bool {
+        false
+    }
     fn pid(&self) -> Option<u32> {
         None
     }
@@ -122,13 +127,11 @@ pub trait CodexTransport: Send + Sync {
         self.stop_blocking();
         true
     }
-    /// Bounded confirmation-returning variant used by Tokio blocking-worker
-    /// fallbacks so a blocking worker never waits indefinitely for another
-    /// stop executor that has not yet started. Returns `false` if the deadline
-    /// expires without confirmed reclamation, leaving ownership intact for an
-    /// independent recovery executor.
-    fn stop_blocking_confirmed_until(&self, _deadline: std::time::Instant) -> bool {
-        self.stop_blocking_confirmed()
+    /// Cooperative deadline for waits on an existing stop. The adapter
+    /// enforces its hard timeout outside the transport, on a separate thread,
+    /// since neither a custom stop nor an active OS wait can be preempted.
+    fn stop_blocking_confirmed_until(&self, deadline: std::time::Instant) -> bool {
+        std::time::Instant::now() < deadline && self.stop_blocking_confirmed()
     }
 }
 
@@ -803,6 +806,14 @@ impl CodexSessionEnvironment {
         if table.current.get(&self.session_root).copied() == Some(self.ownership_generation) {
             table.current.remove(&self.session_root);
         }
+    }
+
+    /// Identity loss ends retries but does not authorize directory deletion.
+    pub(super) fn preserve_after_identity_loss(&self) {
+        let mut table = ownership_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.release_ownership_if_current_locked(&mut table);
     }
 
     /// Remove only this session's controlled directory after the process has
